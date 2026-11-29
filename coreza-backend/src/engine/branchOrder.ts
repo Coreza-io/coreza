@@ -48,12 +48,12 @@ export function findLinearBranchGroups<E extends BranchEdge>(
 
   const groups: LinearBranchGroup<E>[] = [];
   for (const forkId of forkIds) {
-    const fork = nodeById.get(forkId);
-    if (fork?.node_type !== "trigger" && !isRegular(fork)) continue;
+    const name = nodeById.get(forkId)?.name;
+    // Match routing for older edges that omit the output handle.
+    const defaultHandle = name === "Loop" ? "loop" : name === "If" || name === "Switch" ? "" : "output";
     const byHandle = new Map<string, E[]>();
     for (const edge of outgoing.get(forkId) ?? []) {
-      // Older edges can omit the handle for the ordinary output.
-      const handle = edge.sourceHandle || "output";
+      const handle = edge.sourceHandle || defaultHandle;
       const siblings = byHandle.get(handle) ?? [];
       siblings.push(edge);
       byHandle.set(handle, siblings);

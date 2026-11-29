@@ -94,3 +94,40 @@ it("runs compiled branches in order with a legacy default handle and delivers th
   ]);
   expect(joinInput).toBe("bottom-second");
 });
+
+it.each([
+  { name: "If", nodeType: "main", topHandle: "true", bottomHandle: "true", otherHandle: "false" },
+  { name: "Switch", nodeType: "main", topHandle: "match", bottomHandle: "match", otherHandle: "fallback" },
+  { name: "Loop", nodeType: "main", topHandle: "loop", bottomHandle: undefined, otherHandle: "done" },
+  { name: "BacktestInit", nodeType: "backtest", topHandle: "output", bottomHandle: "output", otherHandle: undefined },
+])("orders linear branches from the same output of $name", ({ name, nodeType, topHandle, bottomHandle, otherHandle }) => {
+  const original = graph();
+  const nodes = [...original.nodeById.values()].map(item =>
+    item.id === "fork" ? { ...item, name, node_type: nodeType } : item);
+  const edges = [...original.outgoingEdgesBySource.values()].flat().map(item => {
+    if (item.source !== "fork") return item;
+    return { ...item, sourceHandle: item.target === "top-first" ? topHandle : bottomHandle };
+  });
+  if (otherHandle !== undefined) {
+    nodes.push(node("other", -160));
+    edges.push({ ...edge("fork", "other"), sourceHandle: otherHandle });
+  }
+  const runtime = new GraphRuntime(nodes, edges);
+  const order = runtime.topoSort();
+  expect(order.filter(id => id !== "other")).toEqual([
+    "fork", "top-first", "top-second", "bottom-first", "bottom-second", "join",
+  ]);
+  expect(runtime.orderedBranches?.priorities.has("other")).toBe(false);
+});
+
+it("keeps different conditional output handles independent", () => {
+  const original = graph();
+  const nodes = [...original.nodeById.values()].map(item =>
+    item.id === "fork" ? { ...item, name: "If", node_type: "main" } : item);
+  const edges = [...original.outgoingEdgesBySource.values()].flat().map(item => {
+    if (item.source !== "fork") return item;
+    return { ...item, sourceHandle: item.target === "top-first" ? "true" : "false" };
+  });
+
+  expect(new GraphRuntime(nodes, edges).orderedBranches).toBeUndefined();
+});

@@ -52,7 +52,8 @@ export function findLinearBranchGroups<E extends BranchEdge>(
     if (fork?.node_type !== "trigger" && !isRegular(fork)) continue;
     const byHandle = new Map<string, E[]>();
     for (const edge of outgoing.get(forkId) ?? []) {
-      const handle = edge.sourceHandle ?? "";
+      // Older edges can omit the handle for the ordinary output.
+      const handle = edge.sourceHandle || "output";
       const siblings = byHandle.get(handle) ?? [];
       siblings.push(edge);
       byHandle.set(handle, siblings);

@@ -1,6 +1,8 @@
+import { compilePlan, runBar } from "../src/backtest/compiled";
 import { GraphRuntime } from "../src/engine/graphRuntime";
 import { NodeQueueManager } from "../src/engine/nodeQueueManager";
-import type { WorkflowEdge, WorkflowNode } from "../src/nodes/types";
+import type { INodeExecutor, WorkflowEdge, WorkflowNode } from "../src/nodes/types";
+import { compileNodeParams } from "../src/utils/templateCompiler";
 
 const node = (id: string, y: number, node_type = "main"): WorkflowNode => ({
   id, name: "Compute", category: "Test", node_type, position: { x: 0, y },
@@ -57,4 +59,38 @@ it("uses FIFO for legacy graphs without canvas positions or saved priority", () 
   expect(graph("main", false, false).topoSort()).toEqual([
     "stream", "fork", "bottom-first", "top-first", "bottom-second", "top-second", "join",
   ]);
+});
+
+it("runs compiled branches in order with a legacy default handle and delivers the last arrival to the join", async () => {
+  const original = graph("main");
+  const edges = [...original.outgoingEdgesBySource.values()].flat().map(edge =>
+    edge.id === "fork:bottom-first" ? { ...edge, sourceHandle: undefined } : edge);
+  const nodes = [...original.nodeById.values()];
+  const restored = new GraphRuntime(nodes, edges);
+  const executionOrder: string[] = [];
+  let joinInput: unknown;
+  const executor: INodeExecutor = {
+    category: "Test",
+    syncCapable: true,
+    execute: (node, input) => {
+      executionOrder.push(node.id);
+      if (node.id === "join") joinInput = input.data;
+      return { status: "success", data: node.id };
+    },
+  };
+  const executors = new Map(nodes.map(node => [node.id, executor]));
+  const params = new Map(nodes.map(node => [node.id, compileNodeParams(node, nodes)]));
+  const plan = compilePlan(restored, executors, ["stream"], params, {}, {
+    runId: "branch-order", workflowId: "workflow", userId: "user", nodes, edges,
+    dataContext: undefined, indicatorStateManager: undefined,
+    storeGetState: () => undefined, storeSetState: () => undefined,
+  });
+  if (!plan) throw new Error("Expected the branch graph to compile");
+
+  await runBar(plan, {}, true);
+
+  expect(executionOrder).toEqual([
+    "stream", "fork", "top-first", "top-second", "bottom-first", "bottom-second", "join",
+  ]);
+  expect(joinInput).toBe("bottom-second");
 });

@@ -18,20 +18,16 @@ With capture enabled, if a backtest processes 100,000 symbol bars and submits 12
 | Backtest processing | [BacktestSession](../../coreza-backend/src/backtest/session/BacktestSession.ts) processes aligned timestamps, invokes the strategy for each symbol with a bar, and uses either the compiled VM or the dynamic runtime. [BacktestExecutor](../../coreza-backend/src/backtest/BacktestExecutor.ts) returns the latest node snapshots to the parent run. |
 | History UI | [useExecutionHistory](../../src/hooks/useExecutionHistory.ts) queries run summaries and loads the selected detail separately. [ExecutionDetailView](../../src/components/workflow/ExecutionDetailView.tsx) renders the snapshot. [InputPanel](../../src/utils/InputPanel.tsx) shows the selected upstream node's recorded output. |
 
-## 1. Configure capture through the backend environment
+## 1. Configure capture per workflow
 
-Document the flag in `coreza-backend/.env.example` alongside `BACKTEST_EXECUTION_MODE`.
-
-```dotenv
-BACKTEST_EXECUTION_HISTORY_ENABLED=false
-```
+Use **Workflow settings → Log backtest execution history**. Capture defaults to off.
 
 | Value | Behavior for new backtests |
 | --- | --- |
 | Unset or `false` | Keep the existing backtest summary and final node results. Skip per-bar capture, serialization, buffering, and writes. |
 | `true` | Capture every processed strategy bar for saved, database-backed batch backtests. |
 
-Only the literal value `true` enables capture. Set the flag on the backend process that runs backtests and restart it to apply a change. Resolve the setting once when the session starts and use the same value throughout the run, independently of the compiled or dynamic execution mode. Previously recorded bar rows remain visible and searchable after disabling capture.
+Resolve the saved workflow setting when the run starts and use that value throughout the run in either execution mode. Previously recorded bar rows remain visible and searchable after disabling capture.
 
 ## 2. Store a child run for each bar
 
@@ -89,4 +85,4 @@ Keep the runner's strategy and execution context tied to the existing backtest I
 | Saved graph and ownership | Editing the workflow after the run does not change its history graph. Another workflow owner cannot read or write its bar rows. |
 | 100,000 processed bars | Verify 100,000 child rows and compare wall time, bar throughput, peak memory, write volume and history query latency against the same run before capture. Confirm that storage batching leaves the trade and equity outputs identical. |
 
-Apply the migration before setting `BACKTEST_EXECUTION_HISTORY_ENABLED=true`. Schema changes are additive so the previous application version can still open existing runs during rollback.
+Install the current schema before enabling capture. Schema changes are additive so the previous application version can still open existing runs during rollback.

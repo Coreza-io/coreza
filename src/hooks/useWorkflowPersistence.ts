@@ -66,18 +66,12 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
   const { shouldBlockEmptySave } = useWorkflowVersioning();
 
   const [hierarchySupported, setHierarchySupported] = useState(false);
-  const [defaultBacktestHistory, setDefaultBacktestHistory] = useState(false);
   useEffect(() => {
     let live = true;
     setHierarchySupported(false);
-    setDefaultBacktestHistory(false);
     if (session?.access_token) void apiClient.get('/workflows/capabilities', session.access_token)
       .then(async response => response.ok ? response.json() : null)
-      .then(data => {
-        if (!live) return;
-        setHierarchySupported(data?.cluster_format_version === 2 && data?.max_cluster_depth === 2);
-        setDefaultBacktestHistory(data?.backtest_execution_history_default === true);
-      })
+      .then(data => { if (live) setHierarchySupported(data?.cluster_format_version === 2 && data?.max_cluster_depth === 2); })
       .catch(() => { if (live) setHierarchySupported(false); });
     return () => { live = false; };
   }, [session?.access_token]);
@@ -398,7 +392,6 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
 
   return {
     hierarchySupported,
-    defaultBacktestHistory,
     saving,
     loading,
     saveWorkflow,

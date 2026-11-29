@@ -396,7 +396,6 @@ const WorkflowEditorContent = () => {
     saving: persistSaving,
     loading: persistLoading,
     saveWorkflow,
-    defaultBacktestHistory,
     loadWorkflow: persistLoadWorkflow,
     generateNewWorkflowName,
     hasUnsavedChanges,
@@ -2703,7 +2702,7 @@ const WorkflowEditorContent = () => {
           <WorkflowExecutionSettingsMenu
             key={workflowSessionId}
             settings={{
-              backtest_execution_history_enabled: defaultBacktestHistory,
+              backtest_execution_history_enabled: false,
               execute_all_node_delay_seconds: DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS,
               ...executionSettings,
             }}

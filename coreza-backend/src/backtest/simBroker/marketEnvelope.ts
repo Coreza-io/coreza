@@ -7,6 +7,18 @@
 import { parseBar } from "../../utils/barParser";
 import { MarketBarEnvelope } from "./interfaces";
 
+type ReplayBarMetadata = { _sourceTimestamp?: number; _isFillForward?: boolean };
+
+export function toOnBarCandle<T extends ReplayBarMetadata>(bar: T): Omit<T, "_sourceTimestamp"> {
+  const { _sourceTimestamp, ...candle } = bar;
+  return candle;
+}
+
+export function isReplayCandle(bar: ReplayBarMetadata | null | undefined): boolean {
+  // OnBar keeps the fill-forward flag, while older outputs may carry the source timestamp.
+  return typeof bar?._isFillForward === "boolean" || bar?._sourceTimestamp != null;
+}
+
 function toEpochMs(value: unknown): number {
   if (typeof value === "number") return value;
   if (typeof value === "string") {

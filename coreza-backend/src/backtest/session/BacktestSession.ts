@@ -14,7 +14,8 @@ import { compilePlan, runBar, CompiledPlan } from "../compiled";
 import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
 import { RedisKeys } from "../../infra/redisKeys";
-import { toMarketBarEnvelope } from "../simBroker/marketEnvelope";
+import { toMarketBarEnvelope, toOnBarCandle } from "../simBroker/marketEnvelope";
+import { historicalBarTimestamp } from "../../marketData/normalizeCandles";
 import type { DiscoveredWarmupNode } from "../../nodes/executors/InitializeIndicatorsExecutor";
 import type { BacktestPhase } from "../warmup/types";
 
@@ -297,7 +298,7 @@ export class BacktestSession {
         .map((symbol) => ({
           symbol,
           interval: event.interval,
-          bars: [event.bars[symbol]],
+          bars: [toOnBarCandle(event.bars[symbol])],
         })),
       barIndex: event.barIndex,
       isWarmingUp: event.isWarmingUp === true,
@@ -321,7 +322,7 @@ export class BacktestSession {
             {
               symbol,
               interval: event.interval,
-              bars: [bar],
+              bars: [toOnBarCandle(bar)],
             },
           ]
         : [],
@@ -333,7 +334,6 @@ export class BacktestSession {
       symbolIndex,
       totalSymbols: event.symbols.length,
       symbols: event.symbols,
-      timestamp: event.timestamp,
     };
   }
 
@@ -666,7 +666,7 @@ export class BacktestSession {
   }
 
   private async executeCapturedBar(
-    history: BacktestBarHistory, event: BarEvent, barTime: string,
+    history: BacktestBarHistory, event: BarEvent, eventTimestamp: string,
   ): Promise<void> {
     const capture = new BacktestBarCapture();
     const startedAt = performance.now();
@@ -702,6 +702,8 @@ export class BacktestSession {
       };
     }
     const status = cancelled ? "cancelled" : strategyError ? "failed" : "success";
+    const candleTime = historicalBarTimestamp(event.bar);
+    const barTime = Number.isFinite(candleTime) ? new Date(candleTime).toISOString() : eventTimestamp;
     await history.record(event.barIndex, event.symbol, barTime, capture, status, strategyError);
     if (strategyError) throw new Error(strategyError.message);
   }

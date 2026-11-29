@@ -37,7 +37,7 @@ import { createLogger } from "../../utils/logger";
 import { BrokerExecutor } from "./BrokerExecutor";
 import { BROKER_CAPABILITIES } from "../../brokers/capabilities";
 import { getBrokerConfig } from "../../brokers";
-import { toMarketBarEnvelope } from "../../backtest/simBroker/marketEnvelope";
+import { isReplayCandle, toMarketBarEnvelope } from "../../backtest/simBroker/marketEnvelope";
 
 const fillLogger = createLogger("PortfolioExecutor:fills");
 const TERMINAL_ORDER_STATUSES = new Set([
@@ -321,7 +321,7 @@ export class PortfolioExecutor implements INodeExecutor {
     ) {
       if (prices && Object.keys(prices).length > 0) {
         simBroker.updateAllPositionsMTM(prices);
-      } else if (currentBar && symbol && params.currentBar?._sourceTimestamp == null) {
+      } else if (currentBar && symbol && !isReplayCandle(params.currentBar)) {
         const mtmEnvelope = toMarketBarEnvelope(symbol, params.currentBar);
         if (mtmEnvelope) simBroker.onBar(mtmEnvelope);
       }

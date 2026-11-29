@@ -17,7 +17,7 @@ import { acceptEditorExecution } from "./executionGeneration";
 import { executeEditorNode, type EditorNodeActionSnapshot } from "@/services/editorNodeExecution";
 import type { ExecutionVisualSnapshot } from "@/domain/clusters/executionVisuals";
 import { getControlResultHandle } from "./controlResult";
-import { branchOrderNodes, buildBranchOrders, orderedReadyIndex, readBranchOrder } from "@/domain/branchOrder";
+import { branchOrderNodes, buildBranchOrders, orderedReadyIndex } from "@/domain/branchOrder";
 
 export interface ExecutorContext {
   nodes: Node[];
@@ -767,9 +767,7 @@ export class WorkflowExecutor {
       )
       .map((n) => n.id);
     const queue: string[] = [...roots];
-    const branchOrders = this.context.edges.some(edge => readBranchOrder(edge.data) !== undefined)
-      ? buildBranchOrders(branchOrderNodes(this.context.nodes), this.context.edges)?.priorities
-      : undefined;
+    const branchOrders = buildBranchOrders(branchOrderNodes(this.context.nodes), this.context.edges)?.priorities;
 
     if (import.meta.env.DEV) console.log(
       `🎯 [WORKFLOW EXECUTOR] Found ${roots.length} root nodes:`,

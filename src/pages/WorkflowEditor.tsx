@@ -155,6 +155,8 @@ import {
   syncEditorNodeActionIds,
 } from "@/services/editorNodeExecution";
 import { ActivateControl } from "@/components/workflow/ActivateControl";
+import { WorkflowExecutionSettingsMenu } from "@/components/workflow/WorkflowExecutionSettingsMenu";
+import { DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS, type WorkflowExecutionSettings } from "@/domain/workflowExecutionSettings";
 import "@/components/workflow/WorkflowSaveControl.css";
 import { ToastAction } from "@/components/ui/toast";
 import { CompactClusterNode } from "@/components/workflow/CompactClusterNode";
@@ -342,6 +344,7 @@ const WorkflowEditorContent = () => {
     isNewWorkflow ? "My workflow 1" : "Loading...",
   );
   const [isActive, setIsActive] = useState(false);
+  const [executionSettings, setExecutionSettings] = useState<Partial<WorkflowExecutionSettings>>();
   const activationRevisionRef = useRef(0);
   const [clusters, setClusters] = useState<NodeCluster[]>([]);
   const [focusedClusterId, setFocusedClusterId] = useState<string | null>(null);
@@ -393,6 +396,7 @@ const WorkflowEditorContent = () => {
     saving: persistSaving,
     loading: persistLoading,
     saveWorkflow,
+    defaultBacktestHistory,
     loadWorkflow: persistLoadWorkflow,
     generateNewWorkflowName,
     hasUnsavedChanges,
@@ -1549,10 +1553,11 @@ const WorkflowEditorContent = () => {
       edges: currentEdges.map(edge => ({ ...edge })),
       nodeActions, setNodes, setEdges, setExecutingNode: () => undefined,
       setExecutionVisuals, toast, executionStore,
+      executeAllNodeDelaySeconds: executionSettings?.execute_all_node_delay_seconds,
     });
     activeExecutorRef.current = executor;
     return executor;
-  }, [executionStore, setNodes, setEdges, setExecutionVisuals]);
+  }, [executionStore, setNodes, setEdges, setExecutionVisuals, executionSettings?.execute_all_node_delay_seconds]);
 
   useEffect(() => () => {
     activeExecutorRef.current?.stop();
@@ -1704,6 +1709,7 @@ const WorkflowEditorContent = () => {
     const result = await saveWorkflow(workflowId, workflowName, nodes, edges, {
       isNew: isFirstSave,
       clusters,
+      executionSettings,
     });
 
     if (currentWorkflowSessionRef.current !== saveSession) return;
@@ -1716,6 +1722,22 @@ const WorkflowEditorContent = () => {
         : workflowPath;
       navigate(newUrl, { replace: true });
     }
+  };
+
+  const saveExecutionSettings = async (changes: Partial<WorkflowExecutionSettings>) => {
+    const settingsSession = workflowSessionId;
+    if (!workflowId || currentWorkflowSessionRef.current !== settingsSession) return;
+    if (!hasPersistedRef.current) {
+      setExecutionSettings(current => ({ ...current, ...changes }));
+      return;
+    }
+
+    const response = await apiClient.put(`/workflows/${workflowId}/execution-settings`, changes, session?.access_token);
+    if (!response.ok) {
+      throw new Error((await response.json().catch(() => null))?.message || "Could not save workflow settings.");
+    }
+    const { execution_settings } = await response.json() as { execution_settings: WorkflowExecutionSettings };
+    if (currentWorkflowSessionRef.current === settingsSession) setExecutionSettings(execution_settings);
   };
 
   const handleActivate = async () => {
@@ -2092,6 +2114,7 @@ const WorkflowEditorContent = () => {
         setFocusedClusterId(null);
         setSelectedClusterIds(new Set());
         setIsActive(false);
+        setExecutionSettings(undefined);
         setLoading(false);
         setHasLoadedWorkflowId(workflowLoadKey);
       } else if (workflowId && workflowLoadKey !== hasLoadedWorkflowId) {
@@ -2102,6 +2125,7 @@ const WorkflowEditorContent = () => {
         if (loaded) {
           setWorkflowName(loaded.name);
           setIsActive(loaded.isActive);
+          setExecutionSettings(loaded.executionSettings);
           setNodes(stampNodesWithWorkflowSession(repairProjectedClusterNodes(loaded.nodes)));
           setEdges(loaded.edges);
           setClusters(loaded.clusters);
@@ -2676,6 +2700,16 @@ const WorkflowEditorContent = () => {
         </div>
 
         <div className="flex items-center gap-3">
+          <WorkflowExecutionSettingsMenu
+            key={workflowSessionId}
+            settings={{
+              backtest_execution_history_enabled: defaultBacktestHistory,
+              execute_all_node_delay_seconds: DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS,
+              ...executionSettings,
+            }}
+            disabled={loading || persistLoading || persistSaving || isAutoExecuting || hasLoadedWorkflowId !== workflowLoadKey}
+            onSave={saveExecutionSettings}
+          />
           <input
             type="file"
             accept=".json"

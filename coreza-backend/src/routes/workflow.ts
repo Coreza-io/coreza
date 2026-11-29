@@ -5,6 +5,7 @@ import { requireAuth } from "../middleware/jwtAuth";
 import { WorkflowExecutionService } from "../workflow/WorkflowExecutionService";
 import { WorkflowQueryService } from "../workflow/WorkflowQueryService";
 import { WorkflowRepository } from "../workflow/WorkflowRepository";
+import { resolveWorkflowExecutionSettings } from "../workflow/executionSettings";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { SchedulerLifecycleAdapter } from "../workflow/SchedulerLifecycleAdapter";
 import { createWorkflowLifecycleService } from "../workflow/lifecycleServiceInstance";
@@ -13,6 +14,7 @@ import {
   executeWorkflowSchema,
   scheduleWorkflowSchema,
   updateWorkflowSchema,
+  workflowExecutionSettingsSchema,
 } from "../workflow/schemas";
 
 const workflowRepo = new WorkflowRepository();
@@ -85,6 +87,18 @@ router.put("/:workflowId", async (req, res, next) => {
       body,
     );
     res.json({ workflow });
+  } catch (error) {
+    next(normalizeValidationError(error));
+  }
+});
+
+router.put("/:workflowId/execution-settings", async (req, res, next) => {
+  try {
+    const userId = requireUserId(req);
+    const settings = workflowExecutionSettingsSchema.parse(req.body);
+    if (!Object.keys(settings).length) throw createError("Provide at least one workflow setting", 400);
+    const saved = await workflowRepo.updateExecutionSettings(userId, req.params.workflowId, settings);
+    res.json({ execution_settings: resolveWorkflowExecutionSettings(saved) });
   } catch (error) {
     next(normalizeValidationError(error));
   }

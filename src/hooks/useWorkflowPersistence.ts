@@ -20,6 +20,7 @@ import { reconcileNodeValues } from '@/utils/reconcileNodeValues';
 import type { NodeCluster } from '@/domain/clusters/types';
 import { normalizeClusters, validateClusters } from '@/domain/clusters/validate';
 import { apiClient } from '@/lib/apiClient';
+import { DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS, type WorkflowExecutionSettings } from '@/domain/workflowExecutionSettings';
 import { hashEditableWorkflowContent, savedWorkflowFromRow, serializeWorkflowContent } from '@/domain/workflowDocument';
 
 export interface WorkflowPersistenceOptions {
@@ -34,6 +35,7 @@ export interface SaveOptions {
 export interface LoadedWorkflow {
   name: string;
   isActive: boolean;
+  executionSettings: WorkflowExecutionSettings;
   nodes: Node[];
   edges: Edge[];
   clusters: NodeCluster[];
@@ -64,12 +66,18 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
   const { shouldBlockEmptySave } = useWorkflowVersioning();
 
   const [hierarchySupported, setHierarchySupported] = useState(false);
+  const [defaultBacktestHistory, setDefaultBacktestHistory] = useState(false);
   useEffect(() => {
     let live = true;
     setHierarchySupported(false);
+    setDefaultBacktestHistory(false);
     if (session?.access_token) void apiClient.get('/workflows/capabilities', session.access_token)
       .then(async response => response.ok ? response.json() : null)
-      .then(data => { if (live) setHierarchySupported(data?.cluster_format_version === 2 && data?.max_cluster_depth === 2); })
+      .then(data => {
+        if (!live) return;
+        setHierarchySupported(data?.cluster_format_version === 2 && data?.max_cluster_depth === 2);
+        setDefaultBacktestHistory(data?.backtest_execution_history_default === true);
+      })
       .catch(() => { if (live) setHierarchySupported(false); });
     return () => { live = false; };
   }, [session?.access_token]);
@@ -139,7 +147,7 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
       workflowName: string,
       nodes: Node[],
       edges: Edge[],
-      opts: { isNew?: boolean; clusters?: readonly NodeCluster[] } = {},
+      opts: { isNew?: boolean; clusters?: readonly NodeCluster[]; executionSettings?: Partial<WorkflowExecutionSettings> } = {},
     ): Promise<{ success: boolean; newId?: string; revision?: number }> => {
       if (!authUser || currentScope.current !== scope) {
         toast({
@@ -209,7 +217,10 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
           toast({ title: 'Success', description: 'Workflow updated!' });
           return { success: true, newId: workflow.workflowId, revision: workflow.revision };
         } else {
-          const response = await apiClient.post('/workflows', payload, session?.access_token);
+          const response = await apiClient.post('/workflows', {
+            ...payload,
+            execution_settings: opts.executionSettings,
+          }, session?.access_token);
           if (!response.ok) throw new Error((await response.json() as { message?: string }).message || 'Save failed');
           const { workflow: row } = await response.json();
           const workflow = savedWorkflowFromRow(row);
@@ -316,6 +327,10 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
         const result: LoadedWorkflow = {
           name: typeof data.name === 'string' ? data.name : 'Untitled Workflow',
           isActive: !!data.is_active,
+          executionSettings: (data.execution_settings as WorkflowExecutionSettings | undefined) ?? {
+            backtest_execution_history_enabled: false,
+            execute_all_node_delay_seconds: DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS,
+          },
           nodes: restoredNodes,
           edges: restoredEdges,
           clusters: recovered.clusters,
@@ -383,6 +398,7 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
 
   return {
     hierarchySupported,
+    defaultBacktestHistory,
     saving,
     loading,
     saveWorkflow,

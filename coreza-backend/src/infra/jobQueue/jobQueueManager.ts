@@ -328,14 +328,16 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
         started_at: new Date().toISOString(),
       })
       .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null)
-      .eq("status", "queued").select("id").maybeSingle();
+      .eq("status", "queued").select("id,scope_snapshot").maybeSingle();
     if (startError) throw new Error(`Failed to start backtest run: ${startError.message}`);
     if (!started || abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
 
     const backtestExecutor = new BacktestExecutor();
+    const barHistory = started.scope_snapshot?.barHistory;
     const resolver = new ParameterResolver([backtestInitNode]);
     const context = {
       userId, workflowId, runId, nodes, edges, abortSignal, persistence: "database" as const,
+      logBacktestExecutionHistory: typeof barHistory === "boolean" ? barHistory : undefined,
       resolveNodeParameters: (node: WorkflowNode, input: unknown) => resolver.resolve(node, input, () => ({})),
     };
     const input = backtestInitNode?.values || {};

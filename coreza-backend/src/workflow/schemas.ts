@@ -1,4 +1,10 @@
 import { z } from "zod";
+import { MAX_EXECUTE_ALL_NODE_DELAY_SECONDS } from "./executionSettings";
+
+export const workflowExecutionSettingsSchema = z.object({
+  backtest_execution_history_enabled: z.boolean(),
+  execute_all_node_delay_seconds: z.number().finite().min(0).max(MAX_EXECUTE_ALL_NODE_DELAY_SECONDS),
+}).partial().strict();
 
 const nodeClusterSchema = z.object({
   id: z.string().uuid(),
@@ -14,6 +20,7 @@ export const createWorkflowSchema = z.object({
   edges: z.array(z.any()),
   project_id: z.string().uuid().nullable().optional(),
   schedule_cron: z.string().optional(),
+  execution_settings: workflowExecutionSettingsSchema.optional(),
   cluster_format_version: z.literal(2).optional(),
   node_clusters: z.array(nodeClusterSchema).optional().default([]),
 });

@@ -20,6 +20,8 @@ export interface Database {
           nodes: any;
           edges: any;
           node_clusters: any;
+          backtest_execution_history_enabled: boolean | null;
+          execute_all_node_delay_seconds: number;
           revision: number;
           is_active: boolean;
           schedule_cron: string | null;
@@ -35,6 +37,8 @@ export interface Database {
           nodes: any;
           edges: any;
           node_clusters?: any;
+          backtest_execution_history_enabled?: boolean | null;
+          execute_all_node_delay_seconds?: number;
           revision?: number;
           is_active?: boolean;
           schedule_cron?: string | null;
@@ -50,6 +54,8 @@ export interface Database {
           nodes?: any;
           edges?: any;
           node_clusters?: any;
+          backtest_execution_history_enabled?: boolean | null;
+          execute_all_node_delay_seconds?: number;
           revision?: number;
           is_active?: boolean;
           schedule_cron?: string | null;

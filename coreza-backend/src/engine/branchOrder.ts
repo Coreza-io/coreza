@@ -89,15 +89,11 @@ export function buildBranchOrders(
   nodes: readonly BranchNode[],
   edges: readonly BranchEdge[],
 ): OrderedBranches | undefined {
-  const triggerIds = new Set(nodes.filter(node => node.node_type === "trigger").map(node => node.id));
-  const triggerOutputs = new Set<string>();
+  const sources = new Set<string>();
   const forkIds = new Set<string>();
-  for (const edge of edges) {
-    if (readBranchOrder(edge.data) !== undefined) forkIds.add(edge.source);
-    if (triggerIds.has(edge.source)) {
-      if (triggerOutputs.has(edge.source)) forkIds.add(edge.source);
-      else triggerOutputs.add(edge.source);
-    }
+  for (const { source } of edges) {
+    if (sources.has(source)) forkIds.add(source);
+    else sources.add(source);
   }
   if (!forkIds.size) return;
 
@@ -107,7 +103,6 @@ export function buildBranchOrders(
   for (const { branches, joinId } of findLinearBranchGroups(nodes, edges, forkIds)) {
     const orders = branches.map(({ firstEdge }) => readBranchOrder(firstEdge.data));
     if (orders.includes(undefined) || new Set(orders).size !== orders.length) {
-      if (!triggerIds.has(branches[0].firstEdge.source)) continue;
       const positions = branches.map(({ firstEdge }, index) => ({ index, y: targetY.get(firstEdge.target)! }));
       if (positions.some(({ y }) => !Number.isFinite(y))) continue;
       // Stable sorting keeps the saved edge order when targets share a row.

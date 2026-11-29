@@ -10,9 +10,9 @@ const edge = (source: string, target: string, branchOrder?: number): WorkflowEdg
   ...(branchOrder !== undefined ? { data: { branchOrder } } : {}),
 });
 
-function graph(forkType = "trigger", savedOrder = false) {
+function graph(forkType = "trigger", savedOrder = false, hasLayout = true) {
   const nodes = [
-    { ...node("fork", 0, forkType), name: "AlpacaStreamListener" },
+    { ...node("fork", 0, forkType), name: forkType === "trigger" ? "AlpacaStreamListener" : "Compute" },
     node("top-first", -80), node("top-second", -80),
     node("bottom-first", 80), node("bottom-second", 80),
     node("join", 0),
@@ -23,16 +23,21 @@ function graph(forkType = "trigger", savedOrder = false) {
     edge("top-first", "top-second"), edge("top-second", "join"),
     edge("bottom-first", "bottom-second"), edge("bottom-second", "join"),
   ];
-  return new GraphRuntime(nodes, edges);
+  if (forkType === "main") {
+    nodes.unshift({ ...node("stream", 0, "trigger"), name: "AlpacaStreamListener" });
+    edges.unshift(edge("stream", "fork"));
+  }
+  return new GraphRuntime(hasLayout ? nodes : nodes.map(({ position, ...node }) => node), edges);
 }
 
-it("finishes the upper trigger branch first despite reversed edge order", () => {
-  const runtime = graph();
+it.each(["trigger", "main"])("finishes the upper branch of a %s fork despite reversed edge order", (forkType) => {
+  const runtime = graph(forkType);
   expect(runtime.topoSort()).toEqual([
+    ...(forkType === "main" ? ["stream"] : []),
     "fork", "top-first", "top-second", "bottom-first", "bottom-second", "join",
   ]);
 
-  // A live trigger preloads its output and queues both successors directly.
+  // Once the fork delivers a result, both successors are ready.
   const ready = new NodeQueueManager();
   const priorities = runtime.orderedBranches?.priorities;
   for (const { target } of runtime.getOutgoingEdges("fork")) ready.enqueue({ nodeId: target, input: {} });
@@ -42,11 +47,14 @@ it("finishes the upper trigger branch first despite reversed edge order", () => 
   expect(ready.dequeue(priorities)?.nodeId).toBe("bottom-first");
 });
 
-it("keeps saved priorities and preserves FIFO on unconfigured regular forks", () => {
-  expect(graph("trigger", true).topoSort()).toEqual([
-    "fork", "bottom-first", "bottom-second", "top-first", "top-second", "join",
+it("uses saved priorities instead of layout when both branches have priorities", () => {
+  expect(graph("main", true).topoSort()).toEqual([
+    "stream", "fork", "bottom-first", "bottom-second", "top-first", "top-second", "join",
   ]);
-  expect(graph("main").topoSort()).toEqual([
-    "fork", "bottom-first", "top-first", "bottom-second", "top-second", "join",
+});
+
+it("uses FIFO for legacy graphs without canvas positions or saved priority", () => {
+  expect(graph("main", false, false).topoSort()).toEqual([
+    "stream", "fork", "bottom-first", "top-first", "bottom-second", "top-second", "join",
   ]);
 });

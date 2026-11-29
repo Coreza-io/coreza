@@ -61,12 +61,26 @@ it("uses FIFO for legacy graphs without canvas positions or saved priority", () 
   ]);
 });
 
-it("runs compiled branches in order with a legacy default handle and delivers the last arrival to the join", async () => {
-  const original = graph("main");
-  const edges = [...original.outgoingEdgesBySource.values()].flat().map(edge =>
+it.each([
+  { label: "a regular fork", external: false, saved: false },
+  { label: "an external BacktestInit fork", external: true, saved: false },
+  { label: "an external BacktestInit fork with saved priorities", external: true, saved: true },
+])("runs compiled branches in order for $label and delivers the last arrival to the join", async ({ external, saved }) => {
+  const original = graph(external ? "trigger" : "main", saved);
+  const allEdges = [...original.outgoingEdgesBySource.values()].flat().map(edge =>
     edge.id === "fork:bottom-first" ? { ...edge, sourceHandle: undefined } : edge);
-  const nodes = [...original.nodeById.values()];
-  const restored = new GraphRuntime(nodes, edges);
+  const entryFork = external ? {
+    node: { ...node("fork", 0, "backtest"), name: "BacktestInit" },
+    edges: allEdges.filter(edge => edge.source === "fork"),
+  } : undefined;
+  const nodes = [...original.nodeById.values()].filter(item => item.id !== entryFork?.node.id);
+  const edges = allEdges.filter(edge => edge.source !== entryFork?.node.id);
+  const restored = new GraphRuntime(nodes, edges, entryFork);
+  const entryIds = entryFork?.edges.map(edge => edge.target) ?? ["stream"];
+  if (entryFork) {
+    expect(restored.nodeById.has(entryFork.node.id)).toBe(false);
+    for (const id of entryIds) expect(restored.getIncomingEdges(id)).toHaveLength(0);
+  }
   const executionOrder: string[] = [];
   let joinInput: unknown;
   const executor: INodeExecutor = {
@@ -80,7 +94,7 @@ it("runs compiled branches in order with a legacy default handle and delivers th
   };
   const executors = new Map(nodes.map(node => [node.id, executor]));
   const params = new Map(nodes.map(node => [node.id, compileNodeParams(node, nodes)]));
-  const plan = compilePlan(restored, executors, ["stream"], params, {}, {
+  const plan = compilePlan(restored, executors, entryIds, params, {}, {
     runId: "branch-order", workflowId: "workflow", userId: "user", nodes, edges,
     dataContext: undefined, indicatorStateManager: undefined,
     storeGetState: () => undefined, storeSetState: () => undefined,
@@ -89,10 +103,11 @@ it("runs compiled branches in order with a legacy default handle and delivers th
 
   await runBar(plan, {}, true);
 
-  expect(executionOrder).toEqual([
-    "stream", "fork", "top-first", "top-second", "bottom-first", "bottom-second", "join",
-  ]);
-  expect(joinInput).toBe("bottom-second");
+  const branches = saved
+    ? ["bottom-first", "bottom-second", "top-first", "top-second"]
+    : ["top-first", "top-second", "bottom-first", "bottom-second"];
+  expect(executionOrder).toEqual([...(external ? [] : ["stream", "fork"]), ...branches, "join"]);
+  expect(joinInput).toBe(branches.at(-1));
 });
 
 it.each([

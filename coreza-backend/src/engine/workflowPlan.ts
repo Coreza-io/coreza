@@ -1,7 +1,7 @@
 import { INodeExecutor, WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { resolveCategory } from "../nodes/categoryMap";
 import { getNodeExecutor } from "../nodes/registry";
-import { GraphRuntime } from "./graphRuntime";
+import { GraphRuntime, type BranchOrderEntry } from "./graphRuntime";
 import { ParameterResolver } from "./parameterResolver";
 import { ExecutionMode, FlushPolicy } from "./types";
 import { WorkflowRun } from "./workflowRun";
@@ -32,8 +32,13 @@ export class WorkflowPlan {
     this.nodeExecutorMap = executorMap;
   }
 
-  static compile(nodes: WorkflowNode[], edges: WorkflowEdge[], executionMode: ExecutionMode): WorkflowPlan {
-    const graph = new GraphRuntime(nodes, edges);
+  static compile(
+    nodes: WorkflowNode[],
+    edges: WorkflowEdge[],
+    executionMode: ExecutionMode,
+    entryFork?: BranchOrderEntry,
+  ): WorkflowPlan {
+    const graph = new GraphRuntime(nodes, edges, entryFork);
     const resolver = new ParameterResolver(nodes);
 
     const executorMap = new Map<string, INodeExecutor>();

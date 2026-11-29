@@ -69,8 +69,9 @@ Upgrade existing projects explicitly before rerunning setup:
    prove that all current objects are present.
 2. Select only the forward changes needed for that lineage. For an older installer
    bootstrap, account for workflow revision/save and hierarchy protection, OHLC,
-   and selected-market updates. Never apply the full fresh bootstrap over an
-   existing project or replay the repository's entire historical directory.
+   and selected-market updates. Apply the [workflow execution settings migration](../supabase/migrations/20261129112529_workflow_execution_settings.sql)
+   if the project is missing those settings columns. Never apply the full fresh
+   bootstrap over an existing project or replay the repository's entire historical directory.
 3. Stage the reviewed migration set and project configuration in a separate
    workspace. With CLI 3.0.0, use an explicit `--remote` target and preview with
    `db push --remote --dry-run` before applying selected migrations. Reconcile

@@ -13,6 +13,7 @@ import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
 import { IndicatorService, toIndicatorOutput } from "../../nodes/logic/indicators";
 import { extractPrices, resolveDataRef } from "../../nodes/logic/toolOutputProcessor";
 import { normalizeCandles, candleTimestamp, sameMarketSymbol } from "../../marketData/normalizeCandles";
+import { isReplayCandle } from "../../backtest/simBroker/marketEnvelope";
 import { safeToolError, toolInputFields, toolResultSummary } from "../../utils/toolExecutionLog";
 import { DataContext, DataContextManager } from "../../engine/DataContext";
 import { finalizeNodeResult, createErrorOutput } from "../../utils/nodeResultHelpers";
@@ -418,8 +419,9 @@ export class IndicatorsExecutor implements INodeExecutor {
         inputRowCount: values.candle_data?.length || values.prices?.length || 0,
         symbol: values.symbol, timeframe: values.timeframe, dataRef: params.dataRef ||
           (typeof params.candle_data === 'string' && params.candle_data.startsWith('bars:') ? params.candle_data : undefined),
-        firstTimestamp: values.candle_data?.[0]?.time,
-        lastTimestamp: values.candle_data?.[values.candle_data.length - 1]?.time }));
+        firstTimestamp: values.candle_data?.[0]?.time ?? values.candle_data?.[0]?.timestamp,
+        lastTimestamp: values.candle_data?.[values.candle_data.length - 1]?.time ??
+          values.candle_data?.[values.candle_data.length - 1]?.timestamp }));
       context?.agentDataTrace?.('indicator_input', () => ({ indicatorType, fields: toolInputFields(values) }), 'debug');
       return values;
     };
@@ -452,18 +454,19 @@ export class IndicatorsExecutor implements INodeExecutor {
       }
       return logInput({ ...resolved, prices: bars, candle_data: [] });
     }
+    const first = bars[0];
     let candles;
     if (resolved.resolvedData === bars) {
       candles = bars; // References point to the already normalized historical series.
     } else if (context?.indicatorStateManager && this.canUseState(resolved) &&
-        typeof bars[0]?.time === 'number' && typeof bars[0]?.close === 'number') {
+        typeof first?.close === 'number' &&
+        (typeof first.time === 'number' || (typeof first.timestamp === 'number' && isReplayCandle(first)))) {
       // Upstream live/backtest bars are canonical; incremental updaters validate
       // newly accepted bars. Avoid normalizing/copying a full rolling window.
       this.validateDirectCandles([bars[bars.length - 1]], indicatorType, resolved);
       candles = bars;
     } else {
       this.validateDirectCandles(bars, indicatorType, resolved);
-      const first = bars[0];
       const complete = (first.open ?? first.o) != null && (first.high ?? first.h) != null &&
         (first.low ?? first.l) != null && (first.close ?? first.c) != null && (first.volume ?? first.v) != null &&
         (first.time ?? first.timestamp ?? first.t ?? first.date) != null;

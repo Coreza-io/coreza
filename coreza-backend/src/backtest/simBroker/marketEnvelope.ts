@@ -9,9 +9,9 @@ import { MarketBarEnvelope } from "./interfaces";
 
 type ReplayBarMetadata = { _sourceTimestamp?: number; _isFillForward?: boolean };
 
-export function toOnBarCandle<T extends ReplayBarMetadata>(bar: T): Omit<T, "_sourceTimestamp"> {
-  const { _sourceTimestamp, ...candle } = bar;
-  return candle;
+export function toOnBarCandle<T extends ReplayBarMetadata & { time: number; timestamp?: unknown }>(bar: T) {
+  const { time: timestamp, _sourceTimestamp, timestamp: _timestamp, ...candle } = bar;
+  return { ...candle, timestamp };
 }
 
 export function isReplayCandle(bar: ReplayBarMetadata | null | undefined): boolean {

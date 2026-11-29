@@ -304,7 +304,6 @@ export class BacktestSession {
       isWarmingUp: event.isWarmingUp === true,
       isLast,
       total_bars: this.totalBars,
-      timestamp: event.timestamp,
     };
   }
 

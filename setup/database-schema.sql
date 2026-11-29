@@ -47,12 +47,16 @@ CREATE TABLE IF NOT EXISTS public.workflows (
   edges jsonb NOT NULL,
   node_clusters jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(node_clusters) = 'array'),
   revision bigint NOT NULL DEFAULT 0,
+  backtest_execution_history_enabled boolean,
+  execute_all_node_delay_seconds double precision NOT NULL DEFAULT 5,
   schedule_cron text,
   is_active boolean,
   persistent_state jsonb DEFAULT '{}'::jsonb,
   active_execution_id uuid DEFAULT NULL,
   created_at timestamptz DEFAULT now(),
   updated_at timestamptz DEFAULT now(),
+  CONSTRAINT workflows_execute_all_node_delay_seconds_check
+    CHECK (execute_all_node_delay_seconds BETWEEN 0 AND 2147483.647),
   CONSTRAINT workflows_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE SET NULL,
   CONSTRAINT workflows_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(user_id) ON DELETE CASCADE
 );

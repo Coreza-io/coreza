@@ -6,6 +6,7 @@ WITH required_tables(name) AS (
 ), required_columns(table_name, column_name) AS (
   VALUES ('users','selected_markets'), ('workflows','revision'),
     ('workflows','node_clusters'), ('workflows','active_execution_id'),
+    ('workflows','backtest_execution_history_enabled'), ('workflows','execute_all_node_delay_seconds'),
     ('workflow_versions','node_clusters'), ('workflow_runs','node_clusters'),
     ('workflow_runs','source_workflow_revision'), ('workflow_runs','scope_kind'),
     ('workflow_runs','scope_cluster_id'), ('workflow_runs','scope_snapshot'),
@@ -26,7 +27,8 @@ WITH required_tables(name) AS (
     ('release_reporting_stop(uuid,uuid,uuid,uuid)'),
     ('record_reporting_baseline(uuid,uuid,uuid,numeric,jsonb)')
 ), required_constraints(table_name, name) AS (
-  VALUES ('users','users_selected_markets_allowed'), ('portfolio','portfolio_equity_ohlc_valid')
+  VALUES ('users','users_selected_markets_allowed'), ('portfolio','portfolio_equity_ohlc_valid'),
+    ('workflows','workflows_execute_all_node_delay_seconds_check')
 ), required_triggers(schema_name, table_name, name) AS (
   VALUES ('auth','users','on_auth_user_created'),
     ('public','workflows','guard_nested_workflow_writer'),

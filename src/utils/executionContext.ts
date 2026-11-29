@@ -119,6 +119,18 @@ export class ExecutionContext {
     this.dirtyNodes.add(id);
   }
 
+  clearNodeResults(ids: Iterable<string>): void {
+    // Keep an explicit output property so consumers do not fall back to an old preview.
+    const cleared = { input: undefined, output: undefined, sourceRunId: undefined };
+    for (const id of ids) {
+      if (this.store.get(id)?.isLoopNode) {
+        this.resetLoopState(id, { ...cleared, _edgeBuf: undefined });
+      } else {
+        this.setNodeData(id, cleared);
+      }
+    }
+  }
+
   setPinned(id: string, value: unknown | null): boolean {
     if (value === null && !this.pinnedOutputs.has(id)) return false;
     if (value !== null && this.pinnedOutputs.has(id) && Object.is(this.pinnedOutputs.get(id), value)) return false;

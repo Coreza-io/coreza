@@ -81,7 +81,7 @@ describe("Execute All failure handling", () => {
     expectFailure(h.context, "failed", "Required field missing");
   });
 
-  it("stops siblings and descendants, preserves outputs and inline errors, and allows retry", async () => {
+  it("stops siblings and descendants, clears stale outputs, preserves pins and inline errors, and allows retry", async () => {
     const h = setup(
       [node("init", "backtest"), node("bar", "action", "OnBar"), node("sibling"), node("child")],
       [edge("init", "bar"), edge("init", "sibling"), edge("bar", "child")],
@@ -97,7 +97,7 @@ describe("Execute All failure handling", () => {
     expect(h.calls).toEqual(["init", "bar"]);
     expectFailure(h.context, "bar", "Backtest ID is required");
     expect(h.store.getNodeData("init").output).toBe("init");
-    expect(h.store.getNodeData("bar").output).toBe("previous preview");
+    expect(h.store.getNodeData("bar").output).toBeUndefined();
     expect(h.store.getNodeData("child").output).toBe("pinned preview");
     expect(h.context.nodes.find((n) => n.id === "bar")?.data.error).toBe("Backtest ID is required");
     expect(h.executor.getIsAutoExecuting()).toBe(false);

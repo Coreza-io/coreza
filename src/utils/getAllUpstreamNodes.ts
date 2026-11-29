@@ -106,3 +106,23 @@ export function getAllUpstreamNodes(
     return [];
   }
 }
+
+export function getDownstreamNodeIds(nodeId: string, edges: readonly Pick<Edge, "source" | "target">[]): Set<string> {
+  const outgoing = new Map<string, string[]>();
+  for (const { source, target } of edges) {
+    const targets = outgoing.get(source) ?? [];
+    targets.push(target);
+    outgoing.set(source, targets);
+  }
+
+  const downstream = new Set<string>();
+  const stack = [nodeId];
+  while (stack.length > 0) {
+    for (const target of outgoing.get(stack.pop()!) ?? []) {
+      if (downstream.has(target)) continue;
+      downstream.add(target);
+      if (target !== nodeId) stack.push(target);
+    }
+  }
+  return downstream;
+}

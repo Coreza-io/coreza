@@ -32,7 +32,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { getEditorVariableSnapshot, publishEditorVariableSnapshot } from "@/services/editorNodeExecution";
 import { isTypedEditFieldRow } from "../../coreza-backend/src/nodes/logic/typedEditFieldRow";
 import { compileEditTemplate } from "../../coreza-backend/src/nodes/logic/editTemplate";
-import { getAllUpstreamNodes } from "@/utils/getAllUpstreamNodes";
+import { getAllUpstreamNodes, getDownstreamNodeIds } from "@/utils/getAllUpstreamNodes";
 import { useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "@/lib/apiClient";
 import { createListeningHandler } from "@/hooks/useListeningHandler";
@@ -212,15 +212,10 @@ export function useNodeExecution({
       const allNodeData: Record<string, any> = {};
 
       nodes.forEach((prevNode) => {
-        const displayName = prevNode.id;
-        // Prefer execution store
-        let nodeData = executionStore.getNodeData(prevNode.id).output;
-        if (nodeData === undefined) {
-          // fallback to static data if not yet executed
-          nodeData = prevNode.data?.pinnedOutput ?? (prevNode.data?.output !== undefined ? prevNode.data.output : prevNode.data ?? {});
-        }
-
-        allNodeData[displayName] = nodeData;
+        const runtime = executionStore.getNodeData(prevNode.id);
+        allNodeData[prevNode.id] = "output" in runtime
+          ? runtime.output
+          : prevNode.data?.pinnedOutput ?? (prevNode.data?.output !== undefined ? prevNode.data.output : prevNode.data ?? {});
       });
 
 
@@ -443,11 +438,9 @@ export function useNodeExecution({
       if (!executionIsCurrent()) {
         return { nodeId: outcomeNodeId, status: "cancelled", reason: "The editor execution changed." };
       }
-      const storedSelectedInput = selectedInputNodeId
-        ? executionStore.getNodeData(selectedInputNodeId).output
-        : undefined;
-      const currentSelectedInput = selectedInputNodeId && storedSelectedInput !== undefined
-        ? storedSelectedInput
+      const selectedRuntime = selectedInputNodeId ? executionStore.getNodeData(selectedInputNodeId) : undefined;
+      const currentSelectedInput = selectedRuntime && "output" in selectedRuntime
+        ? selectedRuntime.output
         : selectedInputData;
 
       // Pinned / manually edited output wins: skip the request entirely and
@@ -931,6 +924,10 @@ export function useNodeExecution({
         }
 
         const finalOutput = toPublicNodeResult(overrideOutput != null ? readNodeResult(overrideOutput) : outputData);
+        if (executionScope.mode === "manual" && definition?.name === "OnBar" && executionIsCurrent()
+          && finalOutput.status === "success" && finalOutput.data?.BarSeries?.length) {
+          executionStore.clearNodeResults(getDownstreamNodeIds(outcomeNodeId, getEdges()));
+        }
         publishNodeResult(finalOutput, {
           nodeId: nodeId!, isCurrent: executionIsCurrent, updateNodeData, store: executionStore,
           notify: notifyExecutionStoreUpdate, setLastOutput,

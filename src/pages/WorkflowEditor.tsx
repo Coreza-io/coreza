@@ -1551,12 +1551,12 @@ const WorkflowEditorContent = () => {
       nodes: currentNodes.map(node => ({ ...node, data: { ...node.data } })),
       edges: currentEdges.map(edge => ({ ...edge })),
       nodeActions, setNodes, setEdges, setExecutingNode: () => undefined,
-      setExecutionVisuals, toast, executionStore,
+      setExecutionVisuals, toast, executionStore, notifyExecutionStoreUpdate,
       executeAllNodeDelaySeconds: executionSettings?.execute_all_node_delay_seconds,
     });
     activeExecutorRef.current = executor;
     return executor;
-  }, [executionStore, setNodes, setEdges, setExecutionVisuals, executionSettings?.execute_all_node_delay_seconds]);
+  }, [executionStore, notifyExecutionStoreUpdate, setNodes, setEdges, setExecutionVisuals, executionSettings?.execute_all_node_delay_seconds]);
 
   useEffect(() => () => {
     activeExecutorRef.current?.stop();

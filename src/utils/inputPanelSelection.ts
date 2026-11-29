@@ -75,7 +75,7 @@ export function resolveLiveInputData(
 ): unknown {
   if (!selectedId) return {};
   const executionData = getExecutionData(selectedId);
-  if (owns(executionData, "output")) return readPublicNodeResult(executionData.output);
+  if (owns(executionData, "output")) return executionData.output === undefined ? {} : readPublicNodeResult(executionData.output);
   const nodeData = nodes.find(({ id }) => id === selectedId)?.data;
   if (owns(nodeData, "output")) return readPublicNodeResult(nodeData.output);
   if (owns(nodeData, "input")) return nodeData.input;

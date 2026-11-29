@@ -17,6 +17,7 @@ import { acceptEditorExecution } from "./executionGeneration";
 import { executeEditorNode, type EditorNodeActionSnapshot } from "@/services/editorNodeExecution";
 import type { ExecutionVisualSnapshot } from "@/domain/clusters/executionVisuals";
 import { getControlResultHandle } from "./controlResult";
+import { getDownstreamNodeIds } from "./getAllUpstreamNodes";
 import { branchOrderNodes, buildBranchOrders, orderedReadyIndex } from "@/domain/branchOrder";
 
 export interface ExecutorContext {
@@ -28,6 +29,7 @@ export interface ExecutorContext {
   setExecutionVisuals?: (progress: ExecutionVisualSnapshot | null) => void;
   toast: (params: any) => void;
   executionStore: ExecutionContext;
+  notifyExecutionStoreUpdate?: () => void;
   nodeActions?: EditorNodeActionSnapshot;
   executeAllNodeDelaySeconds?: number;
   executeNode?: (
@@ -604,43 +606,10 @@ export class WorkflowExecutor {
     loopNodeId: string,
   ): boolean {
     // Get all nodes that are downstream of the Loop node
-    const downstreamNodes = this.getDownstreamNodes(loopNodeId, new Set());
+    const downstreamNodes = getDownstreamNodeIds(loopNodeId, this.context.edges);
 
     // If the source node is in the downstream nodes, it's a feedback edge
     return downstreamNodes.has(sourceNodeId);
-  }
-
-  /**
-   * Get all nodes downstream of a given node
-   */
-  private getDownstreamNodes(
-    nodeId: string,
-    visited: Set<string> = new Set(),
-  ): Set<string> {
-    if (visited.has(nodeId)) return new Set();
-
-    const outgoing = new Map<string, string[]>();
-    for (const edge of this.context.edges) {
-      const targets = outgoing.get(edge.source) ?? [];
-      targets.push(edge.target);
-      outgoing.set(edge.source, targets);
-    }
-
-    const downstream = new Set<string>();
-    const stack = [nodeId];
-    visited.add(nodeId);
-    // Share one visited set across branches so joins are traversed only once.
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      for (const target of outgoing.get(current) ?? []) {
-        downstream.add(target);
-        if (visited.has(target)) continue;
-        visited.add(target);
-        stack.push(target);
-      }
-    }
-
-    return downstream;
   }
 
   /**
@@ -998,6 +967,8 @@ export class WorkflowExecutor {
     let wasStopped = false;
 
     try {
+      this.nodeStore.clearNodeResults(this.nodeById.keys());
+      this.context.notifyExecutionStoreUpdate?.();
       // Phase 1: Full DAG execution (BacktestInit → OnBar → downstream)
       await runInnerQueue();
 
@@ -1008,19 +979,19 @@ export class WorkflowExecutor {
           break;
         }
 
-        const downstream = this.getDownstreamNodes(
-          barState.onBarNodeId,
-          new Set(),
-        );
+        const downstream = getDownstreamNodeIds(barState.onBarNodeId, this.context.edges);
+        downstream.add(barState.onBarNodeId);
         for (const downId of downstream) {
           executed.delete(downId);
           failed.delete(downId);
           this.clearIncomingEdgePayloads(downId);
         }
 
-        executed.delete(barState.onBarNodeId);
-        failed.delete(barState.onBarNodeId);
-        this.clearIncomingEdgePayloads(barState.onBarNodeId);
+        const { input } = this.nodeStore.getNodeData(barState.onBarNodeId);
+        this.nodeStore.clearNodeResults(downstream);
+        // OnBar's input comes from setup, which runs once for the batch.
+        this.nodeStore.setNodeData(barState.onBarNodeId, { input });
+        this.context.notifyExecutionStoreUpdate?.();
 
         queue.push(barState.onBarNodeId);
         barState.onBarHasMore = false;

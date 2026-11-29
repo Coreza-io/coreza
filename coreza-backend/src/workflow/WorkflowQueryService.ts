@@ -3,7 +3,7 @@ import type { CreateWorkflowInput, UpdateWorkflowInput } from "./schemas";
 import type { WorkflowRepository } from "./WorkflowRepository";
 import type { WorkflowRunRepository } from "./WorkflowRunRepository";
 import { validateNodeClusterDocument } from "./validateNodeClusters";
-import { defaultBacktestExecutionHistory, resolveWorkflowExecutionSettings } from "./executionSettings";
+import { resolveWorkflowExecutionSettings } from "./executionSettings";
 import type { Database } from "../types/supabase";
 
 export class WorkflowQueryService {
@@ -18,7 +18,6 @@ export class WorkflowQueryService {
     return {
       cluster_format_version: ready ? 2 : 1,
       max_cluster_depth: ready ? 2 : 1,
-      backtest_execution_history_default: defaultBacktestExecutionHistory(),
     };
   }
 

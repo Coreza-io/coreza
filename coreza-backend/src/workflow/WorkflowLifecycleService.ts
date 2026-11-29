@@ -16,7 +16,6 @@ import {
   detectSingleTriggerOrThrow,
   type ClassifiedTrigger,
 } from "./triggerClassifier";
-import { defaultBacktestExecutionHistory } from "./executionSettings";
 
 export interface ActivationResult {
   workflow: any;
@@ -152,7 +151,7 @@ export class WorkflowLifecycleService {
             scopeKind: "workflow",
             scopeSnapshot: {
               executionMode: "backtest",
-              barHistory: workflow.backtest_execution_history_enabled ?? defaultBacktestExecutionHistory(),
+              barHistory: workflow.backtest_execution_history_enabled === true,
             },
           },
         );

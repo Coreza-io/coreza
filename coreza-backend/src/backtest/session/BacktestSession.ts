@@ -16,7 +16,6 @@ import { getNodeExecutor } from "../../nodes/registry";
 import { RedisKeys } from "../../infra/redisKeys";
 import { toMarketBarEnvelope } from "../simBroker/marketEnvelope";
 import { historicalBarTimestamp } from "../../marketData/normalizeCandles";
-import { defaultBacktestExecutionHistory } from "../../workflow/executionSettings";
 import type { DiscoveredWarmupNode } from "../../nodes/executors/InitializeIndicatorsExecutor";
 import type { BacktestPhase } from "../warmup/types";
 
@@ -162,7 +161,7 @@ export class BacktestSession {
     public readonly persistResults = true,
     parentRunId?: string,
     private readonly strategyStartTime?: number,
-    logBacktestExecutionHistory = defaultBacktestExecutionHistory(),
+    logBacktestExecutionHistory = false,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
       this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId);

@@ -4,7 +4,7 @@
   "node_type": "main",
   "icon": "/assets/icons/backtest.svg",
   "category": "Backtest",
-  "description": "Receives each backtest candle, including manual steps. Access the close with {{ $('OnBar').json.data.BarSeries[0].bars[0].close }}. The boolean {{ $(\"OnBar\").json.data.isWarmingUp }} is true before Start Date and false from Start Date onward.",
+  "description": "Receives each backtest candle, including manual steps. Access the close with {{ $('OnBar').json.data.BarSeries[0].bars[0].close }}. The candle’s opening timestamp is in {{ $('OnBar').json.data.BarSeries[0].bars[0].time }} as Unix milliseconds. The boolean {{ $(\"OnBar\").json.data.isWarmingUp }} is true before Start Date and false from Start Date onward.",
   "color": "text-orange-500",
   "size": {
     "width": 280,

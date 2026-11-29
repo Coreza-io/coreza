@@ -15,6 +15,7 @@ import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
 import { RedisKeys } from "../../infra/redisKeys";
 import { toMarketBarEnvelope } from "../simBroker/marketEnvelope";
+import { historicalBarTimestamp } from "../../marketData/normalizeCandles";
 import type { DiscoveredWarmupNode } from "../../nodes/executors/InitializeIndicatorsExecutor";
 import type { BacktestPhase } from "../warmup/types";
 
@@ -38,6 +39,7 @@ export interface MultiBarEvent {
   interval: string;
   symbols: string[];
   bars: Record<string, any>;
+  fillForwardSourceTimestamps?: Readonly<Record<string, number>>;
 }
 
 export interface SymbolExecutionContext {
@@ -303,7 +305,6 @@ export class BacktestSession {
       isWarmingUp: event.isWarmingUp === true,
       isLast,
       total_bars: this.totalBars,
-      timestamp: event.timestamp,
     };
   }
 
@@ -333,7 +334,6 @@ export class BacktestSession {
       symbolIndex,
       totalSymbols: event.symbols.length,
       symbols: event.symbols,
-      timestamp: event.timestamp,
     };
   }
 
@@ -597,7 +597,7 @@ export class BacktestSession {
     for (const symbol of symbols) {
       const bar = event.bars[symbol];
       if (bar) {
-        const envelope = toMarketBarEnvelope(symbol, bar, event.timestamp);
+        const envelope = toMarketBarEnvelope(symbol, bar, event.timestamp, event.fillForwardSourceTimestamps?.[symbol]);
         if (envelope) {
           BacktestExecutor.getSimBrokerForBacktest(this.backtestId)?.onBar(envelope);
         }
@@ -666,7 +666,7 @@ export class BacktestSession {
   }
 
   private async executeCapturedBar(
-    history: BacktestBarHistory, event: BarEvent, barTime: string,
+    history: BacktestBarHistory, event: BarEvent, eventTimestamp: string,
   ): Promise<void> {
     const capture = new BacktestBarCapture();
     const startedAt = performance.now();
@@ -702,6 +702,8 @@ export class BacktestSession {
       };
     }
     const status = cancelled ? "cancelled" : strategyError ? "failed" : "success";
+    const candleTime = historicalBarTimestamp(event.bar);
+    const barTime = Number.isFinite(candleTime) ? new Date(candleTime).toISOString() : eventTimestamp;
     await history.record(event.barIndex, event.symbol, barTime, capture, status, strategyError);
     if (strategyError) throw new Error(strategyError.message);
   }
@@ -732,7 +734,7 @@ export class BacktestSession {
         const symbolIndex = this.currentSymbolIndex;
         const symbol = event.symbols[symbolIndex];
         const broker = BacktestExecutor.getSimBrokerForBacktest(this.backtestId);
-        const envelope = toMarketBarEnvelope(symbol, event.bars[symbol], event.timestamp);
+        const envelope = toMarketBarEnvelope(symbol, event.bars[symbol], event.timestamp, event.fillForwardSourceTimestamps?.[symbol]);
         if (envelope) broker?.onBar(envelope);
 
         this.currentSymbolIndex += 1;

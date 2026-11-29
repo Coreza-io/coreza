@@ -36,7 +36,7 @@ import { parseBar, parsePrices, toPercent } from "../utils/barParser";
 import { formatPositionWithPnlPercent } from "../utils/portfolioHelpers";
 
 import { BacktestSessionManager } from "./session";
-import { toMarketBarEnvelope } from "./simBroker/marketEnvelope";
+import { isReplayCandle, toMarketBarEnvelope } from "./simBroker/marketEnvelope";
 import { clampWindowSize } from "../engine/rollingWindowHelpers";
 import {
   HistoricalDataService,
@@ -1135,7 +1135,7 @@ export class BacktestExecutor implements INodeExecutor {
       ) {
         if (prices && Object.keys(prices).length > 0) {
           simBroker.updateAllPositionsMTM(prices);
-        } else if (currentBar && symbol && params.current_bar?._sourceTimestamp == null) {
+        } else if (currentBar && symbol && !isReplayCandle(params.current_bar)) {
           const mtmEnvelope = toMarketBarEnvelope(symbol, params.current_bar);
           if (mtmEnvelope) simBroker.onBar(mtmEnvelope);
         }

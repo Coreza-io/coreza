@@ -16,6 +16,7 @@ import {
   detectSingleTriggerOrThrow,
   type ClassifiedTrigger,
 } from "./triggerClassifier";
+import { defaultBacktestExecutionHistory } from "./executionSettings";
 
 export interface ActivationResult {
   workflow: any;
@@ -41,7 +42,7 @@ export class WorkflowLifecycleService {
     const workflow = (await this.workflowRepo.getOwnedWorkflow(
       input.userId,
       input.workflowId,
-      "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id",
+      "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,backtest_execution_history_enabled",
     )) as any;
 
     const trigger = detectSingleTriggerOrThrow(workflow.nodes ?? []);
@@ -151,7 +152,7 @@ export class WorkflowLifecycleService {
             scopeKind: "workflow",
             scopeSnapshot: {
               executionMode: "backtest",
-              barHistory: process.env.BACKTEST_EXECUTION_HISTORY_ENABLED === "true",
+              barHistory: workflow.backtest_execution_history_enabled ?? defaultBacktestExecutionHistory(),
             },
           },
         );

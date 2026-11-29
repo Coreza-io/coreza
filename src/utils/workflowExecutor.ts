@@ -11,6 +11,7 @@ import { hasStreamingData } from "./nodeResult";
 
 import { Node, Edge } from "@xyflow/react";
 import { startTransition } from "react";
+import { DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS } from "@/domain/workflowExecutionSettings";
 import ExecutionContext from "./executionContext";
 import { acceptEditorExecution } from "./executionGeneration";
 import { executeEditorNode, type EditorNodeActionSnapshot } from "@/services/editorNodeExecution";
@@ -28,6 +29,7 @@ export interface ExecutorContext {
   toast: (params: any) => void;
   executionStore: ExecutionContext;
   nodeActions?: EditorNodeActionSnapshot;
+  executeAllNodeDelaySeconds?: number;
   executeNode?: (
     nodeId: string,
     executed: Set<string>,
@@ -98,6 +100,20 @@ export class WorkflowExecutor {
     this.pendingVisual = null;
     if (this.context.setExecutionVisuals) this.context.setExecutionVisuals(null);
     else this.context.setExecutingNode(null);
+  }
+
+  private waitForNodeDelay(delayMs: number): Promise<void> {
+    const signal = this.executionAbortController.signal;
+    if (delayMs <= 0 || signal.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, delayMs);
+      signal.addEventListener("abort", finish, { once: true });
+    });
   }
 
   private readonly selectedContinuations = new Map<string, string>();
@@ -765,6 +781,7 @@ export class WorkflowExecutor {
       onBarHasMore: false,
     };
 
+    const delayMs = Math.round((this.context.executeAllNodeDelaySeconds ?? DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS) * 1000);
     const runInnerQueue = async () => {
       while (queue.length) {
         if (!this.isAutoExecuting) {
@@ -844,7 +861,8 @@ export class WorkflowExecutor {
           const defName = (node.data?.definition as any)?.name;
 
           // Add delay between node executions to make highlighting visible
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await this.waitForNodeDelay(delayMs);
+          if (!this.isAutoExecuting) break;
 
           let out = this.context.edges.filter((e) => e.source === id);
           if (node.type === "Loop") {

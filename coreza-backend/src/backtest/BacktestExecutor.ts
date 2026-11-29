@@ -75,6 +75,7 @@ interface BacktestInitContext {
   resolveNodeParameters?: (node: WorkflowNode, input: NodeInput) => NodeInput;
   abortSignal?: AbortSignal;
   persistence?: "memory" | "database";
+  logBacktestExecutionHistory?: boolean;
 }
 
 function extractStrategySubgraph(
@@ -547,6 +548,7 @@ export class BacktestExecutor implements INodeExecutor {
         persistBacktest,
         context.runId,
         startTime,
+        context.logBacktestExecutionHistory,
       );
       await session.initialize();
       if (context.abortSignal?.aborted) throw new Error("Workflow cancelled by user");

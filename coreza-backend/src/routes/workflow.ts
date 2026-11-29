@@ -13,6 +13,7 @@ import {
   executeWorkflowSchema,
   scheduleWorkflowSchema,
   updateWorkflowSchema,
+  workflowExecutionSettingsSchema,
 } from "../workflow/schemas";
 
 const workflowRepo = new WorkflowRepository();
@@ -85,6 +86,17 @@ router.put("/:workflowId", async (req, res, next) => {
       body,
     );
     res.json({ workflow });
+  } catch (error) {
+    next(normalizeValidationError(error));
+  }
+});
+
+router.put("/:workflowId/execution-settings", async (req, res, next) => {
+  try {
+    const userId = requireUserId(req);
+    const settings = workflowExecutionSettingsSchema.parse(req.body);
+    const saved = await workflowRepo.updateExecutionSettings(userId, req.params.workflowId, settings);
+    res.json({ execution_settings: saved });
   } catch (error) {
     next(normalizeValidationError(error));
   }

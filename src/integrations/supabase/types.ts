@@ -484,8 +484,10 @@ export type Database = {
       workflows: {
         Row: {
           active_execution_id: string | null
+          backtest_execution_history_enabled: boolean | null
           created_at: string | null
           edges: Json
+          execute_all_node_delay_seconds: number
           id: string
           is_active: boolean | null
           name: string
@@ -500,8 +502,10 @@ export type Database = {
         }
         Insert: {
           active_execution_id?: string | null
+          backtest_execution_history_enabled?: boolean | null
           created_at?: string | null
           edges: Json
+          execute_all_node_delay_seconds?: number
           id?: string
           is_active?: boolean | null
           name: string
@@ -516,8 +520,10 @@ export type Database = {
         }
         Update: {
           active_execution_id?: string | null
+          backtest_execution_history_enabled?: boolean | null
           created_at?: string | null
           edges?: Json
+          execute_all_node_delay_seconds?: number
           id?: string
           is_active?: boolean | null
           name?: string
@@ -567,8 +573,10 @@ export type Database = {
         }
         Returns: {
           active_execution_id: string | null
+          backtest_execution_history_enabled: boolean | null
           created_at: string | null
           edges: Json
+          execute_all_node_delay_seconds: number
           id: string
           is_active: boolean | null
           name: string

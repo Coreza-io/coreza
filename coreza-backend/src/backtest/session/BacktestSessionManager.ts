@@ -43,6 +43,7 @@ export class BacktestSessionManager {
     persistResults = true,
     parentRunId?: string,
     strategyStartTime?: number,
+    logBacktestExecutionHistory?: boolean,
   ): BacktestSession {
     const scopeKey = `${userId}:${workflowId}:${nodeId}:${persistResults ? "database" : runId}`;
     const existingBacktestId = this.scopeIndex.get(scopeKey);
@@ -67,6 +68,7 @@ export class BacktestSessionManager {
       persistResults,
       parentRunId,
       strategyStartTime,
+      logBacktestExecutionHistory,
     );
 
     this.sessions.set(backtestId, session);

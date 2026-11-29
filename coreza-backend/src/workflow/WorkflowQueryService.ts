@@ -3,6 +3,8 @@ import type { CreateWorkflowInput, UpdateWorkflowInput } from "./schemas";
 import type { WorkflowRepository } from "./WorkflowRepository";
 import type { WorkflowRunRepository } from "./WorkflowRunRepository";
 import { validateNodeClusterDocument } from "./validateNodeClusters";
+import { DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS, defaultBacktestExecutionHistory } from "./executionSettings";
+import type { Database } from "../types/supabase";
 
 export class WorkflowQueryService {
   constructor(
@@ -16,6 +18,7 @@ export class WorkflowQueryService {
     return {
       cluster_format_version: ready ? 2 : 1,
       max_cluster_depth: ready ? 2 : 1,
+      backtest_execution_history_default: defaultBacktestExecutionHistory(),
     };
   }
 
@@ -59,7 +62,14 @@ export class WorkflowQueryService {
   }
 
   async getWorkflow(userId: string, workflowId: string) {
-    return this.workflowRepo.getOwnedWorkflow(userId, workflowId);
+    const workflow = await this.workflowRepo.getOwnedWorkflow(userId, workflowId) as unknown as Database["public"]["Tables"]["workflows"]["Row"];
+    return {
+      ...workflow,
+      execution_settings: {
+        backtest_execution_history_enabled: workflow.backtest_execution_history_enabled ?? defaultBacktestExecutionHistory(),
+        execute_all_node_delay_seconds: workflow.execute_all_node_delay_seconds ?? DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS,
+      },
+    };
   }
 
   async createWorkflow(userId: string, input: CreateWorkflowInput) {

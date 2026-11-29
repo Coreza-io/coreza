@@ -2,6 +2,7 @@ import { supabase } from "../config/supabase";
 import { createError } from "../middleware/errorHandler";
 import { createLogger } from "../utils/logger";
 import { CreateWorkflowInput, UpdateWorkflowInput } from "./schemas";
+import type { WorkflowExecutionSettings } from "./executionSettings";
 
 const logger = createLogger("WorkflowRepository");
 
@@ -90,6 +91,7 @@ export class WorkflowRepository {
         project_id: input.project_id,
         schedule_cron: input.schedule_cron,
         node_clusters: input.node_clusters,
+        ...input.execution_settings,
         is_active: false,
       } as any)
       .select()
@@ -128,6 +130,19 @@ export class WorkflowRepository {
       throw createError("Workflow not found", 404);
     }
 
+    return data;
+  }
+
+  async updateExecutionSettings(userId: string, workflowId: string, settings: WorkflowExecutionSettings) {
+    const { data, error } = await supabase.from("workflows")
+      .update(settings)
+      .eq("id", workflowId)
+      .eq("user_id", userId)
+      .select("backtest_execution_history_enabled,execute_all_node_delay_seconds")
+      .maybeSingle();
+
+    if (error) throw createError("Failed to save workflow execution settings", 500);
+    if (!data) throw createError("Workflow not found", 404);
     return data;
   }
 

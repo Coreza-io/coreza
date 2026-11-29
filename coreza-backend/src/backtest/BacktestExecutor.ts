@@ -36,7 +36,7 @@ import { parseBar, parsePrices, toPercent } from "../utils/barParser";
 import { formatPositionWithPnlPercent } from "../utils/portfolioHelpers";
 
 import { BacktestSessionManager } from "./session";
-import { isReplayCandle, toMarketBarEnvelope, toOnBarCandle } from "./simBroker/marketEnvelope";
+import { isReplayCandle, toMarketBarEnvelope } from "./simBroker/marketEnvelope";
 import { clampWindowSize } from "../engine/rollingWindowHelpers";
 import {
   HistoricalDataService,
@@ -644,7 +644,6 @@ export class BacktestExecutor implements INodeExecutor {
     void node;
 
     const data = input?.data;
-    const bar = data?.bar;
     if (!this._onBarResults.has(node.id)) {
       this._onBarResults.set(node.id, resultSuccess({
           BarSeries: [{ symbol: "", interval: "", bars: [null as any] }],
@@ -658,7 +657,7 @@ export class BacktestExecutor implements INodeExecutor {
     const barSeries = onBarResult.data.BarSeries[0];
     barSeries.symbol = data?.symbol;
     barSeries.interval = data?.interval;
-    barSeries.bars[0] = bar == null ? bar : toOnBarCandle(bar);
+    barSeries.bars[0] = data?.bar;
     onBarResult.data.barIndex = data?.barIndex;
     onBarResult.data.isWarmingUp = context?.isWarmingUp === true;
 

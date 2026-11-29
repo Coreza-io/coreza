@@ -27,10 +27,10 @@ describe("backtest warm-up", () => {
       ["SHORT", "LONG"],
     ]);
     expect(events[2].bars.SHORT).toMatchObject({
-      time: 3,
-      _sourceTimestamp: 2,
+      timestamp: 3,
       _isFillForward: true,
     });
+    expect(events[2].fillForwardSourceTimestamps).toEqual({ SHORT: 2 });
   });
 
   it("initializes indicators empty before processing replay bars once", async () => {

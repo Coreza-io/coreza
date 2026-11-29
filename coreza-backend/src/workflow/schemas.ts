@@ -4,7 +4,7 @@ import { MAX_EXECUTE_ALL_NODE_DELAY_SECONDS } from "./executionSettings";
 export const workflowExecutionSettingsSchema = z.object({
   backtest_execution_history_enabled: z.boolean(),
   execute_all_node_delay_seconds: z.number().finite().min(0).max(MAX_EXECUTE_ALL_NODE_DELAY_SECONDS),
-}).strict();
+}).partial().strict();
 
 const nodeClusterSchema = z.object({
   id: z.string().uuid(),

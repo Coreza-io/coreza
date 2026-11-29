@@ -344,7 +344,7 @@ const WorkflowEditorContent = () => {
     isNewWorkflow ? "My workflow 1" : "Loading...",
   );
   const [isActive, setIsActive] = useState(false);
-  const [executionSettings, setExecutionSettings] = useState<WorkflowExecutionSettings>();
+  const [executionSettings, setExecutionSettings] = useState<Partial<WorkflowExecutionSettings>>();
   const activationRevisionRef = useRef(0);
   const [clusters, setClusters] = useState<NodeCluster[]>([]);
   const [focusedClusterId, setFocusedClusterId] = useState<string | null>(null);
@@ -1724,16 +1724,20 @@ const WorkflowEditorContent = () => {
     }
   };
 
-  const saveExecutionSettings = async (settings: WorkflowExecutionSettings) => {
+  const saveExecutionSettings = async (changes: Partial<WorkflowExecutionSettings>) => {
     const settingsSession = workflowSessionId;
     if (!workflowId || currentWorkflowSessionRef.current !== settingsSession) return;
-    if (hasPersistedRef.current) {
-      const response = await apiClient.put(`/workflows/${workflowId}/execution-settings`, settings, session?.access_token);
-      if (!response.ok) {
-        throw new Error((await response.json().catch(() => null))?.message || "Could not save workflow settings.");
-      }
+    if (!hasPersistedRef.current) {
+      setExecutionSettings(current => ({ ...current, ...changes }));
+      return;
     }
-    if (currentWorkflowSessionRef.current === settingsSession) setExecutionSettings(settings);
+
+    const response = await apiClient.put(`/workflows/${workflowId}/execution-settings`, changes, session?.access_token);
+    if (!response.ok) {
+      throw new Error((await response.json().catch(() => null))?.message || "Could not save workflow settings.");
+    }
+    const { execution_settings } = await response.json() as { execution_settings: WorkflowExecutionSettings };
+    if (currentWorkflowSessionRef.current === settingsSession) setExecutionSettings(execution_settings);
   };
 
   const handleActivate = async () => {
@@ -2698,9 +2702,10 @@ const WorkflowEditorContent = () => {
         <div className="flex items-center gap-3">
           <WorkflowExecutionSettingsMenu
             key={workflowSessionId}
-            settings={executionSettings ?? {
+            settings={{
               backtest_execution_history_enabled: defaultBacktestHistory,
               execute_all_node_delay_seconds: DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS,
+              ...executionSettings,
             }}
             disabled={loading || persistLoading || persistSaving || isAutoExecuting || hasLoadedWorkflowId !== workflowLoadKey}
             onSave={saveExecutionSettings}

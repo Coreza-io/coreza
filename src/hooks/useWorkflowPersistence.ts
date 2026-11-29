@@ -147,7 +147,7 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
       workflowName: string,
       nodes: Node[],
       edges: Edge[],
-      opts: { isNew?: boolean; clusters?: readonly NodeCluster[]; executionSettings?: WorkflowExecutionSettings } = {},
+      opts: { isNew?: boolean; clusters?: readonly NodeCluster[]; executionSettings?: Partial<WorkflowExecutionSettings> } = {},
     ): Promise<{ success: boolean; newId?: string; revision?: number }> => {
       if (!authUser || currentScope.current !== scope) {
         toast({

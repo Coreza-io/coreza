@@ -133,7 +133,7 @@ export class WorkflowRepository {
     return data;
   }
 
-  async updateExecutionSettings(userId: string, workflowId: string, settings: WorkflowExecutionSettings) {
+  async updateExecutionSettings(userId: string, workflowId: string, settings: Partial<WorkflowExecutionSettings>) {
     const { data, error } = await supabase.from("workflows")
       .update(settings)
       .eq("id", workflowId)

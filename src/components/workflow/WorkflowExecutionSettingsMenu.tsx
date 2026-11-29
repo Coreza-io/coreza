@@ -13,22 +13,23 @@ import {
 interface Props {
   settings: WorkflowExecutionSettings;
   disabled?: boolean;
-  onSave: (settings: WorkflowExecutionSettings) => Promise<void>;
+  onSave: (settings: Partial<WorkflowExecutionSettings>) => Promise<void>;
 }
 
 export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave }: Props) {
   const id = useId();
   const [open, setOpen] = useState(false);
-  const [history, setHistory] = useState(false);
-  const [delay, setDelay] = useState("");
+  const [history, setHistory] = useState<boolean>();
+  const [delay, setDelay] = useState<string>();
+  const delayValue = delay ?? String(settings.execute_all_node_delay_seconds);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   const handleOpenChange = (next: boolean) => {
     if (saving) return;
     if (next) {
-      setHistory(settings.backtest_execution_history_enabled);
-      setDelay(String(settings.execute_all_node_delay_seconds));
+      setHistory(undefined);
+      setDelay(undefined);
       setError("");
     }
     setOpen(next);
@@ -37,18 +38,23 @@ export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave }: Pr
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (saving || disabled) return;
-    const seconds = Number(delay);
-    if (!delay.trim() || !Number.isFinite(seconds) || seconds < 0 || seconds > MAX_EXECUTE_ALL_NODE_DELAY_SECONDS) {
+    const seconds = Number(delayValue);
+    if (!delayValue.trim() || !Number.isFinite(seconds) || seconds < 0 || seconds > MAX_EXECUTE_ALL_NODE_DELAY_SECONDS) {
       setError("Enter a valid delay in seconds.");
       return;
     }
+    const changes: Partial<WorkflowExecutionSettings> = {};
+    if (history !== undefined) changes.backtest_execution_history_enabled = history;
+    if (seconds !== settings.execute_all_node_delay_seconds) changes.execute_all_node_delay_seconds = seconds;
+    if (!Object.keys(changes).length) {
+      setOpen(false);
+      return;
+    }
+
     setSaving(true);
     setError("");
     try {
-      await onSave({
-        backtest_execution_history_enabled: history,
-        execute_all_node_delay_seconds: seconds,
-      });
+      await onSave(changes);
       setOpen(false);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Could not save workflow settings.");
@@ -75,7 +81,7 @@ export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave }: Pr
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="flex items-center justify-between gap-3">
             <Label htmlFor={`${id}-history`}>Log backtest execution history</Label>
-            <Switch id={`${id}-history`} checked={history} onCheckedChange={setHistory} disabled={saving || disabled} />
+            <Switch id={`${id}-history`} checked={history ?? settings.backtest_execution_history_enabled} onCheckedChange={setHistory} disabled={saving || disabled} />
           </div>
           <div className="space-y-2">
             <Label htmlFor={`${id}-delay`}>Execute All delay (seconds)</Label>
@@ -86,7 +92,7 @@ export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave }: Pr
               max={MAX_EXECUTE_ALL_NODE_DELAY_SECONDS}
               step="any"
               required
-              value={delay}
+              value={delayValue}
               onChange={(event) => setDelay(event.target.value)}
               disabled={saving || disabled}
             />

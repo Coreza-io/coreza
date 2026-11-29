@@ -2,6 +2,7 @@ import { WorkflowEdge, WorkflowNode } from "../../nodes/types";
 import { BacktestSession, MultiBarEvent } from "./BacktestSession";
 import type { IndicatorInitialization } from "./BacktestSession";
 import { IndicatorStateManager } from "../../engine/indicatorStateManager";
+import type { BranchOrderEntry } from "../../engine/graphRuntime";
 
 export class BacktestSessionManager {
   private static instance: BacktestSessionManager;
@@ -44,6 +45,7 @@ export class BacktestSessionManager {
     parentRunId?: string,
     strategyStartTime?: number,
     logBacktestExecutionHistory?: boolean,
+    entryFork?: BranchOrderEntry,
   ): BacktestSession {
     const scopeKey = `${userId}:${workflowId}:${nodeId}:${persistResults ? "database" : runId}`;
     const existingBacktestId = this.scopeIndex.get(scopeKey);
@@ -69,6 +71,7 @@ export class BacktestSessionManager {
       parentRunId,
       strategyStartTime,
       logBacktestExecutionHistory,
+      entryFork,
     );
 
     this.sessions.set(backtestId, session);

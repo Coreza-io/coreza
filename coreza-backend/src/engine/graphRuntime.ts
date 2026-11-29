@@ -14,6 +14,12 @@ interface LoopScheduling {
   readonly startup: DependencyDescriptor;
 }
 
+/** Outputs seeded by the caller from an initializer outside the executable graph. */
+export interface BranchOrderEntry {
+  node: WorkflowNode;
+  edges: readonly WorkflowEdge[];
+}
+
 export class GraphRuntime {
   readonly nodeById = new Map<string, WorkflowNode>();
   readonly subNodeIds = new Set<string>();
@@ -26,7 +32,7 @@ export class GraphRuntime {
   readonly orderedBranches: OrderedBranches | undefined;
   private readonly loopScheduling = new Map<string, LoopScheduling>();
 
-  constructor(nodes: WorkflowNode[], edges: WorkflowEdge[]) {
+  constructor(nodes: WorkflowNode[], edges: WorkflowEdge[], entryFork?: BranchOrderEntry) {
     this.validate(nodes, edges);
 
     for (const node of nodes) {
@@ -56,7 +62,11 @@ export class GraphRuntime {
 
     this.buildBranchOrigins(edges);
     this.dependenciesByTarget = this.buildDependencies();
-    this.orderedBranches = buildBranchOrders(nodes, edges);
+    // Only the ordering analysis sees the external fork. Its edges do not
+    // become dependencies, and its node never executes in this graph.
+    this.orderedBranches = entryFork && entryFork.edges.length > 1 && !this.nodeById.has(entryFork.node.id)
+      ? buildBranchOrders([...nodes, entryFork.node], [...entryFork.edges, ...edges])
+      : buildBranchOrders(nodes, edges);
   }
 
   private buildDependencies(): ReadonlyMap<string, DependencyDescriptor> {

@@ -2984,7 +2984,7 @@ const WorkflowEditorContent = () => {
                   <button role="menuitem" className="w-full rounded px-3 py-2 text-left text-sm hover:bg-accent" onClick={() => updateBranchOrder(false)}>Set branch order top to bottom</button>
                 )}
                 {hasBranchOrder && (
-                  <button role="menuitem" className="w-full rounded px-3 py-2 text-left text-sm hover:bg-accent" onClick={() => updateBranchOrder(true)}>Clear branch order</button>
+                  <button role="menuitem" className="w-full rounded px-3 py-2 text-left text-sm hover:bg-accent" onClick={() => updateBranchOrder(true)}>Clear saved branch order</button>
                 )}
                 <button role="menuitem" className="w-full rounded px-3 py-2 text-left text-sm hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50" disabled={!menuValidation?.valid || Boolean(dragSource.nodeId)} title={menuValidation?.violations[0]?.message} onClick={() => createClusterFromSelection(canvasMenu.nodeIds)}>
                   Create cluster from selection

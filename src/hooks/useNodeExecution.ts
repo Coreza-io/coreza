@@ -363,6 +363,7 @@ export function useNodeExecution({
             name: nodeDefinition?.name,
             node_type: nodeDefinition?.node_type,
             category: nodeDefinition?.category,
+            ...(definition?.name === "BacktestInit" ? { position: n.position } : {}),
           };
 
           if (

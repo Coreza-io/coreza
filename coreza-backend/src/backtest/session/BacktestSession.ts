@@ -6,6 +6,7 @@ import { NodeResult, WorkflowEdge, WorkflowNode } from "../../nodes/types";
 import { buildIndicatorKey, IndicatorStateManager } from "../../engine/indicatorStateManager";
 import { DataContextManager } from "../../engine/DataContext";
 import { WorkflowPlan } from "../../engine/workflowPlan";
+import type { BranchOrderEntry } from "../../engine/graphRuntime";
 import { WorkflowRun } from "../../engine/workflowRun";
 import { toExecutionError, type ExecutionError } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
@@ -162,13 +163,14 @@ export class BacktestSession {
     parentRunId?: string,
     private readonly strategyStartTime?: number,
     logBacktestExecutionHistory = false,
+    entryFork?: BranchOrderEntry,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
       this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId);
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
-    this.plan = WorkflowPlan.compile(this.nodes, this.edges, "backtest");
+    this.plan = WorkflowPlan.compile(this.nodes, this.edges, "backtest", entryFork);
     this.consolidatorCloseOrder = new Map(this.plan.graph.topoSort().map((id, index) => [id, index]));
     this.run = this.plan.createRun({
       executionId: this.executionId,

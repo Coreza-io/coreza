@@ -2,6 +2,7 @@ type BranchNode = {
   id: string;
   name?: unknown;
   node_type?: unknown;
+  position?: { y: number };
   values?: { checkDependency?: unknown };
 };
 
@@ -47,10 +48,12 @@ export function findLinearBranchGroups<E extends BranchEdge>(
 
   const groups: LinearBranchGroup<E>[] = [];
   for (const forkId of forkIds) {
-    if (!isRegular(nodeById.get(forkId))) continue;
+    const name = nodeById.get(forkId)?.name;
+    // Match routing for older edges that omit the output handle.
+    const defaultHandle = name === "Loop" ? "loop" : name === "If" || name === "Switch" ? "" : "output";
     const byHandle = new Map<string, E[]>();
     for (const edge of outgoing.get(forkId) ?? []) {
-      const handle = edge.sourceHandle ?? "";
+      const handle = edge.sourceHandle || defaultHandle;
       const siblings = byHandle.get(handle) ?? [];
       siblings.push(edge);
       byHandle.set(handle, siblings);
@@ -87,17 +90,26 @@ export function buildBranchOrders(
   nodes: readonly BranchNode[],
   edges: readonly BranchEdge[],
 ): OrderedBranches | undefined {
+  const sources = new Set<string>();
   const forkIds = new Set<string>();
-  for (const edge of edges) {
-    if (readBranchOrder(edge.data) !== undefined) forkIds.add(edge.source);
+  for (const { source } of edges) {
+    if (sources.has(source)) forkIds.add(source);
+    else sources.add(source);
   }
   if (!forkIds.size) return;
 
   const priorities = new Map<string, BranchPriority>();
   const joinIds = new Set<string>();
+  const targetY = new Map(nodes.map(node => [node.id, node.position?.y ?? NaN]));
   for (const { branches, joinId } of findLinearBranchGroups(nodes, edges, forkIds)) {
     const orders = branches.map(({ firstEdge }) => readBranchOrder(firstEdge.data));
-    if (orders.includes(undefined) || new Set(orders).size !== orders.length) continue;
+    if (orders.includes(undefined) || new Set(orders).size !== orders.length) {
+      const positions = branches.map(({ firstEdge }, index) => ({ index, y: targetY.get(firstEdge.target)! }));
+      if (positions.some(({ y }) => !Number.isFinite(y))) continue;
+      // Stable sorting keeps the saved edge order when targets share a row.
+      positions.sort((a, b) => a.y - b.y);
+      positions.forEach(({ index }, order) => { orders[index] = order + 1; });
+    }
     const fork = branches[0].firstEdge.id;
     joinIds.add(joinId);
     branches.forEach(({ nodeIds }, index) => {

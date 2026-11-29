@@ -37,6 +37,7 @@ export interface WorkflowNode {
   /** Optional grouping metadata used by a few screeners */
   subCategory?: string;
   node_type: string; // Classification ("main" or "sub")
+  position?: { x: number; y: number };
   category: string;
   values?: { [key: string]: any };
   data?: {

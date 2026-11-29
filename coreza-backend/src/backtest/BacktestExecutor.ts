@@ -82,11 +82,10 @@ function extractStrategySubgraph(
   backtestNodeId: string,
   allNodes: WorkflowNode[],
   allEdges: WorkflowEdge[],
-): { nodes: WorkflowNode[]; edges: WorkflowEdge[]; entryNodeIds: string[] } {
+): { nodes: WorkflowNode[]; edges: WorkflowEdge[]; entryEdges: WorkflowEdge[]; entryNodeIds: string[] } {
   // Identify entry nodes: nodes directly downstream of BacktestInit
-  const entryNodeIds = allEdges
-    .filter((edge) => edge.source === backtestNodeId)
-    .map((edge) => edge.target);
+  const entryEdges = allEdges.filter(edge => edge.source === backtestNodeId);
+  const entryNodeIds = entryEdges.map(edge => edge.target);
 
   const visited = new Set<string>();
   const queue = [...entryNodeIds];
@@ -114,7 +113,7 @@ function extractStrategySubgraph(
     visited.has(id),
   );
 
-  return { nodes, edges, entryNodeIds: uniqueEntryNodeIds };
+  return { nodes, edges, entryEdges, entryNodeIds: uniqueEntryNodeIds };
 }
 
 // Key prefix for caching SimBroker instances by backtest id
@@ -492,7 +491,7 @@ export class BacktestExecutor implements INodeExecutor {
         }] : []) : [];
 
       const stateManager = new IndicatorStateManager();
-      const { nodes: strategyNodes, edges: strategyEdges, entryNodeIds } =
+      const { nodes: strategyNodes, edges: strategyEdges, entryEdges, entryNodeIds } =
         extractStrategySubgraph(node.id, allNodes, allEdges);
       const barEvents = alignMultiSymbolBars(
         symbols,
@@ -549,6 +548,7 @@ export class BacktestExecutor implements INodeExecutor {
         context.runId,
         startTime,
         context.logBacktestExecutionHistory,
+        { node, edges: entryEdges },
       );
       await session.initialize();
       if (context.abortSignal?.aborted) throw new Error("Workflow cancelled by user");

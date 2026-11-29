@@ -8,8 +8,8 @@ export interface AlignedMultiBarEvent extends MultiBarEvent {
   fillForwardSymbols: string[];
 }
 
-type ReplayCandle = Omit<HistoricalBar, "time" | "t"> & {
-  timestamp: number;
+type ReplayCandle = Omit<HistoricalBar, "t"> & {
+  time: number;
   _isFillForward: boolean;
 };
 
@@ -42,9 +42,9 @@ export function alignMultiSymbolBars<T extends HistoricalBar & { _sourceTimestam
       const bar = source[barIndex];
       const previous = previousBars.get(symbol);
       if (bar && eventTime(bar) === timestamp) {
-        const { time, t, _sourceTimestamp, ...fields } = bar;
+        const { t, _sourceTimestamp, ...fields } = bar;
         const candle = fields as ReplayCandle;
-        candle.timestamp = time ?? t ?? bar.closeTime ?? NaN;
+        candle.time = historicalBarTimestamp(bar);
         candle._isFillForward = false;
         bars[symbol] = candle;
         if (previous) {
@@ -61,7 +61,7 @@ export function alignMultiSymbolBars<T extends HistoricalBar & { _sourceTimestam
         const { candle, sourceTimestamp } = previous;
         bars[symbol] = {
           ...candle,
-          timestamp: timestamp - (sourceTimestamp - candle.timestamp),
+          time: timestamp - (sourceTimestamp - candle.time),
           ...(candle.closeTime === undefined ? {} : { closeTime: timestamp }),
           _isFillForward: true,
         };

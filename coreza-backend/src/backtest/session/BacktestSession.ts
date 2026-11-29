@@ -702,7 +702,7 @@ export class BacktestSession {
       };
     }
     const status = cancelled ? "cancelled" : strategyError ? "failed" : "success";
-    const candleTime = event.bar.timestamp ?? historicalBarTimestamp(event.bar);
+    const candleTime = historicalBarTimestamp(event.bar);
     const barTime = Number.isFinite(candleTime) ? new Date(candleTime).toISOString() : eventTimestamp;
     await history.record(event.barIndex, event.symbol, barTime, capture, status, strategyError);
     if (strategyError) throw new Error(strategyError.message);

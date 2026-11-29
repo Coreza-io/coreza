@@ -27,7 +27,7 @@ describe("backtest warm-up", () => {
       ["SHORT", "LONG"],
     ]);
     expect(events[2].bars.SHORT).toMatchObject({
-      timestamp: 3,
+      time: 3,
       _isFillForward: true,
     });
     expect(events[2].fillForwardSourceTimestamps).toEqual({ SHORT: 2 });

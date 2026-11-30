@@ -185,7 +185,7 @@ export class MarketDataSubscriber {
     try {
       assertCurrent();
       if (testListener && previous?.testListener
-        && previous.testListener.registrationId !== testListener.registrationId
+        && previous.nodeId !== nodeId
         && Date.now() < (previous.testListener.expiresAt ?? Infinity)) {
         throw new Error("This workflow already has an active stream listener. Stop it before starting another.");
       }

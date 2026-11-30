@@ -94,6 +94,7 @@ export class RegistrationService {
   static async claimEditorListenerStartup(
     userId: string,
     workflowId: string,
+    nodeId: string,
     ttlSeconds: number,
   ): Promise<(() => Promise<void>) | null> {
     const redis = getRedisCache();
@@ -101,10 +102,11 @@ export class RegistrationService {
     const startupKey = `${listenerKey}:starting`;
     const token = randomUUID();
     const claimed = await redis.eval(
-      `if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-       if redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2], 'NX') then return 1 end
+      `local listener = redis.call('GET', KEYS[1])
+       if listener and cjson.decode(listener).nodeId ~= ARGV[1] then return 0 end
+       if redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3], 'NX') then return 1 end
        return 0`,
-      2, listenerKey, startupKey, token, String(ttlSeconds),
+      2, listenerKey, startupKey, nodeId, token, String(ttlSeconds),
     );
     if (!claimed) return null;
     return async () => {

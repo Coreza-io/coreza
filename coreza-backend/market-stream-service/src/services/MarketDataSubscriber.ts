@@ -184,6 +184,11 @@ export class MarketDataSubscriber {
     };
     try {
       assertCurrent();
+      if (testListener && previous?.testListener
+        && previous.testListener.registrationId !== testListener.registrationId
+        && Date.now() < (previous.testListener.expiresAt ?? Infinity)) {
+        throw new Error("This workflow already has an active stream listener. Stop it before starting another.");
+      }
       console.log(
         `📊 [MarketDataSubscriber] Registering workflow ${workflowId} for streams (isLive: ${isLive ?? false}):`,
         streams,
@@ -426,7 +431,8 @@ export class MarketDataSubscriber {
 
           const registration = JSON.parse(data) as PersistedRegistration;
           if (registration.testListener) {
-            const listener = await getRedisCache().get(registration.workflowId);
+            const listenerKey = REDIS_CHANNELS.Listener(registration.userId, registration.testListener.workflowId, registration.nodeId);
+            const listener = await getRedisCache().get(listenerKey);
             if (!listener || JSON.parse(listener).registrationId !== registration.testListener.registrationId) {
               await pub.del(key);
               continue;
@@ -1075,7 +1081,10 @@ export class MarketDataSubscriber {
   ): Promise<void> {
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
     const queueKey = `${workflowId}:${domain}`;
-    const deliveryId = registration.testListener ? `${workflowId}:${registration.testListener.registrationId}` : workflowId;
+    const testListener = registration.testListener;
+    const deliveryId = testListener
+      ? `${REDIS_CHANNELS.Listener(registration.userId, testListener.workflowId, registration.nodeId)}:${testListener.registrationId}`
+      : workflowId;
     const streamKey = RedisKeys.strategyStream(registration.userId, deliveryId);
     const orderId = event.orderId || event.clientOrderId;
     try {
@@ -1085,7 +1094,6 @@ export class MarketDataSubscriber {
         if (registration.isLive) countLive("delivery", "retired_registration");
         return;
       }
-      const testListener = registration.testListener;
       if (testListener?.expiresAt !== undefined && Date.now() >= testListener.expiresAt) {
         await this.unregisterWorkflow(registration.userId, workflowId, testListener.registrationId);
         return;

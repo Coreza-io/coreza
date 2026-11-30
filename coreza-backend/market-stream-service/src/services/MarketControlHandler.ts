@@ -387,7 +387,7 @@ export class MarketControlHandler {
         ? { workflowId, registrationId: msg.registrationId, expiresAt: msg.listenerExpiresAt }
         : undefined;
       await subscriber.registerWorkflow(
-        testListener ? REDIS_CHANNELS.Listener(userId, workflowId, nodeId) : workflowId,
+        testListener ? REDIS_CHANNELS.TestListenerRouting(userId, workflowId) : workflowId,
         nodeId,
         userId,
         streamToRegister,

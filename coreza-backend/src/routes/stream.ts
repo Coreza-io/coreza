@@ -763,6 +763,11 @@ router.post("/:source/register", async (req, res) => {
     if (mode !== "subscribe" && mode !== "listen") {
       return res.status(400).json(resultFailure("Select Subscribe & Register or Listen mode", { data: null }));
     }
+
+    const activeListeners = await RegistrationService.getActiveListeners(userId);
+    if (activeListeners.some(listener => listener.workflowId === workflowId && listener.registrationId)) {
+      return res.status(409).json(resultFailure("This workflow already has an active stream listener. Stop it before starting another.", { data: null }));
+    }
     const sourceId = resolveStreamSourceId(source, category, assetType);
 
     if (!sourceId) {
@@ -937,7 +942,7 @@ router.post("/:source/register", async (req, res) => {
     const registrationId = typeof requestedRegistrationId === "string" ? requestedRegistrationId : randomUUID();
     const listenerExpiresAt = Date.now() + LISTENER_TTL_SECONDS * 1000;
     const releaseRouting = () => RegistrationService.publishUnregisterWorkflow({
-      userId, workflowId: REDIS_CHANNELS.Listener(userId, workflowId, node_id), isTestListener: true, registrationId,
+      userId, workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId), isTestListener: true, registrationId,
     });
     let listenerKey: string;
     // Publish registration control message to market-stream-service
@@ -1162,7 +1167,9 @@ router.post("/unregister", async (req, res) => {
 
     await RegistrationService.publishUnregisterWorkflow({
       userId,
-      workflowId: REDIS_CHANNELS.Listener(userId, workflowId, node_id),
+      workflowId: expectedRegistrationId
+        ? REDIS_CHANNELS.TestListenerRouting(userId, workflowId)
+        : REDIS_CHANNELS.Listener(userId, workflowId, node_id),
       isTestListener: true,
       registrationId: expectedRegistrationId,
     });

@@ -439,9 +439,8 @@ export class RegistrationService {
     for (const listenerKey of listenerKeys) {
       try {
         // Get listener data for logging
-        const listenerJson = await redis.get(listenerKey);
-        if (listenerJson) {
-          const listenerData = JSON.parse(listenerJson);
+        const listenerData = JSON.parse(await redis.get(listenerKey) ?? "null") as ListenerData | null;
+        if (listenerData) {
           logger.debug(
             { listenerKey, source: listenerData.source },
             "Cleaning up test listener",
@@ -458,8 +457,11 @@ export class RegistrationService {
         // Publish unregister message to market-stream-service
         await this.publishUnregisterWorkflow({
           userId,
-          workflowId: listenerKey, // Use full key as identifier
+          workflowId: listenerData?.registrationId
+            ? REDIS_CHANNELS.TestListenerRouting(userId, listenerData.workflowId)
+            : listenerKey,
           isTestListener: true,
+          registrationId: listenerData?.registrationId,
         });
 
         cleanedCount++;

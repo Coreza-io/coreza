@@ -31,6 +31,7 @@ export interface NodeExecutionRequest {
   allowedNodeIds?: ReadonlySet<string>;
   executionGeneration?: number;
   lockToken?: symbol;
+  onStreamRegistered?: () => void;
 }
 const variableInvocations = new Map<symbol, { owner: string; workflowId?: string; snapshot: Promise<import("../../coreza-backend/src/variables/contract").VariableSnapshot> }>();
 export function getEditorVariableSnapshot(token: symbol | undefined, owner: string, load: () => Promise<import("../../coreza-backend/src/variables/contract").VariableSnapshot>, workflowId?: string) {

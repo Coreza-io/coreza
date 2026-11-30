@@ -425,7 +425,7 @@ export function useNodeExecution({
   // Main execution handler
   const executeAction = useCallback(
     async ({
-      input: inputOverride, signal, executionGeneration, allowedNodeIds, lockToken, batchResults,
+      input: inputOverride, signal, executionGeneration, allowedNodeIds, lockToken, batchResults, onStreamRegistered,
     }: NodeExecutionRequest = {}): Promise<NodeExecutionOutcome> => {
       const outcomeNodeId = nodeId ?? "unknown";
       if (readOnlyRef.current) {
@@ -799,12 +799,13 @@ export function useNodeExecution({
           const res = await apiClient.request(fullUrl, {
             ...fetchOptions,
             token: session?.access_token,
-            signal: agentController?.signal ?? signal,
+            signal: onStreamRegistered ? AbortSignal.timeout(45000) : agentController?.signal ?? signal,
           });
           const { variableSnapshot: committedVariables, ...responseData } = await res.json();
           const activitySummary = definition?.name === "AIAgent" ? responseData.agentActivity : undefined;
           if (definition?.name === "AIAgent") delete responseData.agentActivity;
           const responseResult = readNodeResult(responseData);
+          if (res.ok && responseResult.status === "listening") onStreamRegistered?.();
           if (responseResult.status === "cancelled") {
             agentActivity?.finish(activitySummary, "cancelled");
             publishNodeResult(responseResult, { nodeId: nodeId!, isCurrent: executionIsCurrent,

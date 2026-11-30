@@ -218,11 +218,11 @@ export class RegistrationService {
     await redis.del(resultKey);
 
     // Remove from user's active listeners SET
-    await redis.srem(userListenersKey, listenerKey);
+    const removed = await redis.srem(userListenersKey, listenerKey);
     await this.deleteActiveListenersSetIfEmpty(userListenersKey);
 
     // Decrement count
-    await this.decrementListenerCount(userId);
+    if (removed) await this.decrementListenerCount(userId);
 
     logger.debug(
       { userId, workflowId, nodeId, listenerKey },

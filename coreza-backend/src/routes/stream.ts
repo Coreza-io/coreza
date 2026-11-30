@@ -18,6 +18,7 @@ import { SubscriptionService } from "../services/SubscriptionService";
 import { RegistrationService } from "../services/RegistrationService";
 import { StatusService } from "../services/StatusService";
 import { MAX_LISTENERS_PER_USER } from "../config/streaming";
+import { REDIS_CHANNELS } from "../config/redisChannels";
 import { supabase } from "../config/supabase";
 import { bullMqJobQueue } from "../infra/jobQueue/jobQueueManager";
 import { getRedisCache } from "../config/redis";
@@ -1107,10 +1108,10 @@ router.post("/unregister", async (req, res) => {
     // Delete listener through service
     await RegistrationService.deleteListener(userId, workflowId, node_id);
 
-    // Publish unregister control message to market-stream-service
     await RegistrationService.publishUnregisterWorkflow({
       userId,
-      workflowId: workflowId,
+      workflowId: REDIS_CHANNELS.Listener(userId, workflowId, node_id),
+      isTestListener: true,
     });
 
     console.log(`🛑 Stopped listener: ${workflowId}:${node_id}`);

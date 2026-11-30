@@ -425,7 +425,7 @@ export function useNodeExecution({
   // Main execution handler
   const executeAction = useCallback(
     async ({
-      input: inputOverride, signal, executionGeneration, allowedNodeIds, lockToken, batchResults, onStreamRegistered,
+      input: inputOverride, signal, executionGeneration, allowedNodeIds, lockToken, batchResults, streamRegistrationId,
     }: NodeExecutionRequest = {}): Promise<NodeExecutionOutcome> => {
       const outcomeNodeId = nodeId ?? "unknown";
       if (readOnlyRef.current) {
@@ -538,6 +538,7 @@ export function useNodeExecution({
           if (!executionIsCurrent()) return { nodeId: outcomeNodeId, status: "cancelled", reason: "Execution changed during variable initialization" };
         }
         let payload = buildPayload(fieldState, effectiveInput, variables, batchResults);
+        if (streamRegistrationId) payload.registrationId = streamRegistrationId;
         if (variables) payload.variableScope = variableScope;
         let consolidatorSeriesSignature: string | undefined;
         payload.node_id = nodeId;
@@ -799,13 +800,15 @@ export function useNodeExecution({
           const res = await apiClient.request(fullUrl, {
             ...fetchOptions,
             token: session?.access_token,
-            signal: onStreamRegistered ? AbortSignal.timeout(45000) : agentController?.signal ?? signal,
+            signal: agentController?.signal ?? signal,
           });
           const { variableSnapshot: committedVariables, ...responseData } = await res.json();
           const activitySummary = definition?.name === "AIAgent" ? responseData.agentActivity : undefined;
           if (definition?.name === "AIAgent") delete responseData.agentActivity;
           const responseResult = readNodeResult(responseData);
-          if (res.ok && responseResult.status === "listening") onStreamRegistered?.();
+          if (res.ok && streamRegistrationId && responseResult.data?.registrationId !== streamRegistrationId) {
+            throw new Error("Stream registration was not acknowledged.");
+          }
           if (responseResult.status === "cancelled") {
             agentActivity?.finish(activitySummary, "cancelled");
             publishNodeResult(responseResult, { nodeId: nodeId!, isCurrent: executionIsCurrent,
@@ -898,6 +901,8 @@ export function useNodeExecution({
                 fieldState,
                 nodeId: nodeId!,
                 workflowId: workflowId!,
+                batch: Boolean(streamRegistrationId),
+                registrationId: typeof responseResult.data?.registrationId === "string" ? responseResult.data.registrationId : undefined,
               }),
               listeningDeps,
             );

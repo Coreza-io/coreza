@@ -1553,13 +1553,17 @@ const WorkflowEditorContent = () => {
       edges: currentEdges.map(edge => ({ ...edge })),
       nodeActions, setNodes, setEdges, setExecutingNode: () => undefined,
       setExecutionVisuals, toast, executionStore, notifyExecutionStoreUpdate,
-      stopStreamListener: async node => {
+      stopStreamListener: async (node, registrationId) => {
         if (!workflowId) return;
         const definition = node.data.definition as ListenerNodeDefinition | undefined;
         const { url, method } = resolveStopAction(definition);
         const response = await apiClient.request(url, {
           method,
-          body: JSON.stringify(buildStopListeningPayload({ definition, workflowId, nodeId: node.id })),
+          body: JSON.stringify({
+            ...buildStopListeningPayload({ definition, workflowId, nodeId: node.id }),
+            registrationId,
+            preserveSubscriptions: true,
+          }),
           token: session?.access_token,
           signal: AbortSignal.timeout(15000),
         });

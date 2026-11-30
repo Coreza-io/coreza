@@ -183,12 +183,13 @@ export const ExecutionStoreProvider = ({ children }: { children: React.ReactNode
 
             // Handle streaming market data updates (new Redis Pub/Sub format)
             if (message.type === 'market_data' && message.payload) {
-              const { workflowId, nodeId, source: eventSource, data } = message.payload;
+              const { workflowId, nodeId, registrationId, source: eventSource, data } = message.payload;
 
               if (nodeId && storeRef.current) {
                 // Only update if this node is actively test listening
                 const existingData = storeRef.current.getNodeData(nodeId);
                 if (existingData?.isTestListening) {
+                  if (existingData.testListenRegistrationId && registrationId !== existingData.testListenRegistrationId) return;
                   if (
                     workflowId &&
                     existingData.testListenWorkflowId &&

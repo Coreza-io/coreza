@@ -1,4 +1,4 @@
-import { hasStreamingData, type NodeResult } from "./nodeResult";
+import { hasStreamingData, isFailedResult, type NodeResult } from "./nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -29,7 +29,7 @@ export interface ExecutorContext {
   toast: (params: any) => void;
   executionStore: ExecutionContext;
   notifyExecutionStoreUpdate?: () => void;
-  stopStreamListener?: (node: Node) => Promise<void>;
+  stopStreamListener?: (node: Node, registrationId: string) => Promise<void>;
   nodeActions?: EditorNodeActionSnapshot;
   executeAllNodeDelaySeconds?: number;
   executeNode?: (
@@ -124,7 +124,7 @@ export class WorkflowExecutor {
   private async invokeNormalNode(
     nodeId: string,
     signal = this.executionAbortController.signal,
-    onStreamRegistered?: () => void,
+    streamRegistrationId?: string,
   ): Promise<unknown> {
     const node = this.nodeById.get(nodeId);
     const sessionId = node?.data?.workflowSessionId;
@@ -132,7 +132,7 @@ export class WorkflowExecutor {
     const input = this.nodeStore.getNodeData(nodeId).input;
     const request = {
       input, batchResults: this.batchResults,
-      lockToken: this.executionLockToken, signal, onStreamRegistered,
+      lockToken: this.executionLockToken, signal, streamRegistrationId,
     };
     const outcome = await (this.context.nodeActions
       ? this.context.nodeActions.execute(nodeId, request)
@@ -796,7 +796,8 @@ export class WorkflowExecutor {
 
     const signal = this.executionAbortController.signal;
     const listenerController = new AbortController();
-    const registeredStreams = new Set<string>();
+    const stopListeners = () => listenerController.abort();
+    const registeredStreams = new Map<string, string>();
     const streamStops = new Map<string, () => void>();
     let streamEvents: { nodeId: string; output: NodeResult }[] = [];
     let streamEvent: (typeof streamEvents)[number] | undefined;
@@ -811,6 +812,7 @@ export class WorkflowExecutor {
       wake();
     });
     signal.addEventListener("abort", wake);
+    signal.addEventListener("abort", stopListeners, { once: true });
 
     const delayMs = Math.round((this.context.executeAllNodeDelaySeconds ?? DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS) * 1000);
     const runInnerQueue = async () => {
@@ -860,8 +862,9 @@ export class WorkflowExecutor {
           if (isStreamTrigger && streamEvent?.nodeId !== id) {
             if (streamStops.has(id)) continue;
             this.highlightEdges(id, undefined, true);
-            // Wait for registration acknowledgement so Stop can release the backend listener.
-            await this.invokeNormalNode(id, listenerController.signal, () => { registeredStreams.add(id); });
+            const registrationId = crypto.randomUUID();
+            registeredStreams.set(id, registrationId);
+            await this.invokeNormalNode(id, listenerController.signal, registrationId);
             if (signal.aborted) break;
             const listeningFlag = definition.streamingConfig?.listeningFlag ?? "isTestListening";
             const unsubscribe = this.nodeStore.subscribeNode(id, () => {
@@ -870,6 +873,7 @@ export class WorkflowExecutor {
               unsubscribe();
               streamStops.delete(id);
               if (state.output?.status === "cancelled") registeredStreams.delete(id);
+              if (state.output && isFailedResult(state.output)) metrics.failedNodes.add(id);
               streamEvents = streamEvents.filter(event => event.nodeId !== id);
               if (streamEvent?.nodeId === id) eventController?.abort();
               wake();
@@ -1191,11 +1195,12 @@ export class WorkflowExecutor {
     } finally {
       unsubscribeStream();
       signal.removeEventListener("abort", wake);
+      signal.removeEventListener("abort", stopListeners);
       for (const unsubscribe of streamStops.values()) unsubscribe();
       listenerController.abort();
-      for (const id of registeredStreams) {
+      for (const [id, registrationId] of registeredStreams) {
         try {
-          await this.context.stopStreamListener?.(this.nodeById.get(id)!);
+          await this.context.stopStreamListener?.(this.nodeById.get(id)!, registrationId);
         } catch (error) {
           this.context.toast({ title: "Could not unregister stream listener", description: String(error), variant: "destructive" });
         }

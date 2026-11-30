@@ -73,18 +73,22 @@ export const buildStreamingTriggerListeningConfig = ({
   fieldState,
   nodeId,
   workflowId,
+  batch,
+  registrationId,
 }: {
   definition: NodeDefinition;
   fieldState: Record<string, any>;
   nodeId: string;
   workflowId: string;
+  batch?: boolean;
+  registrationId?: string;
 }): ListeningConfig => {
   const streamingConfig = definition?.streamingConfig ?? {};
   const listeningFlag = streamingConfig.listeningFlag ?? "isTestListening";
   const timeout = streamingConfig.timeout ?? DEFAULT_STREAMING_TIMEOUT;
   const recoveryTemplate =
     streamingConfig.recoveryPolling?.endpoint ??
-    "/market/stream-test-result/{{workflowId}}/{{node_id}}";
+    "/stream/test-listener/{{workflowId}}/{{node_id}}";
   const recoveryEndpoint = renderRecoveryEndpoint(
     recoveryTemplate,
     workflowId,
@@ -106,6 +110,8 @@ export const buildStreamingTriggerListeningConfig = ({
     buildListeningNodeData: () => ({
       testListenWorkflowId: workflowId,
       testListenNodeId: nodeId,
+      testListenRegistrationId: registrationId,
+      testListenBatch: batch,
       testListenSource: fieldState.source || definition?.subCategory,
     }),
     isDataReceived: () => false,
@@ -119,7 +125,7 @@ export const buildStreamingTriggerListeningConfig = ({
       endpoint: recoveryEndpoint,
       interval: recoveryInterval,
       processResult: (result) => {
-        if (result.status === "expired") {
+        if (result.status === "expired" || (registrationId && result.registrationId !== registrationId)) {
           return {
             done: true,
             output: resultFailure("Test listener expired", { details: { code: "LISTENER_EXPIRED" } }),

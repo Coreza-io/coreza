@@ -397,13 +397,14 @@ const BaseNode: React.FC<BaseNodeProps> = ({
         nodeId,
         credentialId: fieldStateHook.fieldState.credential_id,
       });
+      const { testListenRegistrationId, testListenBatch } = executionStore.getNodeData(nodeId);
       const response = await apiClient.request(stopAction.url, {
         method: stopAction.method,
-        body: JSON.stringify(stopPayload),
+        body: JSON.stringify({ ...stopPayload, registrationId: testListenRegistrationId, preserveSubscriptions: testListenBatch }),
         token: session?.access_token,
       });
 
-      if (!controlsAreCurrent()) return;
+      if (!controlsAreCurrent() || executionStore.getNodeData(nodeId).testListenRegistrationId !== testListenRegistrationId) return;
       if (response.ok) {
         // Update node state to remove listening status
         const stoppedOutput = resultState("cancelled", { message: "Test listener stopped manually" }, { meta: { timestamp: new Date().toISOString() } });

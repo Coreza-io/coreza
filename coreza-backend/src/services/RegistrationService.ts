@@ -35,6 +35,8 @@ import logger from "../utils/logger";
 // ============================================
 
 export interface ListenerParams {
+  registrationId?: string;
+  expiresAt?: number;
   userId: string;
   workflowId: string;
   nodeId: string;
@@ -53,6 +55,7 @@ export interface ListenerParams {
 }
 
 export interface ListenerData {
+  registrationId?: string;
   exchange: any;
   userId: string;
   workflowId: string;
@@ -161,6 +164,7 @@ export class RegistrationService {
     const now = new Date().toISOString();
 
     const listenerData: ListenerData = {
+      registrationId: params.registrationId,
       userId,
       workflowId,
       nodeId,
@@ -183,7 +187,7 @@ export class RegistrationService {
     // Store listener with TTL (auto-expire)
     await redis.setex(
       listenerKey,
-      LISTENER_TTL_SECONDS,
+      params.expiresAt === undefined ? LISTENER_TTL_SECONDS : Math.max(1, Math.ceil((params.expiresAt - Date.now()) / 1000)),
       JSON.stringify(listenerData),
     );
 
@@ -206,12 +210,27 @@ export class RegistrationService {
     userId: string,
     workflowId: string,
     nodeId: string,
-  ): Promise<void> {
+    expectedRegistrationId?: string,
+  ): Promise<boolean> {
     const redis = getRedisCache();
 
     const listenerKey = REDIS_CHANNELS.Listener(userId, workflowId, nodeId);
     const resultKey = REDIS_CHANNELS.ListenerResult(userId, workflowId, nodeId);
     const userListenersKey = REDIS_CHANNELS.userActiveListeners(userId);
+
+    if (expectedRegistrationId) {
+      const deleted = await redis.eval(
+        `local value = redis.call('GET', KEYS[1])
+         if not value or cjson.decode(value).registrationId ~= ARGV[1] then return 0 end
+         redis.call('DEL', KEYS[1], KEYS[2])
+         redis.call('SREM', KEYS[3], KEYS[1])
+         return 1`,
+        3, listenerKey, resultKey, userListenersKey, expectedRegistrationId,
+      );
+      if (!deleted) return false;
+      await this.decrementListenerCount(userId);
+      return true;
+    }
 
     // Delete listener and result keys
     await redis.del(listenerKey);
@@ -228,6 +247,7 @@ export class RegistrationService {
       { userId, workflowId, nodeId, listenerKey },
       "Deleted test listener",
     );
+    return Boolean(removed);
   }
 
   /**
@@ -302,6 +322,8 @@ export class RegistrationService {
     onlyClosedBars?: boolean;
     interval?: string;
     isLive?: boolean;
+    registrationId?: string;
+    listenerExpiresAt?: number;
     symbols?: string[];
     streamTypes?: string[];
     readinessChecks?: { source: string; symbols: string[]; streamType: string[];
@@ -323,6 +345,8 @@ export class RegistrationService {
       onlyClosedBars: params.onlyClosedBars ?? true, // Default to true
       interval: params.interval,
       isLive: params.isLive ?? false,
+      registrationId: params.registrationId,
+      listenerExpiresAt: params.listenerExpiresAt,
       readinessChecks: params.readinessChecks,
       // symbols: params.symbols ?? [],
       // streamTypes: params.streamTypes ?? [],
@@ -378,14 +402,16 @@ export class RegistrationService {
     userId: string;
     workflowId: string;
     isTestListener?: boolean;
+    registrationId?: string;
   }): Promise<void> {
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
 
     const controlMessage = {
       action: "unregister_workflow",
       userId: params.userId,
       workflowId: params.workflowId,
       isTestListener: params.isTestListener,
+      registrationId: params.registrationId,
     };
 
     await redis.publish(

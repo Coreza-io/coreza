@@ -459,6 +459,7 @@ export class MarketDataGateway {
         const isTradingLifecycleEvent =
           typeof event.type === "string" &&
           TRADING_LIFECYCLE_EVENTS.has(event.type);
+        if (isTradingLifecycleEvent) event._listenerUserId = this.preConnectContext?.userId;
         if (!event.symbol && !isTradingLifecycleEvent) continue;
         event._seq = ++this.messageSequence;
         // Keep ordering domain bound to gateway source identifier (this.source),

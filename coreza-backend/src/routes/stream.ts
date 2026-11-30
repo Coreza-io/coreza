@@ -851,7 +851,12 @@ router.post("/:source/register", async (req, res) => {
 
     // If subscribe mode, subscribe first and WAIT for readiness
     if (subscriptionWorkflowId) {
-      const ownedScope = { workflowId: subscriptionWorkflowId, scope: "workflow" as const, targetWorkflowId: subscriptionWorkflowId };
+      const ownedScope = {
+        workflowId: subscriptionWorkflowId,
+        scope: "workflow" as const,
+        targetWorkflowId: subscriptionWorkflowId,
+        subscriptionExpiresAt: Date.now() + startupTtlSeconds * 1_000,
+      };
       console.log(
         `📡 [ExecuteStreamNode] Subscribe mode - subscribing ${parsedSymbols.length} symbols`,
       );
@@ -964,7 +969,7 @@ router.post("/:source/register", async (req, res) => {
     }
 
     const listenerExpiresAt = Date.now() + LISTENER_TTL_SECONDS * 1000;
-    let listenerKey: string;
+    let listenerKey: string | undefined;
     // Publish registration control message to market-stream-service
     // Now runs AFTER subscriptions are confirmed ready
     try {
@@ -1018,10 +1023,13 @@ router.post("/:source/register", async (req, res) => {
         interval,
         depth_levels: depth_levels,
       });
+      if (await RegistrationService.isEditorListenerStopped(userId, workflowId, registrationId)) {
+        throw new Error("Editor listener was stopped.");
+      }
     } catch (error) {
       try {
         const deleted = await RegistrationService.deleteListener(userId, workflowId, node_id, registrationId);
-        if (!deleted) await RegistrationService.decrementListenerCount(userId);
+        if (!deleted && !listenerKey) await RegistrationService.decrementListenerCount(userId);
       } catch {
         console.warn("Failed to release listener reservation after startup failure");
       }
@@ -1075,7 +1083,8 @@ router.get("/test-listener/:workflowId/:nodeId", async (req, res, next) => {
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
     const { workflowId, nodeId } = req.params;
     const listener = await RegistrationService.getEditorListener(userId, workflowId);
-    return res.json(listener?.nodeId === nodeId
+    return res.json(listener?.nodeId === nodeId && listener.registrationId &&
+        await RegistrationService.hasEditorRoutingRecord(userId, workflowId, listener.registrationId)
       ? { status: "listening", registrationId: listener.registrationId }
       : { status: "expired" });
   } catch (error) {
@@ -1109,8 +1118,8 @@ router.post("/unregister", async (req, res) => {
     const expectedRegistrationId = typeof registrationId === "string" ? registrationId : listener?.registrationId;
     if (expectedRegistrationId && STREAM_ID.test(expectedRegistrationId) &&
         (currentListener?.registrationId !== expectedRegistrationId || listener)) {
-      await RegistrationService.deleteListener(userId, workflowId, node_id, expectedRegistrationId);
       await RegistrationService.publishUnregisterEditorListener(userId, workflowId, expectedRegistrationId);
+      await RegistrationService.deleteListener(userId, workflowId, node_id, expectedRegistrationId);
       await RegistrationService.deleteEditorRoutingRecord(userId, workflowId, node_id, expectedRegistrationId);
     }
 

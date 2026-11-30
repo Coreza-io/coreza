@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from "crypto";
-import { getRedisCache, getRedisQueue } from "../config/redis";
+import { getRedisQueue } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { BROKER_CAPABILITIES } from "../brokers";
 import { MarketSource } from "../types/marketEvent";
@@ -40,6 +40,7 @@ export interface SubscriptionParams {
   // Subscription scope
   scope?: "global" | "workflow";
   targetWorkflowId?: string;
+  subscriptionExpiresAt?: number;
 }
 
 type SubscriptionReadiness = "acknowledgment" | "sent" | "connection";
@@ -207,6 +208,7 @@ export class SubscriptionService {
         assetType,
         marketType,
         scope,
+        subscriptionExpiresAt: params.subscriptionExpiresAt,
         // Pass raw parameters for stream name building in market-stream-service
         interval,
         depthLevels: depth_levels,
@@ -238,7 +240,7 @@ export class SubscriptionService {
             retryStrategy: () => null,
             sentinelRetryStrategy: () => null,
           }))
-        : getRedisCache();
+        : getRedisQueue();
       // Bound connection, publication and reads, including a command in flight.
       const deadline = requestId ? new Promise<never>((_, reject) => {
         confirmationTimer = setTimeout(() => reject(new Error(
@@ -256,7 +258,8 @@ export class SubscriptionService {
           ? REDIS_CHANNELS.controlSubscribe
           : REDIS_CHANNELS.controlUnsubscribe;
 
-      await withinDeadline(redis.publish(channel, JSON.stringify(controlMessage)));
+      const subscribers = await withinDeadline(redis.publish(channel, JSON.stringify(controlMessage)));
+      if (!subscribers) return { success: false, error: "Market stream service is unavailable" };
 
       // Only the gateway's result can establish how readiness was verified.
       let readiness: SubscriptionReadiness | undefined;
@@ -362,7 +365,7 @@ export class SubscriptionService {
   }): Promise<boolean> {
     const { userId, source, environment, scope, workflowId } = params;
     const timeoutMs = params.timeoutMs ?? SUBSCRIPTION_READY_TIMEOUT_MS;
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
 
     // Determine which Redis key to poll
     const streamsKey =

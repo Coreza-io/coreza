@@ -83,7 +83,7 @@ export class StatusService {
    * Get all gateway states for a user
    */
   static async getGatewayStates(userId: string): Promise<GatewayState[]> {
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
     const gatewayKeys = await redis.keys(
       REDIS_KEY_PATTERNS.userGatewayStates(userId),
     );
@@ -226,7 +226,7 @@ export class StatusService {
     streams: Record<string, string[]>;
     environments: Record<string, string>;
   }> {
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
     const streams: Record<string, string[]> = {};
     const environments: Record<string, string> = {};
 
@@ -260,7 +260,7 @@ export class StatusService {
   static async getWorkflowScopedSubscriptions(
     userId: string,
   ): Promise<WorkflowScopedSubscription[]> {
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
     const subscriptionsMap = new Map<string, WorkflowScopedSubscription>();
     const workflowIds = new Set<string>();
 

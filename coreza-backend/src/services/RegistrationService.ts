@@ -90,6 +90,12 @@ export class RegistrationService {
     return value ? JSON.parse(value) as ListenerData : null;
   }
 
+  static async hasEditorRoutingRecord(userId: string, workflowId: string, registrationId: string): Promise<boolean> {
+    const routingId = REDIS_CHANNELS.TestListenerRouting(userId, workflowId);
+    const value = await getRedisQueue().get(REDIS_CHANNELS.workflowRegistration(userId, routingId));
+    return value ? JSON.parse(value)?.testListener?.registrationId === registrationId : false;
+  }
+
   static async deleteEditorRoutingRecord(
     userId: string,
     workflowId: string,
@@ -343,8 +349,6 @@ export class RegistrationService {
     // symbolMatchMode?: "exact" | "wildcard";
     // tradingNativeStreams?: string[];
   }): Promise<void> {
-    const redis = getRedisCache();
-
     const controlMessage = {
       action: "register_workflow",
       userId: params.userId,
@@ -399,7 +403,7 @@ export class RegistrationService {
         connection.disconnect();
       }
     }
-    await redis.publish(
+    await getRedisQueue().publish(
       REDIS_CHANNELS.controlRegister,
       JSON.stringify(controlMessage),
     );
@@ -415,7 +419,6 @@ export class RegistrationService {
     workflowId: string;
     isTestListener?: boolean;
     registrationId?: string;
-    subscriptionWorkflowId?: string;
   }): Promise<void> {
     const redis = getRedisQueue();
 
@@ -425,7 +428,6 @@ export class RegistrationService {
       workflowId: params.workflowId,
       isTestListener: params.isTestListener,
       registrationId: params.registrationId,
-      subscriptionWorkflowId: params.subscriptionWorkflowId,
     };
 
     await redis.publish(
@@ -440,13 +442,25 @@ export class RegistrationService {
   }
 
   static async publishUnregisterEditorListener(userId: string, workflowId: string, registrationId: string): Promise<void> {
-    await this.publishUnregisterWorkflow({
-      userId,
-      workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId),
-      isTestListener: true,
-      registrationId,
-      subscriptionWorkflowId: REDIS_CHANNELS.EditorSubscriptionOwner(workflowId, registrationId),
-    });
+    const subscriptionWorkflowId = REDIS_CHANNELS.EditorSubscriptionOwner(workflowId, registrationId);
+    const member = `${userId}:${subscriptionWorkflowId}`;
+    const result = await getRedisQueue().multi()
+      .set(REDIS_CHANNELS.editorListenerStopped(member), "1", "EX", 600)
+      .zadd(REDIS_CHANNELS.editorListenerDeadlines, Date.now(), member)
+      .publish(REDIS_CHANNELS.controlUnregister, JSON.stringify({
+        action: "unregister_workflow",
+        userId,
+        workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId),
+        isTestListener: true,
+        registrationId,
+        subscriptionWorkflowId,
+      })).exec();
+    if (!result || result.some(([error]) => error)) throw new Error("Failed to queue editor listener cleanup");
+  }
+
+  static async isEditorListenerStopped(userId: string, workflowId: string, registrationId: string): Promise<boolean> {
+    const owner = REDIS_CHANNELS.EditorSubscriptionOwner(workflowId, registrationId);
+    return Boolean(await getRedisQueue().exists(REDIS_CHANNELS.editorListenerStopped(`${userId}:${owner}`)));
   }
 
   /**

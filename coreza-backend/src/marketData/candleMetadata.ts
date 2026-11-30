@@ -2,25 +2,37 @@ import { sameMarketSymbol, sameMarketTimeframe } from "./normalizeCandles";
 
 type CandleMetadata = { symbol?: string; timeframe?: string };
 
-function readMetadata(value: unknown, requested: CandleMetadata, depth = 0): CandleMetadata {
+function matchesMetadata(actual: CandleMetadata, requested: CandleMetadata): boolean {
+  return (!actual.symbol || !requested.symbol || sameMarketSymbol(actual.symbol, requested.symbol))
+    && (!actual.timeframe || !requested.timeframe || sameMarketTimeframe(actual.timeframe, requested.timeframe));
+}
+
+function matchesCandles(value: unknown, candles: unknown): boolean {
+  if (value === candles) return true;
+  if (!Array.isArray(value)) return false;
+  if (!Array.isArray(candles)) return value.includes(candles);
+  const members = new Set(value);
+  return candles.length > 0 && candles.every(candle => members.has(candle));
+}
+
+function readMetadata(value: unknown, requested: CandleMetadata, depth = 0, selected?: unknown): CandleMetadata {
   if (depth > 4) return {};
   if (typeof value === "string" && /^\s*[\[{]/.test(value)) {
     try { value = JSON.parse(value); } catch { return {}; }
   }
   if (Array.isArray(value)) {
-    const first = readMetadata(value[0], requested, depth + 1);
-    if (!first.symbol && !first.timeframe) return {};
-    return value.every((bar, index) => {
-      if (index === 0) return true;
-      const other = readMetadata(bar, requested, depth + 1);
-      return (!other.symbol || !first.symbol || sameMarketSymbol(other.symbol, first.symbol))
-        && (!other.timeframe || !first.timeframe || sameMarketTimeframe(other.timeframe, first.timeframe));
-    }) ? first : {};
+    const first = readMetadata(value[0], {}, depth + 1);
+    if ((!first.symbol && !first.timeframe) || !matchesMetadata(first, requested)) return {};
+    return value.every((bar, index) => index === 0 || matchesMetadata(readMetadata(bar, {}, depth + 1), first))
+      ? first : {};
   }
   if (!value || typeof value !== "object") return {};
   const record = value as Record<string, unknown>;
   if (Array.isArray(record.BarSeries)) {
-    const matches = record.BarSeries.map(series => readMetadata(series, requested, depth + 1))
+    const seriesList = selected === undefined ? record.BarSeries : record.BarSeries.filter(
+      series => series && matchesCandles(series.bars, selected),
+    );
+    const matches = seriesList.map(series => readMetadata(series, requested, depth + 1))
       .filter(series => (!requested.symbol || (series.symbol && sameMarketSymbol(series.symbol, requested.symbol)))
         && (!requested.timeframe || (series.timeframe && sameMarketTimeframe(series.timeframe, requested.timeframe))));
     return matches.length === 1 ? matches[0] : {};
@@ -28,10 +40,13 @@ function readMetadata(value: unknown, requested: CandleMetadata, depth = 0): Can
   const symbol = typeof record.symbol === "string" ? record.symbol.trim() : undefined;
   const interval = record.timeframe ?? record.interval;
   const timeframe = typeof interval === "string" ? interval.trim() : undefined;
-  if ((symbol && requested.symbol && !sameMarketSymbol(symbol, requested.symbol)) ||
-      (timeframe && requested.timeframe && !sameMarketTimeframe(timeframe, requested.timeframe))) return {};
-  if (symbol || timeframe) return { symbol, timeframe };
-  return readMetadata(record.data, requested, depth + 1);
+  if (symbol || timeframe) {
+    const metadata = { symbol, timeframe };
+    const inputs = [record.bars, record.window, record.bar, record.workingBar].filter(input => input != null);
+    if (selected !== undefined && inputs.length && !inputs.some(input => matchesCandles(input, selected))) return {};
+    return matchesMetadata(metadata, requested) ? metadata : {};
+  }
+  return readMetadata(record.data, requested, depth + 1, selected);
 }
 
 export function fillCandleMetadata<T extends Record<string, unknown>>(
@@ -44,7 +59,7 @@ export function fillCandleMetadata<T extends Record<string, unknown>>(
   if (symbol && timeframe) return params;
   const candle = readMetadata(params.candle_data, { symbol, timeframe });
   const known = { symbol: symbol || candle.symbol, timeframe: timeframe || candle.timeframe };
-  const source = known.symbol && known.timeframe ? {} : readMetadata(upstream, known);
+  const source = known.symbol && known.timeframe ? {} : readMetadata(upstream, known, 0, params.candle_data);
   const inferredSymbol = known.symbol || source.symbol;
   const inferredTimeframe = known.timeframe || source.timeframe;
   return {

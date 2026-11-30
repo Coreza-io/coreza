@@ -44,6 +44,7 @@ const ORDER_UPDATE_MARKERS = new Set([
 ]);
 
 const NEWS_MARKERS = new Set(["news"]);
+const STREAM_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 function normalizeStreamTypeList(value: unknown): string[] {
   if (Array.isArray(value)) {
@@ -580,7 +581,7 @@ router.post("/:source/unsubscribe", async (req, res) => {
 
     if (hasNews) {
       result = await SubscriptionService.unsubscribe({
-        source: `${source}_news` as any,
+        source: sourceId.endsWith("_news") ? sourceId : `${source}_news`,
         userId,
         workflowId: workflowId,
         credentialId: credential_id,
@@ -714,15 +715,7 @@ router.post("/cleanup-streaming", async (req, res) => {
 router.post("/:source/register", async (req, res) => {
   let releaseStartup: (() => Promise<void>) | null = null;
   let listenerRegistered = false;
-  const subscriptions: Parameters<typeof SubscriptionService.unsubscribe>[0][] = [];
-  const subscribe = async (params: Parameters<typeof SubscriptionService.subscribe>[0]) => {
-    const result = await SubscriptionService.subscribe(params);
-    if (result.success) subscriptions.push(params);
-    return result;
-  };
-  const releaseSubscriptions = async () => {
-    for (const params of subscriptions.splice(0)) await SubscriptionService.unsubscribe(params);
-  };
+  let releaseRouting: (() => Promise<void>) | undefined;
   try {
     const userId = req.user?.id;
     const source = req.params.source;
@@ -760,8 +753,8 @@ router.post("/:source/register", async (req, res) => {
       accountHash?: string;
     };
 
-    if (!workflowId) {
-      return res.status(400).json(resultFailure("workflowId is required", { data: null }));
+    if (typeof workflowId !== "string" || !STREAM_ID.test(workflowId)) {
+      return res.status(400).json(resultFailure("A saved workflow ID is required", { data: null }));
     }
     if (!node_id) {
       return res.status(400).json(resultFailure("node_id is required", { data: null }));
@@ -772,7 +765,7 @@ router.post("/:source/register", async (req, res) => {
 
     const requestedRegistrationId: unknown = req.body.registrationId;
     if (requestedRegistrationId !== undefined
-      && (typeof requestedRegistrationId !== "string" || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(requestedRegistrationId))) {
+      && (typeof requestedRegistrationId !== "string" || !STREAM_ID.test(requestedRegistrationId))) {
       return res.status(400).json(resultFailure("Invalid listener registration ID", { data: null }));
     }
 
@@ -846,17 +839,19 @@ router.post("/:source/register", async (req, res) => {
     const previous = await RegistrationService.getEditorListener(userId, workflowId);
     if (res.destroyed) return;
     if (previous?.nodeId === node_id && previous.registrationId) {
-      await RegistrationService.publishUnregisterWorkflow({
-        userId,
-        workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId),
-        isTestListener: true,
-        registrationId: previous.registrationId,
-      });
+      await RegistrationService.publishUnregisterEditorListener(userId, workflowId, previous.registrationId);
       await RegistrationService.deleteListener(userId, workflowId, node_id, previous.registrationId);
     }
 
+    const registrationId = typeof requestedRegistrationId === "string" ? requestedRegistrationId : randomUUID();
+    const subscriptionWorkflowId = mode === "subscribe"
+      ? REDIS_CHANNELS.EditorSubscriptionOwner(workflowId, registrationId)
+      : undefined;
+    releaseRouting = () => RegistrationService.publishUnregisterEditorListener(userId, workflowId, registrationId);
+
     // If subscribe mode, subscribe first and WAIT for readiness
-    if (mode === "subscribe") {
+    if (subscriptionWorkflowId) {
+      const ownedScope = { workflowId: subscriptionWorkflowId, scope: "workflow" as const, targetWorkflowId: subscriptionWorkflowId };
       console.log(
         `📡 [ExecuteStreamNode] Subscribe mode - subscribing ${parsedSymbols.length} symbols`,
       );
@@ -865,11 +860,10 @@ router.post("/:source/register", async (req, res) => {
       // Subscribe to trading source for order updates
       if (hasOrderUpdate) {
         const tradingSourceId = getTradingCompanionSource(source);
-        const tradingResult = await subscribe({
+        const tradingResult = await SubscriptionService.subscribe({
           waitForResult: true,
           source: tradingSourceId,
           userId,
-          workflowId,
           nodeId: node_id,
           credentialId: credential_id || "",
           symbols: ["*"],
@@ -880,8 +874,7 @@ router.post("/:source/register", async (req, res) => {
           marketType: marketType,
           contractType: undefined,
           interval: undefined,
-          scope,
-          targetWorkflowId: workflowId,
+          ...ownedScope,
         });
 
         if (!tradingResult.success) {
@@ -898,11 +891,10 @@ router.post("/:source/register", async (req, res) => {
 
       if (hasNews) {
         const newsSourceId = `${source}_news`;
-        const newsResult = await subscribe({
+        const newsResult = await SubscriptionService.subscribe({
           waitForResult: true,
           source: newsSourceId,
           userId,
-          workflowId,
           nodeId: node_id,
           credentialId: credential_id || "",
           symbols: parsedSymbols,
@@ -914,8 +906,7 @@ router.post("/:source/register", async (req, res) => {
           marketType: marketType,
           contractType: undefined,
           interval: undefined,
-          scope,
-          targetWorkflowId: workflowId,
+          ...ownedScope,
         });
 
         if (!newsResult.success) {
@@ -926,11 +917,10 @@ router.post("/:source/register", async (req, res) => {
 
       // Subscribe to market streams (excluding order_update)
       if (marketstreamType.length > 0) {
-        const subscribeResult = await subscribe({
+        const subscribeResult = await SubscriptionService.subscribe({
           waitForResult: true,
           source: sourceId,
           userId,
-          workflowId,
           nodeId: node_id,
           credentialId: credential_id || "",
           symbols: parsedSymbols,
@@ -944,8 +934,7 @@ router.post("/:source/register", async (req, res) => {
           contractType,
           interval,
           depth_levels: depth_levels,
-          scope,
-          targetWorkflowId: workflowId,
+          ...ownedScope,
         });
 
         if (!subscribeResult.success) {
@@ -974,11 +963,7 @@ router.post("/:source/register", async (req, res) => {
       return res.status(429).json(resultFailure(`Maximum concurrent test listeners (${MAX_LISTENERS_PER_USER}) exceeded.`, { data: null }));
     }
 
-    const registrationId = typeof requestedRegistrationId === "string" ? requestedRegistrationId : randomUUID();
     const listenerExpiresAt = Date.now() + LISTENER_TTL_SECONDS * 1000;
-    const releaseRouting = () => RegistrationService.publishUnregisterWorkflow({
-      userId, workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId), isTestListener: true, registrationId,
-    });
     let listenerKey: string;
     // Publish registration control message to market-stream-service
     // Now runs AFTER subscriptions are confirmed ready
@@ -997,6 +982,7 @@ router.post("/:source/register", async (req, res) => {
         workflowId,
         registrationId,
         listenerExpiresAt,
+        subscriptionWorkflowId,
         nodeId: node_id,
         source: sourceId,
         scope,
@@ -1036,7 +1022,6 @@ router.post("/:source/register", async (req, res) => {
       try {
         const deleted = await RegistrationService.deleteListener(userId, workflowId, node_id, registrationId);
         if (!deleted) await RegistrationService.decrementListenerCount(userId);
-        await releaseRouting();
       } catch {
         console.warn("Failed to release listener reservation after startup failure");
       }
@@ -1054,12 +1039,11 @@ router.post("/:source/register", async (req, res) => {
 
     console.log(`✅ [ExecuteStreamNode] Complete - testKey: ${listenerKey}`);
     const releaseUnacknowledgedListener = async () => {
-      const removed = await RegistrationService.deleteListener(userId, workflowId, node_id, registrationId);
-      if (removed) await releaseSubscriptions();
-      await releaseRouting();
+      await RegistrationService.deleteListener(userId, workflowId, node_id, registrationId);
+      await releaseRouting?.();
     };
     if (res.destroyed) {
-      await releaseUnacknowledgedListener();
+      await RegistrationService.deleteListener(userId, workflowId, node_id, registrationId);
       return;
     }
     res.once("close", () => {
@@ -1076,7 +1060,9 @@ router.post("/:source/register", async (req, res) => {
           ? error.message
           : "Failed to execute stream node", { data: null }));
   } finally {
-    if (!listenerRegistered) await releaseSubscriptions();
+    if (!listenerRegistered) await releaseRouting?.().catch(error => {
+      console.warn("Failed to release editor stream subscriptions:", error);
+    });
     await releaseStartup?.().catch(error => {
       console.warn("Failed to release stream listener startup:", error);
     });
@@ -1110,9 +1096,9 @@ router.post("/unregister", async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    const { workflowId, node_id, registrationId, preserveSubscriptions } = req.body;
+    const { workflowId, node_id, registrationId } = req.body;
 
-    if (!workflowId || !node_id) {
+    if (typeof workflowId !== "string" || !STREAM_ID.test(workflowId) || !node_id) {
       return res
         .status(400)
         .json({ error: "workflowId and node_id are required" });
@@ -1121,46 +1107,10 @@ router.post("/unregister", async (req, res) => {
     const currentListener = await RegistrationService.getEditorListener(userId, workflowId);
     const listener = currentListener?.nodeId === node_id ? currentListener : undefined;
     const expectedRegistrationId = typeof registrationId === "string" ? registrationId : listener?.registrationId;
-    const removed = expectedRegistrationId
-      ? await RegistrationService.deleteListener(userId, workflowId, node_id, expectedRegistrationId)
-      : false;
-
-    if (removed && listener?.registrationId === expectedRegistrationId && listener?.source &&
-        listener.mode === "subscribe" && preserveSubscriptions !== true) {
-      const streamTypes = listener.streamTypes ?? [];
-      const groups = [
-        { source: getTradingCompanionSource(listener.source), symbols: ["*"],
-          streamType: streamTypes.filter(type => ORDER_UPDATE_MARKERS.has(type)) },
-        { source: `${listener.source.split("_")[0]}_news`, symbols: listener.symbols,
-          streamType: streamTypes.filter(type => NEWS_MARKERS.has(type)) },
-        { source: listener.source, symbols: listener.symbols,
-          streamType: streamTypes.filter(type => !ORDER_UPDATE_MARKERS.has(type) && !NEWS_MARKERS.has(type)),
-          contractType: listener.contractType, interval: listener.interval, depth_levels: listener.depth_levels },
-      ];
-      for (const group of groups) {
-        if (!group.streamType.length) continue;
-        await SubscriptionService.unsubscribe({
-          ...group,
-          userId,
-          workflowId,
-          nodeId: node_id,
-          exchange: listener.exchange,
-          assetType: listener.assetType,
-          marketType: listener.marketType,
-          environment: listener.environment,
-          scope: listener.scope === "global" || listener.scope === "workflow" ? listener.scope : undefined,
-          targetWorkflowId: workflowId,
-        });
-      }
-    }
-
-    if (expectedRegistrationId && (!currentListener || listener)) {
-      await RegistrationService.publishUnregisterWorkflow({
-        userId,
-        workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId),
-        isTestListener: true,
-        registrationId: expectedRegistrationId,
-      });
+    if (expectedRegistrationId && STREAM_ID.test(expectedRegistrationId) &&
+        (currentListener?.registrationId !== expectedRegistrationId || listener)) {
+      await RegistrationService.deleteListener(userId, workflowId, node_id, expectedRegistrationId);
+      await RegistrationService.publishUnregisterEditorListener(userId, workflowId, expectedRegistrationId);
       await RegistrationService.deleteEditorRoutingRecord(userId, workflowId, node_id, expectedRegistrationId);
     }
 

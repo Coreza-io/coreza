@@ -56,6 +56,7 @@ interface TestListenerRegistration {
   workflowId: string;
   registrationId: string;
   expiresAt?: number;
+  subscriptionWorkflowId?: string;
 }
 
 interface WorkflowRegistration {
@@ -408,6 +409,19 @@ export class MarketDataSubscriber {
     }
   }
 
+  private async releaseExpiredListener(userId: string, workflowId: string, listener: TestListenerRegistration): Promise<void> {
+    if (!listener.subscriptionWorkflowId) return;
+    const { pub } = this.ensureRedisConnections();
+    await pub.publish(REDIS_CHANNELS.controlUnregister, JSON.stringify({
+      action: "unregister_workflow",
+      userId,
+      workflowId,
+      isTestListener: true,
+      registrationId: listener.registrationId,
+      subscriptionWorkflowId: listener.subscriptionWorkflowId,
+    }));
+  }
+
   /**
    * Restore workflow registrations from Redis on startup
    */
@@ -434,6 +448,7 @@ export class MarketDataSubscriber {
             const listener = JSON.parse(await getRedisCache().get(registration.workflowId) ?? "null");
             if (listener?.registrationId !== registration.testListener.registrationId || listener.nodeId !== registration.nodeId) {
               await pub.del(key);
+              await this.releaseExpiredListener(registration.userId, registration.workflowId, registration.testListener);
               continue;
             }
           }
@@ -1093,6 +1108,7 @@ export class MarketDataSubscriber {
       }
       if (testListener?.expiresAt !== undefined && Date.now() >= testListener.expiresAt) {
         await this.unregisterWorkflow(registration.userId, workflowId, testListener.registrationId);
+        await this.releaseExpiredListener(registration.userId, workflowId, testListener);
         return;
       }
 
@@ -1295,8 +1311,10 @@ export class MarketDataSubscriber {
     userId: string,
     workflowId: string,
     streamsToRemove: string[],
+    expectedRegistrationId?: string,
   ): Promise<void> {
     const registration = this.registrations.get(workflowId);
+    if (expectedRegistrationId && registration?.testListener?.registrationId !== expectedRegistrationId) return;
 
     if (!registration) {
       console.warn(

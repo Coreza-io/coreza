@@ -334,6 +334,7 @@ export class RegistrationService {
     isLive?: boolean;
     registrationId?: string;
     listenerExpiresAt?: number;
+    subscriptionWorkflowId?: string;
     symbols?: string[];
     streamTypes?: string[];
     readinessChecks?: { source: string; symbols: string[]; streamType: string[];
@@ -357,6 +358,7 @@ export class RegistrationService {
       isLive: params.isLive ?? false,
       registrationId: params.registrationId,
       listenerExpiresAt: params.listenerExpiresAt,
+      subscriptionWorkflowId: params.subscriptionWorkflowId,
       readinessChecks: params.readinessChecks,
       // symbols: params.symbols ?? [],
       // streamTypes: params.streamTypes ?? [],
@@ -413,6 +415,7 @@ export class RegistrationService {
     workflowId: string;
     isTestListener?: boolean;
     registrationId?: string;
+    subscriptionWorkflowId?: string;
   }): Promise<void> {
     const redis = getRedisQueue();
 
@@ -422,6 +425,7 @@ export class RegistrationService {
       workflowId: params.workflowId,
       isTestListener: params.isTestListener,
       registrationId: params.registrationId,
+      subscriptionWorkflowId: params.subscriptionWorkflowId,
     };
 
     await redis.publish(
@@ -433,6 +437,16 @@ export class RegistrationService {
       { ...params },
       "Published unregister_workflow control message",
     );
+  }
+
+  static async publishUnregisterEditorListener(userId: string, workflowId: string, registrationId: string): Promise<void> {
+    await this.publishUnregisterWorkflow({
+      userId,
+      workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId),
+      isTestListener: true,
+      registrationId,
+      subscriptionWorkflowId: REDIS_CHANNELS.EditorSubscriptionOwner(workflowId, registrationId),
+    });
   }
 
   /**
@@ -459,12 +473,7 @@ export class RegistrationService {
         }
 
         if (!await this.deleteListener(userId, listenerData.workflowId, listenerData.nodeId, listenerData.registrationId)) continue;
-        await this.publishUnregisterWorkflow({
-          userId,
-          workflowId: listenerKey,
-          isTestListener: true,
-          registrationId: listenerData.registrationId,
-        });
+        await this.publishUnregisterEditorListener(userId, listenerData.workflowId, listenerData.registrationId);
 
         cleanedCount++;
       } catch (err) {

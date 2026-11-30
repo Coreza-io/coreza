@@ -291,6 +291,7 @@ export class MarketControlHandler {
     isLive?: boolean;
     registrationId?: string;
     listenerExpiresAt?: number;
+    subscriptionWorkflowId?: string;
     // symbols?: string[];
     // streamTypes?: string[];
     // filterSymbols?: string[];
@@ -325,11 +326,11 @@ export class MarketControlHandler {
       const subscriber = MarketDataSubscriber.getInstance();
       // NORMAL WORKFLOW MODE: Get symbols from Redis subscriptions
       let streamToRegister =
-        scope === "global"
+        scope === "global" && !msg.subscriptionWorkflowId
           ? await this.getUserSubscribedStreams(userId, source, environment)
           : await this.getWorkflowScopedStreams(
               userId,
-              workflowId,
+              msg.subscriptionWorkflowId ?? workflowId,
               source,
               environment,
             );
@@ -347,9 +348,9 @@ export class MarketControlHandler {
             throw new Error("No ready subscription matches this account, environment and feed. Subscribe first.");
           }
           await this.assertCurrentCredential(state);
-          const key = scope === "global"
+          const key = scope === "global" && !msg.subscriptionWorkflowId
             ? REDIS_CHANNELS.globalSubscriptionStreams(userId, check.source, environment)
-            : REDIS_CHANNELS.workflowSubscriptionStreams(userId, workflowId, check.source, environment);
+            : REDIS_CHANNELS.workflowSubscriptionStreams(userId, msg.subscriptionWorkflowId ?? workflowId, check.source, environment);
           const scoped = await this.redisPub.smembers(key);
           let requested = isTradingSource(check.source)
             ? check.streamType.map(type => tradingRoutingKey(check.source, type))
@@ -386,7 +387,8 @@ export class MarketControlHandler {
 
       // Still register the workflow with empty symbols - it will receive data when symbols are subscribed later
       const testListener = !isLive && msg.registrationId
-        ? { workflowId, registrationId: msg.registrationId, expiresAt: msg.listenerExpiresAt }
+        ? { workflowId, registrationId: msg.registrationId, expiresAt: msg.listenerExpiresAt,
+          subscriptionWorkflowId: msg.subscriptionWorkflowId }
         : undefined;
       await subscriber.registerWorkflow(
         testListener ? REDIS_CHANNELS.TestListenerRouting(userId, workflowId) : workflowId,
@@ -437,6 +439,7 @@ export class MarketControlHandler {
     userId: string;
     workflowId: string;
     registrationId?: string;
+    subscriptionWorkflowId?: string;
   }): Promise<void> {
     const { userId, workflowId } = msg;
 
@@ -448,6 +451,19 @@ export class MarketControlHandler {
 
       const subscriber = MarketDataSubscriber.getInstance();
       await subscriber.unregisterWorkflow(userId, workflowId, msg.registrationId);
+      const owner = msg.subscriptionWorkflowId;
+      if (owner && msg.registrationId) {
+        const keys = await this.findSubscriptionKeys(
+          REDIS_CHANNELS.workflowSubscriptionStreams(userId, owner, "*", "*"),
+        );
+        for (const key of keys) {
+          const match = /:([^:]+):([^:]+):streams$/.exec(key);
+          if (match) await this.handleUnsubscribe({
+            action: "unsubscribe", userId, workflowId: owner, targetWorkflowId: owner,
+            source: match[1] as MarketSource, environment: match[2], scope: "workflow", symbols: [],
+          }, true);
+        }
+      }
 
       console.log(
         `✅ [MarketControl] Unregistered streaming workflow ${workflowId}`,
@@ -847,6 +863,7 @@ export class MarketControlHandler {
       // tradingNativeStreams = [],
     } = msg;
 
+    const owner = scope === "workflow" && targetWorkflowId ? targetWorkflowId : workflowId;
     let notifyReady: (() => Promise<void>) | undefined;
     try {
       if (!environment) {
@@ -917,7 +934,7 @@ export class MarketControlHandler {
 
         if (requestedStreamNames.length === 0) throw new Error("Select at least one stream to subscribe.");
         if (requestedStreamNames.length > 0) {
-          const previousWorkflowStreams = new Set(state.workflowStreams.get(workflowId) ?? []);
+          const previousWorkflowStreams = new Set(state.workflowStreams.get(owner) ?? []);
           const streamsKey = scope === "workflow" && targetWorkflowId
             ? REDIS_CHANNELS.workflowSubscriptionStreams(userId, targetWorkflowId, source, environment)
             : REDIS_CHANNELS.globalSubscriptionStreams(userId, source, environment);
@@ -938,9 +955,9 @@ export class MarketControlHandler {
 
             // Track workflow streams (for reference counting only, NOT for data routing)
             const currentStream =
-              state.workflowStreams.get(workflowId) || new Set();
+              state.workflowStreams.get(owner) || new Set();
             requestedStreamNames.forEach((s) => currentStream.add(s));
-            state.workflowStreams.set(workflowId, currentStream);
+            state.workflowStreams.set(owner, currentStream);
 
             // Persist every requested stream for this scope, including streams
             // already subscribed by another workflow or an earlier listener.
@@ -973,7 +990,7 @@ export class MarketControlHandler {
             // ];
 
             // Notify active streaming workflows about new symbols (respecting scope)
-            notifyReady = () => this.updateActiveStreamingWorkflows(
+            if (!owner?.startsWith("editor~")) notifyReady = () => this.updateActiveStreamingWorkflows(
               userId,
               routingStreamNames,
               // symbols,
@@ -995,8 +1012,8 @@ export class MarketControlHandler {
             } catch {
               console.warn("Failed to send unsubscribe during subscription rollback");
             }
-            if (previousWorkflowStreams.size) state.workflowStreams.set(workflowId, previousWorkflowStreams);
-            else state.workflowStreams.delete(workflowId);
+            if (previousWorkflowStreams.size) state.workflowStreams.set(owner, previousWorkflowStreams);
+            else state.workflowStreams.delete(owner);
             const addedRouting = requestedStreamNames.filter(name => !previousRouting.has(name));
             if (addedRouting.length) {
               try {
@@ -1053,221 +1070,90 @@ export class MarketControlHandler {
   /**
    * Handle unsubscribe control message
    */
-  private async handleUnsubscribe(msg: ControlMessage): Promise<void> {
-    const {
-      userId,
-      source,
-      workflowId,
-      symbols,
-      streamType,
-      interval,
-      exchange,
-      assetType,
-      marketType,
-      depthLevels,
-      contractType,
-      environment,
-      scope,
-      targetWorkflowId,
-    } = msg;
+  private async findSubscriptionKeys(pattern: string): Promise<string[]> {
+    const keys = new Set<string>();
+    let cursor = "0";
+    do {
+      const [next, batch] = await this.redisPub.scan(cursor, "MATCH", pattern, "COUNT", 100);
+      batch.forEach(key => keys.add(key));
+      cursor = next;
+    } while (cursor !== "0");
+    return [...keys];
+  }
+
+  private async handleUnsubscribe(msg: ControlMessage, entireClaim = false): Promise<void> {
+    const { userId, source, workflowId, symbols, streamType, interval, exchange,
+      contractType, environment, scope, targetWorkflowId } = msg;
 
     try {
-      if (!environment) {
-        throw new Error(
-          `[MarketControl] Missing required environment for unsubscribe (${source})`,
-        );
-      }
+      if (!environment) throw new Error(`Missing required environment for unsubscribe (${source})`);
+      const owner = scope === "workflow" ? targetWorkflowId || workflowId : workflowId;
+      if (scope === "workflow" && !owner) throw new Error("A workflow ID is required for workflow-scoped unsubscribe");
+
       const stateKey = this.getStateKey(userId, source);
       const state = this.sourceStates.get(stateKey);
-      if (!state) {
-        // Routing can outlive a failed connection or a service restart. Removing
-        // persisted claims does not require recreating a gateway connection.
-        const scopedWorkflowId = targetWorkflowId || workflowId;
-        if (scope === "workflow" && !scopedWorkflowId) {
-          throw new Error("A workflow ID is required for workflow-scoped unsubscribe");
+      const subscriber = MarketDataSubscriber.getInstance();
+      if (state && !symbols.length && !entireClaim) {
+        if (workflowId) {
+          await subscriber.unregisterWorkflow(userId, workflowId);
+          state.workflowStreams.delete(workflowId);
         }
-        const streamsKey = scope === "workflow"
-          ? REDIS_CHANNELS.workflowSubscriptionStreams(userId, scopedWorkflowId, source, environment)
-          : REDIS_CHANNELS.globalSubscriptionStreams(userId, source, environment);
-        const persistedStreams = await this.redisPub.smembers(streamsKey);
-        const requestedStreams = symbols.length === 0 ? persistedStreams
-          : isTradingSource(source)
-            ? (streamType ?? []).map(type => tradingRoutingKey(source, type))
-            : buildNativeStreamNames(source, symbols, streamType, interval, contractType, exchange);
-        const streamsToRemove = persistedStreams.filter(stream => requestedStreams.includes(stream));
-        if (streamsToRemove.length > 0) {
-          // Redis removes an empty set automatically; avoid a racy SCARD/DEL.
-          await this.redisPub.srem(streamsKey, ...streamsToRemove);
-          if (scope === "workflow") {
-            await MarketDataSubscriber.getInstance().removeStreamsFromRegistration(
-              userId, scopedWorkflowId, streamsToRemove,
-            );
-          }
-        }
-        console.log(`🗑️ [MarketControl] Removed ${streamsToRemove.length} persisted subscription(s) without gateway state`);
         return;
       }
 
-      const subscriber = MarketDataSubscriber.getInstance();
-      // const tradingSource = isTradingSource(source);
-      // const streamType = tradingSource
-      //   ? computeTradingNativeStreams(source, marketType)
-      //   : [];
+      const streamsKey = scope === "workflow"
+        ? REDIS_CHANNELS.workflowSubscriptionStreams(userId, owner, source, environment)
+        : REDIS_CHANNELS.globalSubscriptionStreams(userId, source, environment);
+      const persistedStreams = await this.redisPub.smembers(streamsKey);
+      const requested = entireClaim || !symbols.length ? persistedStreams : isTradingSource(source)
+        ? (streamType ?? []).map(type => tradingRoutingKey(source, type))
+        : buildNativeStreamNames(source, symbols, streamType, interval, contractType, exchange);
+      const removed = persistedStreams.filter(stream => requested.includes(stream));
+      if (!removed.length) return;
 
-      if (symbols.length > 0) {
-        // Build stream names to remove
-        // const processedStreamType = this.processStreamTypesForStreamNames(
-        //   streamType || [],
-        //   source,
-        //   interval,
-        //   depthLevels,
-        //   contractType,
-        // );
-
-        const tradingSource = isTradingSource(source);
-
-        let streamNamesToRemove = tradingSource
-          ? (streamType ?? []).map((eventType) =>
-              tradingRoutingKey(source, eventType),
-            )
-          : buildNativeStreamNames(
-              source,
-              symbols,
-              streamType,
-              interval,
-              contractType,
-              exchange,
-            );
-
-        if (streamNamesToRemove.length === 0) {
-          streamNamesToRemove = Array.from(
-            state.workflowStreams.get(workflowId) ?? new Set<string>(),
-          );
-        }
-
-        console.log(
-          `➖ [MarketControl] Unsubscribing from streams on ${source}:`,
-          streamNamesToRemove.slice(0, 5).join(", ") +
-            (streamNamesToRemove.length > 5 ? "..." : ""),
+      if (state && state.environment === environment) {
+        // A unified socket can serve claims persisted under companion sources.
+        const unifiedSource = getUnifiedSocketStateSource(source);
+        const sourcePattern = getBrokerStreamConfig(unifiedSource).unifiedSocket ? `${unifiedSource}*` : source;
+        const claimKeys = await this.findSubscriptionKeys(
+          REDIS_CHANNELS.workflowSubscriptionStreams(userId, "*", sourcePattern, environment),
         );
+        claimKeys.push(...(sourcePattern === source
+          ? [REDIS_CHANNELS.globalSubscriptionStreams(userId, source, environment)]
+          : await this.findSubscriptionKeys(REDIS_CHANNELS.globalSubscriptionStreams(userId, sourcePattern, environment))));
+        const otherClaims = new Set((await Promise.all(claimKeys
+          .filter(key => key !== streamsKey)
+          .map(key => this.redisPub.smembers(key)))).flat());
 
-        const workflowStreams =
-          state.workflowStreams.get(workflowId) ?? new Set<string>();
-        streamNamesToRemove.forEach((name) => workflowStreams.delete(name));
-        if (workflowStreams.size === 0) {
-          state.workflowStreams.delete(workflowId);
+        const unclaimed = removed.filter(stream => !otherClaims.has(stream));
+        const ownerStreams = state.workflowStreams.get(owner);
+        removed.forEach(stream => ownerStreams?.delete(stream));
+        if (ownerStreams?.size === 0) state.workflowStreams.delete(owner);
+        if (unclaimed.length) {
+          state.gateway.unsubscribeStreams(unclaimed);
+          unclaimed.forEach(stream => state.streams.delete(stream));
+        }
+        if (state.streams.size) {
+          await this.persistState(userId, source);
         } else {
-          state.workflowStreams.set(workflowId, workflowStreams);
+          state.gateway.disconnect();
+          this.sourceStates.delete(stateKey);
+          await this.redisPub.del(REDIS_CHANNELS.gatewayState(userId, unifiedSource));
         }
-
-        const remainingClaims = scope === "workflow" || tradingSource
-          ? Array.from(state.workflowStreams.values())
-          : [];
-        const globalStreams = scope === "workflow"
-          ? new Set(await this.redisPub.smembers(
-              REDIS_CHANNELS.globalSubscriptionStreams(userId, source, environment),
-            ))
-          : new Set<string>();
-        const unclaimedStreams = streamNamesToRemove.filter(name =>
-          !globalStreams.has(name) && !remainingClaims.some(streams => streams.has(name)));
-        if (unclaimedStreams.length > 0) {
-          unclaimedStreams.forEach((name) => state.streams.delete(name));
-          state.gateway.unsubscribeStreams(unclaimedStreams);
-        }
-
-        if (streamNamesToRemove.length > 0) {
-          // Routing keys are identical to native stream names.
-          const routingStreamNamesToRemove = streamNamesToRemove;
-          const streamsKey =
-            scope === "workflow" && targetWorkflowId
-              ? REDIS_CHANNELS.workflowSubscriptionStreams(
-                  userId,
-                  targetWorkflowId,
-                  source,
-                  environment,
-                )
-              : REDIS_CHANNELS.globalSubscriptionStreams(
-                  userId,
-                  source,
-                  environment,
-                );
-
-          await this.redisPub.srem(streamsKey, ...routingStreamNamesToRemove);
-          console.log(
-            `🗑️ [MarketControl] Removed ${routingStreamNamesToRemove.length} routing stream names from ${streamsKey}`,
-          );
-
-          const remainingStreamsCount = await this.redisPub.scard(streamsKey);
-          if (remainingStreamsCount === 0) {
-            await this.redisPub.del(streamsKey);
-            console.log(
-              `🗑️ [MarketControl] Removed empty streams key ${streamsKey}`,
-            );
-          }
-
-          if (workflowId) {
-            // if (tradingSource) {
-            //   await subscriber.removeAllowedSymbolsFromRegistration(
-            //     workflowId,
-            //     symbols,
-            //   );
-            //   if (shouldRemoveGatewayStreams) {
-            //     await subscriber.removeStreamsFromRegistration(
-            //       userId,
-            //       workflowId,
-            //       streamNamesToRemove,
-            //     );
-            //   }
-            // } else {
-            await subscriber.removeStreamsFromRegistration(
-              userId,
-              workflowId,
-              routingStreamNamesToRemove,
-            );
-            // }
-            console.log(
-              `✅ [MarketControl] Updated workflow ${workflowId} registration for unsubscribe`,
-            );
-          }
-        }
-
-        await this.persistState(userId, source);
-        console.log(
-          `✅ [MarketControl] Unsubscribed from ${streamNamesToRemove.length} stream(s) on ${source}`,
-        );
       }
 
-      // If this unsubscribe was workflow-level without specific symbols,
-      // treat as full workflow deregistration.
-      // if (workflowId && symbols.length === 0 && !tradingSource) {
-      if (workflowId && symbols.length === 0) {
-        await subscriber.unregisterWorkflow(userId, workflowId);
-        console.log(
-          `✅ [MarketControl] Unregistered workflow ${workflowId} from MarketDataSubscriber`,
+      // Redis removes the set when the last stream leaves.
+      await this.redisPub.srem(streamsKey, ...removed);
+      const editorOwner = /^editor~([^~]+)~([^~]+)$/.exec(owner ?? "");
+      if (editorOwner) {
+        await subscriber.removeStreamsFromRegistration(
+          userId, REDIS_CHANNELS.TestListenerRouting(userId, editorOwner[1]), removed, editorOwner[2],
         );
-        state.workflowStreams.delete(workflowId);
-      }
-
-      // Disconnect if no more streams
-      if (state.streams.size === 0) {
-        console.log(
-          `🔌 [MarketControl] No streams left, disconnecting ${source} gateway`,
-        );
-        state.gateway.disconnect();
-        this.sourceStates.delete(stateKey);
-        await this.redisPub.del(
-          REDIS_CHANNELS.gatewayState(
-            userId,
-            getUnifiedSocketStateSource(source),
-          ),
-        );
-        console.log(`✅ [MarketControl] Disconnected ${source} gateway`);
+      } else if (owner) {
+        await subscriber.removeStreamsFromRegistration(userId, owner, removed);
       }
     } catch (error) {
-      console.error(
-        `❌ [MarketControl] Failed to handle unsubscribe for ${source}:`,
-        error,
-      );
+      console.error(`❌ [MarketControl] Failed to handle unsubscribe for ${source}:`, error);
     }
   }
 

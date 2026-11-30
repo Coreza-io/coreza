@@ -235,7 +235,9 @@ export class MarketControlHandler {
         };
         // Preserve arrival order across registration's DB lookup and the earlier
         // stream lookup in handleRegister. Different workflows remain independent.
-        const workflowId = msg.workflowId;
+        const workflowId = channel === REDIS_CHANNELS.controlRegister && !msg.isLive && msg.registrationId
+          ? REDIS_CHANNELS.TestListenerRouting(msg.userId, msg.workflowId)
+          : msg.workflowId;
         if (typeof workflowId !== "string" || !workflowId) {
           await dispatch();
         } else {
@@ -287,6 +289,8 @@ export class MarketControlHandler {
     onlyClosedBars?: boolean;
     interval?: string;
     isLive?: boolean;
+    registrationId?: string;
+    listenerExpiresAt?: number;
     // symbols?: string[];
     // streamTypes?: string[];
     // filterSymbols?: string[];
@@ -381,8 +385,11 @@ export class MarketControlHandler {
       }
 
       // Still register the workflow with empty symbols - it will receive data when symbols are subscribed later
+      const testListener = !isLive && msg.registrationId
+        ? { workflowId, registrationId: msg.registrationId, expiresAt: msg.listenerExpiresAt }
+        : undefined;
       await subscriber.registerWorkflow(
-        workflowId,
+        testListener ? REDIS_CHANNELS.TestListenerRouting(userId, workflowId) : workflowId,
         nodeId,
         userId,
         streamToRegister,
@@ -397,6 +404,7 @@ export class MarketControlHandler {
         false, // Keep dev's requireActive parameter position; activation is not committed yet.
         msg.expiresAt,
         msg.readinessChecks ? () => liveChecks.every(check => check()) : undefined,
+        testListener,
       );
 
       if (msg.requestId && Date.now() < (msg.expiresAt ?? Infinity)) {
@@ -428,6 +436,7 @@ export class MarketControlHandler {
     action: string;
     userId: string;
     workflowId: string;
+    registrationId?: string;
   }): Promise<void> {
     const { userId, workflowId } = msg;
 
@@ -438,7 +447,7 @@ export class MarketControlHandler {
       );
 
       const subscriber = MarketDataSubscriber.getInstance();
-      await subscriber.unregisterWorkflow(userId, workflowId);
+      await subscriber.unregisterWorkflow(userId, workflowId, msg.registrationId);
 
       console.log(
         `✅ [MarketControl] Unregistered streaming workflow ${workflowId}`,

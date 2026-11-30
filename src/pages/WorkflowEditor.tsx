@@ -138,6 +138,7 @@ import {
 } from "@/domain/clusters/paletteNodeBatch";
 import { resolveNodeRename, RESERVED_CLUSTER_NODE_PREFIX } from "@/domain/clusters/nodeRename";
 import { apiClient } from "@/lib/apiClient";
+import { buildStopListeningPayload, resolveStopAction, type ListenerNodeDefinition } from "@/components/nodes/listeningStop";
 import { useWorkflowActivation } from "@/hooks/useWorkflowActivation";
 import { ExecuteAllControl } from "@/components/workflow/ExecuteAllControl";
 import { ClusterExecutionControl } from "@/components/workflow/ClusterExecutionControl";
@@ -1552,11 +1553,27 @@ const WorkflowEditorContent = () => {
       edges: currentEdges.map(edge => ({ ...edge })),
       nodeActions, setNodes, setEdges, setExecutingNode: () => undefined,
       setExecutionVisuals, toast, executionStore, notifyExecutionStoreUpdate,
+      stopStreamListener: async (node, registrationId) => {
+        if (!workflowId) return;
+        const definition = node.data.definition as ListenerNodeDefinition | undefined;
+        const { url, method } = resolveStopAction(definition);
+        const response = await apiClient.request(url, {
+          method,
+          body: JSON.stringify({
+            ...buildStopListeningPayload({ definition, workflowId, nodeId: node.id }),
+            registrationId,
+            preserveSubscriptions: true,
+          }),
+          token: session?.access_token,
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) throw new Error(`Could not stop ${node.id} (HTTP ${response.status}).`);
+      },
       executeAllNodeDelaySeconds: executionSettings?.execute_all_node_delay_seconds,
     });
     activeExecutorRef.current = executor;
     return executor;
-  }, [executionStore, notifyExecutionStoreUpdate, setNodes, setEdges, setExecutionVisuals, executionSettings?.execute_all_node_delay_seconds]);
+  }, [executionStore, notifyExecutionStoreUpdate, setNodes, setEdges, setExecutionVisuals, executionSettings?.execute_all_node_delay_seconds, workflowId, session?.access_token]);
 
   useEffect(() => () => {
     activeExecutorRef.current?.stop();

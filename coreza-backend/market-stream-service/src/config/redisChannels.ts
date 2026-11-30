@@ -93,6 +93,8 @@ export const REDIS_CHANNELS = {
   // Used by: stream.ts register/unregister endpoints
   Listener: (userId: string, workflowId: string, nodeId: string) =>
     `listener:userId:${userId}:workflowId:${workflowId}:${nodeId}`,
+  TestListenerRouting: (userId: string, workflowId: string) =>
+    `test-listener:userId:${userId}:workflowId:${workflowId}`,
 
   // listener result (stores captured market event)
   ListenerResult: (userId: string, workflowId: string, nodeId: string) =>

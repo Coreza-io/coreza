@@ -10,6 +10,8 @@
 
 // ExecutionContext.ts
 
+import type { NodeResult } from "./nodeResult";
+
 export interface NodeExecutionData {
   // I/O
   input?: any;
@@ -43,6 +45,8 @@ export interface NodeExecutionData {
   isTestListening?: boolean;                 // test listening mode (webhook-like)
   testListenWorkflowId?: string;             // workflow ID for test listener
   testListenNodeId?: string;                 // node ID for test listener
+  testListenRegistrationId?: string;
+  testListenBatch?: boolean;
   testListenSource?: string;                 // broker source for stream filtering
   streamDataReceived?: boolean;              // true when stream data just arrived (for flash animation)
   isStreamPaused?: boolean;                  // client-side pause: skip UI updates while stream stays alive
@@ -56,6 +60,7 @@ export class ExecutionContext {
   private pinnedOutputs = new Map<string, unknown>();
   private dirtyNodes = new Set<string>();
   private nodeListeners = new Map<string, Set<() => void>>();
+  private streamListeners = new Set<(nodeId: string, output: NodeResult) => void>();
   version = 0;
   private nodeVersions = new Map<string, number>();
   getNodeVersion(id: string): number { return this.nodeVersions.get(id) ?? 0; }
@@ -68,6 +73,15 @@ export class ExecutionContext {
       listeners.delete(listener);
       if (!listeners.size) this.nodeListeners.delete(id);
     };
+  }
+
+  subscribeStreamEvents(listener: (nodeId: string, output: NodeResult) => void): () => void {
+    this.streamListeners.add(listener);
+    return () => { this.streamListeners.delete(listener); };
+  }
+
+  publishStreamEvent(nodeId: string, output: NodeResult): void {
+    this.streamListeners.forEach(listener => listener(nodeId, output));
   }
 
   /** Stage writes first; the existing explicit notification commits the transaction. */

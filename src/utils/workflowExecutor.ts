@@ -1,4 +1,4 @@
-import { hasStreamingData } from "./nodeResult";
+import { hasStreamingData, isFailedResult, type NodeResult } from "./nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -29,6 +29,7 @@ export interface ExecutorContext {
   toast: (params: any) => void;
   executionStore: ExecutionContext;
   notifyExecutionStoreUpdate?: () => void;
+  stopStreamListener?: (node: Node, registrationId: string) => Promise<void>;
   nodeActions?: EditorNodeActionSnapshot;
   executeAllNodeDelaySeconds?: number;
   executeNode?: (
@@ -120,20 +121,24 @@ export class WorkflowExecutor {
 
   private readonly selectedContinuations = new Map<string, string>();
 
-  private async invokeNormalNode(nodeId: string): Promise<unknown> {
+  private async invokeNormalNode(
+    nodeId: string,
+    signal = this.executionAbortController.signal,
+    streamRegistrationId?: string,
+  ): Promise<unknown> {
     const node = this.nodeById.get(nodeId);
     const sessionId = node?.data?.workflowSessionId;
     if (typeof sessionId !== "string") throw new Error(`Node ${nodeId} has no editor session.`);
     const input = this.nodeStore.getNodeData(nodeId).input;
     const request = {
       input, batchResults: this.batchResults,
-      lockToken: this.executionLockToken, signal: this.executionAbortController.signal,
+      lockToken: this.executionLockToken, signal, streamRegistrationId,
     };
     const outcome = await (this.context.nodeActions
       ? this.context.nodeActions.execute(nodeId, request)
       : executeEditorNode(sessionId, nodeId, request));
     if (outcome.status === "cancelled") {
-      this.stop();
+      if (!signal.aborted) this.stop();
       const error = new Error(outcome.reason ?? `Node ${nodeId} was cancelled.`);
       error.name = "AbortError";
       throw error;
@@ -463,6 +468,7 @@ export class WorkflowExecutor {
     nodeId: string,
     executedSet: Set<string>,
     explicitlyTriggered: boolean,
+    signal: AbortSignal,
   ): Promise<any> {
     const node = this.nodeById.get(nodeId);
     const definition = node?.data?.definition as any;
@@ -477,7 +483,7 @@ export class WorkflowExecutor {
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     // Step 1: Trigger subscription
-    const subscribePromise = this.invokeNormalNode(nodeId);
+    const subscribePromise = this.invokeNormalNode(nodeId, signal);
 
     try {
       await subscribePromise;
@@ -493,7 +499,6 @@ export class WorkflowExecutor {
     // Step 2: Wait for first real data from WebSocket
     if (import.meta.env.DEV) console.log(`⏳ [STREAMING] Waiting for first data from ${nodeId}...`);
 
-    const signal = this.executionAbortController.signal;
     const dataPromise = new Promise((resolve, reject) => {
       let waiting = true;
       const timeoutId = setTimeout(() => {
@@ -655,11 +660,13 @@ export class WorkflowExecutor {
     nodeId: string,
     executedSet: Set<string>,
     explicitlyTriggered = false,
+    signal?: AbortSignal,
   ): Promise<any> {
     if (executedSet.size === 0) {
       acceptEditorExecution();
       if (this.executionAbortController.signal.aborted) this.executionAbortController = new AbortController();
     }
+    signal ??= this.executionAbortController.signal;
     const node = this.nodeById.get(nodeId);
     if (!node) {
       console.error(`❌ [WORKFLOW EXECUTOR] Node ${nodeId} not found`);
@@ -672,7 +679,7 @@ export class WorkflowExecutor {
       if (import.meta.env.DEV) console.log(
         `📌 [WORKFLOW EXECUTOR] Using pinned output for node ${nodeId}`,
       );
-      return this.invokeNormalNode(nodeId);
+      return this.invokeNormalNode(nodeId, signal);
     }
 
     // Check if this is a streaming node
@@ -682,6 +689,7 @@ export class WorkflowExecutor {
         nodeId,
         executedSet,
         explicitlyTriggered,
+        signal,
       );
     }
 
@@ -695,7 +703,7 @@ export class WorkflowExecutor {
     let result: any;
     try {
       result = await Promise.race([
-        this.invokeNormalNode(nodeId),
+        this.invokeNormalNode(nodeId, signal),
         new Promise((_, reject) => {
           timeout = setTimeout(
             () => reject(new Error(`Node ${nodeId} execution timed out after 30s`)),
@@ -707,7 +715,7 @@ export class WorkflowExecutor {
       if (timeout !== undefined) clearTimeout(timeout);
     }
 
-    this.nodeStore.setNodeData(nodeId, { output: result });
+    if (!signal.aborted) this.nodeStore.setNodeData(nodeId, { output: result });
 
     // Downstream delivery and Loop aggregation are handled after execution
     // when enqueueing downstream nodes.
@@ -739,6 +747,16 @@ export class WorkflowExecutor {
       console.log("⚠️ [WORKFLOW EXECUTOR] Execution already in progress");
       return;
     }
+
+    const streamTriggers = this.context.nodes.filter(node => {
+      const definition = node.data.definition as { executionMode?: string; node_type?: string } | undefined;
+      return definition?.executionMode === "streaming" && definition.node_type === "trigger";
+    });
+    if (streamTriggers.length > 1) {
+      this.context.toast({ title: "Workflow can only contain one stream listener", variant: "destructive" });
+      return;
+    }
+    const streamTrigger = streamTriggers[0]?.data.pinnedOutput == null ? streamTriggers[0] : undefined;
 
     acceptEditorExecution();
 
@@ -786,10 +804,30 @@ export class WorkflowExecutor {
       onBarHasMore: false,
     };
 
+    const signal = this.executionAbortController.signal;
+    const listenerController = new AbortController();
+    const stopListeners = () => listenerController.abort();
+    let streamRegistrationId: string | undefined;
+    let unsubscribeListenerStop: (() => void) | undefined;
+    const streamEvents: NodeResult[] = [];
+    let streamEvent: NodeResult | undefined;
+    let eventController: AbortController | undefined;
+    let wakeStream: (() => void) | undefined;
+    const wake = () => wakeStream?.();
+    let streamOverflow = false;
+    const unsubscribeStream = this.nodeStore.subscribeStreamEvents((nodeId, output) => {
+      if (signal.aborted || nodeId !== streamTrigger?.id || !unsubscribeListenerStop || !hasStreamingData(output)) return;
+      if (streamEvents.length >= 1000) streamOverflow = true;
+      else streamEvents.push(output);
+      wake();
+    });
+    signal.addEventListener("abort", wake);
+    signal.addEventListener("abort", stopListeners, { once: true });
+
     const delayMs = Math.round((this.context.executeAllNodeDelaySeconds ?? DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS) * 1000);
     const runInnerQueue = async () => {
       while (queue.length) {
-        if (!this.isAutoExecuting) {
+        if (!this.isAutoExecuting || eventController?.signal.aborted) {
           queue.length = 0;
           break;
         }
@@ -828,13 +866,41 @@ export class WorkflowExecutor {
         const nodeStart = performance.now();
 
         try {
+          if (id === streamTrigger?.id && !streamEvent) {
+            if (unsubscribeListenerStop) continue;
+            this.highlightEdges(id, undefined, true);
+            streamRegistrationId = crypto.randomUUID();
+            await this.invokeNormalNode(id, listenerController.signal, streamRegistrationId);
+            if (signal.aborted) break;
+            const definition = node.data.definition as { streamingConfig?: { listeningFlag?: string } } | undefined;
+            const listeningFlag = definition?.streamingConfig?.listeningFlag ?? "isTestListening";
+            unsubscribeListenerStop = this.nodeStore.subscribeNode(id, () => {
+              const state = this.nodeStore.getNodeData(id);
+              if (state[listeningFlag as keyof typeof state] !== false) return;
+              unsubscribeListenerStop?.();
+              unsubscribeListenerStop = undefined;
+              if (state.output?.status === "cancelled") streamRegistrationId = undefined;
+              if (state.output && isFailedResult(state.output)) metrics.failedNodes.add(id);
+              streamEvents.length = 0;
+              eventController?.abort();
+              wake();
+            });
+            continue;
+          }
           // Check if this is a conditional target that should be explicitly triggered
           const isConditionalTarget = retryCount.has(id + "_conditional");
-          const result = await this.executeNode(
+          const currentStreamOutput = id === streamTrigger?.id ? streamEvent : undefined;
+          if (currentStreamOutput) this.highlightEdges(id);
+          const result = currentStreamOutput ?? await this.executeNode(
             id,
             executed,
             isConditionalTarget,
+            eventController?.signal,
           );
+          if (signal.aborted || eventController?.signal.aborted) {
+            queue.length = 0;
+            break;
+          }
           batchResults.set(id, result);
           if (node.type === "Loop") {
             const nodeData = this.nodeStore.getNodeData(node.id);
@@ -867,7 +933,7 @@ export class WorkflowExecutor {
           const defName = (node.data?.definition as any)?.name;
 
           // Add delay between node executions to make highlighting visible
-          await this.waitForNodeDelay(delayMs);
+          if (!streamEvent) await this.waitForNodeDelay(delayMs);
           if (!this.isAutoExecuting) break;
 
           let out = this.context.edges.filter((e) => e.source === id);
@@ -979,7 +1045,7 @@ export class WorkflowExecutor {
             queue,
           );
         } catch (error) {
-          if (this.executionAbortController.signal.aborted) {
+          if (signal.aborted || eventController?.signal.aborted) {
             queue.length = 0;
             break;
           }
@@ -996,6 +1062,8 @@ export class WorkflowExecutor {
 
           this.clearIncomingEdgePayloads(id);
           queue.length = 0;
+          // A failed event leaves the listener available for the next event.
+          if (streamEvent) break;
           this.edgePayload.clear();
           const message = error instanceof Error ? error.message : String(error);
           throw new Error(`Execution stopped at node ${id}: ${message}`);
@@ -1041,6 +1109,44 @@ export class WorkflowExecutor {
         barState.onBarHasMore = false;
 
         await runInnerQueue();
+      }
+
+      // Retain setup inputs at joins that are waiting on a stream.
+      const setupEdges = new Map(this.edgePayload);
+      const setupResults = new Map(batchResults);
+      const downstream = streamTrigger ? this.getDownstreamNodes(streamTrigger.id) : new Set<string>();
+      if (streamTrigger) downstream.delete(streamTrigger.id);
+      while (streamTrigger && !signal.aborted && unsubscribeListenerStop) {
+        if (streamOverflow) throw new Error("Stream events arrived faster than Execute All could process them.");
+        streamEvent = streamEvents.shift();
+        if (!streamEvent) {
+          await new Promise<void>(resolve => { wakeStream = resolve; });
+          wakeStream = undefined;
+          continue;
+        }
+
+        const controller = new AbortController();
+        eventController = controller;
+        const cancelEvent = () => controller.abort();
+        signal.addEventListener("abort", cancelEvent, { once: true });
+        try {
+          for (const id of downstream) {
+            executed.delete(id);
+            failed.delete(id);
+          }
+          this.edgePayload = new Map(setupEdges);
+          batchResults.clear();
+          for (const [id, result] of setupResults) batchResults.set(id, result);
+          this.nodeStore.clearNodeResults(downstream);
+          this.context.notifyExecutionStoreUpdate?.();
+          queue.push(streamTrigger.id);
+          await runInnerQueue();
+        } finally {
+          signal.removeEventListener("abort", cancelEvent);
+          controller.abort();
+          eventController = undefined;
+          streamEvent = undefined;
+        }
       }
 
       if (!this.isAutoExecuting) {
@@ -1090,6 +1196,18 @@ export class WorkflowExecutor {
         variant: "destructive",
       });
     } finally {
+      unsubscribeStream();
+      signal.removeEventListener("abort", wake);
+      signal.removeEventListener("abort", stopListeners);
+      unsubscribeListenerStop?.();
+      listenerController.abort();
+      if (streamTrigger && streamRegistrationId) {
+        try {
+          await this.context.stopStreamListener?.(streamTrigger, streamRegistrationId);
+        } catch (error) {
+          this.context.toast({ title: "Could not unregister stream listener", description: String(error), variant: "destructive" });
+        }
+      }
       this.executionLockToken = undefined;
       this.batchResults = undefined;
       this.isAutoExecuting = false;

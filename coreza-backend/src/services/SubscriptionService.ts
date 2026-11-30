@@ -64,7 +64,7 @@ export interface SubscriptionResult {
 }
 
 /** Default timeout for waiting on subscription readiness (ms) */
-const SUBSCRIPTION_READY_TIMEOUT_MS = parseInt(
+export const SUBSCRIPTION_READY_TIMEOUT_MS = parseInt(
   process.env.SUBSCRIPTION_READY_TIMEOUT_MS || "60000",
   10,
 );

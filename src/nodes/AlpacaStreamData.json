@@ -21,7 +21,7 @@
     "listeningFlag": "isTestListening",
     "subscribeListeningFlag": "isStreamingWaiting",
     "recoveryPolling": {
-      "endpoint": "/market/stream-test-result/{{workflow_id}}/{{node_id}}",
+      "endpoint": "/stream/test-listener/{{workflow_id}}/{{node_id}}",
       "interval": 10000
     }
   },

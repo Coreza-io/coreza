@@ -52,6 +52,12 @@ function computeTradingNativeStreams(
  * This is NOT a broker subscription - it registers a workflow to receive data
  * from already-subscribed market data channels
  */
+interface TestListenerRegistration {
+  workflowId: string;
+  registrationId: string;
+  expiresAt?: number;
+}
+
 interface WorkflowRegistration {
   workflowId: string;
   nodeId: string;
@@ -65,6 +71,7 @@ interface WorkflowRegistration {
   onlyClosedBars?: boolean; // Filter out unclosed Binance klines (default: true)
   interval?: string;
   isLive: boolean; // true = append to strategy stream for WorkflowRunner; false = frontend-only (manual test)
+  testListener?: TestListenerRegistration;
 }
 
 interface PersistedRegistration {
@@ -81,6 +88,7 @@ interface PersistedRegistration {
   symbolMatchMode?: "exact" | "wildcard";
   tradingNativeStreams?: string[];
   marketType?: string;
+  testListener?: TestListenerRegistration;
 }
 
 export class MarketDataSubscriber {
@@ -164,6 +172,7 @@ export class MarketDataSubscriber {
     requireActive = false,
     startupDeadline?: number,
     startupReady?: () => boolean,
+    testListener?: TestListenerRegistration,
   ): Promise<void> {
     const release = await this.lockRegistration(workflowId);
     const previous = this.registrations.get(workflowId);
@@ -175,6 +184,11 @@ export class MarketDataSubscriber {
     };
     try {
       assertCurrent();
+      if (testListener && previous?.testListener
+        && previous.testListener.registrationId !== testListener.registrationId
+        && Date.now() < (previous.testListener.expiresAt ?? Infinity)) {
+        throw new Error("This workflow already has an active stream listener. Stop it before starting another.");
+      }
       console.log(
         `📊 [MarketDataSubscriber] Registering workflow ${workflowId} for streams (isLive: ${isLive ?? false}):`,
         streams,
@@ -216,6 +230,7 @@ export class MarketDataSubscriber {
         onlyClosedBars: onlyClosedBars ?? true, // Default to true (only closed bars for Binance)
         interval,
         isLive: isLive ?? false,
+        testListener,
       };
 
       // Database authorization may outlast the caller's startup deadline.
@@ -331,9 +346,10 @@ export class MarketDataSubscriber {
    * This does NOT unsubscribe from a broker - it removes the workflow from
    * the internal routing table
    */
-  async unregisterWorkflow(userId: string, workflowId: string): Promise<void> {
+  async unregisterWorkflow(userId: string, workflowId: string, expectedRegistrationId?: string): Promise<void> {
     const release = await this.lockRegistration(workflowId);
     try {
+      if (expectedRegistrationId && this.registrations.get(workflowId)?.testListener?.registrationId !== expectedRegistrationId) return;
       await this.unregisterWorkflowLocked(userId, workflowId);
     } finally {
       release();
@@ -414,6 +430,13 @@ export class MarketDataSubscriber {
           if (!data) continue;
 
           const registration = JSON.parse(data) as PersistedRegistration;
+          if (registration.testListener) {
+            const listener = JSON.parse(await getRedisCache().get(registration.workflowId) ?? "null");
+            if (listener?.registrationId !== registration.testListener.registrationId || listener.nodeId !== registration.nodeId) {
+              await pub.del(key);
+              continue;
+            }
+          }
           const inferredTradingNativeStreams = computeTradingNativeStreams(
             String(registration.source),
             registration.marketType ||
@@ -467,6 +490,9 @@ export class MarketDataSubscriber {
             cleanedTradingNativeStreams,
             registration.interval,
             true,
+            undefined,
+            undefined,
+            registration.testListener,
           );
 
           restored++;
@@ -737,6 +763,7 @@ export class MarketDataSubscriber {
 
   private broadcastAccountEvent(event: CorezaMarketEvent): void {
     for (const [workflowId, registration] of this.registrations.entries()) {
+      if (registration.testListener) continue;
       const regBroker = String(registration.source || "").split("_")[0];
       if (regBroker === event.source) {
         this.enqueueWorkflowDelivery(workflowId, registration, event);
@@ -747,7 +774,19 @@ export class MarketDataSubscriber {
   private async routeTradingLifecycleEvent(
     event: CorezaMarketEvent,
   ): Promise<void> {
+    const deliverToTestListeners = (userId?: string, workflowId?: string) => {
+      if (!userId || (event._listenerUserId && event._listenerUserId !== userId)) return;
+      const registrations = this.streamWorkflows.get(this.resolveTradingRoutingKey(event)) ?? [];
+      for (const id of registrations) {
+        const registration = this.registrations.get(id);
+        if (registration?.testListener && registration.userId === userId
+          && (!workflowId || registration.testListener.workflowId === workflowId)) {
+          this.enqueueWorkflowDelivery(id, registration, event);
+        }
+      }
+    };
     if (event.type === "listen_key_expired") {
+      deliverToTestListeners(event._listenerUserId);
       this.broadcastAccountEvent(event);
       return;
     }
@@ -775,9 +814,11 @@ export class MarketDataSubscriber {
         },
         "No owner mapping found after retries; falling back to account-level broadcast",
       );
+      deliverToTestListeners(event._listenerUserId);
       this.broadcastAccountEvent(event);
       return;
     }
+    deliverToTestListeners(owner.userId, owner.workflowId);
     const registration = this.registrations.get(owner.workflowId);
     if (!registration) return;
     this.enqueueWorkflowDelivery(owner.workflowId, registration, event);
@@ -790,7 +831,7 @@ export class MarketDataSubscriber {
   private formatMarketEventPayload(event: CorezaMarketEvent): {
     data: Record<string, any>;
   } {
-    const { symbol, type, source, _timing, ...cleanEventData } = event;
+    const { symbol, type, source, _timing, _listenerUserId, ...cleanEventData } = event;
 
     const typeKeyMap: Record<string, string> = {
       bar: "bar",
@@ -850,7 +891,7 @@ export class MarketDataSubscriber {
         data: {
           symbol,
           type,
-          order: _timing ? { symbol, type, source, ...cleanEventData } : event,
+          order: { symbol, type, source, ...cleanEventData },
           _seq: event._seq,
           _orderingDomain: event._orderingDomain,
         },
@@ -966,7 +1007,8 @@ export class MarketDataSubscriber {
       payload: {
         nodeId: registration.nodeId,
         source: registration.source,
-        workflowId: registration.workflowId,
+        workflowId: registration.testListener?.workflowId ?? registration.workflowId,
+        registrationId: registration.testListener?.registrationId,
         data: formattedPayload.data,
       },
     });
@@ -1038,13 +1080,19 @@ export class MarketDataSubscriber {
   ): Promise<void> {
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
     const queueKey = `${workflowId}:${domain}`;
-    const streamKey = RedisKeys.strategyStream(registration.userId, workflowId);
+    const testListener = registration.testListener;
+    const deliveryId = testListener ? `${workflowId}:${testListener.registrationId}` : workflowId;
+    const streamKey = RedisKeys.strategyStream(registration.userId, deliveryId);
     const orderId = event.orderId || event.clientOrderId;
     try {
       // Registration owns delivery eligibility. Do not refresh a TTL-based
       // database cache on the event path, or deliver queued work after retirement.
       if (this.registrations.get(workflowId) !== registration) {
         if (registration.isLive) countLive("delivery", "retired_registration");
+        return;
+      }
+      if (testListener?.expiresAt !== undefined && Date.now() >= testListener.expiresAt) {
+        await this.unregisterWorkflow(registration.userId, workflowId, testListener.registrationId);
         return;
       }
 
@@ -1077,6 +1125,9 @@ export class MarketDataSubscriber {
         payloadStr,
         registration.isLive,
       );
+      if (registration.testListener) {
+        await getRedisCache().expire(streamKey, 300);
+      }
       if (LIVE_TIMING_ENABLED && registration.isLive) observeIngress(
         event._timing?.barEligibleAt ?? event._timing?.gatewayReceivedAt,
         entryId,
@@ -1319,12 +1370,14 @@ export class MarketDataSubscriber {
       userId: registration.userId,
       streams: Array.from(registration.streams),
       source: registration.source,
+      environment: registration.environment,
       filterSymbols: Array.from(registration.allowedSymbols),
       symbolMatchMode: registration.symbolMatchMode,
       tradingNativeStreams: Array.from(registration.tradingNativeStreams),
       onlyClosedBars: registration.onlyClosedBars,
       interval: registration.interval,
       isLive: registration.isLive,
+      testListener: registration.testListener,
     });
 
     try {

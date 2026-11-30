@@ -1,5 +1,5 @@
 import { type FormEvent, useId, useState } from "react";
-import { MoreHorizontal } from "lucide-react";
+import { Download, MoreHorizontal, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -14,9 +14,11 @@ interface Props {
   settings: WorkflowExecutionSettings;
   disabled?: boolean;
   onSave: (settings: Partial<WorkflowExecutionSettings>) => Promise<void>;
+  onUpload: () => void;
+  onDownload: () => void;
 }
 
-export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave }: Props) {
+export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave, onUpload, onDownload }: Props) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const [history, setHistory] = useState<boolean>();
@@ -72,7 +74,6 @@ export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave }: Pr
           variant="outline"
           size="icon"
           className="h-10 w-10"
-          disabled={disabled}
         >
           <MoreHorizontal className="h-4 w-4" />
         </Button>
@@ -103,6 +104,16 @@ export function WorkflowExecutionSettingsMenu({ settings, disabled, onSave }: Pr
             {saving ? "Saving…" : "Save settings"}
           </Button>
         </form>
+        <div className="mt-4 border-t pt-2">
+          <Button type="button" variant="ghost" className="w-full justify-start gap-2" disabled={saving}
+            onClick={() => { onUpload(); setOpen(false); }}>
+            <Upload className="h-4 w-4" /> Upload workflow
+          </Button>
+          <Button type="button" variant="ghost" className="w-full justify-start gap-2" disabled={saving}
+            onClick={() => { onDownload(); setOpen(false); }}>
+            <Download className="h-4 w-4" /> Download workflow
+          </Button>
+        </div>
       </PopoverContent>
     </Popover>
   );

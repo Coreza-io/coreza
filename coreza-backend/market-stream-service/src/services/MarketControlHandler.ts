@@ -1160,24 +1160,22 @@ export class MarketControlHandler {
           state.workflowStreams.set(workflowId, workflowStreams);
         }
 
-        const hasTradingClaimRemaining = tradingSource
-          ? Array.from(state.workflowStreams.values()).some((wfStreams) =>
-              streamNamesToRemove.some((stream) => wfStreams.has(stream)),
-            )
-          : false;
-
-        const shouldRemoveGatewayStreams =
-          !tradingSource || !hasTradingClaimRemaining;
-
-        if (shouldRemoveGatewayStreams) {
-          streamNamesToRemove.forEach((name) => state.streams.delete(name));
-          state.gateway.unsubscribeStreams(streamNamesToRemove);
+        const remainingClaims = scope === "workflow" || tradingSource
+          ? Array.from(state.workflowStreams.values())
+          : [];
+        const globalStreams = scope === "workflow"
+          ? new Set(await this.redisPub.smembers(
+              REDIS_CHANNELS.globalSubscriptionStreams(userId, source, environment),
+            ))
+          : new Set<string>();
+        const unclaimedStreams = streamNamesToRemove.filter(name =>
+          !globalStreams.has(name) && !remainingClaims.some(streams => streams.has(name)));
+        if (unclaimedStreams.length > 0) {
+          unclaimedStreams.forEach((name) => state.streams.delete(name));
+          state.gateway.unsubscribeStreams(unclaimedStreams);
         }
 
-        if (
-          streamNamesToRemove.length > 0 &&
-          (!tradingSource || shouldRemoveGatewayStreams)
-        ) {
+        if (streamNamesToRemove.length > 0) {
           // Routing keys are identical to native stream names.
           const routingStreamNamesToRemove = streamNamesToRemove;
           const streamsKey =
@@ -1247,10 +1245,6 @@ export class MarketControlHandler {
         console.log(
           `✅ [MarketControl] Unregistered workflow ${workflowId} from MarketDataSubscriber`,
         );
-      }
-
-      // if (workflowId && !tradingSource) {
-      if (workflowId) {
         state.workflowStreams.delete(workflowId);
       }
 

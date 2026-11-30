@@ -20,6 +20,7 @@ import {
   requiredWarmupBars,
 } from "../engine";
 import { IndicatorResult, IndicatorService, toIndicatorOutput } from "../nodes/logic/indicators";
+import { fillCandleMetadata } from "../marketData/candleMetadata";
 
 const router = express.Router();
 const initializeIndicatorsExecutor = new InitializeIndicatorsExecutor();
@@ -48,12 +49,10 @@ async function executeIndicatorWithState(
   batchCalculate: (input: any) => Promise<IndicatorResult>,
 ): Promise<IndicatorResult> {
   const userId = req.user?.id;
-  const workflowId = req.body.workflowId;
+  const params = fillCandleMetadata(req.body);
+  const { workflowId, symbol, timeframe, node_id } = params;
   const executionId =
-    req.body.executionId || req.body.workflowSessionId || workflowId;
-  const symbol = req.body.symbol;
-  const timeframe = req.body.timeframe;
-  const node_id = req.body.node_id;
+    params.executionId || params.workflowSessionId || workflowId;
 
   if (userId && workflowId && executionId && symbol && timeframe) {
     const key = buildIndicatorKey(
@@ -65,14 +64,14 @@ async function executeIndicatorWithState(
       node_id,
     );
 
-    const candles = parseCandles(req.body.candle_data);
+    const candles = parseCandles(params.candle_data);
     const session = BacktestSessionManager.getInstance().getEditorSession(userId, workflowId, executionId);
     const backtestState = session?.stateManager;
     if (session && backtestState) {
       let state = backtestState.getStateSync(key);
       if (candles.length > 0) {
-        if (!state || !isIndicatorStateCompatible(state, indicatorType, req.body)) {
-          state = backtestState.warmUpSync(key, indicatorType, req.body, candles);
+        if (!state || !isIndicatorStateCompatible(state, indicatorType, params)) {
+          state = backtestState.warmUpSync(key, indicatorType, params, candles);
           state.warmupCompleted = !session.isWarmingUp;
         } else {
           for (const bar of candles) state = backtestState.updateSync(key, bar);
@@ -83,13 +82,13 @@ async function executeIndicatorWithState(
     let state = await indicatorStateManager.getState(key);
     if (
       state &&
-      !isIndicatorStateCompatible(state, indicatorType, req.body) &&
+      !isIndicatorStateCompatible(state, indicatorType, params) &&
       candles.length > 0
     ) {
       state = await indicatorStateManager.warmUp(
         key,
         indicatorType,
-        req.body,
+        params,
         candles,
       );
     }
@@ -115,17 +114,17 @@ async function executeIndicatorWithState(
     }
   }
 
-  const result = await batchCalculate(req.body);
+  const result = await batchCalculate(params);
   if (result.status === "error" || !Array.isArray(result.data)) return result;
   const series = result.data;
-  const required = requiredWarmupBars(indicatorType, req.body);
+  const required = requiredWarmupBars(indicatorType, params);
   return {
     ...result,
     data: toIndicatorOutput(indicatorType, {
       currentValue: series.at(-1),
       previousValue: series.at(-2),
-      observedBars: parseCandles(req.body.candle_data).length || series.length,
-      isReady: (parseCandles(req.body.candle_data).length || series.length) >= required,
+      observedBars: parseCandles(params.candle_data).length || series.length,
+      isReady: (parseCandles(params.candle_data).length || series.length) >= required,
     }),
     meta: { ...result.meta, series },
   };

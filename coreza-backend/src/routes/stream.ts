@@ -713,6 +713,16 @@ router.post("/cleanup-streaming", async (req, res) => {
  */
 router.post("/:source/register", async (req, res) => {
   let releaseStartup: (() => Promise<void>) | null = null;
+  let listenerRegistered = false;
+  const subscriptions: Parameters<typeof SubscriptionService.unsubscribe>[0][] = [];
+  const subscribe = async (params: Parameters<typeof SubscriptionService.subscribe>[0]) => {
+    const result = await SubscriptionService.subscribe(params);
+    if (result.success) subscriptions.push(params);
+    return result;
+  };
+  const releaseSubscriptions = async () => {
+    for (const params of subscriptions.splice(0)) await SubscriptionService.unsubscribe(params);
+  };
   try {
     const userId = req.user?.id;
     const source = req.params.source;
@@ -855,7 +865,7 @@ router.post("/:source/register", async (req, res) => {
       // Subscribe to trading source for order updates
       if (hasOrderUpdate) {
         const tradingSourceId = getTradingCompanionSource(source);
-        const tradingResult = await SubscriptionService.subscribe({
+        const tradingResult = await subscribe({
           waitForResult: true,
           source: tradingSourceId,
           userId,
@@ -883,11 +893,12 @@ router.post("/:source/register", async (req, res) => {
         }
 
         // Confirmation is returned only after gateway setup and stream persistence.
+        if (res.destroyed) return;
       }
 
       if (hasNews) {
         const newsSourceId = `${source}_news`;
-        const newsResult = await SubscriptionService.subscribe({
+        const newsResult = await subscribe({
           waitForResult: true,
           source: newsSourceId,
           userId,
@@ -910,11 +921,12 @@ router.post("/:source/register", async (req, res) => {
         if (!newsResult.success) {
           return res.status(400).json(resultFailure(newsResult.error ?? "Node operation failed", { data: null }));
         }
+        if (res.destroyed) return;
       }
 
       // Subscribe to market streams (excluding order_update)
       if (marketstreamType.length > 0) {
-        const subscribeResult = await SubscriptionService.subscribe({
+        const subscribeResult = await subscribe({
           waitForResult: true,
           source: sourceId,
           userId,
@@ -1042,7 +1054,8 @@ router.post("/:source/register", async (req, res) => {
 
     console.log(`✅ [ExecuteStreamNode] Complete - testKey: ${listenerKey}`);
     const releaseUnacknowledgedListener = async () => {
-      await RegistrationService.deleteListener(userId, workflowId, node_id, registrationId);
+      const removed = await RegistrationService.deleteListener(userId, workflowId, node_id, registrationId);
+      if (removed) await releaseSubscriptions();
       await releaseRouting();
     };
     if (res.destroyed) {
@@ -1054,6 +1067,7 @@ router.post("/:source/register", async (req, res) => {
         console.error("Failed to release disconnected test listener:", error);
       });
     });
+    listenerRegistered = true;
     res.json(response);
   } catch (error) {
     if (res.destroyed) return;
@@ -1062,6 +1076,7 @@ router.post("/:source/register", async (req, res) => {
           ? error.message
           : "Failed to execute stream node", { data: null }));
   } finally {
+    if (!listenerRegistered) await releaseSubscriptions();
     await releaseStartup?.().catch(error => {
       console.warn("Failed to release stream listener startup:", error);
     });
@@ -1110,82 +1125,33 @@ router.post("/unregister", async (req, res) => {
       ? await RegistrationService.deleteListener(userId, workflowId, node_id, expectedRegistrationId)
       : false;
 
-    // Derive trading companion source from source family (not hardcoded list)
-    if (removed && listener?.source && listener.mode === "subscribe" && preserveSubscriptions !== true) {
-      const sourceFamily = listener.source.split("_")[0]; // "alpaca", "binance", "dhan"
-      const tradingSource = getTradingCompanionSource(sourceFamily);
-      const ORDER_UPDATE_MARKERS = new Set([
-        "trade_updates",
-        "ORDER_TRADE_UPDATE",
-        "ALGO_UPDATE",
-        "executionReport",
-        "account_activity",
-        "order_alert",
-      ]);
+    if (removed && listener?.registrationId === expectedRegistrationId && listener?.source &&
+        listener.mode === "subscribe" && preserveSubscriptions !== true) {
       const streamTypes = listener.streamTypes ?? [];
-      const exchange = listener.exchange;
-
-      // Split trading lifecycle marker from market stream types
-      const hasOrderUpdate = streamTypes.some((streamName) =>
-        ORDER_UPDATE_MARKERS.has(streamName),
-      );
-
-      const { marketstreamType, tradingstreamType } = streamTypes.reduce(
-        (acc, t: string) => {
-          if (ORDER_UPDATE_MARKERS.has(t)) {
-            acc.tradingstreamType.push(t);
-          } else {
-            acc.marketstreamType.push(t);
-          }
-          return acc;
-        },
-        {
-          marketstreamType: [] as string[],
-          tradingstreamType: [] as string[],
-        },
-      );
-
-      // Only unsubscribe trading if this was a market/crypto/stream source
-      // (not if source is already a trading source)
-      if (hasOrderUpdate) {
+      const groups = [
+        { source: getTradingCompanionSource(listener.source), symbols: ["*"],
+          streamType: streamTypes.filter(type => ORDER_UPDATE_MARKERS.has(type)) },
+        { source: `${listener.source.split("_")[0]}_news`, symbols: listener.symbols,
+          streamType: streamTypes.filter(type => NEWS_MARKERS.has(type)) },
+        { source: listener.source, symbols: listener.symbols,
+          streamType: streamTypes.filter(type => !ORDER_UPDATE_MARKERS.has(type) && !NEWS_MARKERS.has(type)),
+          contractType: listener.contractType, interval: listener.interval, depth_levels: listener.depth_levels },
+      ];
+      for (const group of groups) {
+        if (!group.streamType.length) continue;
         await SubscriptionService.unsubscribe({
-          source: tradingSource as any,
+          ...group,
           userId,
           workflowId,
           nodeId: node_id,
-          symbols: ["*"],
-          streamType: tradingstreamType,
-          exchange,
+          exchange: listener.exchange,
+          assetType: listener.assetType,
           marketType: listener.marketType,
-          scope:
-            listener.scope === "global" || listener.scope === "workflow"
-              ? listener.scope
-              : undefined,
           environment: listener.environment,
+          scope: listener.scope === "global" || listener.scope === "workflow" ? listener.scope : undefined,
           targetWorkflowId: workflowId,
         });
       }
-
-      await SubscriptionService.unsubscribe({
-        source: listener?.source as any,
-        userId,
-        workflowId,
-        nodeId: node_id,
-        symbols: listener.symbols,
-        streamType: marketstreamType,
-        exchange,
-        assetType: listener.assetType,
-        marketType: listener.marketType,
-        contractType: listener.contractType,
-        interval: listener.interval,
-        depth_levels: listener.depth_levels,
-        environment: listener.environment,
-        scope:
-          listener.scope === "global" || listener.scope === "workflow"
-            ? listener.scope
-            : undefined,
-        targetWorkflowId: workflowId,
-      });
     }
 
     if (expectedRegistrationId && (!currentListener || listener)) {

@@ -397,10 +397,10 @@ const BaseNode: React.FC<BaseNodeProps> = ({
         nodeId,
         credentialId: fieldStateHook.fieldState.credential_id,
       });
-      const { testListenRegistrationId, testListenBatch } = executionStore.getNodeData(nodeId);
+      const { testListenRegistrationId } = executionStore.getNodeData(nodeId);
       const response = await apiClient.request(stopAction.url, {
         method: stopAction.method,
-        body: JSON.stringify({ ...stopPayload, registrationId: testListenRegistrationId, preserveSubscriptions: testListenBatch }),
+        body: JSON.stringify({ ...stopPayload, registrationId: testListenRegistrationId }),
         token: session?.access_token,
       });
 

@@ -34,6 +34,7 @@ import {
   buildRollingWindowNotFoundPayload,
 } from "../engine/rollingWindowHelpers";
 import { ConsolidationError } from "../engine/consolidation/TimeBarConsolidator";
+import { fillCandleMetadata } from "../marketData/candleMetadata";
 import {
   buildConsolidatorConfigFingerprint,
   buildConsolidatorStateKey,
@@ -91,7 +92,7 @@ router.post("/consolidator", async (req: Request, res: Response) => {
     timezone: requestedTimezone,
     anchor_time: requestedAnchorTime,
     candle_data: candleData,
-  } = req.body;
+  } = fillCandleMetadata(req.body, undefined, "source_timeframe");
   const nodeId = requestedNodeId ?? legacyNodeId;
   if (contextMode !== "editor" && contextMode !== "active-run") {
     return res.status(400).json(resultFailure("contextMode must be editor or active-run", { data: null, details: safeErrorDetails({ code: "INVALID_EXECUTION_CONTEXT" }) }));
@@ -251,7 +252,7 @@ router.post("/rolling-window", async (req: Request, res: Response) => {
       executionId: requestedExecutionId,
       workflowSessionId,
       operation = "set",
-    } = req.body;
+    } = fillCandleMetadata(req.body);
     const executionId = requestedExecutionId ?? workflowSessionId;
     if (!executionId) {
       return res.status(400).json(resultFailure("executionId or workflowSessionId is required", { data: null }));
@@ -296,7 +297,7 @@ router.post("/rolling-window", async (req: Request, res: Response) => {
           } }));
       }
 
-      return res.json(resultSuccess(buildRollingWindowPayload(window), { meta: {
+      return res.json(resultSuccess(buildRollingWindowPayload(window, normalizedSymbol, normalizedTimeframe), { meta: {
           key: storeKey,
           timeframe: normalizedTimeframe,
           timestamp: new Date().toISOString(),
@@ -332,7 +333,7 @@ router.post("/rolling-window", async (req: Request, res: Response) => {
       window.add(bar);
     }
     dataContext.setData(storeKey, window);
-    res.json(resultSuccess(buildRollingWindowPayload(window), { meta: {
+    res.json(resultSuccess(buildRollingWindowPayload(window, normalizedSymbol, normalizedTimeframe), { meta: {
         key: storeKey,
         barsAdded: parsed.bars.length,
         timestamp: new Date().toISOString(),

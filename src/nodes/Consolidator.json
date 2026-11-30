@@ -23,6 +23,6 @@
   ],
   "output": {
     "description": "Every successful execution propagates. Held or duplicate inputs return emitted=false with workingBar. Immediate completion returns emitted=true with bar and workingBar representing the same completed bucket; rollover fallback returns the previous bar and a new workingBar. Gate completed-bar-only branches with an If node checking emitted == true.",
-    "fields": ["timeframe", "emitted", "bar", "workingBar"]
+    "fields": ["symbol", "timeframe", "emitted", "bar", "workingBar"]
   }
 }

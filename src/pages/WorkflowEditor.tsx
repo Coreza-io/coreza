@@ -80,8 +80,6 @@ import {
   ChevronUp,
   ChevronLeft,
   ChevronRight,
-  Download,
-  Upload,
 } from "lucide-react";
 import { exportWorkflow, importWorkflow } from "@/utils/workflowExport";
 import { branchOrderNodes, findLinearBranchGroups } from "@/domain/branchOrder";
@@ -315,6 +313,7 @@ const WorkflowEditorContent = () => {
     return crypto.randomUUID();
   }, [workflowId, importGeneration, authUser?.id]);
   const currentWorkflowSessionRef = useRef(workflowSessionId);
+  const workflowFileInputRef = useRef<HTMLInputElement>(null);
   currentWorkflowSessionRef.current = workflowSessionId;
   const { toggleActivation, isActivationPending } = useWorkflowActivation(workflowSessionId);
   const insertionIntentRef = useRef<InsertionIntent | null>(null);
@@ -1562,7 +1561,6 @@ const WorkflowEditorContent = () => {
           body: JSON.stringify({
             ...buildStopListeningPayload({ definition, workflowId, nodeId: node.id }),
             registrationId,
-            preserveSubscriptions: true,
           }),
           token: session?.access_token,
           signal: AbortSignal.timeout(15000),
@@ -2725,6 +2723,8 @@ const WorkflowEditorContent = () => {
             }}
             disabled={loading || persistLoading || persistSaving || isAutoExecuting || hasLoadedWorkflowId !== workflowLoadKey}
             onSave={saveExecutionSettings}
+            onUpload={() => workflowFileInputRef.current?.click()}
+            onDownload={() => exportWorkflow(workflowName, nodes, edges, isActive, clusters)}
           />
           <input
             type="file"
@@ -2732,9 +2732,7 @@ const WorkflowEditorContent = () => {
             aria-label="Import workflow JSON file"
             title="Import workflow JSON file"
             className="hidden"
-            ref={(el) => {
-              (window as any).__workflowFileInput = el;
-            }}
+            ref={workflowFileInputRef}
             onChange={async (e) => {
               const file = e.target.files?.[0];
               if (!file) return;
@@ -2788,25 +2786,6 @@ const WorkflowEditorContent = () => {
               e.target.value = "";
             }}
           />
-          <Button
-            onClick={() => (window as any).__workflowFileInput?.click()}
-            variant="outline"
-            size="icon"
-            className="h-10 w-10"
-            title="Upload workflow from JSON"
-          >
-            <Upload className="h-4 w-4" />
-          </Button>
-          <Button
-            onClick={() => exportWorkflow(workflowName, nodes, edges, isActive, clusters)}
-            variant="outline"
-            size="icon"
-            className="h-10 w-10"
-            title="Download workflow as JSON"
-          >
-            <Download className="h-4 w-4" />
-          </Button>
-
           <Button
             onClick={() => handleSaveWorkflow()}
             disabled={loading || persistSaving}

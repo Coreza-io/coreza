@@ -9,6 +9,7 @@
  */
 
 import { RollingWindow } from "./RollingWindow";
+import { parseTimeframe } from "../utils/timeframe";
 
 export interface RollingWindowPayload {
   window: unknown[];
@@ -18,6 +19,8 @@ export interface RollingWindowPayload {
   remaining: number;
   latest: unknown | null;
   found: boolean;
+  symbol?: string;
+  timeframe?: string;
 }
 
 export interface RollingWindowNotFoundPayload extends RollingWindowPayload {
@@ -50,7 +53,9 @@ export function normalizeSymbol(value: unknown): string {
 }
 
 export function normalizeTimeframe(value: unknown): string {
-  return String(value ?? "").trim();
+  const text = String(value ?? "").trim();
+  if (!text || /^\d+M$/.test(text)) return text;
+  try { return parseTimeframe(text).normalized; } catch { return text; }
 }
 
 export function clampWindowSize(value: unknown): number {
@@ -59,9 +64,13 @@ export function clampWindowSize(value: unknown): number {
 
 export function buildRollingWindowPayload(
   window: RollingWindow<unknown> | undefined,
+  symbol?: string,
+  timeframe?: string,
 ): RollingWindowPayload {
+  const metadata = { ...(symbol ? { symbol } : {}), ...(timeframe ? { timeframe } : {}) };
   if (!window) {
     return {
+      ...metadata,
       window: [],
       count: 0,
       size: 0,
@@ -74,6 +83,7 @@ export function buildRollingWindowPayload(
 
   const values = window.valuesNewestFirst();
   return {
+    ...metadata,
     window: values,
     count: window.count,
     size: window.size,

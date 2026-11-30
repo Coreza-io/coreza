@@ -18,6 +18,7 @@ import {
 } from "../types";
 import { IndicatorStateManager } from "../../engine/indicatorStateManager";
 import { buildIndicatorKey } from "../../utils/executionKey";
+import { fillCandleMetadata } from "../../marketData/candleMetadata";
 import { parseWarmupPeriod } from "../../utils/warmupPeriod";
 import { finalizeNodeResult, createErrorOutput } from "../../utils/nodeResultHelpers";
 
@@ -115,8 +116,9 @@ export class InitializeIndicatorsExecutor implements INodeExecutor {
         : { ...node.values, ...input };
 
       // --- Parse inputs ---
-      const symbol = String(resolvedParams.symbol || "");
-      const timeframe = String(resolvedParams.timeframe || "");
+      const { symbol: inferredSymbol, timeframe: inferredTimeframe } = fillCandleMetadata(resolvedParams, input);
+      const symbol = String(inferredSymbol || "");
+      const timeframe = String(inferredTimeframe || "");
       const warmupPeriodRaw = parseWarmupPeriod(resolvedParams.warmup_period);
       const autoDetect =
         String(resolvedParams.auto_detect ?? "true") === "true";

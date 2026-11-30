@@ -17,6 +17,7 @@ export interface ConsolidatorParameters {
 }
 
 export interface ConsolidatorPayload {
+  symbol: string;
   timeframe: string;
   emitted: boolean;
   bar: Bar | null;
@@ -132,6 +133,7 @@ export function runConsolidatorStep(
     key,
     state: result.state,
     payload: {
+      symbol: parameters.symbol,
       timeframe: validateTimeframeRatio(parameters.sourceTimeframe, parameters.targetTimeframe).target.normalized,
       emitted: Boolean(result.emitted),
       bar: result.emitted ?? null,

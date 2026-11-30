@@ -46,7 +46,6 @@ export interface NodeExecutionData {
   testListenWorkflowId?: string;             // workflow ID for test listener
   testListenNodeId?: string;                 // node ID for test listener
   testListenRegistrationId?: string;
-  testListenBatch?: boolean;
   testListenSource?: string;                 // broker source for stream filtering
   streamDataReceived?: boolean;              // true when stream data just arrived (for flash animation)
   isStreamPaused?: boolean;                  // client-side pause: skip UI updates while stream stays alive

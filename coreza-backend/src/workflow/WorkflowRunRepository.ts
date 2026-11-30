@@ -9,6 +9,7 @@ type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
 const COMPLETED_RUN_STATUSES = ["success", "failed", "cancelled"];
 const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
 const HISTORY_DELETE_BATCH_SIZE = 50;
+const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export class WorkflowRunRepository {
   async finishBacktestRun(
@@ -212,12 +213,25 @@ export class WorkflowRunRepository {
     }
   }
 
-  private async deleteCompletedRuns(workflowId: string, rootIds: string[]): Promise<number> {
+  async expireExecutionHistory(): Promise<boolean> {
+    const cutoff = new Date(Date.now() - HISTORY_RETENTION_MS).toISOString();
+    const { data, error } = await supabase.from("workflow_runs").select("id")
+      .is(BACKTEST_PARENT, null).in("status", COMPLETED_RUN_STATUSES)
+      .lte("completed_at", cutoff).order("completed_at").limit(HISTORY_DELETE_BATCH_SIZE);
+    if (error) throw error;
+    const ids = (data ?? []).map(run => run.id);
+    if (ids.length) await this.deleteCompletedRuns(undefined, ids);
+    return ids.length === HISTORY_DELETE_BATCH_SIZE;
+  }
+
+  private async deleteCompletedRuns(workflowId: string | undefined, rootIds: string[]): Promise<number> {
     // Delete parent snapshots and their historical bars in the same statement.
     const ids = rootIds.join(",");
-    const { count, error } = await supabase.from("workflow_runs").delete({ count: "exact" })
-      .eq("workflow_id", workflowId).in("status", COMPLETED_RUN_STATUSES)
+    let query = supabase.from("workflow_runs").delete({ count: "exact" })
+      .in("status", COMPLETED_RUN_STATUSES)
       .or(`id.in.(${ids}),${BACKTEST_PARENT}.in.(${ids})`);
+    if (workflowId) query = query.eq("workflow_id", workflowId);
+    const { count, error } = await query;
     if (error) throw createError("Failed to clear execution history", 500);
     return count ?? 0;
   }

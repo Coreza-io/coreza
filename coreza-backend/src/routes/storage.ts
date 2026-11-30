@@ -296,7 +296,7 @@ router.post("/rolling-window", async (req: Request, res: Response) => {
           } }));
       }
 
-      return res.json(resultSuccess(buildRollingWindowPayload(window), { meta: {
+      return res.json(resultSuccess(buildRollingWindowPayload(window, normalizedSymbol, normalizedTimeframe), { meta: {
           key: storeKey,
           timeframe: normalizedTimeframe,
           timestamp: new Date().toISOString(),
@@ -332,7 +332,7 @@ router.post("/rolling-window", async (req: Request, res: Response) => {
       window.add(bar);
     }
     dataContext.setData(storeKey, window);
-    res.json(resultSuccess(buildRollingWindowPayload(window), { meta: {
+    res.json(resultSuccess(buildRollingWindowPayload(window, normalizedSymbol, normalizedTimeframe), { meta: {
         key: storeKey,
         barsAdded: parsed.bars.length,
         timestamp: new Date().toISOString(),

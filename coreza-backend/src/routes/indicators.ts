@@ -19,7 +19,7 @@ import {
   isIndicatorStateCompatible,
   requiredWarmupBars,
 } from "../engine";
-import { IndicatorResult, IndicatorService, toIndicatorOutput } from "../nodes/logic/indicators";
+import { IndicatorResult, IndicatorService, toIndicatorOutput, withIndicatorSeries } from "../nodes/logic/indicators";
 
 const router = express.Router();
 const initializeIndicatorsExecutor = new InitializeIndicatorsExecutor();
@@ -43,6 +43,15 @@ const parseCandles = (rawCandleData: any): any[] => {
 };
 
 async function executeIndicatorWithState(
+  indicatorType: string,
+  req: express.Request,
+  batchCalculate: (input: any) => Promise<IndicatorResult>,
+): Promise<IndicatorResult> {
+  const result = await calculateIndicatorWithState(indicatorType, req, batchCalculate);
+  return withIndicatorSeries(result, req.body);
+}
+
+async function calculateIndicatorWithState(
   indicatorType: string,
   req: express.Request,
   batchCalculate: (input: any) => Promise<IndicatorResult>,
@@ -327,7 +336,7 @@ router.post("/support-resistance", async (req, res, next) => {
       "support-resistance",
       req.body,
     );
-    res.json(result);
+    res.json(withIndicatorSeries(result, req.body));
   } catch (error) {
     next(error);
   }

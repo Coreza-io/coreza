@@ -10,7 +10,7 @@ import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
  */
 
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
-import { IndicatorService, toIndicatorOutput } from "../../nodes/logic/indicators";
+import { IndicatorService, toIndicatorOutput, withIndicatorSeries } from "../../nodes/logic/indicators";
 import { extractPrices, resolveDataRef } from "../../nodes/logic/toolOutputProcessor";
 import { normalizeCandles, candleTimestamp, sameMarketSymbol } from "../../marketData/normalizeCandles";
 import { safeToolError, toolInputFields, toolResultSummary } from "../../utils/toolExecutionLog";
@@ -193,7 +193,7 @@ export class IndicatorsExecutor implements INodeExecutor {
           for (const bar of newBars) state = stateManager.updateSync(key, bar);
         }
 
-        return this.getCachedIndicatorResult(indicatorType, state, context, stateStart);
+        return withIndicatorSeries(this.getCachedIndicatorResult(indicatorType, state, context, stateStart), processedParams);
       }
     }
 
@@ -337,7 +337,7 @@ export class IndicatorsExecutor implements INodeExecutor {
             }
           }
 
-          return this.getCachedIndicatorResult(indicatorType, state, context, stateStart);
+          return withIndicatorSeries(this.getCachedIndicatorResult(indicatorType, state, context, stateStart), processedParams);
         }
       }
 
@@ -379,7 +379,7 @@ export class IndicatorsExecutor implements INodeExecutor {
 
       context?.agentDataTrace?.('indicator_compute', () => ({ durationMs: computeDuration, inputRowCount: observedBars,
         observedBars, requiredBars, success: (calculated.status === "success"), result: toolResultSummary(result.data, true) }));
-      const normalized = finalizeNodeResult(result, {
+      const normalized = finalizeNodeResult(withIndicatorSeries(result, processedParams), {
         nodeId: node.id,
         nodeName: node.name,
         category: this.category,
@@ -573,7 +573,7 @@ export class IndicatorsExecutor implements INodeExecutor {
           } });
       }
 
-      return resultSuccess(buildRollingWindowPayload(window), { meta: {
+      return resultSuccess(buildRollingWindowPayload(window, requestedSymbol, requestedTimeframe), { meta: {
           key: storeKey,
           timeframe: requestedTimeframe,
         } });
@@ -618,9 +618,9 @@ export class IndicatorsExecutor implements INodeExecutor {
     for (const bar of parsed.bars) {
       window.add(bar);
     }
-    const payload = buildRollingWindowPayload(window);
+    const payload = buildRollingWindowPayload(window, requestedSymbol, requestedTimeframe);
     const rw = this.rollingWindowResults.get(node.id) ?? resultSuccess({});
-    Object.assign(rw.data, payload);
+    rw.data = payload;
     this.rollingWindowResults.set(node.id, rw);
     return rw;
   }

@@ -117,7 +117,12 @@ export async function updateRunStatusInRedis(
     updates.variable_revision = metadata.variableRevision;
   }
 
-  await RedisOps.hset(RedisKeys.userRun(userId, runId), updates);
+  const runKey = RedisKeys.userRun(userId, runId);
+  if (updates.completed_at) {
+    await RedisOps.pipeline().hset(runKey, updates).expire(runKey, RUN_TTL_SECONDS).exec();
+  } else {
+    await RedisOps.hset(runKey, updates);
+  }
 
   logger.debug({ runId, status }, "Updated run status in Redis");
 }

@@ -87,6 +87,7 @@ interface SubscriptionStats {
 
 interface WorkflowScopedSubscription {
   workflowId: string;
+  subscriptionWorkflowId?: string;
   workflowName?: string;
   source: string;
   streams: string[];
@@ -290,7 +291,6 @@ const MarketSubscriptions = () => {
             workflowId: wf.workflowId,
             node_id: wf.nodeId,
             registrationId: wf.registrationId,
-            preserveSubscriptions: true,
           }, session?.access_token);
         } else if (!wf.source || wf.source === "unknown") {
           response = await apiClient.delete(
@@ -392,7 +392,7 @@ const MarketSubscriptions = () => {
       type: "workflow",
       title: wf.registrationId ? `Stop the editor listener for ${wf.workflowName}?` : `Unsubscribe ${wf.workflowName}?`,
       description: wf.registrationId
-        ? "This will remove the editor receiver and keep the workflow’s broker subscriptions."
+        ? "This will stop the editor receiver and release its temporary subscriptions."
         : `This will stop ${wf.workflowName} from receiving market data for ${wf.streams.length} stream(s).`,
       onConfirm: () => handleUnsubscribeWorkflow(wf),
     });
@@ -911,12 +911,12 @@ const MarketSubscriptions = () => {
                                   stream,
                                   sub.source,
                                   sub.environment,
-                                  sub.workflowId,
+                                  sub.subscriptionWorkflowId ?? sub.workflowId,
                                 )
                               }
                               isUnsubscribing={
                                 unsubscribing ===
-                                `stream-${sub.workflowId}-${stream}`
+                                `stream-${sub.subscriptionWorkflowId ?? sub.workflowId}-${stream}`
                               }
                             />
                           ))}
@@ -956,9 +956,12 @@ const MarketSubscriptions = () => {
                         sub.source === primarySource &&
                         sub.streams?.includes(stream),
                     );
-                  const environment =
-                    (primarySource && data?.environment[primarySource]) ||
-                    workflowScopedMatch?.environment;
+                  const scopedOwner = primarySource && data?.userSubscriptions[primarySource]?.includes(stream)
+                    ? undefined
+                    : workflowScopedMatch?.subscriptionWorkflowId ?? workflowScopedMatch?.workflowId;
+                  const environment = scopedOwner
+                    ? workflowScopedMatch?.environment
+                    : primarySource && data?.environment[primarySource];
 
                   return (
                     <StreamBadgeWithTooltip
@@ -971,9 +974,10 @@ const MarketSubscriptions = () => {
                           stream,
                           primarySource,
                           environment,
+                          scopedOwner,
                         )
                       }
-                      isUnsubscribing={unsubscribing === `stream-${stream}`}
+                      isUnsubscribing={unsubscribing === (scopedOwner ? `stream-${scopedOwner}-${stream}` : `stream-${stream}`)}
                     />
                   );
                 })

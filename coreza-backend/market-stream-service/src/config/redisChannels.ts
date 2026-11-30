@@ -95,6 +95,10 @@ export const REDIS_CHANNELS = {
     `listener:userId:${userId}:workflowId:${workflowId}:${nodeId}`,
   TestListenerRouting: (userId: string, workflowId: string) =>
     `test-listener:userId:${userId}:workflowId:${workflowId}`,
+  EditorSubscriptionOwner: (workflowId: string, registrationId: string) =>
+    `editor~${workflowId}~${registrationId}`,
+  editorListenerDeadlines: "md:editor-listener:deadlines",
+  editorListenerStopped: (member: string) => `md:editor-listener:stopped:${member}`,
 
   // listener result (stores captured market event)
   ListenerResult: (userId: string, workflowId: string, nodeId: string) =>

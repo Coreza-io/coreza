@@ -12,6 +12,7 @@ import { getRedisCache } from "../config/redis";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
+import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 
 /**
  * RunSyncService - Periodically syncs workflow runs from Redis to Supabase
@@ -30,6 +31,8 @@ export class RunSyncService {
   private syncInterval: NodeJS.Timeout | null = null;
   private readonly SYNC_INTERVAL_MS = 10000; // 10 seconds
   private readonly BATCH_SIZE = 500;
+  private readonly runRepository = new WorkflowRunRepository();
+  private nextHistoryCleanupAt = 0;
   private isRunning = false;
 
   private constructor() {}
@@ -253,6 +256,16 @@ export class RunSyncService {
     } catch (error) {
       logger.error({ err: error }, "RunSyncService error during sync");
     } finally {
+      if (this.syncInterval && Date.now() >= this.nextHistoryCleanupAt) {
+        this.nextHistoryCleanupAt = Date.now() + 60_000;
+        try {
+          if (await this.runRepository.expireExecutionHistory()) {
+            this.nextHistoryCleanupAt = Date.now();
+          }
+        } catch (error) {
+          logger.error({ err: error }, "Failed to expire execution history");
+        }
+      }
       this.isRunning = false;
     }
   }

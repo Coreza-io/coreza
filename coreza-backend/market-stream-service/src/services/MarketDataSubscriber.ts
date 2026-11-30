@@ -56,6 +56,7 @@ interface TestListenerRegistration {
   workflowId: string;
   registrationId: string;
   expiresAt?: number;
+  subscriptionWorkflowId?: string;
 }
 
 interface WorkflowRegistration {
@@ -349,7 +350,17 @@ export class MarketDataSubscriber {
   async unregisterWorkflow(userId: string, workflowId: string, expectedRegistrationId?: string): Promise<void> {
     const release = await this.lockRegistration(workflowId);
     try {
-      if (expectedRegistrationId && this.registrations.get(workflowId)?.testListener?.registrationId !== expectedRegistrationId) return;
+      const registration = this.registrations.get(workflowId);
+      if (expectedRegistrationId && !registration) {
+        const { pub } = this.ensureRedisConnections();
+        const key = REDIS_CHANNELS.workflowRegistration(userId, workflowId);
+        const persisted = await pub.get(key);
+        if (persisted && JSON.parse(persisted)?.testListener?.registrationId === expectedRegistrationId) {
+          await pub.del(key);
+        }
+        return;
+      }
+      if (expectedRegistrationId && registration?.testListener?.registrationId !== expectedRegistrationId) return;
       await this.unregisterWorkflowLocked(userId, workflowId);
     } finally {
       release();
@@ -408,6 +419,19 @@ export class MarketDataSubscriber {
     }
   }
 
+  private async releaseExpiredListener(userId: string, workflowId: string, listener: TestListenerRegistration): Promise<void> {
+    if (!listener.subscriptionWorkflowId) return;
+    const { pub } = this.ensureRedisConnections();
+    await pub.publish(REDIS_CHANNELS.controlUnregister, JSON.stringify({
+      action: "unregister_workflow",
+      userId,
+      workflowId,
+      isTestListener: true,
+      registrationId: listener.registrationId,
+      subscriptionWorkflowId: listener.subscriptionWorkflowId,
+    }));
+  }
+
   /**
    * Restore workflow registrations from Redis on startup
    */
@@ -432,12 +456,15 @@ export class MarketDataSubscriber {
           const registration = JSON.parse(data) as PersistedRegistration;
           if (registration.testListener) {
             const listener = JSON.parse(await getRedisCache().get(registration.workflowId) ?? "null");
-            if (listener?.registrationId !== registration.testListener.registrationId || listener.nodeId !== registration.nodeId) {
+            if (listener?.registrationId !== registration.testListener.registrationId ||
+                listener.nodeId !== registration.nodeId ||
+                Date.now() >= (registration.testListener.expiresAt ?? Infinity)) {
               await pub.del(key);
+              await this.releaseExpiredListener(registration.userId, registration.workflowId, registration.testListener);
               continue;
             }
           }
-          const inferredTradingNativeStreams = computeTradingNativeStreams(
+          const inferredTradingNativeStreams = registration.testListener ? [] : computeTradingNativeStreams(
             String(registration.source),
             registration.marketType ||
               ((registration.streams || []).includes("executionReport")
@@ -1295,63 +1322,35 @@ export class MarketDataSubscriber {
     userId: string,
     workflowId: string,
     streamsToRemove: string[],
+    expectedRegistrationId?: string,
   ): Promise<void> {
-    const registration = this.registrations.get(workflowId);
+    const release = await this.lockRegistration(workflowId);
+    try {
+      const registration = this.registrations.get(workflowId);
+      if (!registration || registration.userId !== userId ||
+          (expectedRegistrationId && registration.testListener?.registrationId !== expectedRegistrationId)) return;
 
-    if (!registration) {
-      console.warn(
-        `⚠️ [MarketDataSubscriber] No registration found for workflow ${workflowId}`,
-      );
-      return;
-    }
-
-    console.log(
-      `➖ [MarketDataSubscriber] Removing streams from workflow ${workflowId}:`,
-      streamsToRemove,
-    );
-
-    const redisStreamsToRemove = new Set<string>();
-    for (const stream of streamsToRemove) {
-      if (!registration.streams.has(stream)) {
-        continue;
+      const previousChannels = this.getRedisSubscriptionStreams(registration);
+      for (const stream of streamsToRemove) {
+        registration.streams.delete(stream);
+        registration.tradingNativeStreams.delete(stream);
       }
-
-      registration.streams.delete(stream);
-      registration.tradingNativeStreams.delete(stream);
-      redisStreamsToRemove.add(stream);
-      if (registration.interval) {
-        redisStreamsToRemove.add(
-          this.stripAggregationInterval(stream, registration.interval),
-        );
-      }
-    }
-
-    for (const stream of redisStreamsToRemove) {
-      const workflows = this.streamWorkflows.get(stream);
-      if (workflows) {
-        workflows.delete(workflowId);
-
-        if (workflows.size === 0) {
-          const channel = REDIS_CHANNELS.streamData(stream);
-          const { sub } = this.ensureRedisConnections();
-          await sub.unsubscribe(channel);
+      const remainingChannels = new Set(this.getRedisSubscriptionStreams(registration));
+      for (const stream of previousChannels) {
+        if (remainingChannels.has(stream)) continue;
+        const workflows = this.streamWorkflows.get(stream);
+        workflows?.delete(workflowId);
+        if (workflows?.size === 0) {
+          await this.ensureRedisConnections().sub.unsubscribe(REDIS_CHANNELS.streamData(stream));
           this.streamWorkflows.delete(stream);
-          console.log(
-            `📊 [MarketDataSubscriber] Unsubscribed from Redis channel: ${channel}`,
-          );
         }
       }
-    }
 
-    if (registration.streams.size === 0) {
-      await this.unregisterWorkflow(userId, workflowId);
-      return;
+      if (registration.streams.size) await this.persistRegistration(registration);
+      else await this.unregisterWorkflowLocked(userId, workflowId);
+    } finally {
+      release();
     }
-
-    await this.persistRegistration(registration);
-    console.log(
-      `✅ [MarketDataSubscriber] Removed ${streamsToRemove.length} stream(s) from workflow ${workflowId}`,
-    );
   }
 
   /**
@@ -1419,7 +1418,7 @@ export class MarketDataSubscriber {
    */
   getRegisteredWorkflowIdsForUser(userId: string): string[] {
     return Array.from(this.registrations.values())
-      .filter((registration) => registration.userId === userId)
+      .filter((registration) => registration.userId === userId && !registration.testListener)
       .map((registration) => registration.workflowId);
   }
 

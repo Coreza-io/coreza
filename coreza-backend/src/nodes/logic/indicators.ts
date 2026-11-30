@@ -49,6 +49,22 @@ export interface IndicatorInput {
 }
 
 export type IndicatorResult = NodeResult<unknown>;
+
+export function withIndicatorSeries(
+  result: IndicatorResult,
+  { symbol, timeframe }: Record<string, unknown>,
+): IndicatorResult {
+  if (result.status !== "success" || !isUnknownRecord(result.data)) return result;
+  return {
+    ...result,
+    data: {
+      ...result.data,
+      ...(typeof symbol === "string" && symbol.trim() ? { symbol } : {}),
+      ...(typeof timeframe === "string" && timeframe.trim() ? { timeframe } : {}),
+    },
+  };
+}
+
 export type IndicatorValue = number | Record<string, unknown>;
 
 export interface IndicatorOutput {

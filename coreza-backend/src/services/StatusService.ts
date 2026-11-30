@@ -52,6 +52,7 @@ export interface WorkflowRegistration {
 
 export interface WorkflowScopedSubscription {
   workflowId: string;
+  subscriptionWorkflowId?: string;
   workflowName?: string;
   source: string;
   symbols: string[];
@@ -82,7 +83,7 @@ export class StatusService {
    * Get all gateway states for a user
    */
   static async getGatewayStates(userId: string): Promise<GatewayState[]> {
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
     const gatewayKeys = await redis.keys(
       REDIS_KEY_PATTERNS.userGatewayStates(userId),
     );
@@ -225,7 +226,7 @@ export class StatusService {
     streams: Record<string, string[]>;
     environments: Record<string, string>;
   }> {
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
     const streams: Record<string, string[]> = {};
     const environments: Record<string, string> = {};
 
@@ -259,7 +260,7 @@ export class StatusService {
   static async getWorkflowScopedSubscriptions(
     userId: string,
   ): Promise<WorkflowScopedSubscription[]> {
-    const redis = getRedisCache();
+    const redis = getRedisQueue();
     const subscriptionsMap = new Map<string, WorkflowScopedSubscription>();
     const workflowIds = new Set<string>();
 
@@ -274,11 +275,13 @@ export class StatusService {
         /sub:userId:[^:]+:scope:workflow:workflowId:([^:]+):([^:]+):([^:]+):streams$/,
       );
       if (match) {
-        const [, workflowId, source, environment] = match;
+        const [, owner, source, environment] = match;
+        const editorOwner = /^editor~([^~]+)~([^~]+)$/.exec(owner);
+        const workflowId = editorOwner?.[1] ?? owner;
         //const source = sourceEvent.split("_")[0];
         const streamNames = await redis.smembers(key);
         if (streamNames.length > 0) {
-          const mapKey = `${workflowId}:${source}`;
+          const mapKey = `${owner}:${source}:${environment}`;
           // Extract symbols from stream names
           const extractedSymbols = new Set<string>();
           for (const streamName of streamNames) {
@@ -287,6 +290,7 @@ export class StatusService {
           }
           subscriptionsMap.set(mapKey, {
             workflowId,
+            ...(editorOwner && { subscriptionWorkflowId: owner }),
             source,
             symbols: Array.from(extractedSymbols),
             streams: streamNames,

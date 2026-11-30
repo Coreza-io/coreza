@@ -901,7 +901,6 @@ export function useNodeExecution({
                 fieldState,
                 nodeId: nodeId!,
                 workflowId: workflowId!,
-                batch: Boolean(streamRegistrationId),
                 registrationId: typeof responseResult.data?.registrationId === "string" ? responseResult.data.registrationId : undefined,
               }),
               listeningDeps,

@@ -71,14 +71,12 @@ export const buildStreamingTriggerListeningConfig = ({
   fieldState,
   nodeId,
   workflowId,
-  batch,
   registrationId,
 }: {
   definition: NodeDefinition;
   fieldState: Record<string, any>;
   nodeId: string;
   workflowId: string;
-  batch?: boolean;
   registrationId?: string;
 }): ListeningConfig => {
   const streamingConfig = definition?.streamingConfig ?? {};
@@ -109,7 +107,6 @@ export const buildStreamingTriggerListeningConfig = ({
       testListenWorkflowId: workflowId,
       testListenNodeId: nodeId,
       testListenRegistrationId: registrationId,
-      testListenBatch: batch,
       testListenSource: fieldState.source || definition?.subCategory,
     }),
     isDataReceived: () => false,

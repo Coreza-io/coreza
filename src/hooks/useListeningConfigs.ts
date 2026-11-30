@@ -24,10 +24,8 @@ const renderRecoveryEndpoint = (
   nodeId: string,
 ): string =>
   template
-    .replace(/\{\{\s*workflowId\s*\}\}/g, workflowId)
-    .replace(/\{\{\s*node_id\s*\}\}/g, nodeId)
-    .replace(/\{\{\s*workflowId\s*\}\}/g, workflowId)
-    .replace(/\{\{\s*nodeId\s*\}\}/g, nodeId);
+    .replace(/\{\{\s*(?:workflowId|workflow_id)\s*\}\}/g, encodeURIComponent(workflowId))
+    .replace(/\{\{\s*(?:nodeId|node_id)\s*\}\}/g, encodeURIComponent(nodeId));
 
 export const buildWebhookListeningConfig = ({
   definition,

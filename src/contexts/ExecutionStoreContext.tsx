@@ -66,7 +66,7 @@ export const ExecutionStoreProvider = ({ children }: { children: React.ReactNode
 
   const publishSocketUpdate = useCallback((nodeId: string, patch: Partial<NodeExecutionData>) => {
     const { output, ...flags } = patch;
-    publishNodeResult(output, { nodeId, isCurrent: () => !!getNodeById(nodeId),
+    return publishNodeResult(output, { nodeId, isCurrent: () => !!getNodeById(nodeId),
       updateNodeData, store: storeRef.current!, notify: notifyUpdate }, flags);
   }, [getNodeById, updateNodeData, notifyUpdate]);
 
@@ -223,10 +223,11 @@ export const ExecutionStoreProvider = ({ children }: { children: React.ReactNode
                   // Replay belongs to its HTTP request. A shared user socket has
                   // no panel/session ownership and cannot safely publish it.
                   if (!shouldPublishLiveStreamEvent(existingData, isReplay, eventEntryId)) return;
-                  publishSocketUpdate(nodeId, {
+                  const output = publishSocketUpdate(nodeId, {
                     output: resultState("streaming", data, { meta: { timestamp: message.timestamp ?? new Date().toISOString() } }),
                     ...(eventEntryId ? { lastStreamEntryId: eventEntryId } : {}),
                   });
+                  if (output && !isReplay) storeRef.current.publishStreamEvent(nodeId, output);
                   debugLog(
                     isReplay
                       ? '🔁 [ExecutionStore] Replayed event for:'

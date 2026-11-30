@@ -1,4 +1,4 @@
-import { hasStreamingData } from "./nodeResult";
+import { hasStreamingData, type NodeResult } from "./nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -786,6 +786,21 @@ export class WorkflowExecutor {
       onBarHasMore: false,
     };
 
+    const signal = this.executionAbortController.signal;
+    const streamStops = new Map<string, () => void>();
+    const streamEvents: { nodeId: string; output: NodeResult }[] = [];
+    let streamEvent: (typeof streamEvents)[number] | undefined;
+    let wakeStream: (() => void) | undefined;
+    const wake = () => wakeStream?.();
+    let streamOverflow = false;
+    const unsubscribeStream = this.nodeStore.subscribeStreamEvents((nodeId, output) => {
+      if (signal.aborted || !streamStops.has(nodeId) || !hasStreamingData(output)) return;
+      if (streamEvents.length >= 1000) streamOverflow = true;
+      else streamEvents.push({ nodeId, output });
+      wake();
+    });
+    signal.addEventListener("abort", wake);
+
     const delayMs = Math.round((this.context.executeAllNodeDelaySeconds ?? DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS) * 1000);
     const runInnerQueue = async () => {
       while (queue.length) {
@@ -828,9 +843,29 @@ export class WorkflowExecutor {
         const nodeStart = performance.now();
 
         try {
+          const definition = node.data.definition as { executionMode?: string; node_type?: string; streamingConfig?: { listeningFlag?: string } } | undefined;
+          const isStreamTrigger = definition?.executionMode === "streaming" && definition.node_type === "trigger"
+            && node.data.pinnedOutput == null;
+          if (isStreamTrigger && streamEvent?.nodeId !== id) {
+            if (streamStops.has(id)) continue;
+            this.highlightEdges(id, undefined, true);
+            await this.invokeNormalNode(id);
+            if (signal.aborted) break;
+            const listeningFlag = definition.streamingConfig?.listeningFlag ?? "isTestListening";
+            const unsubscribe = this.nodeStore.subscribeNode(id, () => {
+              const state = this.nodeStore.getNodeData(id);
+              if (state[listeningFlag as keyof typeof state] !== false) return;
+              unsubscribe();
+              streamStops.delete(id);
+              wake();
+            });
+            streamStops.set(id, unsubscribe);
+            continue;
+          }
           // Check if this is a conditional target that should be explicitly triggered
           const isConditionalTarget = retryCount.has(id + "_conditional");
-          const result = await this.executeNode(
+          if (streamEvent?.nodeId === id) this.highlightEdges(id);
+          const result = streamEvent?.nodeId === id ? streamEvent.output : await this.executeNode(
             id,
             executed,
             isConditionalTarget,
@@ -996,6 +1031,8 @@ export class WorkflowExecutor {
 
           this.clearIncomingEdgePayloads(id);
           queue.length = 0;
+          // A failed event leaves the listener available for the next event.
+          if (streamEvent) break;
           this.edgePayload.clear();
           const message = error instanceof Error ? error.message : String(error);
           throw new Error(`Execution stopped at node ${id}: ${message}`);
@@ -1041,6 +1078,35 @@ export class WorkflowExecutor {
         barState.onBarHasMore = false;
 
         await runInnerQueue();
+      }
+
+      // Retain setup inputs at joins that are waiting on a stream.
+      const setupEdges = new Map(this.edgePayload);
+      while (!signal.aborted && (streamStops.size || streamEvents.length)) {
+        if (streamOverflow) throw new Error("Stream events arrived faster than Execute All could process them.");
+        streamEvent = streamEvents.shift();
+        if (!streamEvent) {
+          await new Promise<void>(resolve => { wakeStream = resolve; });
+          wakeStream = undefined;
+          continue;
+        }
+
+        const downstream = this.getDownstreamNodes(streamEvent.nodeId);
+        downstream.delete(streamEvent.nodeId);
+        for (const id of downstream) {
+          executed.delete(id);
+          failed.delete(id);
+          if (this.nodeById.get(id)?.data.pinnedOutput == null) batchResults.delete(id);
+          for (const edge of this.getIncomingEdges(id)) {
+            if (edge.source === streamEvent.nodeId || downstream.has(edge.source)) this.edgePayload.delete(edge.id);
+            else if (setupEdges.has(edge.id)) this.edgePayload.set(edge.id, setupEdges.get(edge.id));
+          }
+        }
+        this.nodeStore.clearNodeResults(downstream);
+        this.context.notifyExecutionStoreUpdate?.();
+        queue.push(streamEvent.nodeId);
+        await runInnerQueue();
+        streamEvent = undefined;
       }
 
       if (!this.isAutoExecuting) {
@@ -1090,6 +1156,10 @@ export class WorkflowExecutor {
         variant: "destructive",
       });
     } finally {
+      unsubscribeStream();
+      signal.removeEventListener("abort", wake);
+      for (const unsubscribe of streamStops.values()) unsubscribe();
+      if (streamStops.size) this.executionAbortController.abort();
       this.executionLockToken = undefined;
       this.batchResults = undefined;
       this.isAutoExecuting = false;

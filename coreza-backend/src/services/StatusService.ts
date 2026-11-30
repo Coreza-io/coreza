@@ -19,7 +19,7 @@
  * All Redis operations use keys from REDIS_CHANNELS for consistency.
  */
 
-import { getRedisCache } from "../config/redis";
+import { getRedisCache, getRedisQueue } from "../config/redis";
 import { REDIS_CHANNELS, REDIS_KEY_PATTERNS } from "../config/redisChannels";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
@@ -42,6 +42,8 @@ export interface WorkflowRegistration {
   workflowId: string;
   workflowName?: string;
   nodeId: string;
+  registrationId?: string;
+  streams: string[];
   symbols: string[];
   eventTypes: string[];
   source: string;
@@ -121,28 +123,31 @@ export class StatusService {
     userId: string,
   ): Promise<WorkflowRegistration[]> {
     const redis = getRedisCache();
-    const regKeys = await redis.keys(
+    const routingRedis = getRedisQueue();
+    const regKeys = await routingRedis.keys(
       REDIS_KEY_PATTERNS.userWorkflowRegistrations(userId),
     );
     const registrations: WorkflowRegistration[] = [];
     const workflowIds = new Set<string>();
 
     for (const key of regKeys) {
-      const regStr = await redis.get(key);
+      const regStr = await routingRedis.get(key);
       if (regStr) {
         try {
           const reg = JSON.parse(regStr);
+          const workflowId = reg.testListener?.workflowId ?? reg.workflowId;
+          if (typeof workflowId !== "string" || !workflowId) continue;
           registrations.push({
-            workflowId: reg.workflowId,
+            workflowId,
             nodeId: reg.nodeId,
+            registrationId: reg.testListener?.registrationId,
+            streams: reg.streams || [],
             symbols: reg.symbols || [],
             eventTypes: reg.eventTypes || [],
             source: reg.source || "unknown",
-            isActive: true,
+            isActive: reg.testListener?.expiresAt === undefined || Date.now() < reg.testListener.expiresAt,
           });
-          if (reg.workflowId) {
-            workflowIds.add(reg.workflowId);
-          }
+          workflowIds.add(workflowId);
         } catch (e) {
           logger.error(
             { key, error: e },
@@ -161,7 +166,7 @@ export class StatusService {
       workflowIds.add(workflowId);
 
       const alreadyIncluded = registrations.some(
-        (r) => r.workflowId === workflowId,
+        (r) => r.workflowId === workflowId && !r.registrationId,
       );
       if (!alreadyIncluded) {
         // Try to get additional info from stream filter
@@ -186,6 +191,7 @@ export class StatusService {
         registrations.push({
           workflowId,
           nodeId: "",
+          streams: [],
           symbols: [],
           eventTypes,
           source,

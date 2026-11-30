@@ -1195,6 +1195,7 @@ router.post("/unregister", async (req, res) => {
         isTestListener: true,
         registrationId: expectedRegistrationId,
       });
+      await RegistrationService.deleteEditorRoutingRecord(userId, workflowId, node_id, expectedRegistrationId);
     }
 
     console.log(`🛑 Stopped listener: ${workflowId}:${node_id}`);

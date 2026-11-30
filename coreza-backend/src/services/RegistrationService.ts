@@ -90,6 +90,24 @@ export class RegistrationService {
     return value ? JSON.parse(value) as ListenerData : null;
   }
 
+  static async deleteEditorRoutingRecord(
+    userId: string,
+    workflowId: string,
+    nodeId: string,
+    registrationId: string,
+  ): Promise<void> {
+    const routingId = REDIS_CHANNELS.TestListenerRouting(userId, workflowId);
+    await getRedisQueue().eval(
+      `local value = redis.call('GET', KEYS[1])
+       if not value then return 0 end
+       local receiver = cjson.decode(value)
+       if receiver.nodeId ~= ARGV[1] or not receiver.testListener
+          or receiver.testListener.registrationId ~= ARGV[2] then return 0 end
+       return redis.call('DEL', KEYS[1])`,
+      1, REDIS_CHANNELS.workflowRegistration(userId, routingId), nodeId, registrationId,
+    );
+  }
+
   /** Claim startup before any broker subscription can be changed by a second request. */
   static async claimEditorListenerStartup(
     userId: string,

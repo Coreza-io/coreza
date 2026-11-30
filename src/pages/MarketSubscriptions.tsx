@@ -72,6 +72,7 @@ interface WorkflowSubscription {
   workflowId: string;
   workflowName: string;
   nodeId: string;
+  registrationId?: string;
   streams: string[];
   source: string;
   isActive: boolean;
@@ -105,6 +106,8 @@ interface SubscriptionStatus {
 // Derived from broker registry — no hardcoded broker lists
 const sourceColors = (source: string) => getSourceBadgeClasses(source);
 const sourceIcons = (source: string) => getSourceEmoji(source);
+const receiverActionId = (workflow: WorkflowSubscription) =>
+  `workflow-${workflow.workflowId}-${workflow.nodeId}-${workflow.registrationId ?? "live"}`;
 
 const MarketSubscriptions = () => {
   const { user, session } = useAuth();
@@ -279,11 +282,17 @@ const MarketSubscriptions = () => {
     async (wf: WorkflowSubscription) => {
       if (!user) return;
 
-      setUnsubscribing(`workflow-${wf.workflowId}-${wf.nodeId}`);
+      setUnsubscribing(receiverActionId(wf));
       try {
-        // Use fallback endpoint when source is unknown
         let response: Response;
-        if (!wf.source || wf.source === "unknown") {
+        if (wf.registrationId) {
+          response = await apiClient.post("/stream/unregister", {
+            workflowId: wf.workflowId,
+            node_id: wf.nodeId,
+            registrationId: wf.registrationId,
+            preserveSubscriptions: true,
+          }, session?.access_token);
+        } else if (!wf.source || wf.source === "unknown") {
           response = await apiClient.delete(
             `/stream/workflows/${wf.workflowId}/unsubscribe`,
             session?.access_token,
@@ -303,14 +312,14 @@ const MarketSubscriptions = () => {
         if (!response.ok) throw new Error("Failed to unsubscribe");
 
         toast({
-          title: "Unsubscribed",
-          description: `${wf.workflowName} removed from market data`,
+          title: wf.registrationId ? "Editor listener stopped" : "Unsubscribed",
+          description: wf.registrationId ? undefined : `${wf.workflowName} removed from market data`,
         });
         fetchStatus(false);
       } catch (error) {
         toast({
           title: "Error",
-          description: "Failed to unsubscribe workflow",
+          description: wf.registrationId ? "Failed to stop editor listener" : "Failed to unsubscribe workflow",
           variant: "destructive",
         });
       } finally {
@@ -381,8 +390,10 @@ const MarketSubscriptions = () => {
     setConfirmDialog({
       open: true,
       type: "workflow",
-      title: `Unsubscribe ${wf.workflowName}?`,
-      description: `This will stop ${wf.workflowName} from receiving market data for ${wf.streams.length} stream(s).`,
+      title: wf.registrationId ? `Stop the editor listener for ${wf.workflowName}?` : `Unsubscribe ${wf.workflowName}?`,
+      description: wf.registrationId
+        ? "This will remove the editor receiver and keep the workflow’s broker subscriptions."
+        : `This will stop ${wf.workflowName} from receiving market data for ${wf.streams.length} stream(s).`,
       onConfirm: () => handleUnsubscribeWorkflow(wf),
     });
   };
@@ -703,6 +714,7 @@ const MarketSubscriptions = () => {
                       <TableRow key={`${wf.workflowId}-${wf.nodeId}-${idx}`}>
                         <TableCell className="font-medium">
                           {wf.workflowName}
+                          {wf.registrationId && <div className="text-xs text-muted-foreground">Editor listener</div>}
                         </TableCell>
                         <TableCell>
                           <Badge
@@ -749,11 +761,11 @@ const MarketSubscriptions = () => {
                               onClick={() => confirmUnsubscribeWorkflow(wf)}
                               disabled={
                                 unsubscribing ===
-                                `workflow-${wf.workflowId}-${wf.nodeId}`
+                                receiverActionId(wf)
                               }
                             >
                               {unsubscribing ===
-                              `workflow-${wf.workflowId}-${wf.nodeId}` ? (
+                              receiverActionId(wf) ? (
                                 <Loader2 className="h-4 w-4 animate-spin" />
                               ) : (
                                 <X className="h-4 w-4" />

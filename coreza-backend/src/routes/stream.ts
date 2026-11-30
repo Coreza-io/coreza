@@ -822,18 +822,31 @@ router.post("/:source/register", async (req, res) => {
 
     // Startup can wait for trading, news, and market subscriptions before gateway registration.
     const startupTtlSeconds = Math.ceil((3 * SUBSCRIPTION_READY_TIMEOUT_MS + 20_000) / 1000);
-    releaseStartup = await RegistrationService.claimEditorListenerStartup(userId, workflowId, startupTtlSeconds);
+    releaseStartup = await RegistrationService.claimEditorListenerStartup(userId, workflowId, node_id, startupTtlSeconds);
     if (!releaseStartup) {
       return res.status(409).json(resultFailure("This workflow already has a stream listener starting or active.", { data: null }));
     }
     if (res.destroyed) return;
 
+    if (mode === "subscribe" && marketstreamType.length > 0 && parsedSymbols.length === 0) {
+      return res.status(400).json(resultFailure("Subscribe mode requires at least one symbol for market streams", { data: null }));
+    }
+
+    // A manual preview or a closed editor can leave this node's previous run registered.
+    const previous = await RegistrationService.getEditorListener(userId, workflowId);
+    if (res.destroyed) return;
+    if (previous?.nodeId === node_id && previous.registrationId) {
+      await RegistrationService.publishUnregisterWorkflow({
+        userId,
+        workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId),
+        isTestListener: true,
+        registrationId: previous.registrationId,
+      });
+      await RegistrationService.deleteListener(userId, workflowId, node_id, previous.registrationId);
+    }
+
     // If subscribe mode, subscribe first and WAIT for readiness
     if (mode === "subscribe") {
-      if (marketstreamType.length > 0 && parsedSymbols.length === 0) {
-        return res.status(400).json(resultFailure("Subscribe mode requires at least one symbol for market streams", { data: null }));
-      }
-
       console.log(
         `📡 [ExecuteStreamNode] Subscribe mode - subscribing ${parsedSymbols.length} symbols`,
       );
@@ -1182,6 +1195,7 @@ router.post("/unregister", async (req, res) => {
         isTestListener: true,
         registrationId: expectedRegistrationId,
       });
+      await RegistrationService.deleteEditorRoutingRecord(userId, workflowId, node_id, expectedRegistrationId);
     }
 
     console.log(`🛑 Stopped listener: ${workflowId}:${node_id}`);

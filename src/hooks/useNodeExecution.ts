@@ -53,6 +53,7 @@ import {
   getEditorConsolidatorSeries,
   setEditorConsolidatorSeries,
   type NodeExecutionOutcome,
+  type NodeExecutionRequest,
 } from "@/services/editorNodeExecution";
 import { startManualAgentActivity } from "@/services/agentActivity";
 import { getEditorExecutionGeneration } from "@/utils/executionGeneration";
@@ -201,8 +202,9 @@ export function useNodeExecution({
   const buildPayload = useCallback(
     (
       fieldState: Record<string, any>,
-      selectedInputData: Record<string, any>,
+      selectedInputData: unknown,
       variableSnapshot?: VariableSnapshot,
+      batchResults?: ReadonlyMap<string, unknown>,
     ): Record<string, any> => {
       // Read nodes/edges imperatively when building payload - avoids subscription re-renders
       const nodes = getNodes();
@@ -212,15 +214,14 @@ export function useNodeExecution({
       const allNodeData: Record<string, any> = {};
 
       nodes.forEach((prevNode) => {
-        const displayName = prevNode.id;
-        // Prefer execution store
-        let nodeData = executionStore.getNodeData(prevNode.id).output;
-        if (nodeData === undefined) {
-          // fallback to static data if not yet executed
-          nodeData = prevNode.data?.pinnedOutput ?? (prevNode.data?.output !== undefined ? prevNode.data.output : prevNode.data ?? {});
+        if (batchResults) {
+          allNodeData[prevNode.id] = batchResults.get(prevNode.id);
+          return;
         }
-
-        allNodeData[displayName] = nodeData;
+        const runtime = executionStore.getNodeData(prevNode.id);
+        allNodeData[prevNode.id] = "output" in runtime
+          ? runtime.output
+          : prevNode.data?.pinnedOutput ?? (prevNode.data?.output !== undefined ? prevNode.data.output : prevNode.data ?? {});
       });
 
 
@@ -251,7 +252,9 @@ export function useNodeExecution({
 
       if (definition?.name === "Edit Fields") {
         payload.data = selectedInputData;
-        const snapshot = snapshotTypedExpressionContext(nodes, id => executionStore.getNodeData(id).output);
+        const snapshot = snapshotTypedExpressionContext(nodes, id =>
+          batchResults ? batchResults.get(id) : executionStore.getNodeData(id).output,
+        );
         const referencedNodes = new Set<string>();
         const expressionContexts: Record<string, unknown> = {};
         for (const [rowIndex, row] of (Array.isArray(payload.fields) ? payload.fields : []).entries()) {
@@ -421,8 +424,9 @@ export function useNodeExecution({
 
   // Main execution handler
   const executeAction = useCallback(
-    async (e?: React.FormEvent, inputOverride?: any, signal?: AbortSignal, executionGeneration?: number, allowedNodeIds?: ReadonlySet<string>, lockToken?: symbol): Promise<NodeExecutionOutcome> => {
-      if (e) e.preventDefault();
+    async ({
+      input: inputOverride, signal, executionGeneration, allowedNodeIds, lockToken, batchResults,
+    }: NodeExecutionRequest = {}): Promise<NodeExecutionOutcome> => {
       const outcomeNodeId = nodeId ?? "unknown";
       if (readOnlyRef.current) {
         return { nodeId: outcomeNodeId, status: "cancelled", reason: "Execution history is read-only." };
@@ -443,12 +447,10 @@ export function useNodeExecution({
       if (!executionIsCurrent()) {
         return { nodeId: outcomeNodeId, status: "cancelled", reason: "The editor execution changed." };
       }
-      const storedSelectedInput = selectedInputNodeId
-        ? executionStore.getNodeData(selectedInputNodeId).output
-        : undefined;
-      const currentSelectedInput = selectedInputNodeId && storedSelectedInput !== undefined
-        ? storedSelectedInput
-        : selectedInputData;
+      const selectedRuntime = selectedInputNodeId ? executionStore.getNodeData(selectedInputNodeId) : undefined;
+      const currentSelectedInput = batchResults && selectedInputNodeId
+        ? batchResults.get(selectedInputNodeId)
+        : selectedRuntime && "output" in selectedRuntime ? selectedRuntime.output : selectedInputData;
 
       // Pinned / manually edited output wins: skip the request entirely and
       // report the pinned value as this node's output.
@@ -535,7 +537,7 @@ export function useNodeExecution({
           await renewEditorVariables(variableScope);
           if (!executionIsCurrent()) return { nodeId: outcomeNodeId, status: "cancelled", reason: "Execution changed during variable initialization" };
         }
-        let payload = buildPayload(fieldState, effectiveInput, variables);
+        let payload = buildPayload(fieldState, effectiveInput, variables, batchResults);
         if (variables) payload.variableScope = variableScope;
         let consolidatorSeriesSignature: string | undefined;
         payload.node_id = nodeId;
@@ -991,9 +993,9 @@ export function useNodeExecution({
   useEffect(() => {
     const sessionId = data?.workflowSessionId;
     if (data?.readOnly || !sessionId || !nodeId) return;
-    return registerEditorNodeAction(sessionId, nodeId, ({ input, signal, executionGeneration, allowedNodeIds, lockToken } = {}) => {
-      if (signal?.aborted) return Promise.resolve({ nodeId, status: "cancelled", reason: "Execution was cancelled." });
-      return executeAction(undefined, input, signal, executionGeneration, allowedNodeIds, lockToken);
+    return registerEditorNodeAction(sessionId, nodeId, request => {
+      if (request?.signal?.aborted) return Promise.resolve({ nodeId, status: "cancelled", reason: "Execution was cancelled." });
+      return executeAction(request);
     });
   }, [data?.workflowSessionId, data?.readOnly, executeAction, nodeId]);
 

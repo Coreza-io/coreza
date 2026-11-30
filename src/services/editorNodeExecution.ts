@@ -26,6 +26,7 @@ export interface NodeExecutionOutcome {
 
 export interface NodeExecutionRequest {
   input?: unknown;
+  batchResults?: ReadonlyMap<string, unknown>;
   signal?: AbortSignal;
   allowedNodeIds?: ReadonlySet<string>;
   executionGeneration?: number;

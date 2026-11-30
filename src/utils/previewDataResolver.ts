@@ -38,11 +38,10 @@ export function buildPreviewData(
   previousNodes.forEach((prevNode) => {
     const displayName = prevNode.id;
 
-    let nodeData = executionStore.getNodeData(prevNode.id).output;
-    if (nodeData === undefined) {
-      nodeData = prevNode.data?.pinnedOutput != null ? readPublicNodeResult(prevNode.data.pinnedOutput)
-        : prevNode.data?.output !== undefined ? readPublicNodeResult(prevNode.data.output) : {};
-    }
+    const runtime = executionStore.getNodeData(prevNode.id);
+    const nodeData = "output" in runtime ? runtime.output
+      : prevNode.data?.pinnedOutput != null ? readPublicNodeResult(prevNode.data.pinnedOutput)
+      : prevNode.data?.output !== undefined ? readPublicNodeResult(prevNode.data.output) : {};
 
     if (typeof displayName === "string") {
       allNodeData[displayName] = nodeData;
@@ -57,9 +56,9 @@ export function buildPreviewData(
       return {};
     }
 
-    const storeOutput = executionStore.getNodeData(sourceId).output;
-    if (storeOutput !== undefined) {
-      return storeOutput;
+    const runtime = executionStore.getNodeData(sourceId);
+    if ("output" in runtime) {
+      return runtime.output;
     }
 
     return srcNode.data?.pinnedOutput != null ? readPublicNodeResult(srcNode.data.pinnedOutput)

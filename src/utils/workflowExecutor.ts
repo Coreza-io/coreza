@@ -28,6 +28,7 @@ export interface ExecutorContext {
   setExecutionVisuals?: (progress: ExecutionVisualSnapshot | null) => void;
   toast: (params: any) => void;
   executionStore: ExecutionContext;
+  notifyExecutionStoreUpdate?: () => void;
   nodeActions?: EditorNodeActionSnapshot;
   executeAllNodeDelaySeconds?: number;
   executeNode?: (
@@ -69,6 +70,7 @@ export class WorkflowExecutor {
   >();
   private edgePayload = new Map<string, any>();
   private executionLockToken?: symbol;
+  private batchResults?: Map<string, unknown>;
   private executionAbortController = new AbortController();
   private visualFrame: number | null = null;
   private pendingVisual: ExecutionVisualSnapshot | null = null;
@@ -123,7 +125,10 @@ export class WorkflowExecutor {
     const sessionId = node?.data?.workflowSessionId;
     if (typeof sessionId !== "string") throw new Error(`Node ${nodeId} has no editor session.`);
     const input = this.nodeStore.getNodeData(nodeId).input;
-    const request = { input, lockToken: this.executionLockToken, signal: this.executionAbortController.signal };
+    const request = {
+      input, batchResults: this.batchResults,
+      lockToken: this.executionLockToken, signal: this.executionAbortController.signal,
+    };
     const outcome = await (this.context.nodeActions
       ? this.context.nodeActions.execute(nodeId, request)
       : executeEditorNode(sessionId, nodeId, request));
@@ -755,6 +760,8 @@ export class WorkflowExecutor {
 
     const executed = new Set<string>();
     const failed = new Set<string>();
+    // The editor store also receives asynchronous listener updates.
+    const batchResults = new Map<string, unknown>();
     const retryCount = new Map<string, number>();
     const MAX_RETRIES = this.context.nodes.length * 2;
 
@@ -828,6 +835,7 @@ export class WorkflowExecutor {
             executed,
             isConditionalTarget,
           );
+          batchResults.set(id, result);
           if (node.type === "Loop") {
             const nodeData = this.nodeStore.getNodeData(node.id);
             const isFinalBatch = nodeData.done;
@@ -998,6 +1006,12 @@ export class WorkflowExecutor {
     let wasStopped = false;
 
     try {
+      this.batchResults = batchResults;
+      for (const [id, node] of this.nodeById) {
+        if (node.data.pinnedOutput != null) batchResults.set(id, node.data.pinnedOutput);
+      }
+      this.nodeStore.clearNodeResults(this.nodeById.keys());
+      this.context.notifyExecutionStoreUpdate?.();
       // Phase 1: Full DAG execution (BacktestInit → OnBar → downstream)
       await runInnerQueue();
 
@@ -1008,19 +1022,20 @@ export class WorkflowExecutor {
           break;
         }
 
-        const downstream = this.getDownstreamNodes(
-          barState.onBarNodeId,
-          new Set(),
-        );
+        const downstream = this.getDownstreamNodes(barState.onBarNodeId);
+        downstream.add(barState.onBarNodeId);
         for (const downId of downstream) {
           executed.delete(downId);
           failed.delete(downId);
+          if (this.nodeById.get(downId)?.data.pinnedOutput == null) batchResults.delete(downId);
           this.clearIncomingEdgePayloads(downId);
         }
 
-        executed.delete(barState.onBarNodeId);
-        failed.delete(barState.onBarNodeId);
-        this.clearIncomingEdgePayloads(barState.onBarNodeId);
+        const { input } = this.nodeStore.getNodeData(barState.onBarNodeId);
+        this.nodeStore.clearNodeResults(downstream);
+        // OnBar's input comes from setup, which runs once for the batch.
+        this.nodeStore.setNodeData(barState.onBarNodeId, { input });
+        this.context.notifyExecutionStoreUpdate?.();
 
         queue.push(barState.onBarNodeId);
         barState.onBarHasMore = false;
@@ -1076,6 +1091,7 @@ export class WorkflowExecutor {
       });
     } finally {
       this.executionLockToken = undefined;
+      this.batchResults = undefined;
       this.isAutoExecuting = false;
       this.clearVisuals();
     }

@@ -454,7 +454,7 @@ export class WorkflowExecutor {
   private highlightEdges(nodeId: string, selectedEdges?: readonly Edge[], streamingWaiting = false): void {
     const connected = selectedEdges ?? this.context.edges.filter(
       (edge) => (edge.target === nodeId &&
-        (!this.isBranchNodeId(edge.source) || this.edgePayload.has(edge.id))) ||
+        (this.edgePayload.has(edge.id) || (!this.isAutoExecuting && !this.isBranchNodeId(edge.source)))) ||
         (edge.source === nodeId && !this.isBranchNodeId(nodeId)),
     );
     this.publishVisual({ nodeId, edgeIds: connected.map(({ id }) => id), streamingWaiting });
@@ -868,7 +868,7 @@ export class WorkflowExecutor {
         try {
           if (id === streamTrigger?.id && !streamEvent) {
             if (unsubscribeListenerStop) continue;
-            this.highlightEdges(id, undefined, true);
+            this.highlightEdges(id, [], true);
             streamRegistrationId = crypto.randomUUID();
             await this.invokeNormalNode(id, listenerController.signal, streamRegistrationId);
             if (signal.aborted) break;
@@ -1126,7 +1126,7 @@ export class WorkflowExecutor {
         if (streamOverflow) throw new Error("Stream events arrived faster than Execute All could process them.");
         streamEvent = streamEvents.shift();
         if (!streamEvent) {
-          this.highlightEdges(streamTrigger.id, undefined, true);
+          this.highlightEdges(streamTrigger.id, [], true);
           await new Promise<void>(resolve => { wakeStream = resolve; });
           wakeStream = undefined;
           continue;
@@ -1203,6 +1203,7 @@ export class WorkflowExecutor {
         variant: "destructive",
       });
     } finally {
+      this.clearVisuals();
       unsubscribeStream();
       signal.removeEventListener("abort", wake);
       signal.removeEventListener("abort", stopListeners);
@@ -1218,7 +1219,6 @@ export class WorkflowExecutor {
       this.executionLockToken = undefined;
       this.batchResults = undefined;
       this.isAutoExecuting = false;
-      this.clearVisuals();
     }
   }
 

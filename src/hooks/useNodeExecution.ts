@@ -32,7 +32,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { getEditorVariableSnapshot, publishEditorVariableSnapshot } from "@/services/editorNodeExecution";
 import { isTypedEditFieldRow } from "../../coreza-backend/src/nodes/logic/typedEditFieldRow";
 import { compileEditTemplate } from "../../coreza-backend/src/nodes/logic/editTemplate";
-import { getAllUpstreamNodes, getDownstreamNodeIds } from "@/utils/getAllUpstreamNodes";
+import { getAllUpstreamNodes } from "@/utils/getAllUpstreamNodes";
 import { useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "@/lib/apiClient";
 import { createListeningHandler } from "@/hooks/useListeningHandler";
@@ -933,10 +933,6 @@ export function useNodeExecution({
         }
 
         const finalOutput = toPublicNodeResult(overrideOutput != null ? readNodeResult(overrideOutput) : outputData);
-        if (executionScope.mode === "manual" && definition?.name === "OnBar" && executionIsCurrent()
-          && finalOutput.status === "success" && finalOutput.data?.BarSeries?.length) {
-          executionStore.clearNodeResults(getDownstreamNodeIds(outcomeNodeId, getEdges()));
-        }
         publishNodeResult(finalOutput, {
           nodeId: nodeId!, isCurrent: executionIsCurrent, updateNodeData, store: executionStore,
           notify: notifyExecutionStoreUpdate, setLastOutput,

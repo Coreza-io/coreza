@@ -19,8 +19,7 @@ import {
   isIndicatorStateCompatible,
   requiredWarmupBars,
 } from "../engine";
-import { IndicatorResult, IndicatorService, toIndicatorOutput } from "../nodes/logic/indicators";
-import { fillCandleMetadata } from "../marketData/candleMetadata";
+import { IndicatorResult, IndicatorService, toIndicatorOutput, withIndicatorSeries } from "../nodes/logic/indicators";
 
 const router = express.Router();
 const initializeIndicatorsExecutor = new InitializeIndicatorsExecutor();
@@ -48,11 +47,22 @@ async function executeIndicatorWithState(
   req: express.Request,
   batchCalculate: (input: any) => Promise<IndicatorResult>,
 ): Promise<IndicatorResult> {
+  const result = await calculateIndicatorWithState(indicatorType, req, batchCalculate);
+  return withIndicatorSeries(result, req.body);
+}
+
+async function calculateIndicatorWithState(
+  indicatorType: string,
+  req: express.Request,
+  batchCalculate: (input: any) => Promise<IndicatorResult>,
+): Promise<IndicatorResult> {
   const userId = req.user?.id;
-  const params = fillCandleMetadata(req.body);
-  const { workflowId, symbol, timeframe, node_id } = params;
+  const workflowId = req.body.workflowId;
   const executionId =
-    params.executionId || params.workflowSessionId || workflowId;
+    req.body.executionId || req.body.workflowSessionId || workflowId;
+  const symbol = req.body.symbol;
+  const timeframe = req.body.timeframe;
+  const node_id = req.body.node_id;
 
   if (userId && workflowId && executionId && symbol && timeframe) {
     const key = buildIndicatorKey(
@@ -64,14 +74,14 @@ async function executeIndicatorWithState(
       node_id,
     );
 
-    const candles = parseCandles(params.candle_data);
+    const candles = parseCandles(req.body.candle_data);
     const session = BacktestSessionManager.getInstance().getEditorSession(userId, workflowId, executionId);
     const backtestState = session?.stateManager;
     if (session && backtestState) {
       let state = backtestState.getStateSync(key);
       if (candles.length > 0) {
-        if (!state || !isIndicatorStateCompatible(state, indicatorType, params)) {
-          state = backtestState.warmUpSync(key, indicatorType, params, candles);
+        if (!state || !isIndicatorStateCompatible(state, indicatorType, req.body)) {
+          state = backtestState.warmUpSync(key, indicatorType, req.body, candles);
           state.warmupCompleted = !session.isWarmingUp;
         } else {
           for (const bar of candles) state = backtestState.updateSync(key, bar);
@@ -82,13 +92,13 @@ async function executeIndicatorWithState(
     let state = await indicatorStateManager.getState(key);
     if (
       state &&
-      !isIndicatorStateCompatible(state, indicatorType, params) &&
+      !isIndicatorStateCompatible(state, indicatorType, req.body) &&
       candles.length > 0
     ) {
       state = await indicatorStateManager.warmUp(
         key,
         indicatorType,
-        params,
+        req.body,
         candles,
       );
     }
@@ -114,17 +124,17 @@ async function executeIndicatorWithState(
     }
   }
 
-  const result = await batchCalculate(params);
+  const result = await batchCalculate(req.body);
   if (result.status === "error" || !Array.isArray(result.data)) return result;
   const series = result.data;
-  const required = requiredWarmupBars(indicatorType, params);
+  const required = requiredWarmupBars(indicatorType, req.body);
   return {
     ...result,
     data: toIndicatorOutput(indicatorType, {
       currentValue: series.at(-1),
       previousValue: series.at(-2),
-      observedBars: parseCandles(params.candle_data).length || series.length,
-      isReady: (parseCandles(params.candle_data).length || series.length) >= required,
+      observedBars: parseCandles(req.body.candle_data).length || series.length,
+      isReady: (parseCandles(req.body.candle_data).length || series.length) >= required,
     }),
     meta: { ...result.meta, series },
   };
@@ -326,7 +336,7 @@ router.post("/support-resistance", async (req, res, next) => {
       "support-resistance",
       req.body,
     );
-    res.json(result);
+    res.json(withIndicatorSeries(result, req.body));
   } catch (error) {
     next(error);
   }

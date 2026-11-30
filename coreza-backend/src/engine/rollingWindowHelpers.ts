@@ -9,7 +9,6 @@
  */
 
 import { RollingWindow } from "./RollingWindow";
-import { parseTimeframe } from "../utils/timeframe";
 
 export interface RollingWindowPayload {
   window: unknown[];
@@ -53,9 +52,7 @@ export function normalizeSymbol(value: unknown): string {
 }
 
 export function normalizeTimeframe(value: unknown): string {
-  const text = String(value ?? "").trim();
-  if (!text || /^\d+M$/.test(text)) return text;
-  try { return parseTimeframe(text).normalized; } catch { return text; }
+  return String(value ?? "").trim();
 }
 
 export function clampWindowSize(value: unknown): number {

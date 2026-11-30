@@ -34,7 +34,6 @@ import {
   buildRollingWindowNotFoundPayload,
 } from "../engine/rollingWindowHelpers";
 import { ConsolidationError } from "../engine/consolidation/TimeBarConsolidator";
-import { fillCandleMetadata } from "../marketData/candleMetadata";
 import {
   buildConsolidatorConfigFingerprint,
   buildConsolidatorStateKey,
@@ -92,7 +91,7 @@ router.post("/consolidator", async (req: Request, res: Response) => {
     timezone: requestedTimezone,
     anchor_time: requestedAnchorTime,
     candle_data: candleData,
-  } = fillCandleMetadata(req.body, undefined, "source_timeframe");
+  } = req.body;
   const nodeId = requestedNodeId ?? legacyNodeId;
   if (contextMode !== "editor" && contextMode !== "active-run") {
     return res.status(400).json(resultFailure("contextMode must be editor or active-run", { data: null, details: safeErrorDetails({ code: "INVALID_EXECUTION_CONTEXT" }) }));
@@ -252,7 +251,7 @@ router.post("/rolling-window", async (req: Request, res: Response) => {
       executionId: requestedExecutionId,
       workflowSessionId,
       operation = "set",
-    } = fillCandleMetadata(req.body);
+    } = req.body;
     const executionId = requestedExecutionId ?? workflowSessionId;
     if (!executionId) {
       return res.status(400).json(resultFailure("executionId or workflowSessionId is required", { data: null }));

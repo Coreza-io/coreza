@@ -46,7 +46,6 @@ import {
   shouldIncludeFieldInPayload,
 } from "@/utils/fieldVisibility";
 import { buildConsolidatorConfigFingerprint } from "../../coreza-backend/src/engine/consolidation/consolidatorShared";
-import { fillCandleMetadata } from "../../coreza-backend/src/marketData/candleMetadata";
 import {
   registerEditorNodeAction,
   executeEditorNode,
@@ -484,10 +483,6 @@ export function useNodeExecution({
       const fieldState = values
         ? reconcileNodeValues(definition, values, recordedFields ?? {}).merged
         : renderedFieldState;
-      const timeframeField = definition?.name === "Consolidator" ? "source_timeframe" : "timeframe";
-      const inferCandleMetadata = definition?.name === "Consolidator" ||
-        definition?.name === "RollingWindow" || definition?.category === "Indicators";
-      const missingMetadataFields: { key: string; label?: string }[] = [];
 
       // Validate required fields using payload inclusion rules.
       // Tabs are UI-only groupings, so hidden tab fields still validate when relevant.
@@ -507,10 +502,6 @@ export function useNodeExecution({
           value === undefined || value === null || value === "" || isEmptyArray;
 
         if (f.required && isMissingValue) {
-          if (inferCandleMetadata && (f.key === "symbol" || f.key === timeframeField)) {
-            missingMetadataFields.push(f);
-            continue;
-          }
           return publishFailure(`${f.label || f.key} is required`, executionIsCurrent, fieldState);
         }
       }
@@ -547,11 +538,6 @@ export function useNodeExecution({
           if (!executionIsCurrent()) return { nodeId: outcomeNodeId, status: "cancelled", reason: "Execution changed during variable initialization" };
         }
         let payload = buildPayload(fieldState, effectiveInput, variables, batchResults);
-        if (inferCandleMetadata) payload = fillCandleMetadata(payload, effectiveInput, timeframeField);
-        const missingMetadata = missingMetadataFields.find(field => !String(payload[field.key] ?? "").trim());
-        if (missingMetadata) {
-          return publishFailure(`${missingMetadata.label || missingMetadata.key} is required`, executionIsCurrent, fieldState);
-        }
         if (streamRegistrationId) payload.registrationId = streamRegistrationId;
         if (variables) payload.variableScope = variableScope;
         let consolidatorSeriesSignature: string | undefined;

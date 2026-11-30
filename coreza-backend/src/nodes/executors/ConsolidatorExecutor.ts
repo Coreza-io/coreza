@@ -8,7 +8,6 @@ import {
 import type { NodeExecutionContext } from "../../engine/types/executionContext";
 import type { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
 import { parseTimeframe } from "../../utils/timeframe";
-import { fillCandleMetadata } from "../../marketData/candleMetadata";
 
 export class ConsolidatorExecutor implements INodeExecutor {
   readonly category = "Consolidator";
@@ -16,10 +15,9 @@ export class ConsolidatorExecutor implements INodeExecutor {
 
   execute(node: WorkflowNode, input: NodeInput, context?: NodeExecutionContext): NodeResult {
     try {
-      const resolvedParams = context?.resolveNodeParameters
+      const params = context?.resolveNodeParameters
         ? context.resolveNodeParameters(node, input)
         : { ...node.values, ...input };
-      const params = fillCandleMetadata(resolvedParams, input, "source_timeframe");
       const symbol = String(params.symbol ?? "").trim();
       const sourceTimeframe = String(params.source_timeframe ?? "").trim();
       const targetTimeframe = String(params.target_timeframe ?? "").trim();

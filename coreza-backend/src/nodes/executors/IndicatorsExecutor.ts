@@ -10,10 +10,9 @@ import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
  */
 
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
-import { IndicatorService, toIndicatorOutput } from "../../nodes/logic/indicators";
+import { IndicatorService, toIndicatorOutput, withIndicatorSeries } from "../../nodes/logic/indicators";
 import { extractPrices, resolveDataRef } from "../../nodes/logic/toolOutputProcessor";
 import { normalizeCandles, candleTimestamp, sameMarketSymbol } from "../../marketData/normalizeCandles";
-import { fillCandleMetadata } from "../../marketData/candleMetadata";
 import { safeToolError, toolInputFields, toolResultSummary } from "../../utils/toolExecutionLog";
 import { DataContext, DataContextManager } from "../../engine/DataContext";
 import { finalizeNodeResult, createErrorOutput } from "../../utils/nodeResultHelpers";
@@ -111,7 +110,7 @@ export class IndicatorsExecutor implements INodeExecutor {
       const resolvedParams = context?.resolveNodeParameters
         ? context.resolveNodeParameters(node, input)
         : { ...node.values, ...input };
-      return this.executeRollingWindowNode(node, fillCandleMetadata(resolvedParams, input), context);
+      return this.executeRollingWindowNode(node, resolvedParams, context);
     }
 
     if (!context?.dataContext || !context?.indicatorStateManager) {
@@ -122,7 +121,7 @@ export class IndicatorsExecutor implements INodeExecutor {
       ? context.resolveNodeParameters(node, input)
       : { ...node.values, ...input };
 
-    const processedParams = this.resolveIndicatorInput(resolvedParams, indicatorType, context, input);
+    const processedParams = this.resolveIndicatorInput(resolvedParams, indicatorType, context);
     const candleData = processedParams.candle_data;
     const dataContext = context?.dataContext as DataContext | undefined;
     if (dataContext && this.canUseState(processedParams)) {
@@ -194,7 +193,7 @@ export class IndicatorsExecutor implements INodeExecutor {
           for (const bar of newBars) state = stateManager.updateSync(key, bar);
         }
 
-        return this.getCachedIndicatorResult(indicatorType, state, context, stateStart);
+        return withIndicatorSeries(this.getCachedIndicatorResult(indicatorType, state, context, stateStart), processedParams);
       }
     }
 
@@ -223,7 +222,7 @@ export class IndicatorsExecutor implements INodeExecutor {
         const resolvedParams = context?.resolveNodeParameters
           ? context.resolveNodeParameters(node, input)
           : { ...node.values, ...input };
-        return this.executeRollingWindowNode(node, fillCandleMetadata(resolvedParams, input), context);
+        return this.executeRollingWindowNode(node, resolvedParams, context);
       }
 
       const resolvedParams = context?.resolveNodeParameters
@@ -233,7 +232,7 @@ export class IndicatorsExecutor implements INodeExecutor {
       // Get DataContext if available (from AI Agent execution)
       const dataContext = context?.dataContext as DataContext | undefined;
 
-      const processedParams = this.resolveIndicatorInput(resolvedParams, indicatorType, context, input);
+      const processedParams = this.resolveIndicatorInput(resolvedParams, indicatorType, context);
       const candleData = processedParams.candle_data;
 
       if (dataContext && this.canUseState(processedParams)) {
@@ -338,7 +337,7 @@ export class IndicatorsExecutor implements INodeExecutor {
             }
           }
 
-          return this.getCachedIndicatorResult(indicatorType, state, context, stateStart);
+          return withIndicatorSeries(this.getCachedIndicatorResult(indicatorType, state, context, stateStart), processedParams);
         }
       }
 
@@ -380,7 +379,7 @@ export class IndicatorsExecutor implements INodeExecutor {
 
       context?.agentDataTrace?.('indicator_compute', () => ({ durationMs: computeDuration, inputRowCount: observedBars,
         observedBars, requiredBars, success: (calculated.status === "success"), result: toolResultSummary(result.data, true) }));
-      const normalized = finalizeNodeResult(result, {
+      const normalized = finalizeNodeResult(withIndicatorSeries(result, processedParams), {
         nodeId: node.id,
         nodeName: node.name,
         category: this.category,
@@ -412,7 +411,7 @@ export class IndicatorsExecutor implements INodeExecutor {
       (params.price_field ?? params.priceField ?? params.source ?? 'close') === 'close';
   }
 
-  private resolveIndicatorInput(params: Record<string, any>, indicatorType: string, context?: any, input?: NodeInput): Record<string, any> {
+  private resolveIndicatorInput(params: Record<string, any>, indicatorType: string, context?: any): Record<string, any> {
     const started = performance.now();
     const logInput = (values: Record<string, any>) => {
       context?.agentDataTrace?.('resolve_candles', () => ({ durationMs: performance.now() - started,
@@ -424,12 +423,12 @@ export class IndicatorsExecutor implements INodeExecutor {
       context?.agentDataTrace?.('indicator_input', () => ({ indicatorType, fields: toolInputFields(values) }), 'debug');
       return values;
     };
-    const resolved = fillCandleMetadata(resolveDataRef(params, context?.dataContext, context?.invocationRefs), input);
+    const resolved = resolveDataRef(params, context?.dataContext, context?.invocationRefs);
     let raw = resolved.candle_data ?? resolved.resolvedData;
     if (typeof raw === 'string') {
       raw = JSON.parse(raw);
       if (raw && typeof raw === 'object' && typeof raw.dataRef === 'string') {
-        return this.resolveIndicatorInput({ ...resolved, dataRef: raw.dataRef }, indicatorType, context, input);
+        return this.resolveIndicatorInput({ ...resolved, dataRef: raw.dataRef }, indicatorType, context);
       }
     }
     const priceIndicator = this.isPriceIndicator(indicatorType);

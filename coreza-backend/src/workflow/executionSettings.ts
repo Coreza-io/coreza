@@ -1,4 +1,4 @@
-export const DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS = 5;
+export const DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS = 0.5;
 export const MAX_EXECUTE_ALL_NODE_DELAY_SECONDS = 2_147_483.647;
 
 export interface WorkflowExecutionSettings {

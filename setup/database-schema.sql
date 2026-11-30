@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS public.workflows (
   node_clusters jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(node_clusters) = 'array'),
   revision bigint NOT NULL DEFAULT 0,
   backtest_execution_history_enabled boolean,
-  execute_all_node_delay_seconds double precision NOT NULL DEFAULT 5,
+  execute_all_node_delay_seconds double precision NOT NULL DEFAULT 0.5,
   schedule_cron text,
   is_active boolean,
   persistent_state jsonb DEFAULT '{}'::jsonb,

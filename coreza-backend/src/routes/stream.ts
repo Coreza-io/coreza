@@ -15,7 +15,7 @@ import express from "express";
 import { randomUUID } from "crypto";
 import { requireAuth } from "../middleware/jwtAuth";
 import type { AppError } from "../middleware/errorHandler";
-import { SubscriptionService } from "../services/SubscriptionService";
+import { SUBSCRIPTION_READY_TIMEOUT_MS, SubscriptionService } from "../services/SubscriptionService";
 import { RegistrationService } from "../services/RegistrationService";
 import { StatusService } from "../services/StatusService";
 import { LISTENER_TTL_SECONDS, MAX_LISTENERS_PER_USER } from "../config/streaming";
@@ -77,12 +77,14 @@ router.post("/replay", async (req, res) => {
     const {
       workflowId,
       nodeId,
+      registrationId,
       afterEntryId,
       mode = "continue",
       delivery = "socket",
     } = req.body as {
       workflowId?: string;
       nodeId?: string;
+      registrationId?: string;
       afterEntryId?: string;
       mode?: "continue" | "next" | "prev";
       delivery?: "socket" | "response";
@@ -108,9 +110,12 @@ router.post("/replay", async (req, res) => {
     }
 
     const redis = getRedisCache();
-    const listenerKey = REDIS_CHANNELS.Listener(userId, workflowId, nodeId);
-    const listener = JSON.parse(await redis.get(listenerKey) ?? "null");
-    const replayKey = listener?.registrationId ? `${listenerKey}:${listener.registrationId}` : listenerKey;
+    const listener = await RegistrationService.getEditorListener(userId, workflowId);
+    if (!listener?.registrationId || listener.nodeId !== nodeId
+      || (registrationId && listener.registrationId !== registrationId)) {
+      return res.status(409).json({ error: "The editor stream listener is no longer active." });
+    }
+    const replayKey = `${REDIS_CHANNELS.TestListenerRouting(userId, workflowId)}:${listener.registrationId}`;
     const streamKey = RedisKeys.strategyStream(userId, replayKey);
 
     let events: Array<[string, string[]]> = [];
@@ -707,6 +712,7 @@ router.post("/cleanup-streaming", async (req, res) => {
  * Frontend makes ONE call; backend owns all broker/source logic.
  */
 router.post("/:source/register", async (req, res) => {
+  let releaseStartup: (() => Promise<void>) | null = null;
   try {
     const userId = req.user?.id;
     const source = req.params.source;
@@ -764,10 +770,6 @@ router.post("/:source/register", async (req, res) => {
       return res.status(400).json(resultFailure("Select Subscribe & Register or Listen mode", { data: null }));
     }
 
-    const activeListeners = await RegistrationService.getActiveListeners(userId);
-    if (activeListeners.some(listener => listener.workflowId === workflowId && listener.registrationId)) {
-      return res.status(409).json(resultFailure("This workflow already has an active stream listener. Stop it before starting another.", { data: null }));
-    }
     const sourceId = resolveStreamSourceId(source, category, assetType);
 
     if (!sourceId) {
@@ -817,6 +819,14 @@ router.post("/:source/register", async (req, res) => {
           newsStreamType: [] as string[],
         },
       );
+
+    // Startup can wait for trading, news, and market subscriptions before gateway registration.
+    const startupTtlSeconds = Math.ceil((3 * SUBSCRIPTION_READY_TIMEOUT_MS + 20_000) / 1000);
+    releaseStartup = await RegistrationService.claimEditorListenerStartup(userId, workflowId, startupTtlSeconds);
+    if (!releaseStartup) {
+      return res.status(409).json(resultFailure("This workflow already has a stream listener starting or active.", { data: null }));
+    }
+    if (res.destroyed) return;
 
     // If subscribe mode, subscribe first and WAIT for readiness
     if (mode === "subscribe") {
@@ -1038,6 +1048,10 @@ router.post("/:source/register", async (req, res) => {
     res.status((error as AppError)?.statusCode || 500).json(resultFailure(error instanceof Error
           ? error.message
           : "Failed to execute stream node", { data: null }));
+  } finally {
+    await releaseStartup?.().catch(error => {
+      console.warn("Failed to release stream listener startup:", error);
+    });
   }
 });
 
@@ -1046,9 +1060,8 @@ router.get("/test-listener/:workflowId/:nodeId", async (req, res, next) => {
     const userId = req.user?.id;
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
     const { workflowId, nodeId } = req.params;
-    const key = REDIS_CHANNELS.Listener(userId, workflowId, nodeId);
-    const listener = JSON.parse(await getRedisCache().get(key) ?? "null");
-    return res.json(listener
+    const listener = await RegistrationService.getEditorListener(userId, workflowId);
+    return res.json(listener?.nodeId === nodeId
       ? { status: "listening", registrationId: listener.registrationId }
       : { status: "expired" });
   } catch (error) {
@@ -1077,15 +1090,12 @@ router.post("/unregister", async (req, res) => {
         .json({ error: "workflowId and node_id are required" });
     }
 
-    const listeners = await RegistrationService.getActiveListeners(userId);
-    const listener = listeners.find(
-      (activeListener) =>
-        activeListener.workflowId === workflowId &&
-        activeListener.nodeId === node_id,
-    );
+    const currentListener = await RegistrationService.getEditorListener(userId, workflowId);
+    const listener = currentListener?.nodeId === node_id ? currentListener : undefined;
     const expectedRegistrationId = typeof registrationId === "string" ? registrationId : listener?.registrationId;
-    // Remove only the registration this Stop owns. An older editor can finish after a restart.
-    const removed = await RegistrationService.deleteListener(userId, workflowId, node_id, expectedRegistrationId);
+    const removed = expectedRegistrationId
+      ? await RegistrationService.deleteListener(userId, workflowId, node_id, expectedRegistrationId)
+      : false;
 
     // Derive trading companion source from source family (not hardcoded list)
     if (removed && listener?.source && listener.mode === "subscribe" && preserveSubscriptions !== true) {
@@ -1165,14 +1175,14 @@ router.post("/unregister", async (req, res) => {
       });
     }
 
-    await RegistrationService.publishUnregisterWorkflow({
-      userId,
-      workflowId: expectedRegistrationId
-        ? REDIS_CHANNELS.TestListenerRouting(userId, workflowId)
-        : REDIS_CHANNELS.Listener(userId, workflowId, node_id),
-      isTestListener: true,
-      registrationId: expectedRegistrationId,
-    });
+    if (expectedRegistrationId && (!currentListener || listener)) {
+      await RegistrationService.publishUnregisterWorkflow({
+        userId,
+        workflowId: REDIS_CHANNELS.TestListenerRouting(userId, workflowId),
+        isTestListener: true,
+        registrationId: expectedRegistrationId,
+      });
+    }
 
     console.log(`🛑 Stopped listener: ${workflowId}:${node_id}`);
 

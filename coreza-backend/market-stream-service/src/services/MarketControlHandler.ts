@@ -235,7 +235,9 @@ export class MarketControlHandler {
         };
         // Preserve arrival order across registration's DB lookup and the earlier
         // stream lookup in handleRegister. Different workflows remain independent.
-        const workflowId = msg.workflowId;
+        const workflowId = channel === REDIS_CHANNELS.controlRegister && !msg.isLive && msg.registrationId
+          ? REDIS_CHANNELS.TestListenerRouting(msg.userId, msg.workflowId)
+          : msg.workflowId;
         if (typeof workflowId !== "string" || !workflowId) {
           await dispatch();
         } else {

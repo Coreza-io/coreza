@@ -85,18 +85,34 @@ export interface CleanupResult {
 // ============================================
 
 export class RegistrationService {
-  /**
-   * Delete user active listeners SET key when empty.
-   */
-  private static async deleteActiveListenersSetIfEmpty(
-    userListenersKey: string,
-  ): Promise<void> {
-    const redis = getRedisCache();
-    const remaining = await redis.scard(userListenersKey);
+  static async getEditorListener(userId: string, workflowId: string): Promise<ListenerData | null> {
+    const value = await getRedisCache().get(REDIS_CHANNELS.TestListenerRouting(userId, workflowId));
+    return value ? JSON.parse(value) as ListenerData : null;
+  }
 
-    if (remaining === 0) {
-      await redis.del(userListenersKey);
-    }
+  /** Claim startup before any broker subscription can be changed by a second request. */
+  static async claimEditorListenerStartup(
+    userId: string,
+    workflowId: string,
+    ttlSeconds: number,
+  ): Promise<(() => Promise<void>) | null> {
+    const redis = getRedisCache();
+    const listenerKey = REDIS_CHANNELS.TestListenerRouting(userId, workflowId);
+    const startupKey = `${listenerKey}:starting`;
+    const token = randomUUID();
+    const claimed = await redis.eval(
+      `if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+       if redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2], 'NX') then return 1 end
+       return 0`,
+      2, listenerKey, startupKey, token, String(ttlSeconds),
+    );
+    if (!claimed) return null;
+    return async () => {
+      await redis.eval(
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+        1, startupKey, token,
+      );
+    };
   }
 
   /**
@@ -160,7 +176,9 @@ export class RegistrationService {
     } = params;
     const redis = getRedisCache();
 
-    const listenerKey = REDIS_CHANNELS.Listener(userId, workflowId, nodeId);
+    const listenerKey = params.registrationId
+      ? REDIS_CHANNELS.TestListenerRouting(userId, workflowId)
+      : REDIS_CHANNELS.Listener(userId, workflowId, nodeId);
     const now = new Date().toISOString();
 
     const listenerData: ListenerData = {
@@ -214,18 +232,22 @@ export class RegistrationService {
   ): Promise<boolean> {
     const redis = getRedisCache();
 
-    const listenerKey = REDIS_CHANNELS.Listener(userId, workflowId, nodeId);
-    const resultKey = REDIS_CHANNELS.ListenerResult(userId, workflowId, nodeId);
+    const listenerKey = expectedRegistrationId
+      ? REDIS_CHANNELS.TestListenerRouting(userId, workflowId)
+      : REDIS_CHANNELS.Listener(userId, workflowId, nodeId);
+    const resultKey = `${listenerKey}:result`;
     const userListenersKey = REDIS_CHANNELS.userActiveListeners(userId);
 
     if (expectedRegistrationId) {
       const deleted = await redis.eval(
         `local value = redis.call('GET', KEYS[1])
-         if not value or cjson.decode(value).registrationId ~= ARGV[1] then return 0 end
+         if not value then return 0 end
+         local listener = cjson.decode(value)
+         if listener.registrationId ~= ARGV[1] or listener.nodeId ~= ARGV[2] then return 0 end
          redis.call('DEL', KEYS[1], KEYS[2])
          redis.call('SREM', KEYS[3], KEYS[1])
          return 1`,
-        3, listenerKey, resultKey, userListenersKey, expectedRegistrationId,
+        3, listenerKey, resultKey, userListenersKey, expectedRegistrationId, nodeId,
       );
       if (!deleted) return false;
       await this.decrementListenerCount(userId);
@@ -238,8 +260,6 @@ export class RegistrationService {
 
     // Remove from user's active listeners SET
     const removed = await redis.srem(userListenersKey, listenerKey);
-    await this.deleteActiveListenersSetIfEmpty(userListenersKey);
-
     // Decrement count
     if (removed) await this.decrementListenerCount(userId);
 
@@ -248,36 +268,6 @@ export class RegistrationService {
       "Deleted test listener",
     );
     return Boolean(removed);
-  }
-
-  /**
-   * Get all active listeners for a user
-   */
-  static async getActiveListeners(userId: string): Promise<ListenerData[]> {
-    const redis = getRedisCache();
-    const userListenersKey = REDIS_CHANNELS.userActiveListeners(userId);
-
-    const listenerKeys = await redis.smembers(userListenersKey);
-    const listeners: ListenerData[] = [];
-
-    for (const key of listenerKeys) {
-      const data = await redis.get(key);
-      if (data) {
-        try {
-          listeners.push(JSON.parse(data));
-        } catch {
-          // Key exists in SET but data is invalid, clean up
-          await redis.srem(userListenersKey, key);
-        }
-      } else {
-        // Key exists in SET but not in Redis, clean up orphan
-        await redis.srem(userListenersKey, key);
-      }
-    }
-
-    await this.deleteActiveListenersSetIfEmpty(userListenersKey);
-
-    return listeners;
   }
 
   /**
@@ -432,36 +422,28 @@ export class RegistrationService {
     const redis = getRedisCache();
     const userListenersKey = REDIS_CHANNELS.userActiveListeners(userId);
 
-    // Get all test listener keys for this user
-    const listenerKeys = await redis.smembers(userListenersKey);
+    const editorPrefix = REDIS_CHANNELS.TestListenerRouting(userId, "");
+    const listenerKeys = (await redis.smembers(userListenersKey)).filter(key => key.startsWith(editorPrefix));
     let cleanedCount = 0;
 
     for (const listenerKey of listenerKeys) {
       try {
-        // Get listener data for logging
         const listenerData = JSON.parse(await redis.get(listenerKey) ?? "null") as ListenerData | null;
-        if (listenerData) {
-          logger.debug(
-            { listenerKey, source: listenerData.source },
-            "Cleaning up test listener",
+        if (!listenerData?.registrationId) {
+          const removed = await redis.eval(
+            "if redis.call('EXISTS', KEYS[1]) == 0 then return redis.call('SREM', KEYS[2], KEYS[1]) end return 0",
+            2, listenerKey, userListenersKey,
           );
+          if (removed) await this.decrementListenerCount(userId);
+          continue;
         }
 
-        // Delete the listener key and result key
-        await redis.del(listenerKey);
-        await redis.del(`${listenerKey}:result`);
-
-        // Remove from user's active listeners SET
-        await redis.srem(userListenersKey, listenerKey);
-
-        // Publish unregister message to market-stream-service
+        if (!await this.deleteListener(userId, listenerData.workflowId, listenerData.nodeId, listenerData.registrationId)) continue;
         await this.publishUnregisterWorkflow({
           userId,
-          workflowId: listenerData?.registrationId
-            ? REDIS_CHANNELS.TestListenerRouting(userId, listenerData.workflowId)
-            : listenerKey,
+          workflowId: listenerKey,
           isTestListener: true,
-          registrationId: listenerData?.registrationId,
+          registrationId: listenerData.registrationId,
         });
 
         cleanedCount++;
@@ -472,12 +454,6 @@ export class RegistrationService {
         );
       }
     }
-
-    await this.deleteActiveListenersSetIfEmpty(userListenersKey);
-
-    // Reset user's listener count
-    const countKey = REDIS_CHANNELS.userListenerCount(userId);
-    await redis.del(countKey);
 
     logger.info(
       { userId, cleaned: cleanedCount, total: listenerKeys.length },

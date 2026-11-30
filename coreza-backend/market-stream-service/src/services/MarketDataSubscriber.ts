@@ -431,9 +431,8 @@ export class MarketDataSubscriber {
 
           const registration = JSON.parse(data) as PersistedRegistration;
           if (registration.testListener) {
-            const listenerKey = REDIS_CHANNELS.Listener(registration.userId, registration.testListener.workflowId, registration.nodeId);
-            const listener = await getRedisCache().get(listenerKey);
-            if (!listener || JSON.parse(listener).registrationId !== registration.testListener.registrationId) {
+            const listener = JSON.parse(await getRedisCache().get(registration.workflowId) ?? "null");
+            if (listener?.registrationId !== registration.testListener.registrationId || listener.nodeId !== registration.nodeId) {
               await pub.del(key);
               continue;
             }
@@ -1082,9 +1081,7 @@ export class MarketDataSubscriber {
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
     const queueKey = `${workflowId}:${domain}`;
     const testListener = registration.testListener;
-    const deliveryId = testListener
-      ? `${REDIS_CHANNELS.Listener(registration.userId, testListener.workflowId, registration.nodeId)}:${testListener.registrationId}`
-      : workflowId;
+    const deliveryId = testListener ? `${workflowId}:${testListener.registrationId}` : workflowId;
     const streamKey = RedisKeys.strategyStream(registration.userId, deliveryId);
     const orderId = event.orderId || event.clientOrderId;
     try {

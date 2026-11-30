@@ -439,7 +439,8 @@ const BaseNode: React.FC<BaseNodeProps> = ({
     nodeId, workflowId, executionStore, replaySessionRef, controlsAreCurrent,
     notifyStoreUpdate, setCanStepNext, setCanStepPrevious,
     request: async (body) => {
-      const response = await apiClient.post("/stream/replay", body, session?.access_token);
+      const registrationId = nodeId ? executionStore.getNodeData(nodeId).testListenRegistrationId : undefined;
+      const response = await apiClient.post("/stream/replay", { ...body, registrationId }, session?.access_token);
       if (!response.ok) throw new Error(`Stream replay failed (${response.status})`);
       return response.json();
     },

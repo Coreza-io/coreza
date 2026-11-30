@@ -105,8 +105,7 @@ export class WorkflowExecutor {
     else this.context.setExecutingNode(null);
   }
 
-  private waitForNodeDelay(delayMs: number): Promise<void> {
-    const signal = this.executionAbortController.signal;
+  private waitForNodeDelay(delayMs: number, signal = this.executionAbortController.signal): Promise<void> {
     if (delayMs <= 0 || signal.aborted) return Promise.resolve();
     return new Promise(resolve => {
       const finish = () => {
@@ -455,7 +454,7 @@ export class WorkflowExecutor {
   private highlightEdges(nodeId: string, selectedEdges?: readonly Edge[], streamingWaiting = false): void {
     const connected = selectedEdges ?? this.context.edges.filter(
       (edge) => (edge.target === nodeId &&
-        (!this.isBranchNodeId(edge.source) || this.edgePayload.has(edge.id))) ||
+        (this.edgePayload.has(edge.id) || (!this.isAutoExecuting && !this.isBranchNodeId(edge.source)))) ||
         (edge.source === nodeId && !this.isBranchNodeId(nodeId)),
     );
     this.publishVisual({ nodeId, edgeIds: connected.map(({ id }) => id), streamingWaiting });
@@ -676,6 +675,7 @@ export class WorkflowExecutor {
     // Pinned / manually edited output wins — use it instead of executing
     const pinnedOutput = (node.data as any)?.pinnedOutput;
     if (pinnedOutput !== undefined && pinnedOutput !== null) {
+      this.highlightEdges(nodeId);
       if (import.meta.env.DEV) console.log(
         `📌 [WORKFLOW EXECUTOR] Using pinned output for node ${nodeId}`,
       );
@@ -868,7 +868,7 @@ export class WorkflowExecutor {
         try {
           if (id === streamTrigger?.id && !streamEvent) {
             if (unsubscribeListenerStop) continue;
-            this.highlightEdges(id, undefined, true);
+            this.highlightEdges(id, [], true);
             streamRegistrationId = crypto.randomUUID();
             await this.invokeNormalNode(id, listenerController.signal, streamRegistrationId);
             if (signal.aborted) break;
@@ -932,10 +932,6 @@ export class WorkflowExecutor {
 
           const defName = (node.data?.definition as any)?.name;
 
-          // Add delay between node executions to make highlighting visible
-          if (!streamEvent) await this.waitForNodeDelay(delayMs);
-          if (!this.isAutoExecuting) break;
-
           let out = this.context.edges.filter((e) => e.source === id);
           if (node.type === "Loop") {
             const loopState = this.nodeStore.getNodeData(id);
@@ -981,8 +977,6 @@ export class WorkflowExecutor {
 
             // --- CHANGED HERE: treat entry as string[] not single string ---
             const targets: string[] = branchMap[handleKey] || [];
-            this.highlightEdges(id, out.filter((edge) => edge.sourceHandle === handleKey));
-
             if (targets.length > 0) {
               // 3) for each target node, find its outgoing edge and collect into next[]
               next = targets
@@ -1012,6 +1006,14 @@ export class WorkflowExecutor {
               `➡️ [WORKFLOW EXECUTOR] Non-branch node ${id} will queue ${next.length} downstream nodes:`,
               next.map((e) => e.target),
             );
+          }
+
+          const receivedEdges = this.getIncomingEdges(id).filter(edge => this.edgePayload.has(edge.id));
+          this.highlightEdges(id, [...receivedEdges, ...next]);
+          await this.waitForNodeDelay(delayMs, eventController?.signal);
+          if (!this.isAutoExecuting || eventController?.signal.aborted) {
+            queue.length = 0;
+            break;
           }
 
           // Deliver payloads, record them, and enqueue when dependencies are satisfied
@@ -1063,7 +1065,10 @@ export class WorkflowExecutor {
           this.clearIncomingEdgePayloads(id);
           queue.length = 0;
           // A failed event leaves the listener available for the next event.
-          if (streamEvent) break;
+          if (streamEvent) {
+            await this.waitForNodeDelay(delayMs, eventController?.signal);
+            break;
+          }
           this.edgePayload.clear();
           const message = error instanceof Error ? error.message : String(error);
           throw new Error(`Execution stopped at node ${id}: ${message}`);
@@ -1120,6 +1125,7 @@ export class WorkflowExecutor {
         if (streamOverflow) throw new Error("Stream events arrived faster than Execute All could process them.");
         streamEvent = streamEvents.shift();
         if (!streamEvent) {
+          this.highlightEdges(streamTrigger.id, [], true);
           await new Promise<void>(resolve => { wakeStream = resolve; });
           wakeStream = undefined;
           continue;
@@ -1196,6 +1202,7 @@ export class WorkflowExecutor {
         variant: "destructive",
       });
     } finally {
+      this.clearVisuals();
       unsubscribeStream();
       signal.removeEventListener("abort", wake);
       signal.removeEventListener("abort", stopListeners);
@@ -1211,7 +1218,6 @@ export class WorkflowExecutor {
       this.executionLockToken = undefined;
       this.batchResults = undefined;
       this.isAutoExecuting = false;
-      this.clearVisuals();
     }
   }
 

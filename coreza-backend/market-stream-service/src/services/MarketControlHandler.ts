@@ -374,7 +374,8 @@ export class MarketControlHandler {
                 (!check.exchange || parsed.exchange?.toLowerCase() === check.exchange.toLowerCase());
             });
           }
-          if (!requested.length || (!matchAll && (await this.redisPub.smismember(key, ...requested)).includes(0)) ||
+          const claimed = matchAll ? new Set(requested) : await this.getClaimedStreams([key], requested);
+          if (!requested.length || requested.some(stream => !claimed.has(stream)) ||
               !state.gateway.isSubscriptionReady(requested)) {
             throw new Error("No active, ready subscription matches the requested streams. Subscribe first.");
           }
@@ -1157,6 +1158,24 @@ export class MarketControlHandler {
     });
   }
 
+  private async getClaimedStreams(keys: string[], streams: string[]): Promise<Set<string>> {
+    const claimed = new Set<string>();
+    if (!keys.length || !streams.length) return claimed;
+
+    // Pipeline SISMEMBER so deployments without SMISMEMBER can check claims in one round trip.
+    const membership = this.redisPub.pipeline();
+    for (const key of keys) {
+      for (const stream of streams) membership.sismember(key, stream);
+    }
+    const replies = await membership.exec();
+    if (!replies) throw new Error("Failed to read subscription claims");
+    replies.forEach(([error, present], index) => {
+      if (error) throw error;
+      if (present === 1) claimed.add(streams[index % streams.length]);
+    });
+    return claimed;
+  }
+
   private async handleUnsubscribe(msg: ControlMessage, entireClaim = false): Promise<void> {
     const { userId, source, workflowId, symbols, streamType, interval, exchange,
       contractType, environment, scope, targetWorkflowId } = msg;
@@ -1194,15 +1213,8 @@ export class MarketControlHandler {
       const otherKeys = matchingGateway
         ? this.gatewaySubscriptionKeys(userId, source, environment).filter(key => key !== streamsKey)
         : [];
-      let unclaimed = removed;
-      if (otherKeys.length) {
-        const membership = this.redisPub.pipeline();
-        for (const key of otherKeys) membership.smismember(key, ...removed);
-        const replies = await membership.exec();
-        if (!replies || replies.some(([error]) => error)) throw new Error("Failed to read remaining subscription claims");
-        unclaimed = removed.filter((_, index) =>
-          replies.every(([, flags]) => (flags as number[])[index] === 0));
-      }
+      const claimed = await this.getClaimedStreams(otherKeys, removed);
+      const unclaimed = removed.filter(stream => !claimed.has(stream));
 
       // Update the durable claim before changing broker state. Restore reads surviving claims.
       await this.redisPub.srem(streamsKey, ...removed);

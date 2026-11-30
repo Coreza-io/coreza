@@ -932,13 +932,6 @@ export class WorkflowExecutor {
 
           const defName = (node.data?.definition as any)?.name;
 
-          // Add delay between node executions to make highlighting visible
-          await this.waitForNodeDelay(delayMs, eventController?.signal);
-          if (!this.isAutoExecuting || eventController?.signal.aborted) {
-            queue.length = 0;
-            break;
-          }
-
           let out = this.context.edges.filter((e) => e.source === id);
           if (node.type === "Loop") {
             const loopState = this.nodeStore.getNodeData(id);
@@ -984,8 +977,6 @@ export class WorkflowExecutor {
 
             // --- CHANGED HERE: treat entry as string[] not single string ---
             const targets: string[] = branchMap[handleKey] || [];
-            this.highlightEdges(id, out.filter((edge) => edge.sourceHandle === handleKey));
-
             if (targets.length > 0) {
               // 3) for each target node, find its outgoing edge and collect into next[]
               next = targets
@@ -1015,6 +1006,14 @@ export class WorkflowExecutor {
               `➡️ [WORKFLOW EXECUTOR] Non-branch node ${id} will queue ${next.length} downstream nodes:`,
               next.map((e) => e.target),
             );
+          }
+
+          const receivedEdges = this.getIncomingEdges(id).filter(edge => this.edgePayload.has(edge.id));
+          this.highlightEdges(id, [...receivedEdges, ...next]);
+          await this.waitForNodeDelay(delayMs, eventController?.signal);
+          if (!this.isAutoExecuting || eventController?.signal.aborted) {
+            queue.length = 0;
+            break;
           }
 
           // Deliver payloads, record them, and enqueue when dependencies are satisfied

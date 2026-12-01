@@ -754,15 +754,6 @@ export class MarketDataGateway {
 
     if (existingStreams.length === 0) return;
 
-    existingStreams.forEach((name) => {
-      this.subscribedStreams.delete(name);
-      this.confirmedStreams.delete(name);
-      this.sentStreams.delete(name);
-      this.pendingSubscriptions.delete(name);
-      this.subscribedStreamSources.delete(name);
-    });
-
-    if (this.isAuthenticated && !this.lastFatalControlMessage) this.startupError = null;
     if (this.ws?.readyState === WebSocket.OPEN) {
       const msg = this.config.makeUnsubscribeMessage(
         existingStreams,
@@ -775,6 +766,16 @@ export class MarketDataGateway {
         "Unsubscribed from streams",
       );
     }
+
+    existingStreams.forEach((name) => {
+      this.subscribedStreams.delete(name);
+      this.confirmedStreams.delete(name);
+      this.sentStreams.delete(name);
+      this.pendingSubscriptions.delete(name);
+      this.subscribedStreamSources.delete(name);
+    });
+
+    if (this.isAuthenticated && !this.lastFatalControlMessage) this.startupError = null;
   }
 
   private resubscribeAll(): void {

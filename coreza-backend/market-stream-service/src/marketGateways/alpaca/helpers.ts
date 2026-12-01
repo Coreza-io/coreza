@@ -129,6 +129,25 @@ export function parseAlpacaStreamNames(streamNames: string[]): {
 }
 
 // ============ SUBSCRIBE/UNSUBSCRIBE (stream-name based) ============
+
+function buildAlpacaMarketSubscriptionMessage(
+  action: "subscribe" | "unsubscribe",
+  streamNames: string[],
+) {
+  const symbolsByChannel = new Map<string, Set<string>>();
+  for (const stream of streamNames) {
+    const { symbols: [symbol], types: [type] } = parseAlpacaStreamNames([stream]);
+    const channel = ALPACA_TYPE_TO_KEY[type] || type;
+    const symbols = symbolsByChannel.get(channel) ?? new Set<string>();
+    symbols.add(symbol);
+    symbolsByChannel.set(channel, symbols);
+  }
+  return {
+    ...Object.fromEntries([...symbolsByChannel].map(([channel, symbols]) => [channel, [...symbols]])),
+    action,
+  };
+}
+
 export function buildAlpacaSubscribeMessage(
   streamNames: string[],
   source?: string,
@@ -151,13 +170,7 @@ export function buildAlpacaSubscribeMessage(
   }
 
   // STREAM source (default): parse stream names and build message
-  const { symbols, types } = parseAlpacaStreamNames(streamNames);
-  const msg: any = { action: "subscribe" };
-  types.forEach((t) => {
-    const key = ALPACA_TYPE_TO_KEY[t] || t;
-    msg[key] = symbols;
-  });
-  return msg;
+  return buildAlpacaMarketSubscriptionMessage("subscribe", streamNames);
 }
 
 export function buildAlpacaUnsubscribeMessage(
@@ -177,13 +190,7 @@ export function buildAlpacaUnsubscribeMessage(
     };
   }
 
-  const { symbols, types } = parseAlpacaStreamNames(streamNames);
-  const msg: any = { action: "unsubscribe" };
-  types.forEach((t) => {
-    const key = ALPACA_TYPE_TO_KEY[t] || t;
-    msg[key] = symbols;
-  });
-  return msg;
+  return buildAlpacaMarketSubscriptionMessage("unsubscribe", streamNames);
 }
 
 function toAlpacaNewsTicker(symbol: string): string {

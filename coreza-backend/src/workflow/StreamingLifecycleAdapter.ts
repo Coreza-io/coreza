@@ -7,7 +7,6 @@ import { getSourceMapping, MarketSource } from "../brokers";
 import {
   getTradingStreamsForSource,
   isTradingSource as checkIsTradingSource,
-  BROKER_CAPABILITIES,
 } from "../brokers/capabilities";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { RegistrationService } from "../services/RegistrationService";
@@ -389,13 +388,7 @@ export class StreamingLifecycleAdapter {
     await FillSyncWorker.flushWorkflow(userId, workflowId);
     // Keep scoped order owners until their existing TTL so late fills retain identity.
     await this.cleanupWorkflowListeners(userId, workflowId);
-    await RegistrationService.publishUnregisterWorkflow({
-      userId,
-      workflowId,
-      isTestListener: false,
-    });
-
-
+    await this.cleanupWorkflowSubscriptions(userId, workflowId);
   }
 
   async unsubscribeStreamingNodes(
@@ -525,117 +518,8 @@ export class StreamingLifecycleAdapter {
     userId: string,
     workflowId: string,
   ): Promise<void> {
-    const redis = getRedisCache();
-    const pattern = `sub:userId:${userId}:scope:workflow:workflowId:${workflowId}:*:streams`;
-
-    // Key structure: sub:userId:{userId}:scope:workflow:workflowId:{workflowId}:{source}:{environment}:streams
-    //                 0   1      2        3        4          5        6        7          8
-    const SOURCE_INDEX = 7;
-    const ENV_INDEX = 8;
-
-    let cursor = "0";
-
-    do {
-      const [nextCursor, keys] = await redis.scan(
-        cursor,
-        "MATCH",
-        pattern,
-        "COUNT",
-        100,
-      );
-      cursor = nextCursor;
-
-      for (const key of keys) {
-        const streams = await redis.smembers(key);
-        const sourceId = key.split(":")[SOURCE_INDEX];
-        const environment = key.split(":")[ENV_INDEX];
-        const source = sourceId.split("_")[0];
-
-        // Split trading lifecycle marker from market stream types
-        const isOrderUpdate = streams.some((streamName) =>
-          ORDER_UPDATE_MARKERS.has(streamName),
-        );
-
-        let symbols: string[] = [];
-        let streamTypes: string[] = [];
-        let contractType: string | undefined;
-        let interval: string | undefined;
-
-        if (!isOrderUpdate) {
-          const parsedStreams = streams.map((stream) => {
-            const [symbolPart, streamPart] = stream.split("@");
-
-            // btcusdt_perpetual => btcusdt, perpetual
-            const [rawSymbol, parsedContractType] = symbolPart.split("_");
-
-            // continuousKline_1m => continuousKline, 1m
-            const [parsedStreamType, parsedInterval] = streamPart.split("_");
-
-            return {
-              symbol: rawSymbol.toUpperCase(),
-              contractType: parsedContractType,
-              streamType: parsedStreamType,
-              interval: parsedInterval,
-            };
-          });
-
-          symbols = [...new Set(parsedStreams.map((item) => item.symbol))];
-          streamTypes = [
-            ...new Set(parsedStreams.map((item) => item.streamType)),
-          ];
-
-          contractType = parsedStreams.find(
-            (item) => item.contractType,
-          )?.contractType;
-          interval = parsedStreams.find((item) => item.interval)?.interval;
-        }
-
-        if (isOrderUpdate) {
-          const tradingSource = `${source}_trading`;
-          await SubscriptionService.unsubscribe({
-            source: tradingSource,
-            userId,
-            workflowId,
-            symbols: ["*"],
-            streamType: streams,
-            // Config-driven: if broker has spot trading streams, determine market type
-            ...(BROKER_CAPABILITIES[source]?.streaming.spotTradingStreams && {
-              marketType: streams.some((s) =>
-                BROKER_CAPABILITIES[
-                  source
-                ]?.streaming.spotTradingStreams?.includes(s),
-              )
-                ? "spot"
-                : "futures",
-            }),
-            environment,
-            scope: "workflow",
-            targetWorkflowId: workflowId,
-          });
-        } else {
-          await SubscriptionService.unsubscribe({
-            source: sourceId,
-            userId,
-            workflowId,
-            symbols: symbols,
-            streamType: streamTypes,
-            environment,
-            assetType: undefined,
-            marketType: undefined,
-            contractType: contractType as
-              | "perpetual"
-              | "current_quarter"
-              | "next_quarter"
-              | undefined,
-            interval,
-            scope: "workflow",
-            targetWorkflowId: workflowId,
-          });
-        }
-
-        await redis.del(key);
-      }
-    } while (cursor !== "0");
+    // The gateway must read and release the stored claims under its control lock.
+    await RegistrationService.queueWorkflowSubscriptionCleanup(userId, workflowId);
   }
 
   async fullCleanup(

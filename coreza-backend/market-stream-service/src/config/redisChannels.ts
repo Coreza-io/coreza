@@ -97,6 +97,7 @@ export const REDIS_CHANNELS = {
     `test-listener:userId:${userId}:workflowId:${workflowId}`,
   EditorSubscriptionOwner: (workflowId: string, registrationId: string) =>
     `editor~${workflowId}~${registrationId}`,
+  workflowCleanupRequests: "md:workflow:cleanup",
   editorListenerDeadlines: "md:editor-listener:deadlines",
   editorListenerStopped: (member: string) => `md:editor-listener:stopped:${member}`,
 

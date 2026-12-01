@@ -86,7 +86,7 @@ export class WorkflowLifecycleService {
           if ((owner as any).active_execution_id !== claimedId) throw createError("Activation ownership changed", 409);
           if (trigger.kind === "streaming") await this.streaming.deactivateStreaming(input.userId, workflow.id);
           if (trigger.kind === "scheduler") await this.scheduler.unschedule(workflow.id);
-          await this.streaming.cleanupWorkflowSubscriptions(input.userId, workflow.id);
+          if (trigger.kind !== "streaming") await this.streaming.cleanupWorkflowSubscriptions(input.userId, workflow.id);
           await this.workflowRepo.releaseBacktestActivation(input.userId, workflow.id, claimedId);
         } catch (cleanupError) { throw createError(`Activation failed; cleanup requires retry: ${String(cleanupError)}`, 502); }
       } else if (!reporting) {
@@ -266,7 +266,7 @@ export class WorkflowLifecycleService {
         try { await LiveStrategiesRepository.refresh(activationId, true); }
         catch { LiveStrategiesRepository.markDirty(activationId); }
       }
-      await this.streaming.cleanupWorkflowSubscriptions(userId, workflow.id);
+      if (trigger.kind !== "streaming") await this.streaming.cleanupWorkflowSubscriptions(userId, workflow.id);
 
       const updated = reportingId
         ? await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, reportingId)

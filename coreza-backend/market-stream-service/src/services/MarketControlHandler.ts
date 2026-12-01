@@ -123,8 +123,9 @@ export class MarketControlHandler {
   private redisPub: Redis;
   private sourceStates = new Map<string, SourceState>();
   private subscriptionKeysByUser = new Map<string, Set<string>>();
-  private editorExpiryTimer: NodeJS.Timeout | undefined;
+  private cleanupTimer: NodeJS.Timeout | undefined;
   private sweepingEditorDeadlines = false;
+  private sweepingWorkflowCleanup = false;
   private initialized = false;
   private workflowControlQueues = new Map<string, Promise<void>>();
   private gatewayMutex = new Mutex(); // Mutex to prevent race conditions
@@ -205,10 +206,15 @@ export class MarketControlHandler {
           const match = SUBSCRIPTION_KEY.exec(key);
           if (match) this.trackSubscriptionKey(match[1], key);
         }
+        const pending = await this.redisPub.zrange(REDIS_CHANNELS.workflowCleanupRequests, 0, -1);
+        for (const member of pending) await this.finishPendingWorkflowCleanup(member);
         await this.restoreFromRedis();
       });
-      this.editorExpiryTimer = setInterval(() => void this.expireEditorListeners(), 5_000);
-      this.editorExpiryTimer.unref();
+      this.cleanupTimer = setInterval(() => {
+        void this.expireEditorListeners();
+        void this.sweepPendingWorkflowCleanup();
+      }, 5_000);
+      this.cleanupTimer.unref();
 
       this.initialized = true;
       console.log("✅ [MarketControl] Market Control Handler initialized");
@@ -339,6 +345,7 @@ export class MarketControlHandler {
       const subscriber = MarketDataSubscriber.getInstance();
       const subscriptionOwner = msg.subscriptionWorkflowId ?? workflowId;
       const useGlobalScope = scope === "global" && !msg.subscriptionWorkflowId;
+      if (isLive) await this.finishPendingWorkflowCleanup(`${userId}:${workflowId}`);
       let streamToRegister: string[];
       const liveChecks: (() => boolean)[] = [];
       if (msg.readinessChecks) {
@@ -455,27 +462,72 @@ export class MarketControlHandler {
     workflowId: string;
     registrationId?: string;
     subscriptionWorkflowId?: string;
+    cleanupSubscriptions?: boolean;
   }): Promise<void> {
     const { userId, workflowId, registrationId, subscriptionWorkflowId } = msg;
+    if (msg.cleanupSubscriptions) {
+      await this.finishPendingWorkflowCleanup(`${userId}:${workflowId}`);
+      return;
+    }
+
     await MarketDataSubscriber.getInstance().unregisterWorkflow(userId, workflowId, registrationId);
     if (!subscriptionWorkflowId || !registrationId) return;
 
+    await this.releaseWorkflowSubscriptions(userId, subscriptionWorkflowId);
+    await this.redisPub.zrem(REDIS_CHANNELS.editorListenerDeadlines, `${userId}:${subscriptionWorkflowId}`);
+  }
+
+  private async releaseWorkflowSubscriptions(userId: string, owner: string): Promise<void> {
     const keys = this.subscriptionKeysByUser.get(userId);
     for (const key of [...(keys ?? [])]) {
       const match = SUBSCRIPTION_KEY.exec(key);
-      if (match?.[2] !== subscriptionWorkflowId) continue;
+      if (!match || match[2] !== owner) continue;
       await this.handleUnsubscribe({
         action: "unsubscribe",
         userId,
-        workflowId: subscriptionWorkflowId,
-        targetWorkflowId: subscriptionWorkflowId,
+        workflowId: owner,
         source: match[3] as MarketSource,
         environment: match[4],
         scope: "workflow",
         symbols: [],
       }, true);
     }
-    await this.redisPub.zrem(REDIS_CHANNELS.editorListenerDeadlines, `${userId}:${subscriptionWorkflowId}`);
+  }
+
+  // Called under the gateway lock before restoring or creating subscriptions.
+  private async finishPendingWorkflowCleanup(member: string): Promise<void> {
+    const requests = REDIS_CHANNELS.workflowCleanupRequests;
+    if (await this.redisPub.zscore(requests, member) === null) return;
+
+    const separator = member.indexOf(":");
+    const userId = member.slice(0, separator);
+    const workflowId = member.slice(separator + 1);
+    await MarketDataSubscriber.getInstance().unregisterWorkflow(userId, workflowId);
+    await this.releaseWorkflowSubscriptions(userId, workflowId);
+    await this.redisPub.zrem(requests, member);
+  }
+
+  private async sweepPendingWorkflowCleanup(): Promise<void> {
+    if (this.sweepingWorkflowCleanup) return;
+    this.sweepingWorkflowCleanup = true;
+    const requests = REDIS_CHANNELS.workflowCleanupRequests;
+    try {
+      const due = await this.redisPub.zrangebyscore(requests, "-inf", Date.now(), "LIMIT", 0, 50);
+      for (const member of due) {
+        await this.gatewayMutex.runExclusive(async () => {
+          try {
+            await this.finishPendingWorkflowCleanup(member);
+          } catch (error) {
+            await this.redisPub.zadd(requests, "XX", Date.now() + 10_000, member);
+            console.error(`Failed to release subscriptions for ${member}:`, error);
+          }
+        });
+      }
+    } catch (error) {
+      console.error("Failed to retry workflow subscription cleanup:", error);
+    } finally {
+      this.sweepingWorkflowCleanup = false;
+    }
   }
 
   private async setEditorDeadline(member: string, expiresAt: number): Promise<void> {
@@ -924,6 +976,10 @@ export class MarketControlHandler {
       }
       // Acquire mutex to prevent concurrent gateway connections
       const readiness = await this.gatewayMutex.runExclusive(async () => {
+        if (scope === "workflow" && owner && !EDITOR_OWNER.test(owner)) {
+          await this.finishPendingWorkflowCleanup(`${userId}:${owner}`);
+        }
+
         const stateKey = this.getStateKey(userId, source);
         let state = this.sourceStates.get(stateKey);
 
@@ -1216,7 +1272,13 @@ export class MarketControlHandler {
       const claimed = await this.getClaimedStreams(otherKeys, removed);
       const unclaimed = removed.filter(stream => !claimed.has(stream));
 
-      // Update the durable claim before changing broker state. Restore reads surviving claims.
+      // Keep the claim available for retries if a shared gateway's unsubscribe throws.
+      if (matchingGateway && unclaimed.length) {
+        const unclaimedOnGateway = unclaimed.filter(stream => matchingGateway.streams.has(stream));
+        if (unclaimedOnGateway.length < matchingGateway.streams.size) {
+          matchingGateway.gateway.unsubscribeStreams(unclaimedOnGateway);
+        }
+      }
       await this.redisPub.srem(streamsKey, ...removed);
       if (removed.length === persistedStreams.length) this.forgetSubscriptionKey(userId, streamsKey);
 
@@ -1224,14 +1286,7 @@ export class MarketControlHandler {
         const ownerStreams = matchingGateway.workflowStreams.get(owner);
         removed.forEach(stream => ownerStreams?.delete(stream));
         if (ownerStreams?.size === 0) matchingGateway.workflowStreams.delete(owner);
-        if (unclaimed.length) {
-          unclaimed.forEach(stream => matchingGateway.streams.delete(stream));
-          try {
-            matchingGateway.gateway.unsubscribeStreams(unclaimed);
-          } catch (error) {
-            console.error(`Failed to send broker unsubscribe for ${source}:`, error);
-          }
-        }
+        unclaimed.forEach(stream => matchingGateway.streams.delete(stream));
         if (matchingGateway.streams.size) {
           await this.persistState(userId, source);
         } else {
@@ -1607,8 +1662,8 @@ export class MarketControlHandler {
 
     this.sourceStates.clear();
     this.subscriptionKeysByUser.clear();
-    clearInterval(this.editorExpiryTimer);
-    this.editorExpiryTimer = undefined;
+    clearInterval(this.cleanupTimer);
+    this.cleanupTimer = undefined;
 
     await this.redisSub.quit();
     await this.redisPub.quit();

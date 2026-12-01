@@ -15,6 +15,7 @@ import {
   AIMessage,
   SystemMessage,
 } from "@langchain/core/messages";
+import { randomBytes } from "crypto";
 import { supabase } from "../../config/supabase";
 
 interface AgentSession {
@@ -181,7 +182,7 @@ export class AgentSystem {
     userId: string,
     initialContext: Record<string, any> = {},
   ): Promise<string> {
-    const sessionId = `agent_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const sessionId = `agent_${Date.now()}_${randomBytes(8).toString("hex")}`;
 
     const session: AgentSession = {
       id: sessionId,

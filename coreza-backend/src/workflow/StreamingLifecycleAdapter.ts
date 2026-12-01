@@ -388,13 +388,7 @@ export class StreamingLifecycleAdapter {
     await FillSyncWorker.flushWorkflow(userId, workflowId);
     // Keep scoped order owners until their existing TTL so late fills retain identity.
     await this.cleanupWorkflowListeners(userId, workflowId);
-    await RegistrationService.publishUnregisterWorkflow({
-      userId,
-      workflowId,
-      isTestListener: false,
-    });
-
-
+    await this.cleanupWorkflowSubscriptions(userId, workflowId);
   }
 
   async unsubscribeStreamingNodes(
@@ -525,11 +519,7 @@ export class StreamingLifecycleAdapter {
     workflowId: string,
   ): Promise<void> {
     // The gateway must read and release the stored claims under its control lock.
-    await RegistrationService.publishUnregisterWorkflow({
-      userId,
-      workflowId,
-      subscriptionsOnly: true,
-    });
+    await RegistrationService.queueWorkflowSubscriptionCleanup(userId, workflowId);
   }
 
   async fullCleanup(

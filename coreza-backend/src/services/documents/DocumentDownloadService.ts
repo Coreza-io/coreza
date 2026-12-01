@@ -8,6 +8,11 @@ import { Readable } from "stream";
 import { filenameFromDisposition } from "./detectFormat";
 import { DownloadedDocument } from "./types";
 
+const ALLOWED_DOCUMENT_HOSTNAMES = new Set<string>([
+  "example.com",
+  "www.example.com",
+]);
+
 export interface DownloadOptions {
   timeoutMs: number;
   maxBytes: number;
@@ -148,12 +153,20 @@ export class DocumentDownloadService {
     return parsed;
   }
 
+  private enforceAllowedHostname(url: URL): void {
+    const hostname = url.hostname.toLowerCase();
+    if (!ALLOWED_DOCUMENT_HOSTNAMES.has(hostname)) {
+      throw new Error("Document URL hostname is not allowed");
+    }
+  }
+
   async fetch(url: string, options: DownloadOptions): Promise<DownloadedDocument> {
     const maxRedirects = options.maxRedirects ?? 5;
     const allowPrivateHosts = options.allowPrivateHosts === true;
     const abortController = new AbortController();
     const timeout = setTimeout(() => abortController.abort(), options.timeoutMs);
     let currentUrl = this.parseAndValidateDocumentUrl(url);
+    this.enforceAllowedHostname(currentUrl);
 
     try {
       for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
@@ -176,6 +189,7 @@ export class DocumentDownloadService {
           if (currentUrl.protocol === "https:" && nextUrl.protocol === "http:") {
             throw new Error("Refusing HTTPS to HTTP document redirect");
           }
+          this.enforceAllowedHostname(nextUrl);
           currentUrl = nextUrl;
           continue;
         }

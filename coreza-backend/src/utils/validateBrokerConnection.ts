@@ -11,6 +11,7 @@ export async function validateBrokerConnection(
     dhan: ["live", "sandbox"],
     alpaca: ["paper", "live"],
     binance: ["testnet", "live"],
+    hyperliquid: ["testnet", "live"],
   };
   if (!Object.hasOwn(environments, broker)) return "Unsupported API-key broker";
   const validation = CredentialValidator.validateCredentials(broker, credentials);
@@ -22,6 +23,7 @@ export async function validateBrokerConnection(
     return "Select a supported broker environment";
   }
   const markets = broker === "binance" ? ["spot", "futures"]
+    : broker === "hyperliquid" ? ["spot"]
     : broker === "alpaca" ? ["stock", "crypto"] : ["equity"];
   for (const key of ["marketType", "asset_type", "assetType"]) {
     if (credentials[key] !== undefined && !markets.includes(credentials[key])) {
@@ -31,6 +33,8 @@ export async function validateBrokerConnection(
   const selections = [credentials.marketType, credentials.asset_type, credentials.assetType]
     .filter(value => value !== undefined);
   if (new Set(selections).size > 1) return "Broker market selections must agree";
+  // Hyperliquid stores only a public account address (format checked above); there is no key to verify.
+  if (broker === "hyperliquid") return undefined;
 
   const config = getBrokerConfig(broker)!;
   const operation = config.operations.get_account;

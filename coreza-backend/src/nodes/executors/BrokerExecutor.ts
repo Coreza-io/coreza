@@ -118,7 +118,7 @@ function createTradeTiming(enabled: boolean, liveTiming?: LiveExecutionTiming) {
   });
   return {
     configure: (broker: string, operation: string) => {
-      metricBroker = ["alpaca", "binance", "dhan", "schwab"].includes(broker) ? broker : "other";
+      metricBroker = ["alpaca", "binance", "dhan", "hyperliquid", "schwab"].includes(broker) ? broker : "other";
       metricOperation = operation === "close_position" ? "close_position" : "place_order";
     },
     mark,

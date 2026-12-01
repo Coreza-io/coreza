@@ -1324,6 +1324,8 @@ export class ComputeService {
           const validation = this.validateObject(value);
           if (!validation.valid) return createErrorOutput(validation.error);
           const path = String(arg1 || "");
+          const parsedPath = this.parseSafePath(path);
+          if ("error" in parsedPath) return createErrorOutput(parsedPath.error);
           const data = this.getNestedValue(validation.object, path);
           return createSuccessOutput(data);
         }
@@ -1333,6 +1335,8 @@ export class ComputeService {
           if (!validation.valid) return createErrorOutput(validation.error);
           const obj = { ...validation.object };
           const path = String(arg1 || "");
+          const parsedPath = this.parseSafePath(path);
+          if ("error" in parsedPath) return createErrorOutput(parsedPath.error);
           const newValue = this.parseValue(arg2);
           this.setNestedValue(obj, path, newValue);
           return createSuccessOutput(obj);
@@ -1343,6 +1347,8 @@ export class ComputeService {
           if (!validation.valid) return createErrorOutput(validation.error);
           const obj = { ...validation.object };
           const path = String(arg1 || "");
+          const parsedPath = this.parseSafePath(path);
+          if ("error" in parsedPath) return createErrorOutput(parsedPath.error);
           this.deleteNestedValue(obj, path);
           return createSuccessOutput(obj);
         }
@@ -1666,9 +1672,26 @@ export class ComputeService {
     return a === b;
   }
 
+  private static isUnsafePathSegment(segment: string): boolean {
+    return segment === "__proto__" || segment === "prototype" || segment === "constructor";
+  }
+
+  private static parseSafePath(path: string): { keys: string[] } | { error: string } {
+    const keys = String(path).split(".");
+    if (keys.length === 0 || keys.some((k) => k.length === 0)) {
+      return { error: "Invalid property path" };
+    }
+    if (keys.some((k) => this.isUnsafePathSegment(k))) {
+      return { error: "Unsafe property path" };
+    }
+    return { keys };
+  }
+
   // Helper: Get nested value from object
   private static getNestedValue(obj: any, path: string): any {
-    const keys = path.split(".");
+    const parsed = this.parseSafePath(path);
+    if ("error" in parsed) return undefined;
+    const { keys } = parsed;
     let current = obj;
     for (const key of keys) {
       if (current === null || current === undefined) return undefined;
@@ -1679,7 +1702,9 @@ export class ComputeService {
 
   // Helper: Set nested value in object
   private static setNestedValue(obj: any, path: string, value: any): void {
-    const keys = path.split(".");
+    const parsed = this.parseSafePath(path);
+    if ("error" in parsed) return;
+    const { keys } = parsed;
     let current = obj;
     for (let i = 0; i < keys.length - 1; i++) {
       const key = keys[i];
@@ -1693,7 +1718,9 @@ export class ComputeService {
 
   // Helper: Delete nested value from object
   private static deleteNestedValue(obj: any, path: string): void {
-    const keys = path.split(".");
+    const parsed = this.parseSafePath(path);
+    if ("error" in parsed) return;
+    const { keys } = parsed;
     let current = obj;
     for (let i = 0; i < keys.length - 1; i++) {
       const key = keys[i];

@@ -132,15 +132,13 @@ export const LLM_FACTORIES: Record<string, LLMFactory> = {
     });
   },
 
-  // Future providers can be added here:
+  // Add future providers here and in getLLM's dispatch:
   // anthropic: { ... },
   // mistral: { ... },
 };
 
 export function getLLM(provider: string, config: LLMConfig): BaseChatModel {
-  const factory = LLM_FACTORIES[provider];
-
-  if (!factory) {
+  if (provider !== 'openai' && provider !== 'gemini') {
     throw new Error(`Unknown LLM provider: ${provider}`);
   }
 
@@ -148,5 +146,5 @@ export function getLLM(provider: string, config: LLMConfig): BaseChatModel {
     throw new Error('The max reasoning effort is only configured for gpt-6.1-sol');
   }
 
-  return factory(config);
+  return provider === 'openai' ? LLM_FACTORIES.openai(config) : LLM_FACTORIES.gemini(config);
 }

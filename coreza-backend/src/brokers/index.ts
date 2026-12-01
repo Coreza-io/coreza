@@ -5,6 +5,7 @@ import { binanceConfig } from "./binance/http/config";
 import { binanceGatewayConfig } from "./binance/ws/config";
 import { dhanConfig } from "./dhan/http/config";
 import { dhanGatewayConfig } from "./dhan/ws/config";
+import { hyperliquidConfig } from "./hyperliquid/http/config";
 import { schwabConfig } from "./schwab/http/config";
 import { schwabGatewayConfig } from "./schwab/ws/config";
 import { GatewayConfig } from "./gatewayTypes";
@@ -15,12 +16,14 @@ import { registerBrokerCapabilities } from "./capabilities";
 import { alpacaCapabilities } from "./alpaca/capabilities";
 import { binanceCapabilities } from "./binance/capabilities";
 import { dhanCapabilities } from "./dhan/capabilities";
+import { hyperliquidCapabilities } from "./hyperliquid/capabilities";
 import { schwabCapabilities } from "./schwab/capabilities";
 
 // Register all broker capabilities at module load
 registerBrokerCapabilities(alpacaCapabilities);
 registerBrokerCapabilities(binanceCapabilities);
 registerBrokerCapabilities(dhanCapabilities);
+registerBrokerCapabilities(hyperliquidCapabilities);
 registerBrokerCapabilities(schwabCapabilities);
 
 export const BROKER_CONFIGS: Record<string, BrokerConfig> = {
@@ -28,6 +31,7 @@ export const BROKER_CONFIGS: Record<string, BrokerConfig> = {
   dhan: dhanConfig,
   schwab: schwabConfig,
   binance: binanceConfig,
+  hyperliquid: hyperliquidConfig,
 };
 
 export function registerBroker(name: string, config: BrokerConfig) {

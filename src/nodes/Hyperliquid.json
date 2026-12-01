@@ -1,0 +1,180 @@
+{
+  "name": "Hyperliquid",
+  "broker": "hyperliquid",
+  "def": "Fetch Market Data",
+  "node_type": "main",
+  "category": "Broker",
+  "subCategory": "hyperliquid",
+  "auth": "GenericAuthModal",
+  "authFields": [
+    {
+      "key": "credential_name",
+      "label": "Credential Label",
+      "type": "text",
+      "default": "Personal Hyperliquid"
+    },
+    {
+      "key": "account_address",
+      "label": "Hyperliquid Account Address",
+      "type": "text",
+      "placeholder": "0x..."
+    }
+  ],
+  "authAction": {
+    "url": "/broker/hyperliquid/auth",
+    "method": "POST"
+  },
+  "icon": "/assets/icons/broker.svg",
+  "size": {
+    "width": 340,
+    "height": 340
+  },
+  "handles": [
+    {
+      "type": "target",
+      "position": "left",
+      "id": "input"
+    },
+    {
+      "type": "source",
+      "position": "right",
+      "id": "output"
+    }
+  ],
+  "action": {
+    "url": "/broker/hyperliquid/{{operation}}",
+    "method": "POST"
+  },
+  "fields": [
+    {
+      "key": "credential_id",
+      "label": "Credential",
+      "type": "select",
+      "optionsSource": "credentialsApi",
+      "placeholder": "Select credential",
+      "required": true,
+      "description": "Your saved Hyperliquid account address."
+    },
+    {
+      "key": "environment",
+      "label": "Environment",
+      "type": "select",
+      "options": [
+        {
+          "name": "Testnet",
+          "id": "testnet"
+        },
+        {
+          "name": "Mainnet (Live)",
+          "id": "live"
+        }
+      ],
+      "default": "testnet",
+      "required": true,
+      "description": "Testnet for testing, Mainnet for live market data."
+    },
+    {
+      "key": "assetType",
+      "type": "hidden",
+      "default": "crypto"
+    },
+    {
+      "key": "marketType",
+      "label": "Market Type",
+      "type": "select",
+      "options": [
+        {
+          "name": "Spot",
+          "id": "spot"
+        }
+      ],
+      "default": "spot",
+      "required": true
+    },
+    {
+      "key": "operation",
+      "label": "Operation",
+      "type": "select",
+      "options": [
+        {
+          "name": "Get Candle",
+          "id": "get_candle"
+        }
+      ],
+      "default": "get_candle",
+      "required": true
+    },
+    {
+      "key": "symbol",
+      "label": "Symbol",
+      "type": "text",
+      "placeholder": "e.g. HYPE/USDC",
+      "required": true,
+      "displayOptions": {
+        "show": {
+          "operation": ["get_candle"]
+        }
+      },
+      "description": "Spot pair as BASE/QUOTE (e.g., HYPE/USDC, PURR/USDC)."
+    },
+    {
+      "key": "interval",
+      "label": "Interval",
+      "type": "select",
+      "options": [
+        { "name": "1 Minute", "id": "1m" },
+        { "name": "5 Minutes", "id": "5m" },
+        { "name": "15 Minutes", "id": "15m" },
+        { "name": "30 Minutes", "id": "30m" },
+        { "name": "1 Hour", "id": "1h" },
+        { "name": "4 Hours", "id": "4h" },
+        { "name": "1 Day", "id": "1d" },
+        { "name": "1 Week", "id": "1w" }
+      ],
+      "default": "1h",
+      "displayOptions": {
+        "show": {
+          "operation": ["get_candle"]
+        }
+      },
+      "description": "Candle interval."
+    },
+    {
+      "key": "limit",
+      "label": "Limit",
+      "type": "text",
+      "default": 100,
+      "placeholder": "Number of candles",
+      "displayOptions": {
+        "show": {
+          "operation": ["get_candle"]
+        }
+      },
+      "description": "Maximum number of candles to return (up to 5000)."
+    },
+    {
+      "key": "startTime",
+      "label": "Start Time",
+      "type": "text",
+      "placeholder": "YYYY-MM-DD HH:mm:ss",
+      "displayOptions": {
+        "show": {
+          "operation": ["get_candle"]
+        }
+      },
+      "description": "Start time for historical data query."
+    },
+    {
+      "key": "endTime",
+      "label": "End Time",
+      "type": "text",
+      "placeholder": "YYYY-MM-DD HH:mm:ss",
+      "displayOptions": {
+        "show": {
+          "operation": ["get_candle"]
+        }
+      },
+      "description": "End time for historical data query."
+    }
+  ]
+}

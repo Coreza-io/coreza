@@ -138,10 +138,13 @@ export const LLM_FACTORIES: Record<string, LLMFactory> = {
 };
 
 export function getLLM(provider: string, config: LLMConfig): BaseChatModel {
-  const factory = LLM_FACTORIES[provider];
-
-  if (!factory) {
+  if (!Object.prototype.hasOwnProperty.call(LLM_FACTORIES, provider)) {
     throw new Error(`Unknown LLM provider: ${provider}`);
+  }
+
+  const factory = LLM_FACTORIES[provider as keyof typeof LLM_FACTORIES];
+  if (typeof factory !== "function") {
+    throw new Error(`Invalid LLM provider factory: ${provider}`);
   }
 
   if (config.reasoningEffort === 'max' && !isSolModel(provider, config.model)) {

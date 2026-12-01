@@ -58,7 +58,8 @@ const MIN_POLL_INTERVAL_SECONDS = 30;
 const DEFAULT_POLL_INTERVAL_SECONDS = 60;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
 
-const quote = (value: string) => `"${value.replace(/"/g, '\\"')}"`;
+const quote = (value: string) =>
+  `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
 class GmailPollerManager {
   private readonly pollers = new Map<string, ActivePoller>();

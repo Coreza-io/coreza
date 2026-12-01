@@ -9,6 +9,8 @@
  */
 
 import axios, { AxiosRequestConfig } from 'axios';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { createError } from '../../middleware/errorHandler';
 
 export interface HttpInput {
@@ -39,6 +41,73 @@ export interface HttpResult {
 }
 
 export class HttpService {
+  private static isPrivateIPv4(ip: string): boolean {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(p => Number.isNaN(p) || p < 0 || p > 255)) return true;
+    return (
+      parts[0] === 10 ||
+      parts[0] === 127 ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168) ||
+      parts[0] === 0
+    );
+  }
+
+  private static isPrivateIPv6(ip: string): boolean {
+    const normalized = ip.toLowerCase();
+    return (
+      normalized === '::1' ||
+      normalized.startsWith('fc') ||
+      normalized.startsWith('fd') ||
+      normalized.startsWith('fe80:')
+    );
+  }
+
+  private static async validateOutboundUrl(rawUrl: string): Promise<string> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw createError('Invalid URL', 400);
+    }
+
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw createError('Only HTTP/HTTPS URLs are allowed', 400);
+    }
+
+    if (parsed.username || parsed.password) {
+      throw createError('URL credentials are not allowed', 400);
+    }
+
+    const hostname = parsed.hostname.trim().toLowerCase();
+    if (!hostname || hostname === 'localhost') {
+      throw createError('Target host is not allowed', 400);
+    }
+
+    const directIpType = net.isIP(hostname);
+    if (directIpType === 4 && this.isPrivateIPv4(hostname)) {
+      throw createError('Target host is not allowed', 400);
+    }
+    if (directIpType === 6 && this.isPrivateIPv6(hostname)) {
+      throw createError('Target host is not allowed', 400);
+    }
+
+    const records = await dns.lookup(hostname, { all: true });
+    if (!records.length) {
+      throw createError('Unable to resolve target host', 400);
+    }
+
+    for (const record of records) {
+      if ((record.family === 4 && this.isPrivateIPv4(record.address)) ||
+          (record.family === 6 && this.isPrivateIPv6(record.address))) {
+        throw createError('Target host is not allowed', 400);
+      }
+    }
+
+    return parsed.toString();
+  }
+
   static async makeRequest(input: HttpInput): Promise<HttpResult> {
     try {
       const {
@@ -63,11 +132,14 @@ export class HttpService {
         throw createError('URL is required', 400);
       }
 
+      const validatedUrl = await this.validateOutboundUrl(url);
+
       // Build request configuration
       const config: AxiosRequestConfig = {
         method: method.toLowerCase(),
-        url,
+        url: validatedUrl,
         timeout: timeout * 1000,
+        maxRedirects: 0,
         headers: {}
       };
 

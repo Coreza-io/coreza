@@ -121,12 +121,39 @@ function createSafeAgent(
 export class DocumentDownloadService {
   constructor(private readonly resolver: DnsResolver = DEFAULT_RESOLVER) {}
 
+  private parseAndValidateDocumentUrl(rawUrl: string): URL {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error("Document URL is invalid");
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Document URL must use HTTP or HTTPS");
+    }
+
+    if (parsed.username || parsed.password) {
+      throw new Error("Document URL must not include credentials");
+    }
+
+    if (parsed.port && parsed.port !== "80" && parsed.port !== "443") {
+      throw new Error("Document URL port is not allowed");
+    }
+
+    if (!parsed.hostname || parsed.hostname.length > 253) {
+      throw new Error("Document URL hostname is invalid");
+    }
+
+    return parsed;
+  }
+
   async fetch(url: string, options: DownloadOptions): Promise<DownloadedDocument> {
     const maxRedirects = options.maxRedirects ?? 5;
     const allowPrivateHosts = options.allowPrivateHosts === true;
     const abortController = new AbortController();
     const timeout = setTimeout(() => abortController.abort(), options.timeoutMs);
-    let currentUrl = new URL(url);
+    let currentUrl = this.parseAndValidateDocumentUrl(url);
 
     try {
       for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {

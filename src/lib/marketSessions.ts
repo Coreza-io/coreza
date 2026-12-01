@@ -98,6 +98,16 @@ const tradingDay = (calendar: Calendar, day: string) => {
   const weekday = new Date(`${day}T12:00:00Z`).getUTCDay();
   return weekday !== 0 && weekday !== 6 && !calendar.holidays.includes(day);
 };
+const NYSE_ALLOWED_HOSTS = ['nyse.com', 'www.nyse.com'] as const;
+const BSE_ALLOWED_HOSTS = ['bseindia.com', 'www.bseindia.com'] as const;
+const hasAllowedHost = (url: string, allowedHosts: readonly string[]): boolean => {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase().replace(/\.$/, '');
+    return allowedHosts.includes(hostname);
+  } catch {
+    return false;
+  }
+};
 
 /** Calendar information only. No result here authorizes orders or proves venue uptime. */
 export function marketSession(id: MarketId, now: Date = new Date()): MarketSession {
@@ -105,10 +115,10 @@ export function marketSession(id: MarketId, now: Date = new Date()): MarketSessi
   const calendar = id === 'nyse' || id === 'nasdaq' ? usCalendar : indiaCalendar;
   // Each profile names its own authority; matching regular holidays do not imply
   // matching extended sessions (NYSE Tape A is not NASDAQ or NYSE Arca).
-  const sources = id === 'nasdaq' ? usCalendar.sources.filter(url => !url.includes('nyse.com'))
-    : id === 'nyse' ? usCalendar.sources.filter(url => url.includes('nyse.com'))
-    : id === 'bse' ? indiaCalendar.sources.filter(url => url.includes('bseindia.com'))
-    : id === 'nse' ? indiaCalendar.sources.filter(url => !url.includes('bseindia.com')) : [];
+  const sources = id === 'nasdaq' ? usCalendar.sources.filter(url => !hasAllowedHost(url, NYSE_ALLOWED_HOSTS))
+    : id === 'nyse' ? usCalendar.sources.filter(url => hasAllowedHost(url, NYSE_ALLOWED_HOSTS))
+    : id === 'bse' ? indiaCalendar.sources.filter(url => hasAllowedHost(url, BSE_ALLOWED_HOSTS))
+    : id === 'nse' ? indiaCalendar.sources.filter(url => !hasAllowedHost(url, BSE_ALLOWED_HOSTS)) : [];
   const base = {
     basis: 'calendar' as const, venue: id, timezone: market?.timezone ?? 'UTC',
     tradeDate: null, regularSessionOpen: null,

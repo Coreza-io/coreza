@@ -8,8 +8,33 @@
  * See the LICENSE file for details.
  */
 
-import axios, { AxiosRequestConfig } from 'axios';
+import axios, { AxiosRequestConfig, LookupAddressEntry } from 'axios';
+import { lookup } from 'node:dns/promises';
+import { BlockList, isIP } from 'node:net';
 import { createError } from '../../middleware/errorHandler';
+
+const blockedAddresses = new BlockList();
+blockedAddresses.addSubnet('0.0.0.0', 8);
+blockedAddresses.addSubnet('10.0.0.0', 8);
+blockedAddresses.addSubnet('100.64.0.0', 10);
+blockedAddresses.addSubnet('127.0.0.0', 8);
+blockedAddresses.addSubnet('169.254.0.0', 16);
+blockedAddresses.addSubnet('172.16.0.0', 12);
+blockedAddresses.addSubnet('192.0.0.0', 24);
+blockedAddresses.addSubnet('192.168.0.0', 16);
+blockedAddresses.addSubnet('198.18.0.0', 15);
+blockedAddresses.addSubnet('224.0.0.0', 3);
+blockedAddresses.addSubnet('2001::', 23, 'ipv6');
+blockedAddresses.addSubnet('2002::', 16, 'ipv6');
+
+const globalIpv6 = new BlockList();
+globalIpv6.addSubnet('2000::', 3, 'ipv6');
+
+function isPublicAddress(address: string): boolean {
+  const version = isIP(address);
+  if (version === 4) return !blockedAddresses.check(address);
+  return version === 6 && globalIpv6.check(address, 'ipv6') && !blockedAddresses.check(address, 'ipv6');
+}
 
 export interface HttpInput {
   method?: string;
@@ -63,10 +88,29 @@ export class HttpService {
         throw createError('URL is required', 400);
       }
 
+      const requestUrl = new URL(url);
+      if (requestUrl.protocol !== 'http:' && requestUrl.protocol !== 'https:') {
+        throw createError('URL must use HTTP or HTTPS', 400);
+      }
+      if (requestUrl.username || requestUrl.password) {
+        throw createError('URL must not include credentials', 400);
+      }
+
+      const hostname = requestUrl.hostname.replace(/^\[|\]$/g, '');
+      const addresses = isIP(hostname) ? [{ address: hostname }] : await lookup(hostname, { all: true });
+      if (addresses.length === 0 || addresses.some(({ address }) => !isPublicAddress(address))) {
+        throw createError('URL must resolve to a public address', 400);
+      }
+      const validatedAddresses = addresses.map(({ address }) => ({ address }));
+
       // Build request configuration
       const config: AxiosRequestConfig = {
         method: method.toLowerCase(),
-        url,
+        url: requestUrl.toString(),
+        maxRedirects: 0,
+        proxy: false,
+        // Reuse the checked addresses when opening the socket.
+        lookup: async (): Promise<[LookupAddressEntry[]]> => [validatedAddresses],
         timeout: timeout * 1000,
         headers: {}
       };

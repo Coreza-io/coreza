@@ -121,10 +121,10 @@ function createSafeAgent(
 export class DocumentDownloadService {
   constructor(private readonly resolver: DnsResolver = DEFAULT_RESOLVER) {}
 
-  private parseAndValidateDocumentUrl(rawUrl: string): URL {
+  private parseAndValidateDocumentUrl(rawUrl: string, baseUrl?: URL): URL {
     let parsed: URL;
     try {
-      parsed = new URL(rawUrl);
+      parsed = new URL(rawUrl, baseUrl);
     } catch {
       throw new Error("Document URL is invalid");
     }
@@ -172,7 +172,7 @@ export class DocumentDownloadService {
 
         if (response.status >= 300 && response.status < 400 && response.headers.location) {
           response.data.destroy();
-          const nextUrl = new URL(response.headers.location, currentUrl);
+          const nextUrl = this.parseAndValidateDocumentUrl(response.headers.location, currentUrl);
           if (currentUrl.protocol === "https:" && nextUrl.protocol === "http:") {
             throw new Error("Refusing HTTPS to HTTP document redirect");
           }

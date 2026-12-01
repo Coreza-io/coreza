@@ -127,7 +127,8 @@ app.get("/metrics", async (req, res) => {
     res.set("Content-Type", register.contentType);
     res.end(await register.metrics());
   } catch (error) {
-    res.status(500).end(error);
+    logger.error("Failed to render Prometheus metrics", error);
+    res.status(500).end("Internal server error");
   }
 });
 

@@ -455,27 +455,34 @@ export class MarketControlHandler {
     workflowId: string;
     registrationId?: string;
     subscriptionWorkflowId?: string;
+    subscriptionsOnly?: boolean;
   }): Promise<void> {
-    const { userId, workflowId, registrationId, subscriptionWorkflowId } = msg;
-    await MarketDataSubscriber.getInstance().unregisterWorkflow(userId, workflowId, registrationId);
-    if (!subscriptionWorkflowId || !registrationId) return;
+    const { userId, workflowId, registrationId, subscriptionWorkflowId, subscriptionsOnly } = msg;
+    if (!subscriptionsOnly) {
+      await MarketDataSubscriber.getInstance().unregisterWorkflow(userId, workflowId, registrationId);
+    }
+
+    const owner = subscriptionsOnly ? workflowId : registrationId ? subscriptionWorkflowId : undefined;
+    if (!owner) return;
 
     const keys = this.subscriptionKeysByUser.get(userId);
     for (const key of [...(keys ?? [])]) {
       const match = SUBSCRIPTION_KEY.exec(key);
-      if (match?.[2] !== subscriptionWorkflowId) continue;
+      if (!match || match[2] !== owner) continue;
       await this.handleUnsubscribe({
         action: "unsubscribe",
         userId,
-        workflowId: subscriptionWorkflowId,
-        targetWorkflowId: subscriptionWorkflowId,
+        workflowId: owner,
         source: match[3] as MarketSource,
         environment: match[4],
         scope: "workflow",
         symbols: [],
       }, true);
     }
-    await this.redisPub.zrem(REDIS_CHANNELS.editorListenerDeadlines, `${userId}:${subscriptionWorkflowId}`);
+
+    if (!subscriptionsOnly) {
+      await this.redisPub.zrem(REDIS_CHANNELS.editorListenerDeadlines, `${userId}:${owner}`);
+    }
   }
 
   private async setEditorDeadline(member: string, expiresAt: number): Promise<void> {

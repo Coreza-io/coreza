@@ -419,6 +419,7 @@ export class RegistrationService {
     workflowId: string;
     isTestListener?: boolean;
     registrationId?: string;
+    subscriptionsOnly?: boolean;
   }): Promise<void> {
     const redis = getRedisQueue();
 
@@ -428,6 +429,7 @@ export class RegistrationService {
       workflowId: params.workflowId,
       isTestListener: params.isTestListener,
       registrationId: params.registrationId,
+      subscriptionsOnly: params.subscriptionsOnly,
     };
 
     await redis.publish(

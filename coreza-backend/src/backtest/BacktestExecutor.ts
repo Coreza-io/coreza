@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
 import { dailyCloseReturn, parseBacktestStatistics, type BacktestStatisticsConfig } from "../reporting/backtestStatistics";
+import type { ReportingHeaderRow } from "../reporting/database";
 import { finiteMetrics, reportingTradeId } from "../reporting/persistence";
 import { resultSuccess } from "../contracts/nodeResult";
 import { getBrokerConfig } from "../brokers";
@@ -892,27 +893,29 @@ export class BacktestExecutor implements INodeExecutor {
       return resultSuccess({
         backtest_id: backtestId,
         metrics: {
-          total_return: metrics.totalReturn,
-          total_return_pct: metrics.totalReturnPct,
-          annualized_return: metrics.annualizedReturn,
-          max_drawdown: metrics.maxDrawdown,
-          max_drawdown_pct: metrics.maxDrawdownPct,
-          sharpe_ratio: metrics.sharpeRatio,
-          sortino_ratio: metrics.sortinoRatio,
-          calmar_ratio: metrics.calmarRatio,
-          total_trades: metrics.totalTrades,
-          winning_trades: metrics.winningTrades,
-          losing_trades: metrics.losingTrades,
-          win_rate: metrics.winRate,
-          profit_factor: Number.isFinite(metrics.profitFactor) ? metrics.profitFactor : null,
-          expectancy: metrics.avgTradePnl,
-          avg_win: metrics.avgWin,
-          avg_loss: metrics.avgLoss,
-          largest_win: metrics.largestWin,
-          largest_loss: metrics.largestLoss,
-          avg_trade_pnl: metrics.avgTradePnl,
-          total_commission: metrics.totalCommission,
-          total_slippage: metrics.totalSlippage,
+          ...finiteMetrics({
+            total_return: metrics.totalReturn,
+            total_return_pct: metrics.totalReturnPct,
+            annualized_return: metrics.annualizedReturn,
+            max_drawdown: metrics.maxDrawdown,
+            max_drawdown_pct: metrics.maxDrawdownPct,
+            sharpe_ratio: metrics.sharpeRatio,
+            sortino_ratio: metrics.sortinoRatio,
+            calmar_ratio: metrics.calmarRatio,
+            total_trades: metrics.totalTrades,
+            winning_trades: metrics.winningTrades,
+            losing_trades: metrics.losingTrades,
+            win_rate: metrics.winRate,
+            profit_factor: metrics.profitFactor,
+            expectancy: metrics.avgTradePnl,
+            avg_win: metrics.avgWin,
+            avg_loss: metrics.avgLoss,
+            largest_win: metrics.largestWin,
+            largest_loss: metrics.largestLoss,
+            avg_trade_pnl: metrics.avgTradePnl,
+            total_commission: metrics.totalCommission,
+            total_slippage: metrics.totalSlippage,
+          }),
           start_date: metrics.startDate,
           end_date: metrics.endDate,
           total_bars: metrics.totalBars,
@@ -920,7 +923,7 @@ export class BacktestExecutor implements INodeExecutor {
         statistics: metrics.statistics,
         trades_count: trades.length,
         equity_points: equityCurve.length,
-        final_equity: finalEquity,
+        final_equity: Number.isFinite(finalEquity) ? finalEquity : null,
       });
     } catch (error) {
       console.error("[BacktestExecutor] BacktestResults failed:", error);
@@ -957,7 +960,8 @@ export class BacktestExecutor implements INodeExecutor {
     // Persist to Supabase (only at the END of backtest)
     const supabaseClient = supabase;
     const { data: existing, error: lookupError } = await supabaseClient.from("backtests")
-      .select("status,live_strategies(metrics_context)").eq("id", backtestId).maybeSingle();
+      .select("status,live_strategies(metrics_context)").eq("id", backtestId).maybeSingle()
+      .overrideTypes<{ status: string; live_strategies: Pick<ReportingHeaderRow, "metrics_context"> | null }, { merge: false }>();
     if (lookupError || !existing) throw new Error("Failed to inspect backtest completion state");
     if (existing.status === "completed") return;
     if (existing.status === "cancelled" || existing.status === "failed") {
@@ -1070,7 +1074,7 @@ export class BacktestExecutor implements INodeExecutor {
           equity_low: point.equity_low,
           equity_close: point.equity_close,
           equity_sample_count: point.equity_sample_count,
-          daily_return: dailyReturn,
+          daily_return: Number.isFinite(dailyReturn) ? dailyReturn : null,
         };
       });
 

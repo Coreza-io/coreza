@@ -77,6 +77,11 @@ function rootMeanSquare(values: readonly number[]): number {
   return values.length ? Math.sqrt(values.reduce((sum, value) => sum + value ** 2, 0) / values.length) : 0;
 }
 
+function compoundReturn(rate: number, periods: number): number {
+  // Preserve rates too small to survive adding them to 1 before compounding.
+  return rate >= -1 ? Math.expm1(Math.log1p(rate) * periods) : Math.pow(1 + rate, periods) - 1;
+}
+
 export function calculateBacktestRisk(returns: readonly number[], config: BacktestStatisticsConfig) {
   const lean = config.methodology === "lean-compatible";
   const periods = config.periods_per_year;
@@ -87,9 +92,9 @@ export function calculateBacktestRisk(returns: readonly number[], config: Backte
   const negativeReturns = returns.filter(value => value < 0);
   const downsideRms = rootMeanSquare(negativeReturns);
   const downsideSampleDeviation = sampleStandardDeviation(negativeReturns);
-  const annualPerformance = Math.pow(1 + mean, periods) - 1;
-  const dailyRate = annualRate === 0 ? 0 : Math.pow(1 + annualRate, 1 / periods) - 1;
-  const excessReturns = lean || dailyRate === 0 ? returns : returns.map(value => value - dailyRate);
+  const annualPerformance = compoundReturn(mean, periods);
+  const dailyRate = lean || annualRate === 0 ? 0 : compoundReturn(annualRate, 1 / periods);
+  const excessReturns = dailyRate === 0 ? returns : returns.map(value => value - dailyRate);
   const meanExcess = excessReturns === returns ? mean : average(excessReturns);
   const excessDeviation = excessReturns === returns ? deviation : sampleStandardDeviation(excessReturns, meanExcess);
   const negativeExcess = excessReturns === returns ? negativeReturns : excessReturns.filter(value => value < 0);
@@ -142,6 +147,13 @@ export function calculateAnnualizedReturn(
   const years = lean ? elapsedMs / DAY_MS / 365 : returnCount / config.periods_per_year;
   if (years <= 0) return lean ? 0 : finite((finalEquity - initialEquity) / initialEquity * 100) ?? 0;
   if (finalEquity < 0) return 0;
+  if (lean) {
+    const change = (finalEquity - initialEquity) / initialEquity;
+    const logGrowth = Math.abs(change) <= 0.5
+      ? Math.log1p(change)
+      : Math.log(finalEquity) - Math.log(initialEquity);
+    return finite(Math.expm1(logGrowth / years) * 100) ?? 0;
+  }
   return finite((Math.pow(finalEquity / initialEquity, 1 / years) - 1) * 100) ?? 0;
 }
 
@@ -166,7 +178,9 @@ export function calculateNormalizedTradeMetrics(trades: readonly { netPnl: numbe
     capital += netPnl;
   }
 
-  const ratio = losses && lossReturns > 0 ? finite((wins ? winReturns / wins : 0) / (lossReturns / losses)) : null;
+  const ratio = losses && lossReturns > 0 && Number.isFinite(lossReturns)
+    ? finite((wins ? winReturns / wins : 0) / (lossReturns / losses))
+    : null;
   return {
     profit_loss_ratio: ratio,
     normalized_expectancy: ratio === null ? null : finite((wins * ratio - losses) / trades.length),

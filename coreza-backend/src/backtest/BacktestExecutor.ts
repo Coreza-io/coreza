@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
-import { dailyCloseReturn, parseBacktestStatistics, type BacktestStatisticsConfig } from "../reporting/backtestStatistics";
+import { backtestSessionDate, dailyCloseReturn, parseBacktestStatistics, type BacktestStatisticsConfig } from "../reporting/backtestStatistics";
 import type { ReportingHeaderRow } from "../reporting/database";
 import { finiteMetrics, reportingTradeId } from "../reporting/persistence";
 import { resultSuccess } from "../contracts/nodeResult";
@@ -414,12 +414,6 @@ export class BacktestExecutor implements INodeExecutor {
 
       const historicalDataService = new HistoricalDataService();
       const { milliseconds: intervalMs, normalized } = parseTimeframe(String(interval).replace("/", ""));
-      if (broker === "alpaca" && (!assetType || assetType === "stock") && normalized === "1d") {
-        config.sessionDatePolicy = "alpaca-stock-daily";
-      }
-      const simBroker = this.getSimBroker(backtestId, config);
-      if (!persistBacktest) simBroker.editorOwnerId = userId;
-      simBroker.initializePortfolio();
       const shiftBarTime = (time: number, direction: 1 | -1): number =>
         intervalMs >= 86_400_000 && timezone !== "UTC"
           ? shiftCalendarDays(new Date(time), direction * intervalMs / 86_400_000, timezone).getTime()
@@ -477,6 +471,17 @@ export class BacktestExecutor implements INodeExecutor {
       if (!context.runId && history.every(({ bars }) => bars.length === 0)) {
         return createErrorOutput(`No historical bars returned for ${symbols.join(", ")}`);
       }
+      if (broker === "alpaca" && (!assetType || assetType === "stock") && normalized === "1d"
+        && history.some(({ strategy }) => strategy.length > 0)
+        && history.every(({ strategy }) => strategy.every(bar =>
+          backtestSessionDate(new Date(candleEnd(bar)).toISOString(), "alpaca-stock-daily")
+            === formatInTimeZone(historicalBarTimestamp(bar), timezone, "yyyy-MM-dd"),
+        ))) {
+        config.sessionDatePolicy = "alpaca-stock-daily";
+      }
+      const simBroker = this.getSimBroker(backtestId, config);
+      if (!persistBacktest) simBroker.editorOwnerId = userId;
+      simBroker.initializePortfolio();
       for (const entry of history) {
         if (entry.strategy.length === 0) {
           console.warn(`[BacktestExecutor] No strategy bars returned for ${entry.symbol}`);

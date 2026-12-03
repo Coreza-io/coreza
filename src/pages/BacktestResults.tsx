@@ -27,6 +27,7 @@ import {
   DollarSign,
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
+import { toast } from "@/hooks/use-toast";
 import { backtestSessionDate, DAILY_EQUITY_TIMEZONE, sampleBacktestReturns } from "../../coreza-backend/src/reporting/backtestStatistics";
 
 export type BacktestResultsMode = "backtest" | "live";
@@ -162,8 +163,23 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       closing_equity: snapshot.total_value,
     }));
     const returnSampling = statistics?.return_sampling ?? "observed";
-    const observed = sampleBacktestReturns(closes, "observed").series;
-    const selected = returnSampling === "observed" ? observed : sampleBacktestReturns(closes, returnSampling).series;
+    let observed: ReturnType<typeof sampleBacktestReturns>;
+    let selected: ReturnType<typeof sampleBacktestReturns>;
+    try {
+      observed = sampleBacktestReturns(closes, "observed");
+      selected = returnSampling === "observed" ? observed : sampleBacktestReturns(closes, returnSampling);
+      if (statistics?.sampling_version === 1 && (
+        selected.returns.length !== statistics.diagnostics.return_sample_count
+        || selected.diagnostics.observed_day_count !== statistics.diagnostics.observed_day_count
+        || selected.diagnostics.first_statistics_date !== statistics.diagnostics.first_statistics_date
+        || selected.diagnostics.last_statistics_date !== statistics.diagnostics.last_statistics_date
+      )) {
+        throw new Error("Saved equity dates and sample counts differ from the reported statistics.");
+      }
+    } catch (error) {
+      toast({ title: "Could not export backtest statistics", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+      return;
+    }
     const legacySessionDates = statistics?.sampling_version === undefined;
     const dailyEquity = rows.map((snapshot, index) => ({
       statistics_date: snapshot.date,
@@ -173,7 +189,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       closing_equity: snapshot.total_value,
       closing_cash: snapshot.cash_balance,
       closing_positions_value: snapshot.stock_value,
-      daily_return: observed[index].daily_return,
+      daily_return: observed.series[index].daily_return,
     }));
     const sessionDates = new Map(dailyEquity.map(point =>
       [point.statistics_date, legacySessionDates ? null : point.session_date] as const,
@@ -193,7 +209,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       annualized_return_percent: metrics.annualized_return,
       max_drawdown_percent: metrics.max_drawdown,
       daily_equity: dailyEquity,
-      statistics_series: selected.map(point => ({
+      statistics_series: selected.series.map(point => ({
         ...point,
         session_date: point.is_forward_filled ? null : sessionDates.get(point.statistics_date) ?? null,
         source_session_date: sessionDates.get(point.source_statistics_date) ?? null,

@@ -14,7 +14,7 @@ import { TYPED_EXPRESSION_FEATURES } from "../nodes/logic/safeExpression";
 import { WorkflowNode } from "../nodes/types";
 import { isTypedEditFieldRow } from "../nodes/logic/typedEditFieldRow";
 import { pickJsonSource, resolveNodeAlias } from "./referenceResolution";
-import { isFixedField, parameterEntries } from "./fieldValueModes";
+import { isFixedField, parameterEntries, withoutRetiredBacktestStatistics } from "./fieldValueModes";
 import { compileComputedSliceReference } from "./computedSliceReferences";
 
 /**
@@ -487,13 +487,6 @@ function compileValue(
   return { compiled: true, staticValue: value, deps: new Set<string>() };
 }
 
-export function nodeParameterValues(node: WorkflowNode): Record<string, any> {
-  const values = node.values ?? {};
-  if (node.name !== "BacktestInit") return values;
-  // Skip retired statistics fields before evaluating saved workflow expressions.
-  return Object.fromEntries(Object.entries(values).filter(([key]) => !key.startsWith("statistics_")));
-}
-
 /**
  * Pre-compile all parameters for a single node.
  * Returns a CompiledNodeParams object that can resolve params without regex at runtime.
@@ -502,7 +495,7 @@ export function compileNodeParams(
   node: WorkflowNode,
   nodes: WorkflowNode[],
 ): CompiledNodeParams {
-  const nodeParams = nodeParameterValues(node);
+  const nodeParams = withoutRetiredBacktestStatistics(node.name, node.values ?? {});
   // const entries = Object.entries(nodeParams).filter(
   //   ([k]) => k !== "credential_id",
   // );

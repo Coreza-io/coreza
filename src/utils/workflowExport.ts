@@ -3,7 +3,6 @@ import { mapNodeReferences, remapNodeReferenceMap } from "@/utils/remapNodeRefer
 import { nodeReferenceName, resolveNodeIdentity, withUniqueInstanceAliases } from "@/utils/referenceResolution";
 import { nodeManifest } from "@/nodes/manifest";
 import { validateClusters } from "@/domain/clusters/validate";
-import { withoutRetiredBacktestStatistics } from "../../coreza-backend/src/utils/fieldValueModes";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -137,8 +136,7 @@ export async function importWorkflow(file: File): Promise<{
     if (typeof position.x !== 'number' || typeof position.y !== 'number') throw new Error('Workflow file contains an invalid node position');
     const type = typeof node.type === 'string' ? node.type : node.name;
     if (typeof type !== 'string') throw new Error('Workflow file contains an invalid node type');
-    return { ...node, id: node.id, type, position: { x: position.x, y: position.y },
-      values: withoutRetiredBacktestStatistics(type, node.values) };
+    return { ...node, id: node.id, type, position: { x: position.x, y: position.y } };
   }) as ExportedWorkflow['nodes'];
   const parsedClusters = parseNodeClusters(importedClusters);
   if (parsedClusters.invalidEntries.length > 0) {

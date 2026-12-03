@@ -14,7 +14,7 @@ import { TYPED_EXPRESSION_FEATURES } from "../nodes/logic/safeExpression";
 import { WorkflowNode } from "../nodes/types";
 import { isTypedEditFieldRow } from "../nodes/logic/typedEditFieldRow";
 import { pickJsonSource, resolveNodeAlias } from "./referenceResolution";
-import { isFixedField, parameterEntries, withoutRetiredBacktestStatistics } from "./fieldValueModes";
+import { isFixedField, parameterEntries } from "./fieldValueModes";
 import { compileComputedSliceReference } from "./computedSliceReferences";
 
 /**
@@ -495,7 +495,7 @@ export function compileNodeParams(
   node: WorkflowNode,
   nodes: WorkflowNode[],
 ): CompiledNodeParams {
-  const nodeParams = withoutRetiredBacktestStatistics(node.name, node.values ?? {});
+  const nodeParams = (node as any).values || {};
   // const entries = Object.entries(nodeParams).filter(
   //   ([k]) => k !== "credential_id",
   // );

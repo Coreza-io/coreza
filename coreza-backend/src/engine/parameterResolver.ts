@@ -5,7 +5,7 @@ import {
   preCompileAllNodes,
 } from "../utils/templateCompiler";
 import { isTypedEditFieldRow } from "../nodes/logic/typedEditFieldRow";
-import { isFixedField, parameterEntries, withoutRetiredBacktestStatistics } from "../utils/fieldValueModes";
+import { isFixedField, parameterEntries } from "../utils/fieldValueModes";
 //import { loadNodeDefinition } from "../nodes/nodeDefinitions";
 
 export class ParameterResolver {
@@ -63,7 +63,7 @@ export class ParameterResolver {
       }
     }
 
-    const nodeParams = withoutRetiredBacktestStatistics(node.name, node.values ?? {});
+    const nodeParams = node.values || {};
     if (!this.nodeHasTemplates(node.id, nodeParams)) {
       const out: Record<string, any> = {};
       for (const [key, value] of parameterEntries(nodeParams)) {

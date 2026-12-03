@@ -55,12 +55,21 @@ export const PerformanceMetricsCard = ({
   showSortinoInsufficientData = false,
 }: PerformanceMetricsCardProps) => {
   const isIntradaySessionReturn = metrics?.annualized_return !== undefined && metrics?.total_return !== undefined && Math.abs(metrics.annualized_return - metrics.total_return) < 1e-9;
-  const annualizedLabel = isIntradaySessionReturn ? "Session Return" : "Annualized Return";
+  const statistics = metrics?.metrics_context?.backtest_statistics;
+  const annualizedLabel = !statistics && isIntradaySessionReturn ? "Session Return" : "Annualized Return";
+  const annualizedVolatility = statistics?.diagnostics.annualized_volatility;
+  const tradeStatistics = statistics?.trade_statistics;
 
   return (
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
         <CardTitle>Performance Metrics</CardTitle>
+        {statistics && (
+          <div>
+            <p className="text-xs text-muted-foreground">Statistics Methodology</p>
+            <p className="text-sm font-medium">{statistics.methodology === "compounded" ? "Compounded" : "Coreza"} v{statistics.version}</p>
+          </div>
+        )}
         <div>
           <p className="text-xs text-muted-foreground">Currency</p>
           <p className="text-sm font-medium">{metrics?.base_currency || "—"}</p>
@@ -87,12 +96,15 @@ export const PerformanceMetricsCard = ({
               />
               <MetricItem label="Calmar Ratio" value={metrics.calmar_ratio} />
               <MetricItem label="Max Drawdown" value={metrics.max_drawdown} format="percent" />
+              {statistics && <MetricItem label="Annualized Volatility" value={annualizedVolatility == null ? null : annualizedVolatility * 100} format="percent" />}
             </Section>
 
             <Section title="Trade Statistics">
-              <MetricItem label="Total Trades" value={metrics.total_trades} format="integer" />
+              <MetricItem label={tradeStatistics ? "Closed Trades" : "Total Trades"} value={metrics.total_trades} format="integer" />
+              {tradeStatistics && <MetricItem label="Total Orders" value={tradeStatistics.total_orders} format="integer" />}
               <MetricItem label="Winning Trades" value={metrics.profitable_trades} format="integer" />
               <MetricItem label="Losing Trades" value={metrics.losing_trades} format="integer" />
+              {tradeStatistics && <MetricItem label="Break-even Trades" value={tradeStatistics.breakeven_trades} format="integer" />}
               <MetricItem label="Win Rate" value={metrics.win_rate} format="percent" />
               <MetricItem label="Profit Factor" value={metrics.total_trades === 0 && metrics.profit_factor === 0 ? undefined : (metrics.profit_factor === Infinity ? Number.POSITIVE_INFINITY : metrics.profit_factor)} />
               <MetricItem label={metrics.metrics_context?.avg_holding_period_unit === "bars" ? "Avg Holding Period (bars)" : "Avg Holding Period"} value={metrics.avg_holding_period} format={metrics.metrics_context?.avg_holding_period_unit === "bars" ? "number" : "duration"} />
@@ -103,7 +115,9 @@ export const PerformanceMetricsCard = ({
               <MetricItem label="Avg Loss" value={metrics.avg_loss} format="currency" />
               <MetricItem label="Largest Win" value={metrics.largest_win} format="currency" />
               <MetricItem label="Largest Loss" value={metrics.largest_loss} format="currency" />
-              <MetricItem label="Expectancy" value={metrics.expectancy} format="currency" />
+              <MetricItem label={statistics ? `Expectancy (${metrics.base_currency || "currency"} per trade)` : "Expectancy"} value={metrics.expectancy} format="currency" />
+              {tradeStatistics && <MetricItem label="Profit-Loss Ratio (capital-normalized)" value={tradeStatistics.profit_loss_ratio} />}
+              {tradeStatistics && <MetricItem label="Normalized Expectancy (average-loss units)" value={tradeStatistics.normalized_expectancy} />}
               <MetricItem label={metrics.metrics_context?.average_trade_return_unit === "currency" ? "Avg Trade P&L" : "Avg Trade Return"} value={metrics.average_trade_return} format={metrics.metrics_context?.average_trade_return_unit === "currency" ? "currency" : "percent"} />
             </Section>
 

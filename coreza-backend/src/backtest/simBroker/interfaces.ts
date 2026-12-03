@@ -8,6 +8,8 @@
  * See the LICENSE file for details.
  */
 
+import type { BacktestStatisticsConfig, BacktestStatisticsMetadata } from "../../reporting/backtestStatistics";
+
 // Re-export unified order types (shared with PortfolioManager)
 export type {
   Order,
@@ -69,6 +71,7 @@ export interface SimBrokerConfig {
   marketDataPolicy: MarketDataPolicy;
   /** Allow conditional/next-bar orders to fill from the bar they were submitted on */
   sameBarPolicy: "strict" | "allow-close";
+  statistics?: BacktestStatisticsConfig;
 }
 
 export const DEFAULT_SIM_BROKER_CONFIG: SimBrokerConfig = {
@@ -296,7 +299,7 @@ export interface BacktestMetrics {
   maxDrawdown: number;
   maxDrawdownPct: number;
   sharpeRatio: number;
-  sortinoRatio: number;
+  sortinoRatio: number | null;
   calmarRatio: number;
 
   // Trade Statistics
@@ -321,4 +324,5 @@ export interface BacktestMetrics {
   startDate: string;
   endDate: string;
   totalBars: number;
+  statistics: BacktestStatisticsMetadata;
 }

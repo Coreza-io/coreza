@@ -16,6 +16,7 @@ import { getOrderStatusBadgeClass } from "./orderStatus";
 interface TradesTableProps {
   trades: BacktestTrade[];
   currency?: string | null;
+  showBreakEven?: boolean;
 }
 
 const formatCurrency = (value?: number | null, currency?: string | null) =>
@@ -60,11 +61,13 @@ const OrderSubRow = ({ order, currency }: { order: TradeOrder; currency?: string
 const TradeRow = ({
   trade,
   currency,
+  showBreakEven,
   isExpanded,
   onToggle,
 }: {
   trade: BacktestTrade;
   currency?: string | null;
+  showBreakEven?: boolean;
   isExpanded: boolean;
   onToggle: () => void;
 }) => {
@@ -127,7 +130,9 @@ const TradeRow = ({
           {formatCurrency(trade.fees ?? trade.commission, currency)}
         </TableCell>
         <TableCell>
-          {trade.result ? (
+          {showBreakEven && trade.net_pnl === 0 ? (
+            <Badge variant="outline">Break-even</Badge>
+          ) : trade.result ? (
             <Badge
               variant="outline"
               className={
@@ -162,7 +167,7 @@ const TradeRow = ({
   );
 };
 
-export const TradesTable = ({ trades, currency }: TradesTableProps) => {
+export const TradesTable = ({ trades, currency, showBreakEven }: TradesTableProps) => {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
 
   const toggleExpand = (id: string) => {
@@ -216,6 +221,7 @@ export const TradesTable = ({ trades, currency }: TradesTableProps) => {
                     key={trade.id}
                     trade={trade}
                     currency={currency}
+                    showBreakEven={showBreakEven}
                     isExpanded={expandedIds.has(trade.id)}
                     onToggle={() => toggleExpand(trade.id)}
                   />

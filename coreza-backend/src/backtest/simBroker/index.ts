@@ -9,6 +9,14 @@
  */
 
 import { decimal, allocateOpenAmount } from "../../portfolio/decimal";
+import {
+  calculateAnnualizedReturn,
+  calculateBacktestRisk,
+  calculateNormalizedTradeMetrics,
+  DAILY_EQUITY_TIMEZONE,
+  DEFAULT_BACKTEST_STATISTICS,
+  resampleToDailyReturns,
+} from "../../reporting/backtestStatistics";
 
 import {
   SimBrokerConfig,
@@ -133,6 +141,8 @@ export class SimBroker {
     drawdownPct: Float64Array;
   };
   private equityCurveIndex = 0;
+  private equitySnapshotPeak: number;
+  private manualSnapshotPriorPeak?: number;
   private positionsValue = 0;
 
   // IN-MEMORY STATE - no Redis!
@@ -157,6 +167,7 @@ export class SimBroker {
       this.config.commissionModel,
       this.config.commissionValue,
     );
+    this.equitySnapshotPeak = this.config.initialCapital;
 
     // Initialize state immediately in memory
     this.state = {
@@ -309,24 +320,6 @@ export class SimBroker {
       totalEquity: grow(this.equityCurveData.totalEquity),
       drawdownPct: grow(this.equityCurveData.drawdownPct),
     };
-  }
-
-  private recordEquityPoint(
-    timestamp: string | number,
-    cash: number,
-    positionsValue: number,
-    totalEquity: number,
-    drawdownPct: number,
-  ): void {
-    this.ensureEquityCapacity();
-    const idx = this.equityCurveIndex++;
-    this.equityCurveData.timestamps[idx] = BarBuffer.toEpochMs(timestamp);
-    this.equityCurveData.cash[idx] = cash;
-    this.equityCurveData.positionsValue[idx] = positionsValue;
-    this.equityCurveData.totalEquity[idx] = totalEquity;
-    this.equityCurveData.drawdownPct[idx] = drawdownPct;
-
-    // TypedArrays are the primary store — no object array push
   }
 
   private validateOrder(
@@ -697,27 +690,36 @@ export class SimBroker {
     return this.warmingUp;
   }
 
-  recordEquitySnapshot(timestamp: string | number): void {
+  recordEquitySnapshot(timestamp: string | number, manual = false): void {
     if (this.warmingUp) return;
-    const positionsValue = this.positionsValue;
-    const currentEquity = this.state.cash + positionsValue;
+    this.ensureEquityCapacity();
+    const index = this.equityCurveIndex++;
+    this.equityCurveData.timestamps[index] = BarBuffer.toEpochMs(timestamp);
+    const currentEquity = this.getTotalEquity();
+    if (currentEquity > this.state.peakEquity) this.state.peakEquity = currentEquity;
+    if (manual) this.manualSnapshotPriorPeak = this.equitySnapshotPeak;
+    this.writeEquitySnapshot(index, this.equitySnapshotPeak, currentEquity);
+  }
 
-    if (currentEquity > this.state.peakEquity) {
-      this.state.peakEquity = currentEquity;
+  private writeEquitySnapshot(index: number, priorPeak: number, currentEquity: number): void {
+    const peak = currentEquity > priorPeak ? currentEquity : priorPeak;
+    this.equitySnapshotPeak = peak;
+    this.equityCurveData.cash[index] = this.state.cash;
+    this.equityCurveData.positionsValue[index] = this.positionsValue;
+    this.equityCurveData.totalEquity[index] = currentEquity;
+    this.equityCurveData.drawdownPct[index] = peak > 0 ? ((peak - currentEquity) / peak) * 100 : 0;
+  }
+
+  private refreshManualEquitySnapshot(): void {
+    // The editor can run orders and MTM after OnBar returns the last symbol.
+    if (this.manualSnapshotPriorPeak !== undefined) {
+      this.writeEquitySnapshot(this.equityCurveIndex - 1, this.manualSnapshotPriorPeak, this.getTotalEquity());
     }
-    const drawdownPct =
-      this.state.peakEquity > 0
-        ? ((this.state.peakEquity - currentEquity) / this.state.peakEquity) *
-          100
-        : 0;
+  }
 
-    this.recordEquityPoint(
-      timestamp,
-      this.state.cash,
-      positionsValue,
-      currentEquity,
-      drawdownPct,
-    );
+  completeManualEquitySnapshot(): void {
+    this.refreshManualEquitySnapshot();
+    this.manualSnapshotPriorPeak = undefined;
   }
 
   /**
@@ -1390,8 +1392,10 @@ export class SimBroker {
    * Get metrics - SYNCHRONOUS (no Redis)
    */
   getMetrics(): BacktestMetrics {
+    this.refreshManualEquitySnapshot();
     const trades = this.state.trades;
     const initialCapital = this.config.initialCapital;
+    const statistics = this.config.statistics ?? DEFAULT_BACKTEST_STATISTICS;
     const ecIdx = this.equityCurveIndex;
     const ecData = this.equityCurveData;
 
@@ -1400,7 +1404,7 @@ export class SimBroker {
     const finalEquity =
       lastIdx >= 0 ? ecData.totalEquity[lastIdx] : initialCapital;
     const totalReturn = finalEquity - initialCapital;
-    const totalReturnPct = (totalReturn / initialCapital) * 100;
+    const totalReturnPct = initialCapital > 0 ? (totalReturn / initialCapital) * 100 : 0;
 
     // Max drawdown from equity curve (peak-relative, time-correct)
     let runningPeak = initialCapital;
@@ -1456,7 +1460,8 @@ export class SimBroker {
     // Commission & Slippage from all fills/tickets
     let totalCommission = 0;
     let totalSlippage = 0;
-    for (const ticket of Object.values(this.state.tickets)) {
+    const tickets = Object.values(this.state.tickets);
+    for (const ticket of tickets) {
       totalCommission += ticket.totalFees ?? 0;
       for (const event of ticket.orderEvents) {
         totalSlippage +=
@@ -1465,17 +1470,10 @@ export class SimBroker {
     }
 
     // Risk metrics — resample directly from TypedArrays (no sort, no object creation)
-    const dailyReturns = this.resampleToDailyReturns();
-    const sharpeRatio = this.calculateSharpeRatio(dailyReturns);
-    const sortinoRatio = this.calculateSortinoRatio(dailyReturns);
-
-    // Annualized return from daily resampled curve
-    const dailyPoints = dailyReturns.length + 1; // returns = points - 1
-    const yearsElapsed = dailyPoints > 1 ? (dailyPoints - 1) / 252 : 0;
-    const annualizedReturn =
-      yearsElapsed > 0
-        ? (Math.pow(finalEquity / initialCapital, 1 / yearsElapsed) - 1) * 100
-        : totalReturnPct;
+    const dailyReturns = resampleToDailyReturns(ecData.timestamps, ecData.totalEquity, ecIdx);
+    const { sharpeRatio, sortinoRatio, diagnostics } = calculateBacktestRisk(dailyReturns, statistics);
+    const elapsedMs = ecIdx > 1 ? ecData.timestamps[lastIdx] - ecData.timestamps[0] : 0;
+    const annualizedReturn = calculateAnnualizedReturn(initialCapital, finalEquity, dailyReturns.length, elapsedMs, statistics);
 
     const calmarRatio =
       maxDrawdownPct > 0 ? annualizedReturn / maxDrawdownPct : 0;
@@ -1514,124 +1512,17 @@ export class SimBroker {
       startDate,
       endDate,
       totalBars: ecIdx,
+      statistics: {
+        ...statistics,
+        equity_timezone: DAILY_EQUITY_TIMEZONE,
+        diagnostics,
+        trade_statistics: {
+          ...calculateNormalizedTradeMetrics(trades, initialCapital),
+          total_orders: tickets.length,
+          breakeven_trades: totalTrades - winningTrades - losingTrades,
+        },
+      },
     };
-  }
-
-  /**
-   * Resample equity curve to daily returns directly from TypedArrays.
-   * No sort, no object creation, no Map — just a single linear scan.
-   */
-  private resampleToDailyReturns(): number[] {
-    if (this.equityCurveIndex < 2) return [];
-
-    const DAY_MS = 86_400_000;
-    const timestamps = this.equityCurveData.timestamps;
-    const totalEquity = this.equityCurveData.totalEquity;
-    const dailyCloses: number[] = [];
-
-    let currentDay = Math.floor(timestamps[0] / DAY_MS);
-    let lastEquityOfDay = totalEquity[0];
-
-    for (let i = 1; i < this.equityCurveIndex; i++) {
-      const day = Math.floor(timestamps[i] / DAY_MS);
-      if (day !== currentDay) {
-        dailyCloses.push(lastEquityOfDay);
-        currentDay = day;
-      }
-      lastEquityOfDay = totalEquity[i];
-    }
-    dailyCloses.push(lastEquityOfDay);
-
-    const returns: number[] = [];
-    for (let i = 1; i < dailyCloses.length; i++) {
-      const previousClose = dailyCloses[i - 1];
-      if (previousClose > 0) {
-        returns.push((dailyCloses[i] - previousClose) / previousClose);
-      }
-    }
-
-    return returns;
-  }
-
-  private calculateSharpeRatio(
-    returns: number[],
-    riskFreeRate: number = 0,
-  ): number {
-    if (returns.length < 30) return 0;
-
-    const dailyRf =
-      riskFreeRate === 0 ? 0 : Math.pow(1 + riskFreeRate, 1 / 252) - 1;
-    const excessReturns = new Array<number>(returns.length);
-    let sum = 0;
-
-    for (let i = 0; i < returns.length; i++) {
-      const excessReturn = returns[i] - dailyRf;
-      excessReturns[i] = excessReturn;
-      sum += excessReturn;
-    }
-
-    const avgExcessReturn = sum / excessReturns.length;
-    const stdDev = this.standardDeviation(excessReturns);
-    const EPSILON = 1e-8;
-    if (stdDev < EPSILON) return 0;
-
-    // Annualize
-    return (avgExcessReturn / stdDev) * Math.sqrt(252);
-  }
-
-  private calculateSortinoRatio(
-    returns: number[],
-    riskFreeRate: number = 0,
-  ): number {
-    if (returns.length < 30) return 0;
-
-    const dailyRf =
-      riskFreeRate === 0 ? 0 : Math.pow(1 + riskFreeRate, 1 / 252) - 1;
-    const excessReturns = new Array<number>(returns.length);
-    let sum = 0;
-
-    for (let i = 0; i < returns.length; i++) {
-      const excessReturn = returns[i] - dailyRf;
-      excessReturns[i] = excessReturn;
-      sum += excessReturn;
-    }
-
-    const avgExcessReturn = sum / excessReturns.length;
-
-    // Downside deviation (only negative returns)
-    const negativeReturns: number[] = [];
-    for (let i = 0; i < excessReturns.length; i++) {
-      if (excessReturns[i] < 0) negativeReturns.push(excessReturns[i]);
-    }
-    if (negativeReturns.length === 0) return avgExcessReturn > 0 ? Infinity : 0;
-
-    const downsideDeviation = Math.sqrt(
-      negativeReturns.reduce((downsideSum, r) => downsideSum + r * r, 0) /
-        negativeReturns.length,
-    );
-
-    const EPSILON = 1e-8;
-    if (downsideDeviation < EPSILON) return 0;
-
-    // Annualize
-    return (avgExcessReturn / downsideDeviation) * Math.sqrt(252);
-  }
-
-  private standardDeviation(values: number[]): number {
-    if (values.length < 2) return 0;
-
-    const n = values.length;
-    let sum = 0;
-    for (let i = 0; i < n; i++) sum += values[i];
-    const mean = sum / n;
-
-    let sumSq = 0;
-    for (let i = 0; i < n; i++) {
-      const d = values[i] - mean;
-      sumSq += d * d;
-    }
-
-    return Math.sqrt(sumSq / (n - 1));
   }
 
   // ============== GETTERS - ALL SYNCHRONOUS ==============
@@ -1676,6 +1567,7 @@ export class SimBroker {
   }
 
   getEquityCurve(): EquityPoint[] {
+    this.refreshManualEquitySnapshot();
     // Reconstruct from TypedArrays on demand (for DB persistence only)
     const result: EquityPoint[] = new Array(this.equityCurveIndex);
     for (let i = 0; i < this.equityCurveIndex; i++) {

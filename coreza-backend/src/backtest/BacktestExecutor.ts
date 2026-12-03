@@ -1,6 +1,8 @@
 import { randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
+import { dailyCloseReturn, parseBacktestStatistics, type BacktestStatisticsConfig } from "../reporting/backtestStatistics";
+import type { ReportingHeaderRow } from "../reporting/database";
 import { finiteMetrics, reportingTradeId } from "../reporting/persistence";
 import { resultSuccess } from "../contracts/nodeResult";
 import { getBrokerConfig } from "../brokers";
@@ -284,6 +286,12 @@ export class BacktestExecutor implements INodeExecutor {
       } catch (error) {
         return resultFailure((error as Error).message, { details: { field: "warmup_period" } });
       }
+      let statistics: BacktestStatisticsConfig;
+      try {
+        statistics = parseBacktestStatistics(params);
+      } catch (error) {
+        return createErrorOutput(error);
+      }
 
       const userId = context?.userId;
       // Only a trusted persistent-run entry point can opt into reporting writes.
@@ -304,6 +312,7 @@ export class BacktestExecutor implements INodeExecutor {
         commissionValue: parseFloat(params.commission_value) || 0.01,
         allowShort:
           params.allow_short === "true" || params.allow_short === true,
+        statistics,
       };
 
       let backtestId = `editor-${randomUUID()}`;
@@ -518,6 +527,7 @@ export class BacktestExecutor implements INodeExecutor {
         slippage_value: config.slippageValue,
         commission_model: config.commissionModel,
         commission_value: config.commissionValue,
+        statistics,
       };
 
       const backtestInitResult: Record<string, any> = {
@@ -571,6 +581,7 @@ export class BacktestExecutor implements INodeExecutor {
             slippage_value: config.slippageValue,
             commission_model: config.commissionModel,
             commission_value: config.commissionValue,
+            statistics,
           },
           data: {
             bars_fetched: history.reduce((sum, entry) => sum + entry.strategy.length, 0),
@@ -882,33 +893,37 @@ export class BacktestExecutor implements INodeExecutor {
       return resultSuccess({
         backtest_id: backtestId,
         metrics: {
-          total_return: metrics.totalReturn,
-          total_return_pct: metrics.totalReturnPct,
-          annualized_return: metrics.annualizedReturn,
-          max_drawdown: metrics.maxDrawdown,
-          max_drawdown_pct: metrics.maxDrawdownPct,
-          sharpe_ratio: metrics.sharpeRatio,
-          sortino_ratio: metrics.sortinoRatio,
-          calmar_ratio: metrics.calmarRatio,
-          total_trades: metrics.totalTrades,
-          winning_trades: metrics.winningTrades,
-          losing_trades: metrics.losingTrades,
-          win_rate: metrics.winRate,
-          profit_factor: metrics.profitFactor,
-          avg_win: metrics.avgWin,
-          avg_loss: metrics.avgLoss,
-          largest_win: metrics.largestWin,
-          largest_loss: metrics.largestLoss,
-          avg_trade_pnl: metrics.avgTradePnl,
-          total_commission: metrics.totalCommission,
-          total_slippage: metrics.totalSlippage,
+          ...finiteMetrics({
+            total_return: metrics.totalReturn,
+            total_return_pct: metrics.totalReturnPct,
+            annualized_return: metrics.annualizedReturn,
+            max_drawdown: metrics.maxDrawdown,
+            max_drawdown_pct: metrics.maxDrawdownPct,
+            sharpe_ratio: metrics.sharpeRatio,
+            sortino_ratio: metrics.sortinoRatio,
+            calmar_ratio: metrics.calmarRatio,
+            total_trades: metrics.totalTrades,
+            winning_trades: metrics.winningTrades,
+            losing_trades: metrics.losingTrades,
+            win_rate: metrics.winRate,
+            profit_factor: metrics.profitFactor,
+            expectancy: metrics.avgTradePnl,
+            avg_win: metrics.avgWin,
+            avg_loss: metrics.avgLoss,
+            largest_win: metrics.largestWin,
+            largest_loss: metrics.largestLoss,
+            avg_trade_pnl: metrics.avgTradePnl,
+            total_commission: metrics.totalCommission,
+            total_slippage: metrics.totalSlippage,
+          }),
           start_date: metrics.startDate,
           end_date: metrics.endDate,
           total_bars: metrics.totalBars,
         },
+        statistics: metrics.statistics,
         trades_count: trades.length,
         equity_points: equityCurve.length,
-        final_equity: finalEquity,
+        final_equity: Number.isFinite(finalEquity) ? finalEquity : null,
       });
     } catch (error) {
       console.error("[BacktestExecutor] BacktestResults failed:", error);
@@ -945,7 +960,8 @@ export class BacktestExecutor implements INodeExecutor {
     // Persist to Supabase (only at the END of backtest)
     const supabaseClient = supabase;
     const { data: existing, error: lookupError } = await supabaseClient.from("backtests")
-      .select("status").eq("id", backtestId).maybeSingle();
+      .select("status,live_strategies(metrics_context)").eq("id", backtestId).maybeSingle()
+      .overrideTypes<{ status: string; live_strategies: Pick<ReportingHeaderRow, "metrics_context"> | null }, { merge: false }>();
     if (lookupError || !existing) throw new Error("Failed to inspect backtest completion state");
     if (existing.status === "completed") return;
     if (existing.status === "cancelled" || existing.status === "failed") {
@@ -960,7 +976,7 @@ export class BacktestExecutor implements INodeExecutor {
     // Update the lifecycle header created with the backtest
     const { data: result, error: resultsError } = await (supabaseClient as any)
       .from("live_strategies")
-      .update(finiteMetrics({
+      .update({ ...finiteMetrics({
         total_return: metrics.totalReturnPct,
         annualized_return: metrics.annualizedReturn,
         max_drawdown: metrics.maxDrawdownPct,
@@ -983,17 +999,16 @@ export class BacktestExecutor implements INodeExecutor {
         total_commission: metrics.totalCommission,
         total_slippage: metrics.totalSlippage,
         net_profit: metrics.totalReturn,
-        expectancy:
-          metrics.totalTrades > 0
-            ? (metrics.winRate / 100) * metrics.avgWin -
-              (1 - metrics.winRate / 100) * Math.abs(metrics.avgLoss)
-            : 0,
+        expectancy: metrics.avgTradePnl,
         avg_holding_period:
           trades.length > 0
             ? trades.reduce((sum, t) => sum + (t.holdingPeriodBars || 0), 0) /
               trades.length
             : 0,
-      })).eq("backtest_id", backtestId).eq("mode", "backtest").select("id").single();
+      }), metrics_context: {
+        ...existing.live_strategies?.metrics_context,
+        backtest_statistics: metrics.statistics,
+      } }).eq("backtest_id", backtestId).eq("mode", "backtest").select("id").single();
     if (resultsError) {
       throw new Error(`Failed to persist backtest results: ${resultsError.message}`);
     }
@@ -1045,14 +1060,12 @@ export class BacktestExecutor implements INodeExecutor {
       const snapshots = dailyCurve.map((point, idx) => {
         const prevValue =
           idx > 0 ? dailyCurve[idx - 1].totalEquity : initialCapital;
-        const dailyReturn =
-          prevValue > 0
-            ? ((point.totalEquity - prevValue) / prevValue) * 100
-            : 0;
+        const dailyReturn = (dailyCloseReturn(prevValue, point.totalEquity) ?? 0) * 100;
 
         return {
           live_strategy_id: liveStrategyId,
           date: point.timestamp.substring(0, 10),
+          snapshot_at: point.timestamp,
           cash_balance: point.cash,
           stock_value: point.positionsValue,
           total_value: point.totalEquity,
@@ -1061,7 +1074,7 @@ export class BacktestExecutor implements INodeExecutor {
           equity_low: point.equity_low,
           equity_close: point.equity_close,
           equity_sample_count: point.equity_sample_count,
-          daily_return: dailyReturn,
+          daily_return: Number.isFinite(dailyReturn) ? dailyReturn : null,
         };
       });
 

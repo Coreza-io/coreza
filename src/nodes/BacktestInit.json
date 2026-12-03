@@ -414,6 +414,33 @@
       }
     },
     {
+      "key": "statistics_methodology",
+      "label": "Statistics Methodology",
+      "type": "select",
+      "options": [
+        { "id": "coreza", "name": "Coreza" },
+        { "id": "compounded", "name": "Compounded" }
+      ],
+      "default": "coreza",
+      "required": false
+    },
+    {
+      "key": "statistics_risk_free_rate",
+      "label": "Annual Risk-Free Rate",
+      "type": "text",
+      "default": "0",
+      "description": "Fixed annual rate in decimal units. Enter 0.05 for 5%.",
+      "required": false
+    },
+    {
+      "key": "statistics_periods_per_year",
+      "label": "Statistics Periods per Year",
+      "type": "text",
+      "default": "252",
+      "description": "Periods used to annualize daily returns. Enter 365 for markets that trade every day.",
+      "required": false
+    },
+    {
       "key": "fill_model",
       "label": "Fill Model",
       "type": "select",

@@ -26,7 +26,7 @@ import {
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/hooks/use-toast";
-import { createBacktestMoneyFormatter, PSR_DESCRIPTION } from "@/lib/backtestFormatting";
+import { createBacktestMoneyFormatter } from "@/lib/backtestFormatting";
 import { DAILY_EQUITY_TIMEZONE, sampleBacktestReturns } from "../../coreza-backend/src/reporting/backtestStatistics";
 
 export type BacktestResultsMode = "backtest" | "live";
@@ -238,42 +238,47 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
+  const finalEquity = backtest?.status === "completed" ? metrics?.final_portfolio_value : undefined;
+  const initialEquity = executionConfig?.initial_capital ?? backtest?.initial_capital;
+  const equityGain = finalEquity != null && initialEquity != null ? finalEquity - initialEquity : undefined;
+  const winRate = metrics?.win_rate;
+  const winRateDelta = !isLive && (metrics?.total_trades ?? 0) > 0 && winRate != null ? winRate - 50 : undefined;
+
+  const metricColor = (value?: number | null, colorZero = false) => {
+    if (value == null || !Number.isFinite(value) || (value === 0 && !colorZero)) return "";
+    return value >= 0 ? "text-emerald-600" : "text-red-600";
+  };
+
   const metricCards: Array<{
     label: string;
     value?: number | null;
     format: "currency" | "percent" | "number";
-    colored?: boolean;
-    description?: string;
+    color?: string;
   }> = [
     ...(!isLive ? [{
       label: "Equity",
-      value: backtest?.status === "completed" ? metrics?.final_portfolio_value : undefined,
+      value: finalEquity,
       format: "currency" as const,
+      color: metricColor(equityGain),
     }] : []),
     {
       label: "Net Profit",
       value: metrics?.net_profit,
-      format: "currency" as const,
-      colored: true,
+      format: "currency",
+      color: metricColor(metrics?.net_profit, true),
     },
     {
       label: "Total Return",
       value: metrics?.total_return,
-      format: "percent" as const,
-      colored: true,
+      format: "percent",
+      color: metricColor(metrics?.total_return, true),
     },
-    {
+    ...(isLive ? [{
       label: "Sharpe Ratio",
       value: showSharpeInsufficientData ? undefined : metrics?.sharpe_ratio,
       format: "number" as const,
-    },
-    ...(!isLive ? [{
-      label: "Probabilistic Sharpe Ratio",
-      value: psr == null ? null : psr * 100,
-      format: "percent" as const,
-      description: PSR_DESCRIPTION,
     }] : []),
-    { label: "Win Rate", value: metrics?.win_rate, format: "percent" as const },
+    { label: "Win Rate", value: winRate, format: "percent", color: metricColor(winRateDelta) },
   ];
 
   const formatMetric = (
@@ -350,26 +355,17 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
         </div>
       </div>
 
-      <div className={`grid grid-cols-1 md:grid-cols-2 gap-4 ${isLive ? "lg:grid-cols-4" : "lg:grid-cols-3 2xl:grid-cols-6"}`}>
-        {metricCards.map((metric) => {
-          const val = metric.value;
-          const colorClass =
-            metric.colored && val != null
-              ? val >= 0
-                ? "text-emerald-600"
-                : "text-red-600"
-              : "";
-          return (
-            <Card key={metric.label}>
-              <CardHeader className="pb-2">
-                <CardDescription title={metric.description} aria-label={metric.description ? `${metric.label}. ${metric.description}` : undefined} tabIndex={metric.description ? 0 : undefined}>{metric.label}</CardDescription>
-                <CardTitle className={`text-2xl ${colorClass}`}>
-                  {formatMetric(val, metric.format)}
-                </CardTitle>
-              </CardHeader>
-            </Card>
-          );
-        })}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        {metricCards.map((metric) => (
+          <Card key={metric.label}>
+            <CardHeader className="pb-2">
+              <CardDescription>{metric.label}</CardDescription>
+              <CardTitle className={`text-2xl ${metric.color ?? ""}`}>
+                {formatMetric(metric.value, metric.format)}
+              </CardTitle>
+            </CardHeader>
+          </Card>
+        ))}
       </div>
 
       {isLive && snapshots.length === 0 && <p role="status" className="text-sm text-muted-foreground">Waiting for portfolio equity snapshots. This view updates automatically when reporting data arrives.</p>}

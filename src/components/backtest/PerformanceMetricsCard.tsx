@@ -1,13 +1,22 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { BacktestResultMetrics } from "@/hooks/useBacktestResults";
+import { createBacktestMoneyFormatter, PSR_DESCRIPTION } from "@/lib/backtestFormatting";
 
 interface PerformanceMetricsCardProps {
+  isBacktest?: boolean;
+  currency?: string | null;
   metrics?: BacktestResultMetrics | null;
   showSharpeInsufficientData?: boolean;
   showSortinoInsufficientData?: boolean;
 }
 
-const MetricItem = ({ label, value, format = 'number' }: { label: string; value?: number | null; format?: 'number' | 'percent' | 'currency' | 'integer' | 'duration' }) => {
+const MetricItem = ({ label, value, format = "number", money, description }: {
+  label: string;
+  value?: number | null;
+  format?: "number" | "percent" | "currency" | "integer" | "duration";
+  money?: ReturnType<typeof createBacktestMoneyFormatter>;
+  description?: string;
+}) => {
   const formatPercent = (percentValue: number) => {
     const abs = Math.abs(percentValue);
     if (abs >= 0.01) return `${percentValue.toFixed(2)}%`;
@@ -15,6 +24,7 @@ const MetricItem = ({ label, value, format = 'number' }: { label: string; value?
     return "0.00%";
   };
   const formatValue = () => {
+    if (format === 'currency' && money) return money(value);
     if (value === undefined || value === null || Number.isNaN(value)) return '—';
     if (value === Infinity) return '∞';
     if (format === 'percent') return formatPercent(value);
@@ -34,7 +44,7 @@ const MetricItem = ({ label, value, format = 'number' }: { label: string; value?
 
   return (
     <div className="p-3 rounded-lg border bg-muted/40">
-      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className="text-xs text-muted-foreground" title={description} aria-label={description ? `${label}. ${description}` : undefined} tabIndex={description ? 0 : undefined}>{label}</p>
       <p className="text-lg font-semibold">{formatValue()}</p>
     </div>
   );
@@ -51,6 +61,8 @@ const Section = ({ title, children }: { title: string; children: React.ReactNode
 
 export const PerformanceMetricsCard = ({
   metrics,
+  isBacktest,
+  currency,
   showSharpeInsufficientData = false,
   showSortinoInsufficientData = false,
 }: PerformanceMetricsCardProps) => {
@@ -59,6 +71,9 @@ export const PerformanceMetricsCard = ({
   const annualizedLabel = !statistics && isIntradaySessionReturn ? "Session Return" : "Annualized Return";
   const annualizedVolatility = statistics?.diagnostics.annualized_volatility;
   const tradeStatistics = statistics?.trade_statistics;
+  const psr = statistics?.probabilistic_sharpe_ratio;
+  const money = isBacktest ? createBacktestMoneyFormatter(currency) : undefined;
+  const costMoney = isBacktest ? createBacktestMoneyFormatter(currency, 8) : undefined;
 
   return (
     <Card>
@@ -75,17 +90,17 @@ export const PerformanceMetricsCard = ({
         )}
         <div>
           <p className="text-xs text-muted-foreground">Currency</p>
-          <p className="text-sm font-medium">{metrics?.base_currency || "—"}</p>
+          <p className="text-sm font-medium">{isBacktest ? currency || "Unknown" : metrics?.base_currency || "—"}</p>
         </div>
       </CardHeader>
       <CardContent>
         {metrics ? (
           <div className="space-y-6">
             <Section title="Key Performance">
-              <MetricItem label="Net Profit" value={metrics.net_profit} format="currency" />
+              <MetricItem label="Net Profit" value={metrics.net_profit} format="currency" money={money} />
               <MetricItem label="Total Return" value={metrics.total_return} format="percent" />
               <MetricItem label={annualizedLabel} value={metrics.annualized_return} format="percent" />
-              <MetricItem label="Final Portfolio Value" value={metrics.final_portfolio_value} format="currency" />
+              <MetricItem label="Final Portfolio Value" value={metrics.final_portfolio_value} format="currency" money={money} />
             </Section>
 
             <Section title="Risk Metrics">
@@ -93,6 +108,7 @@ export const PerformanceMetricsCard = ({
                 label={showSharpeInsufficientData ? "Sharpe Ratio (Not enough data)" : "Sharpe Ratio"}
                 value={showSharpeInsufficientData ? undefined : metrics.sharpe_ratio}
               />
+              {isBacktest && <MetricItem label="Probabilistic Sharpe Ratio" value={psr == null ? null : psr * 100} format="percent" description={PSR_DESCRIPTION} />}
               <MetricItem
                 label={showSortinoInsufficientData ? "Sortino Ratio (Not enough data)" : "Sortino Ratio"}
                 value={showSortinoInsufficientData ? undefined : metrics.sortino_ratio}
@@ -114,19 +130,19 @@ export const PerformanceMetricsCard = ({
             </Section>
 
             <Section title="P&L Analysis">
-              <MetricItem label="Avg Win" value={metrics.avg_win} format="currency" />
-              <MetricItem label="Avg Loss" value={metrics.avg_loss} format="currency" />
-              <MetricItem label="Largest Win" value={metrics.largest_win} format="currency" />
-              <MetricItem label="Largest Loss" value={metrics.largest_loss} format="currency" />
-              <MetricItem label={statistics ? `Expectancy (${metrics.base_currency || "currency"} per trade)` : "Expectancy"} value={metrics.expectancy} format="currency" />
+              <MetricItem label="Avg Win" value={metrics.avg_win} format="currency" money={money} />
+              <MetricItem label="Avg Loss" value={metrics.avg_loss} format="currency" money={money} />
+              <MetricItem label="Largest Win" value={metrics.largest_win} format="currency" money={money} />
+              <MetricItem label="Largest Loss" value={metrics.largest_loss} format="currency" money={money} />
+              <MetricItem label={statistics ? `Expectancy (${metrics.base_currency || "currency"} per trade)` : "Expectancy"} value={metrics.expectancy} format="currency" money={money} />
               {tradeStatistics && <MetricItem label="Profit-Loss Ratio (capital-normalized)" value={tradeStatistics.profit_loss_ratio} />}
               {tradeStatistics && <MetricItem label="Normalized Expectancy (average-loss units)" value={tradeStatistics.normalized_expectancy} />}
-              <MetricItem label={metrics.metrics_context?.average_trade_return_unit === "currency" ? "Avg Trade P&L" : "Avg Trade Return"} value={metrics.average_trade_return} format={metrics.metrics_context?.average_trade_return_unit === "currency" ? "currency" : "percent"} />
+              <MetricItem label={metrics.metrics_context?.average_trade_return_unit === "currency" ? "Avg Trade P&L" : "Avg Trade Return"} value={metrics.average_trade_return} format={metrics.metrics_context?.average_trade_return_unit === "currency" ? "currency" : "percent"} money={money} />
             </Section>
 
             <Section title="Costs">
-              <MetricItem label="Total Commission" value={metrics.total_commission} format="currency" />
-              <MetricItem label="Total Slippage" value={metrics.total_slippage} format="currency" />
+              <MetricItem label="Total Commission" value={metrics.total_commission} format="currency" money={costMoney} />
+              <MetricItem label="Total Slippage" value={metrics.total_slippage} format="currency" money={costMoney} />
             </Section>
           </div>
         ) : (

@@ -185,6 +185,54 @@ export function calculateBacktestRisk(returns: readonly number[], config: Backte
   };
 }
 
+// Rational approximation for the normal tail (West), followed by a continued fraction.
+const NORMAL_TAIL_NUMERATOR = [0.0352624965998911, 0.700383064443688, 6.37396220353165,
+  33.912866078383, 112.079291497871, 221.213596169931, 220.206867912376];
+const NORMAL_TAIL_DENOMINATOR = [0.0883883476483184, 1.75566716318264, 16.064177579207,
+  86.7807322029461, 296.564248779674, 637.333633378831, 793.826512519948, 440.413735824752];
+
+function normalCdf(value: number): number {
+  const x = Math.abs(value);
+  let tail = 0;
+  if (x < 38.5) {
+    const density = Math.exp(-x * x / 2);
+    if (x < Math.sqrt(50)) {
+      const numerator = NORMAL_TAIL_NUMERATOR.reduce((sum, coefficient) => sum * x + coefficient, 0);
+      const denominator = NORMAL_TAIL_DENOMINATOR.reduce((sum, coefficient) => sum * x + coefficient, 0);
+      tail = density * numerator / denominator;
+    } else {
+      const fraction = x + 1 / (x + 2 / (x + 3 / (x + 4 / (x + 0.65))));
+      tail = density / (Math.sqrt(2 * Math.PI) * fraction);
+    }
+  }
+  return value < 0 ? tail : 1 - tail;
+}
+
+export function calculateProbabilisticSharpeRatio(returns: readonly number[], config: BacktestStatisticsConfig): number | null {
+  const n = returns.length;
+  if (n < 4) return null;
+  const mean = average(returns);
+  const deviation = sampleStandardDeviation(returns, mean);
+  if (!Number.isFinite(deviation) || deviation <= 0) return null;
+
+  let cubes = 0;
+  let fourthPowers = 0;
+  for (const value of returns) {
+    const centered = (value - mean) / deviation;
+    cubes += centered ** 3;
+    fourthPowers += centered ** 4;
+  }
+  // Bias-corrected sample skewness and excess kurtosis, matching MathNet 5.
+  const skewness = n * cubes / ((n - 1) * (n - 2));
+  const kurtosis = n * (n + 1) * fourthPowers / ((n - 1) * (n - 2) * (n - 3))
+    - 3 * (n - 1) ** 2 / ((n - 2) * (n - 3));
+  const sharpe = (mean - config.annual_risk_free_rate / config.periods_per_year) / deviation;
+  const benchmark = 1 / Math.sqrt(config.periods_per_year);
+  const variance = (1 - skewness * sharpe + (kurtosis - 1) / 4 * sharpe ** 2) / (n - 1);
+  if (!Number.isFinite(variance) || variance <= 0) return null;
+  return normalCdf((sharpe - benchmark) / Math.sqrt(variance));
+}
+
 export function calculateAnnualizedReturn(initialEquity: number, finalEquity: number, elapsedMs: number): number {
   if (initialEquity <= 0 || finalEquity < 0 || elapsedMs <= 0) return 0;
   const years = elapsedMs / DAY_MS / 365;
@@ -235,6 +283,8 @@ export type BacktestStatisticsMetadata = {
   statistics_timezone?: typeof DAILY_EQUITY_TIMEZONE;
   baseline_policy?: "first_observed_close";
   equity_timezone: typeof DAILY_EQUITY_TIMEZONE;
+  probabilistic_sharpe_ratio?: number | null;
+  psr_version?: 1;
   diagnostics: ReturnType<typeof calculateBacktestRisk>["diagnostics"] & Partial<ReturnType<typeof sampleBacktestReturns>["diagnostics"]>;
   trade_statistics: ReturnType<typeof calculateNormalizedTradeMetrics> & { total_orders: number; breakeven_trades: number };
 };

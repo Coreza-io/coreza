@@ -1,6 +1,6 @@
 import { BrokerConfig } from '../../types';
 import { alpacaOperations } from './operations';
-import { alpacaMarketDataContract, validateAlpacaMarketData } from '../marketDataContract';
+import { alpacaMarketDataContract, supportsAlpacaExtendedHours, validateAlpacaMarketData } from '../marketDataContract';
 import { resolveAlpacaInventoryQuantity } from '../portfolioHelpers';
 import { ALPACA_STOCK_TIMEZONE, alpacaTradingBaseUrl } from '../helpers';
 
@@ -19,6 +19,20 @@ export const alpacaConfig: BrokerConfig = {
     'APCA-API-SECRET-KEY': creds.secret_key,
   }),
   operations: alpacaOperations,
-  historicalCandles: { timezone: assetType => assetType === 'crypto' ? 'UTC' : ALPACA_STOCK_TIMEZONE },
+  historicalCandles: {
+    timezone: assetType => assetType === 'crypto' ? 'UTC' : ALPACA_STOCK_TIMEZONE,
+    reportingDefaults: ({ assetType, interval, includeExtendedHours }) => {
+      if (assetType && assetType !== 'stock') return undefined;
+      return {
+        assetType: 'stock',
+        portfolioCurrency: 'USD',
+        quoteCurrency: 'USD',
+        adjustment: 'raw',
+        includeExtendedHours: supportsAlpacaExtendedHours('stock', interval)
+          ? includeExtendedHours !== false && includeExtendedHours !== 'false'
+          : null,
+      };
+    },
+  },
   resolvePortfolioInventoryQuantity: resolveAlpacaInventoryQuantity,
 };

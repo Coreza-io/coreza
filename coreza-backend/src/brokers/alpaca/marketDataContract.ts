@@ -8,6 +8,10 @@ export const ALPACA_DEFAULT_BAR_PAGE_SIZE = 1000;
 const historicalFeeds = ['sip', 'iex', 'otc', 'boats'];
 const latestFeeds = [...historicalFeeds, 'delayed_sip', 'overnight'];
 const intervals = ['1Min', '5Min', '15Min', '1Hour', '1Day'];
+export function supportsAlpacaExtendedHours(assetType: unknown, interval: unknown): boolean {
+  return assetType === 'stock' && interval !== '1Day';
+}
+
 const adjustments = ['raw', 'split', 'dividend', 'spin-off', 'all'];
 const own = (object: any, key: string) => Object.prototype.hasOwnProperty.call(object ?? {}, key);
 const present = (value: any) => value !== undefined && value !== null && value !== '';
@@ -81,7 +85,7 @@ export function validateAlpacaMarketData(input: Record<string, any>, configured?
   const historical = values.operation === 'get_candle';
   const ignored = historical ? (crypto ? ['feed', 'adjustment', 'currency'] : [])
     : ['interval', 'start', 'end', 'limit', 'sort', 'adjustment', 'auto_paginate', 'max_pages', 'page_token', ...(crypto ? ['feed', 'currency'] : [])];
-  if (!historical || crypto || values.interval === '1Day') ignored.push('include_extended_hours');
+  if (!historical || !supportsAlpacaExtendedHours(values.assetType, values.interval)) ignored.push('include_extended_hours');
   for (const key of ignored) {
     if (raw && own(raw, key) && !own(configured, key)) issue(key, 'inactive_parameter', 'Parameter is not supported for the selected operation and asset');
     delete values[key];

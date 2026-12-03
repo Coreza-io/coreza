@@ -56,6 +56,17 @@ export interface HistoricalCandlePage {
 
 export interface HistoricalCandleAdapter {
   timezone?: (assetType?: string) => string;
+  reportingDefaults?: (request: {
+    assetType?: string;
+    interval: string;
+    includeExtendedHours?: boolean | string;
+  }) => {
+    assetType: string;
+    portfolioCurrency: string;
+    quoteCurrency: string;
+    adjustment: string;
+    includeExtendedHours: boolean | null;
+  } | undefined;
   /** Offset from the provider's close timestamp to the first available instant. */
   closeTimeOffsetMs?: number;
   fetchRange?: (

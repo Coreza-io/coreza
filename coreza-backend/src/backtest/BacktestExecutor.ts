@@ -1,6 +1,7 @@
 import { randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
+import { resolveSimulatorCosts, type BacktestConfigurationSnapshot } from "../reporting/backtestConfiguration";
 import { dailyCloseReturn, resolveBacktestStatistics } from "../reporting/backtestStatistics";
 import type { ReportingHeaderRow } from "../reporting/database";
 import { finiteMetrics, reportingTradeId } from "../reporting/persistence";
@@ -288,6 +289,15 @@ export class BacktestExecutor implements INodeExecutor {
       }
       const assetType = params.asset_type;
       const statistics = resolveBacktestStatistics(assetType);
+      const broker = String(params.broker || "").toLowerCase();
+      const brokerConfig = getBrokerConfig(broker);
+      const historicalCandles = brokerConfig?.historicalCandles;
+      const interval = params.interval;
+      const includeExtendedHours = params.include_extended_hours;
+      const dataDefaults = historicalCandles?.reportingDefaults?.({ assetType, interval, includeExtendedHours });
+      const startDate =
+        params.start_date || new Date().toISOString().split("T")[0];
+      const endDate = params.end_date || new Date().toISOString().split("T")[0];
 
       const userId = context?.userId;
       // Only a trusted persistent-run entry point can opt into reporting writes.
@@ -300,14 +310,8 @@ export class BacktestExecutor implements INodeExecutor {
       }
 
       const config: Partial<SimBrokerConfig> = {
-        initialCapital: parseFloat(params.initial_capital) || 10000,
-        fillModel: params.fill_model || "next_bar_open",
-        slippageModel: params.slippage_model || "percentage",
-        slippageValue: parseFloat(params.slippage_value) || 0.001,
-        commissionModel: params.commission_model || "per_share",
-        commissionValue: parseFloat(params.commission_value) || 0.01,
-        allowShort:
-          params.allow_short === "true" || params.allow_short === true,
+        ...resolveSimulatorCosts(params),
+        baseCurrency: dataDefaults?.portfolioCurrency ?? null,
         statistics,
       };
 
@@ -345,9 +349,9 @@ export class BacktestExecutor implements INodeExecutor {
             initial_capital: config.initialCapital,
             commission_rate: config.commissionValue,
             slippage_rate: config.slippageValue,
-            start_date:
-              params.start_date || new Date().toISOString().split("T")[0],
-            end_date: params.end_date || new Date().toISOString().split("T")[0],
+            start_date: startDate,
+            end_date: endDate,
+            data_frequency: typeof interval === "string" && interval ? interval : undefined,
             started_at: new Date().toISOString(),
           } as any)
           .select("id")
@@ -369,13 +373,8 @@ export class BacktestExecutor implements INodeExecutor {
       if (!persistBacktest) simBroker.editorOwnerId = userId;
       simBroker.initializePortfolio();
 
-      const broker = String(params.broker || "").toLowerCase();
       const credentialId = params.credential_id;
       const symbols = this.parseSymbols(params.symbols, params.symbol);
-      const interval = params.interval;
-      const startDate =
-        params.start_date || new Date().toISOString().split("T")[0];
-      const endDate = params.end_date || new Date().toISOString().split("T")[0];
       const feed = params.feed;
       const adjustment = params.adjustment;
 
@@ -385,7 +384,6 @@ export class BacktestExecutor implements INodeExecutor {
           );
       }
 
-      const brokerConfig = getBrokerConfig(broker);
       if (!brokerConfig?.operations?.get_candle) {
         return createErrorOutput(`Unsupported historical data provider: ${broker}`);
       }
@@ -393,7 +391,6 @@ export class BacktestExecutor implements INodeExecutor {
         return createErrorOutput("credential_id is required for selected broker");
       }
 
-      const historicalCandles = brokerConfig.historicalCandles;
       const timezone = historicalCandles?.timezone?.(assetType) ?? "UTC";
       const closeTimeOffsetMs = historicalCandles?.closeTimeOffsetMs ?? 0;
       const strategyStart = backtestDate(startDate, timezone);
@@ -432,7 +429,7 @@ export class BacktestExecutor implements INodeExecutor {
           assetType,
           feed,
           adjustment,
-          includeExtendedHours: params.include_extended_hours,
+          includeExtendedHours,
           pageSize: params.limit,
           credentialId,
         };
@@ -535,7 +532,45 @@ export class BacktestExecutor implements INodeExecutor {
         || entryNodeIds.some((id) => !strategyNodes.some((candidate) => candidate.id === id)))) {
         throw new Error("Backtest strategy requires valid connected entry nodes");
       }
-      if (context?.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
+      context.abortSignal?.throwIfAborted();
+      if (persistBacktest) {
+        const effective = simBroker.getConfig();
+        const executionConfig: BacktestConfigurationSnapshot = {
+          version: 1,
+          initial_capital: effective.initialCapital,
+          start_date: startDate,
+          end_date: endDate,
+          data_timezone: timezone,
+          asset_type: dataDefaults?.assetType ?? (typeof assetType === "string" && assetType.trim() ? assetType.trim() : null),
+          provider: broker,
+          feed: dataDefaults && typeof feed === "string" ? feed.trim() || null : null,
+          symbols,
+          interval,
+          warmup_days: warmupDays,
+          adjustment: dataDefaults
+            ? (typeof adjustment === "string" ? adjustment.split(",").map(value => value.trim()).join(",") : "") || dataDefaults.adjustment
+            : null,
+          include_extended_hours: dataDefaults?.includeExtendedHours ?? null,
+          fill_model: effective.fillModel,
+          commission_model: effective.commissionModel,
+          commission_value: effective.commissionValue,
+          slippage_model: effective.slippageModel,
+          slippage_value: effective.slippageValue,
+          allow_short: effective.allowShort,
+          base_currency: effective.baseCurrency ?? null,
+          quote_currency: dataDefaults?.quoteCurrency ?? null,
+          statistics: effective.statistics ?? statistics,
+        };
+        const { data: header, error: headerError } = await supabase.from("live_strategies")
+          .select("id,metrics_context").eq("backtest_id", backtestId).eq("mode", "backtest").eq("user_id", userId).single()
+          .overrideTypes<Pick<ReportingHeaderRow, "id" | "metrics_context">, { merge: false }>();
+        if (headerError || !header) throw new Error("Failed to read the backtest reporting header");
+        const { error: configError } = await (supabase as any).from("live_strategies")
+          .update({ base_currency: executionConfig.base_currency, metrics_context: { ...header.metrics_context, execution_config: executionConfig } })
+          .eq("id", header.id);
+        if (configError) throw new Error(`Failed to save backtest configuration: ${configError.message}`);
+      }
+      context.abortSignal?.throwIfAborted();
       const session = BacktestSessionManager.getInstance().createSession(
         backtestId,
         workflowId,
@@ -874,19 +909,21 @@ export class BacktestExecutor implements INodeExecutor {
       this.assertEditorOwner(backtestId, context?.userId);
       const simBroker = this.getSimBroker(backtestId);
 
-      const metrics = simBroker.getMetrics();
+      const session = BacktestSessionManager.getInstance().getSession(backtestId);
+      const metrics = simBroker.getMetrics(!session || session.status === "finished");
       const trades = simBroker.getTrades();
       const equityCurve = simBroker.getEquityCurve();
       const finalEquity = simBroker.getTotalEquity();
 
       // A node in an active graph can read results during any candle. The
       // session owns persistence after the final strategy candle and snapshot.
-      if (!BacktestSessionManager.getInstance().getSession(backtestId)) {
+      if (!session) {
         await this.portfolioFinalize(simBroker, backtestId);
       }
 
       return resultSuccess({
         backtest_id: backtestId,
+        base_currency: simBroker.getConfig().baseCurrency ?? null,
         metrics: {
           ...finiteMetrics({
             total_return: metrics.totalReturn,
@@ -896,6 +933,7 @@ export class BacktestExecutor implements INodeExecutor {
             max_drawdown_pct: metrics.maxDrawdownPct,
             sharpe_ratio: metrics.sharpeRatio,
             sortino_ratio: metrics.sortinoRatio,
+            probabilistic_sharpe_ratio: metrics.probabilisticSharpeRatio,
             calmar_ratio: metrics.calmarRatio,
             total_trades: metrics.totalTrades,
             winning_trades: metrics.winningTrades,
@@ -947,7 +985,7 @@ export class BacktestExecutor implements INodeExecutor {
     if (signal?.aborted) throw new Error("Workflow cancelled by user");
     simBroker.releaseAllReservations();
     // Calculate metrics - ALL SYNCHRONOUS (no Redis!)
-    const metrics = simBroker.getMetrics();
+    const metrics = simBroker.getMetrics(true);
     const trades = simBroker.getTrades();
     const equityCurve = simBroker.getEquityCurve();
     const finalEquity = simBroker.getTotalEquity();
@@ -1051,7 +1089,7 @@ export class BacktestExecutor implements INodeExecutor {
     // Persist equity curve to portfolio (daily resampled)
     const dailyCurve = aggregateDailyEquity(equityCurve);
     if (dailyCurve.length > 0) {
-      const initialCapital = simBroker.getConfig().initialCapital;
+      const { initialCapital, baseCurrency } = simBroker.getConfig();
       const snapshots = dailyCurve.map((point, idx) => {
         const prevValue =
           idx > 0 ? dailyCurve[idx - 1].totalEquity : initialCapital;
@@ -1061,6 +1099,7 @@ export class BacktestExecutor implements INodeExecutor {
           live_strategy_id: liveStrategyId,
           date: point.timestamp.substring(0, 10),
           snapshot_at: point.timestamp,
+          base_currency: baseCurrency ?? null,
           cash_balance: point.cash,
           stock_value: point.positionsValue,
           total_value: point.totalEquity,

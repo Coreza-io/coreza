@@ -7,6 +7,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { useResolvedTheme } from "@/hooks/useResolvedTheme";
 import { formatEquityReturn } from "@/lib/equityChartData";
+import { createBacktestMoneyFormatter } from "@/lib/backtestFormatting";
 import type { EquityCandle, EquityChartContext, EquityChartModel, EquityChartType } from "./equityChartTypes";
 
 const chartTime = (ms: number) => Math.floor(ms / 1000) as UTCTimestamp;
@@ -66,7 +67,8 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
   const [showReturn, setShowReturn] = useState(true);
   const [tablePage, setTablePage] = useState(0);
   const prefix = currency ? `${currency} ` : "$";
-  const money = (value: number) => `${prefix}${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+  const money = context.mode === "backtest" ? createBacktestMoneyFormatter(currency)
+    : (value: number) => `${prefix}${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
   const latest = model.candles[model.candles.length - 1];
   const allSparse = useMemo(() => model.candles.length > 0 && model.candles.every(candle => candle.quality === "sparse"), [model.candles]);
 
@@ -128,7 +130,9 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
       chart.current?.applyOptions({ layout: { background: { type: ColorType.Solid, color: palette.background }, textColor: palette.text },
         grid: { vertLines: { color: palette.grid }, horzLines: { color: palette.grid } },
         rightPriceScale: { borderColor: palette.grid }, timeScale: { borderColor: palette.grid } });
-      const priceFormat = { type: "custom" as const, minMove: 0.01, formatter: (value: number) => `${prefix}${Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 2 }).format(value)}` };
+      const formatter = context.mode === "backtest" ? createBacktestMoneyFormatter(currency, 2, "compact")
+        : (value: number) => `${prefix}${Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 2 }).format(value)}`;
+      const priceFormat = { type: "custom" as const, minMove: 0.01, formatter };
       if (chartType === "line") equity.current?.applyOptions({ color: palette.blue, priceFormat });
       else {
         equity.current?.applyOptions({ upColor: palette.up, downColor: palette.down, wickUpColor: palette.up,
@@ -145,7 +149,7 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
     const observer = new MutationObserver(applyTheme);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style"] });
     return () => observer.disconnect();
-  }, [theme, prefix, context.runId, context.mode, chartType]);
+  }, [theme, currency, prefix, context.runId, context.mode, chartType]);
 
   const seriesData = useMemo(() => {
     const candles: (CandlestickData | WhitespaceData)[] = [];
@@ -259,7 +263,7 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
     {latest && <details className="text-xs">
       <summary className="cursor-pointer py-2">Inspect equity buckets as a table</summary>
       <div className="overflow-x-auto">
-        <table className="w-full text-left"><caption className="sr-only">Sampled equity and period returns in UTC, {currency || "USD"}</caption>
+        <table className="w-full text-left"><caption className="sr-only">Sampled equity and period returns in UTC, {currency || (context.mode === "live" ? "USD" : "currency unknown")}</caption>
           <thead><tr>{["Start / end (UTC)", ...(chartType === "candle" ? ["Observed open", "Observed high", "Observed low", "Observed close"] : ["Equity"]), "Return", "Samples / status"].map(label => <th key={label} scope="col" className="px-2 py-2">{label}</th>)}</tr></thead>
           <tbody>{tableRows.map(candle => <tr key={candle.startMs} className="border-t">
             <th scope="row" className="px-2 py-2 font-normal">{utc(candle.startMs)} / {utc(candle.endMs)}</th>

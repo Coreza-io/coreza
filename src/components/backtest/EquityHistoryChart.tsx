@@ -290,7 +290,7 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
       <summary className="cursor-pointer py-2">Inspect equity buckets as a table</summary>
       <div className="overflow-x-auto">
         <table className="w-full text-left"><caption className="sr-only">Sampled equity and period returns in UTC, {currency || (context.mode === "live" ? "USD" : "currency unknown")}</caption>
-          <thead><tr>{["Start / end (UTC)", ...(chartType === "candle" ? candleColumns : ["Equity"]), "Return", "Samples / status"].map(label => <th key={label} scope="col" className="px-2 py-2">{label}</th>)}</tr></thead>
+          <thead><tr>{[continuousCandles ? "Bucket start / end (UTC)" : "Start / end (UTC)", ...(chartType === "candle" ? candleColumns : ["Equity"]), "Return", "Samples / status"].map(label => <th key={label} scope="col" className="px-2 py-2">{label}</th>)}</tr></thead>
           <tbody>{tableRows.map(candle => {
             const { open, high, low, close } = candle.displayOhlc ?? candle;
             return <tr key={candle.startMs} className="border-t">

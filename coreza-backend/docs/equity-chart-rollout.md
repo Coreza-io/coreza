@@ -16,8 +16,10 @@ candle opens at the first observation and the return is unavailable. Candle high
 and low include both the opening value and the observed range. The close is the
 last observed equity. The tooltip and table show these candle values. Sample
 counts describe actual observations. Gaps and returns spanning them remain
-visible, and the chart labels a partial final period when the saved end date
-falls before the last day of its bucket. Live candles use their existing rules.
+visible, and the chart labels a partial final period when the saved cutoff falls
+within the last bucket at or after the final observation. A date-only cutoff
+includes the full date in the saved data timezone. Live candles use their
+existing rules.
 There is no cumulative-return overlay. Data refresh preserves the viewport;
 switching upper series may reset it, without fetching or changing execution.
 

@@ -6,7 +6,7 @@ export interface EquityChartContext {
   runId: string;
   mode: "backtest" | "live";
   active: boolean;
-  completedBacktest?: { endDate?: string };
+  completedBacktest?: { endDate?: string; timeZone?: string };
   initialCapital?: number | null;
   capitalInferred?: boolean;
   inputDiagnostics?: { invalidRows: number; duplicateRows: number };

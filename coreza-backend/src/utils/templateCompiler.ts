@@ -487,6 +487,13 @@ function compileValue(
   return { compiled: true, staticValue: value, deps: new Set<string>() };
 }
 
+export function nodeParameterValues(node: WorkflowNode): Record<string, any> {
+  const values = node.values ?? {};
+  if (node.name !== "BacktestInit") return values;
+  // Skip retired statistics fields before evaluating saved workflow expressions.
+  return Object.fromEntries(Object.entries(values).filter(([key]) => !key.startsWith("statistics_")));
+}
+
 /**
  * Pre-compile all parameters for a single node.
  * Returns a CompiledNodeParams object that can resolve params without regex at runtime.
@@ -495,7 +502,7 @@ export function compileNodeParams(
   node: WorkflowNode,
   nodes: WorkflowNode[],
 ): CompiledNodeParams {
-  const nodeParams = (node as any).values || {};
+  const nodeParams = nodeParameterValues(node);
   // const entries = Object.entries(nodeParams).filter(
   //   ([k]) => k !== "credential_id",
   // );

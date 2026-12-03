@@ -2,6 +2,7 @@ import { WorkflowNode } from "../nodes/types";
 import { resolveReferences } from "../utils/resolveReferences";
 import {
   CompiledNodeParams,
+  nodeParameterValues,
   preCompileAllNodes,
 } from "../utils/templateCompiler";
 import { isTypedEditFieldRow } from "../nodes/logic/typedEditFieldRow";
@@ -63,7 +64,7 @@ export class ParameterResolver {
       }
     }
 
-    const nodeParams = node.values || {};
+    const nodeParams = nodeParameterValues(node);
     if (!this.nodeHasTemplates(node.id, nodeParams)) {
       const out: Record<string, any> = {};
       for (const [key, value] of parameterEntries(nodeParams)) {

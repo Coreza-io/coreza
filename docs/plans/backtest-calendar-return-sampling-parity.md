@@ -19,13 +19,9 @@ Coreza first snapshot is 2018-01-09T05:00:00Z for the January 8 trading session;
 - Compare Coreza observed closes by actual trading session date, not blindly by UTC snapshot date. Independently compute both formulas using the exact arrays.
 - Establish explicit expected first/last return intervals. The previous zero-padding experiment is approximate; never hardcode 303 or 977 in production. Determine if a boundary policy is required for exact benchmark parity.
 
-## 2. Add optional configuration
-In src/nodes/BacktestInit.json add statistics_return_sampling select:
-- observed (default): Observed Days — existing behavior, including crypto and intraday workflows.
-- calendar: Calendar Days — forward-fill prior equity on unobserved calendar dates inside the defined backtest sampling range.
+## 2. Backend sampling policy
 
-Extend BacktestStatisticsConfig, DEFAULT_BACKTEST_STATISTICS, parseBacktestStatistics and metadata in coreza-backend/src/reporting/backtestStatistics.ts. Validate enum, preserve defaults for absent/empty legacy parameters. Persist effective sampling policy with methodology/version, RF and periods per year; bump convention version or add a sampling version if needed, preserving historical interpretation. Verify all execution routes (manual, batch, compiled) use same config. Avoid DB migration unless needed by existing persistence format.
-Keep annualization independently configurable. For comparison with the benchmark use compounded/calendar/252; for a conventional calendar-daily series use 365 unless explicitly overridden. Document that calendar/252 is a compatibility convention, not a universal statistical correction.
+New runs use Calendar Days with the Compounded methodology. Resolve the rate and annualization in the backend under the [statistics defaults](backtest-statistics-backend-defaults.md). Historical reports retain the observed or calendar sampling policy recorded for each run.
 
 ## 3. Sampling implementation
 Keep existing observed return calculation intact. Introduce a pure sampler producing date-keyed observations and returns from ordered snapshots. Reuse the same series for calculator and export, avoiding duplicated implementations.
@@ -72,14 +68,14 @@ Inspect BacktestSession.ts buildSnapshotTimestamp, market bar envelope, historic
 
 ## Rollout
 1. Reproduce exports and boundary behavior.
-2. Add sampler/config/diagnostics with observed default.
+2. Add sampler/config/diagnostics with the backend defaults.
 3. Correct session labels separately and test.
 4. Verify end-to-end export and metrics; document remaining data-provider/dividend differences.
 
 ## Implemented sampling conventions
 
-- Observed Days is the default. Both modes use the last observed equity on each UTC date. Calendar Days carries equity forward only between the first and last observed UTC dates. The first close is the baseline. Intervals following a nonpositive close have no return. Calendar sampling accepts up to 73,200 dates.
+- New runs use Calendar Days. Both modes use the last observed equity on each UTC date. Calendar Days carries equity forward only between the first and last observed UTC dates. The first close is the baseline. Intervals following a nonpositive close have no return. Calendar sampling accepts up to 73,200 dates.
 - The export keeps actual equity and cash in `daily_equity`. The `statistics_series` contains the exact selected return inputs, with each forward-filled point marked and linked to its source close. A synthetic point has no market timestamp, cash, or position value. A gap identifies an unobserved date. Expected trading sessions remain unknown because the daily reporting input includes no exchange calendar.
 - The `statistics_date` is the UTC day bucket. `snapshot_timestamp` preserves the observed instant. New reports leave `session_date` blank until trading-session metadata is available. Older exports retain the original date label under the `legacy_utc_bucket` policy.
-- Periods per year remain configurable. Use 365 for a conventional calendar-daily series. Using 252 periods with Calendar Days is a benchmark comparison convention. Calendar Days uses actual elapsed time for CAGR under either methodology. Observed Days retains each methodology’s existing duration convention. Drawdown continues to use actual observations.
+- New runs annualize with 365 periods for crypto, including the supported `spot` asset type, and 252 for stocks, forex, or an unspecified asset type. CAGR uses actual elapsed time, and drawdown uses actual observations. Historical reports retain their original duration conventions.
 - The original benchmark export and transaction ledgers are needed to establish exact boundary parity and reconcile the equity difference.

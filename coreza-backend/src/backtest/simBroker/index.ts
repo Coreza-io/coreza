@@ -14,7 +14,7 @@ import {
   calculateBacktestRisk,
   calculateNormalizedTradeMetrics,
   DAILY_EQUITY_TIMEZONE,
-  DEFAULT_BACKTEST_STATISTICS,
+  resolveBacktestStatistics,
   observedDailyCloses,
   sampleBacktestReturns,
 } from "../../reporting/backtestStatistics";
@@ -1396,7 +1396,7 @@ export class SimBroker {
     this.refreshManualEquitySnapshot();
     const trades = this.state.trades;
     const initialCapital = this.config.initialCapital;
-    const statistics = this.config.statistics ?? DEFAULT_BACKTEST_STATISTICS;
+    const statistics = this.config.statistics ?? resolveBacktestStatistics();
     const ecIdx = this.equityCurveIndex;
     const ecData = this.equityCurveData;
 
@@ -1475,7 +1475,7 @@ export class SimBroker {
     );
     const { sharpeRatio, sortinoRatio, diagnostics } = calculateBacktestRisk(sampled.returns, statistics);
     const elapsedMs = ecIdx > 1 ? ecData.timestamps[lastIdx] - ecData.timestamps[0] : 0;
-    const annualizedReturn = calculateAnnualizedReturn(initialCapital, finalEquity, sampled.returns.length, elapsedMs, statistics);
+    const annualizedReturn = calculateAnnualizedReturn(initialCapital, finalEquity, elapsedMs);
 
     const calmarRatio =
       maxDrawdownPct > 0 ? annualizedReturn / maxDrawdownPct : 0;

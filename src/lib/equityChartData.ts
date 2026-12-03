@@ -1,3 +1,4 @@
+import { fromZonedTime } from "date-fns-tz";
 import type { PortfolioSnapshot } from "@/hooks/useBacktestResults";
 import type { EquityCandle, EquityChartContext, EquityChartModel, EquityInterval, FixedEquityInterval } from "@/components/backtest/equityChartTypes";
 
@@ -46,6 +47,18 @@ export function parseEquityTimestamp(value: unknown): number {
   // Date-only rows and timestamp strings without an offset have explicit UTC semantics.
   const timestamp = value.length > 10 && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? `${value}Z` : value;
   return Date.parse(timestamp);
+}
+
+function backtestEndBoundary(endDate: string, timeZone = "UTC"): number {
+  const timestamp = endDate.replace(" ", "T");
+  const parsed = parseEquityTimestamp(timestamp);
+  if (!Number.isFinite(parsed) || /(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestamp)) return parsed;
+
+  // Date-only bounds include the entire provider-local date.
+  const localEnd = timestamp.length === 10
+    ? new Date(parsed + EQUITY_INTERVALS["1D"]).toISOString().slice(0, -1)
+    : timestamp;
+  return fromZonedTime(localEnd, timeZone).getTime();
 }
 
 /** Keep raw rows aligned with the shared normalization's timestamp order. */
@@ -147,6 +160,7 @@ export function buildEquityChartData(
   const closeOnly = context.mode === "backtest" && !!(incompleteOhlc || diagnostics.invalidRows || diagnostics.foreignRows);
   const unavailableReason = closeOnly ? completeOhlcRows > 0 ? "Candle data has incomplete OHLC coverage for this backtest. Run it again to capture every day." : LEGACY_CANDLE_MESSAGE : undefined;
   if (closeOnly && !allowCloseOnlyLine) return { candles: [], interval, candleAvailable: false, unavailableReason, diagnostics };
+  const completedBacktest = context.mode === "backtest" && !closeOnly ? context.completedBacktest : undefined;
   const candles: EquityCandle[] = [];
   for (const { row, ts, equity } of unique) {
     const [startMs, endMs] = bucketBounds(ts, interval);
@@ -180,8 +194,25 @@ export function buildEquityChartData(
       : null;
     candle.returnPct = result !== null && Number.isFinite(result) ? result : null;
     candle.returnBaseline = candle.returnPct !== null ? baseline : null;
+    if (completedBacktest) {
+      const open = candle.returnBaseline ?? candle.open;
+      candle.displayOhlc = {
+        open,
+        high: Math.max(open, candle.high),
+        low: Math.min(open, candle.low),
+        close: candle.close,
+      };
+    }
     candle.returnSpansGap = index > 0 && candles[index - 1].endMs < candle.startMs;
     candle.isProvisional = context.mode === "live" && context.active && index === candles.length - 1 && now >= candle.startMs && now < candle.endMs;
+  }
+  const last = candles[candles.length - 1];
+  if (last && completedBacktest?.endDate) {
+    const cutoff = backtestEndBoundary(completedBacktest.endDate, completedBacktest.timeZone);
+    const lastSample = unique[unique.length - 1];
+    const lastSnapshot = parseEquityTimestamp(lastSample.row.snapshot_at);
+    const lastObservation = Number.isFinite(lastSnapshot) ? lastSnapshot : lastSample.ts;
+    if (cutoff >= Math.max(last.startMs, lastObservation) && cutoff < last.endMs) last.isPartial = true;
   }
   // Filter only after computing returns from the complete observation history.
   // Flat live buckets must not enter the chart, histogram, tooltip lookup or table.

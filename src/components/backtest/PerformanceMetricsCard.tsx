@@ -73,6 +73,7 @@ export const PerformanceMetricsCard = ({
   const tradeStatistics = statistics?.trade_statistics;
   const psr = statistics?.probabilistic_sharpe_ratio;
   const money = isBacktest ? createBacktestMoneyFormatter(currency) : undefined;
+  const costMoney = isBacktest ? createBacktestMoneyFormatter(currency, 8) : undefined;
 
   return (
     <Card>
@@ -140,8 +141,8 @@ export const PerformanceMetricsCard = ({
             </Section>
 
             <Section title="Costs">
-              <MetricItem label="Total Commission" value={metrics.total_commission} format="currency" money={money} />
-              <MetricItem label="Total Slippage" value={metrics.total_slippage} format="currency" money={money} />
+              <MetricItem label="Total Commission" value={metrics.total_commission} format="currency" money={costMoney} />
+              <MetricItem label="Total Slippage" value={metrics.total_slippage} format="currency" money={costMoney} />
             </Section>
           </div>
         ) : (

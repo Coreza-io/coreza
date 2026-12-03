@@ -292,7 +292,9 @@ export class BacktestExecutor implements INodeExecutor {
       const broker = String(params.broker || "").toLowerCase();
       const brokerConfig = getBrokerConfig(broker);
       const historicalCandles = brokerConfig?.historicalCandles;
-      const dataDefaults = historicalCandles?.reportingDefaults?.(assetType);
+      const interval = params.interval;
+      const includeExtendedHours = params.include_extended_hours;
+      const dataDefaults = historicalCandles?.reportingDefaults?.({ assetType, interval, includeExtendedHours });
       const startDate =
         params.start_date || new Date().toISOString().split("T")[0];
       const endDate = params.end_date || new Date().toISOString().split("T")[0];
@@ -349,6 +351,7 @@ export class BacktestExecutor implements INodeExecutor {
             slippage_rate: config.slippageValue,
             start_date: startDate,
             end_date: endDate,
+            data_frequency: typeof interval === "string" && interval ? interval : undefined,
             started_at: new Date().toISOString(),
           } as any)
           .select("id")
@@ -372,7 +375,6 @@ export class BacktestExecutor implements INodeExecutor {
 
       const credentialId = params.credential_id;
       const symbols = this.parseSymbols(params.symbols, params.symbol);
-      const interval = params.interval;
       const feed = params.feed;
       const adjustment = params.adjustment;
 
@@ -427,7 +429,7 @@ export class BacktestExecutor implements INodeExecutor {
           assetType,
           feed,
           adjustment,
-          includeExtendedHours: params.include_extended_hours,
+          includeExtendedHours,
           pageSize: params.limit,
           credentialId,
         };
@@ -548,6 +550,7 @@ export class BacktestExecutor implements INodeExecutor {
           adjustment: dataDefaults
             ? (typeof adjustment === "string" ? adjustment.split(",").map(value => value.trim()).join(",") : "") || dataDefaults.adjustment
             : null,
+          include_extended_hours: dataDefaults?.includeExtendedHours ?? null,
           fill_model: effective.fillModel,
           commission_model: effective.commissionModel,
           commission_value: effective.commissionValue,

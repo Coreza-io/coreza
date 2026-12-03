@@ -102,5 +102,6 @@ Do not change Sharpe/Sortino formulas, calendar sampling, annualization, warm-up
 ## Implementation notes
 
 - The simulator charges zero under the None models. Previously, the legacy fields could retain defaults for those models, and Settings formatted both fields as percentages. New runs store the effective values and their models in the reporting header’s versioned configuration. Historical fields with unknown models display their stored amounts with units marked unknown.
+- New runs save the requested frequency and record whether eligible intraday data is restricted to the regular trading session. Historical runs with the default daily frequency and no configuration snapshot show it as unverified.
 - Fixed commission is charged per fill. Fixed slippage applies per unit. Alpaca stock metadata provides a known USD denomination. Other providers and asset types with unknown denomination display numerical values without a currency symbol.
 - PSR uses the existing Compounded v2 series and West’s normal-tail approximation. The comparison run’s return series and fills were unavailable for reconciliation.

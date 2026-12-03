@@ -212,7 +212,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
     }));
     const payload = {
       backtest_id: backtest.id,
-      initial_equity: backtest.initial_capital,
+      initial_equity: executionConfig?.initial_capital ?? backtest.initial_capital,
       final_equity: metrics.final_portfolio_value ?? null,
       currency,
       execution_config: executionConfig ?? null,
@@ -301,16 +301,21 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
 
   const costMoney = createBacktestMoneyFormatter(currency, 8);
   const settingsStatistics = executionConfig?.statistics ?? statistics;
+  const legacyFrequency = backtest.data_frequency?.toLowerCase() === "1d"
+    ? `${backtest.data_frequency} (unverified)`
+    : backtest.data_frequency || "Unknown";
+  const extendedHours = executionConfig?.include_extended_hours;
   const settings = !isLive ? [
     ["Date Range", `${executionConfig?.start_date ?? backtest.start_date ?? "Unknown"} to ${executionConfig?.end_date ?? backtest.end_date ?? "Unknown"}`],
     ["Initial Capital", money(executionConfig?.initial_capital ?? backtest.initial_capital)],
     ["Currency", currency ?? "Unknown"],
-    ["Data Frequency", executionConfig?.interval ?? backtest.data_frequency ?? "Unknown"],
+    ["Data Frequency", executionConfig?.interval ?? legacyFrequency],
     ["Provider", executionConfig?.provider ?? "Unknown"],
     ["Asset Type", executionConfig?.asset_type ?? "Unknown"],
     ["Symbols", executionConfig?.symbols.join(", ") || "Unknown"],
     ["Data Feed", executionConfig?.feed ?? "Unknown"],
     ["Adjustment", executionConfig?.adjustment ?? "Unknown"],
+    ...(extendedHours == null ? [] : [["Trading Hours", extendedHours ? "All available hours" : "Regular session only"]]),
     ["Warm-up", executionConfig ? `${executionConfig.warmup_days} days` : "Unknown"],
     ["Fill Model", executionConfig ? executionConfig.fill_model === "immediate" ? "Immediate" : "Next Bar Open" : "Unknown"],
     ["Short Selling", executionConfig ? executionConfig.allow_short ? "Enabled" : "Disabled" : "Unknown"],

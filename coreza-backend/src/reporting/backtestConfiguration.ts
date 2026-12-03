@@ -14,6 +14,7 @@ export interface BacktestConfigurationSnapshot {
   interval: string;
   warmup_days: number;
   adjustment: string | null;
+  include_extended_hours?: boolean | null;
   fill_model: SimBrokerConfig["fillModel"];
   commission_model: SimBrokerConfig["commissionModel"];
   commission_value: number;

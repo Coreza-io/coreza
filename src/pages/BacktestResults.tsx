@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/hooks/use-toast";
-import { backtestSessionDate, DAILY_EQUITY_TIMEZONE, sampleBacktestReturns } from "../../coreza-backend/src/reporting/backtestStatistics";
+import { DAILY_EQUITY_TIMEZONE, sampleBacktestReturns } from "../../coreza-backend/src/reporting/backtestStatistics";
 
 export type BacktestResultsMode = "backtest" | "live";
 
@@ -183,7 +183,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
     const legacySessionDates = statistics?.sampling_version === undefined;
     const dailyEquity = rows.map((snapshot, index) => ({
       statistics_date: snapshot.date,
-      session_date: legacySessionDates ? snapshot.date : backtestSessionDate(snapshot.snapshot_at ?? null, statistics?.session_date_policy),
+      session_date: legacySessionDates ? snapshot.date : null,
       close_timestamp: snapshot.snapshot_at ?? null,
       snapshot_timestamp: snapshot.snapshot_at ?? null,
       closing_equity: snapshot.total_value,
@@ -191,9 +191,6 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       closing_positions_value: snapshot.stock_value,
       daily_return: observed.series[index].daily_return,
     }));
-    const sessionDates = new Map(dailyEquity.map(point =>
-      [point.statistics_date, legacySessionDates ? null : point.session_date] as const,
-    ));
     const payload = {
       backtest_id: backtest.id,
       initial_equity: backtest.initial_capital,
@@ -201,7 +198,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       equity_timezone: statistics?.equity_timezone ?? DAILY_EQUITY_TIMEZONE,
       statistics_timezone: statistics?.statistics_timezone ?? DAILY_EQUITY_TIMEZONE,
       return_sampling: returnSampling,
-      session_date_policy: legacySessionDates ? "legacy_utc_bucket" : statistics?.session_date_policy ?? null,
+      session_date_policy: legacySessionDates ? "legacy_utc_bucket" : null,
       return_unit: "decimal",
       statistics: statistics ?? null,
       sharpe_ratio: metrics.sharpe_ratio,
@@ -209,11 +206,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       annualized_return_percent: metrics.annualized_return,
       max_drawdown_percent: metrics.max_drawdown,
       daily_equity: dailyEquity,
-      statistics_series: selected.series.map(point => ({
-        ...point,
-        session_date: point.is_forward_filled ? null : sessionDates.get(point.statistics_date) ?? null,
-        source_session_date: sessionDates.get(point.source_statistics_date) ?? null,
-      })),
+      statistics_series: selected.series,
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
     const link = document.createElement("a");

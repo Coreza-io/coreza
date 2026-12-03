@@ -1,7 +1,4 @@
-import { formatInTimeZone } from "date-fns-tz";
-
 export type BacktestReturnSampling = "observed" | "calendar";
-export type BacktestSessionDatePolicy = "alpaca-stock-daily";
 
 export interface BacktestStatisticsConfig {
   version: 1;
@@ -164,13 +161,6 @@ export function sampleBacktestReturns(
   };
 }
 
-export function backtestSessionDate(timestamp: string | null, policy?: BacktestSessionDatePolicy | null): string | null {
-  if (policy !== "alpaca-stock-daily" || timestamp === null) return null;
-  const end = Date.parse(timestamp);
-  // A stock daily candle's availability is the end of its trading-date interval.
-  return Number.isFinite(end) ? formatInTimeZone(end - 1, "America/New_York", "yyyy-MM-dd") : null;
-}
-
 function average(values: readonly number[]): number {
   return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
 }
@@ -300,7 +290,6 @@ export type BacktestStatisticsMetadata = Omit<BacktestStatisticsConfig, "return_
   sampling_version?: 1;
   statistics_timezone?: typeof DAILY_EQUITY_TIMEZONE;
   baseline_policy?: "first_observed_close";
-  session_date_policy?: BacktestSessionDatePolicy | null;
   equity_timezone: typeof DAILY_EQUITY_TIMEZONE;
   diagnostics: ReturnType<typeof calculateBacktestRisk>["diagnostics"] & Partial<ReturnType<typeof sampleBacktestReturns>["diagnostics"]>;
   trade_statistics: ReturnType<typeof calculateNormalizedTradeMetrics> & { total_orders: number; breakeven_trades: number };

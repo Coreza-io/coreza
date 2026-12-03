@@ -1519,7 +1519,6 @@ export class SimBroker {
         sampling_version: 1,
         statistics_timezone: DAILY_EQUITY_TIMEZONE,
         baseline_policy: "first_observed_close",
-        session_date_policy: this.config.sessionDatePolicy ?? null,
         equity_timezone: DAILY_EQUITY_TIMEZONE,
         diagnostics: { ...diagnostics, ...sampled.diagnostics },
         trade_statistics: {

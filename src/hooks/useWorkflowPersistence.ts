@@ -15,7 +15,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { toast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { useWorkflowVersioning } from '@/hooks/useWorkflowVersioning';
-import { nodeManifest } from '@/nodes/manifest';
+import { resolveEditableNodeDefinition } from '@/nodes/manifest';
 import { reconcileNodeValues } from '@/utils/reconcileNodeValues';
 import type { NodeCluster } from '@/domain/clusters/types';
 import { normalizeClusters, validateClusters } from '@/domain/clusters/validate';
@@ -279,9 +279,7 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
         // Restore nodes with definitions
         const restoredNodes = (data.nodes as unknown as (Node & { displayName?: string })[] || []).map((node) => {
           const nodeName = (node as any).name || node.id;
-          const definition =
-            node.data?.definition ||
-            nodeManifest[nodeName as keyof typeof nodeManifest];
+          const definition = resolveEditableNodeDefinition(nodeName, node.data?.definition);
 
           const rawValues = (node as any).values || node.data?.values || {};
           const pinnedOutput = (node as { pinnedOutput?: unknown }).pinnedOutput ??

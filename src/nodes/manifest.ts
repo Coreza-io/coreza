@@ -37,6 +37,14 @@ const buildManifest = (): Record<string, NodeConfig> => {
 
 export const nodeManifest = buildManifest();
 
+export function resolveEditableNodeDefinition(nodeName: string, savedDefinition: unknown) {
+  // Backtest statistics are now backend policy, including on older workflow versions.
+  if (nodeName === "BacktestInit" || (savedDefinition as { name?: string } | undefined)?.name === "BacktestInit") {
+    return nodeManifest.BacktestInit;
+  }
+  return savedDefinition || nodeManifest[nodeName];
+}
+
 export type ManifestEntry = NodeConfig;
 export type { NodeConfig };
 export { NodeConfigSchema };

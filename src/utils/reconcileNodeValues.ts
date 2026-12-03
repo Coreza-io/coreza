@@ -1,4 +1,4 @@
-import { FIELD_VALUE_MODES_KEY } from "../../coreza-backend/src/utils/fieldValueModes";
+import { FIELD_VALUE_MODES_KEY, withoutRetiredBacktestStatistics } from "../../coreza-backend/src/utils/fieldValueModes";
 
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -53,8 +53,7 @@ function migrateStreamDataNewsAssetType(
  * Reconcile persisted node values against the current JSON definition.
  *
  * For every field in the definition that is missing from the persisted values,
- * this adds it with its default (or null). Existing user values are never
- * overwritten.
+ * this adds it with its default (or null). Existing active values are retained.
  *
  * Returns { merged, hadMissingKeys } so callers can decide whether to
  * write back to React Flow state.
@@ -68,7 +67,7 @@ export function reconcileNodeValues(
     return { merged: { ...existingValues }, hadMissingKeys: false };
   }
 
-  const merged = { ...existingValues };
+  const merged = { ...withoutRetiredBacktestStatistics(definition.name, existingValues) };
   if (merged[FIELD_VALUE_MODES_KEY] === undefined && existingFieldState[FIELD_VALUE_MODES_KEY] !== undefined) {
     merged[FIELD_VALUE_MODES_KEY] = existingFieldState[FIELD_VALUE_MODES_KEY];
   }

@@ -11,11 +11,14 @@ import {
 import { BacktestTrade, TradeOrder } from "@/hooks/useBacktestResults";
 import { Badge } from "@/components/ui/badge";
 import { ChevronDown, ChevronRight } from "lucide-react";
+import { createBacktestMoneyFormatter } from "@/lib/backtestFormatting";
 import { getOrderStatusBadgeClass } from "./orderStatus";
 
 interface TradesTableProps {
   trades: BacktestTrade[];
   currency?: string | null;
+  quoteCurrency?: string | null;
+  isBacktest?: boolean;
   showBreakEven?: boolean;
 }
 
@@ -25,7 +28,9 @@ const formatCurrency = (value?: number | null, currency?: string | null) =>
 const formatTime = (time?: string | null) =>
   time ? new Date(time).toLocaleString() : "—";
 
-const OrderSubRow = ({ order, currency }: { order: TradeOrder; currency?: string | null }) => (
+type MoneyFormatter = ReturnType<typeof createBacktestMoneyFormatter>;
+
+const OrderSubRow = ({ order, price }: { order: TradeOrder; price: MoneyFormatter }) => (
   <TableRow className="bg-muted/30 text-xs">
     <TableCell />
     <TableCell className="text-muted-foreground whitespace-nowrap">
@@ -43,7 +48,7 @@ const OrderSubRow = ({ order, currency }: { order: TradeOrder; currency?: string
         </span>
       )}
     </TableCell>
-    <TableCell>{formatCurrency(order.fillPrice, currency)}</TableCell>
+    <TableCell>{price(order.fillPrice)}</TableCell>
     <TableCell>{order.quantity}</TableCell>
     <TableCell>
       <Badge
@@ -60,13 +65,15 @@ const OrderSubRow = ({ order, currency }: { order: TradeOrder; currency?: string
 
 const TradeRow = ({
   trade,
-  currency,
+  price,
+  money,
   showBreakEven,
   isExpanded,
   onToggle,
 }: {
   trade: BacktestTrade;
-  currency?: string | null;
+  price: MoneyFormatter;
+  money: MoneyFormatter;
   showBreakEven?: boolean;
   isExpanded: boolean;
   onToggle: () => void;
@@ -109,8 +116,8 @@ const TradeRow = ({
             {trade.action?.toUpperCase()}
           </Badge>
         </TableCell>
-        <TableCell>{formatCurrency(trade.entryPrice, currency)}</TableCell>
-        <TableCell>{formatCurrency(trade.exitPrice, currency)}</TableCell>
+        <TableCell>{price(trade.entryPrice)}</TableCell>
+        <TableCell>{price(trade.exitPrice)}</TableCell>
         <TableCell>{trade.quantity}</TableCell>
         <TableCell>
           {trade.net_pnl != null ? (
@@ -119,15 +126,15 @@ const TradeRow = ({
                 trade.net_pnl >= 0 ? "text-emerald-600" : "text-red-600"
               }
             >
-              {trade.net_pnl >= 0 ? "+" : ""}
-              {formatCurrency(trade.net_pnl, currency)}
+              {Number.isFinite(trade.net_pnl) && trade.net_pnl >= 0 ? "+" : ""}
+              {money(trade.net_pnl)}
             </span>
           ) : (
             <span className="text-muted-foreground">—</span>
           )}
         </TableCell>
         <TableCell className="text-muted-foreground">
-          {formatCurrency(trade.fees ?? trade.commission, currency)}
+          {money(trade.fees ?? trade.commission)}
         </TableCell>
         <TableCell>
           {showBreakEven && trade.net_pnl === 0 ? (
@@ -161,14 +168,17 @@ const TradeRow = ({
       </TableRow>
       {isExpanded &&
         trade.orders?.map((order) => (
-          <OrderSubRow key={order.id} order={order} currency={currency} />
+          <OrderSubRow key={order.id} order={order} price={price} />
         ))}
     </>
   );
 };
 
-export const TradesTable = ({ trades, currency, showBreakEven }: TradesTableProps) => {
+export const TradesTable = ({ trades, currency, quoteCurrency, isBacktest, showBreakEven }: TradesTableProps) => {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const liveMoney = (value?: number | null) => formatCurrency(value, currency);
+  const money = isBacktest ? createBacktestMoneyFormatter(currency, 8) : liveMoney;
+  const price = isBacktest ? createBacktestMoneyFormatter(quoteCurrency, 8) : liveMoney;
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -220,7 +230,8 @@ export const TradesTable = ({ trades, currency, showBreakEven }: TradesTableProp
                   <TradeRow
                     key={trade.id}
                     trade={trade}
-                    currency={currency}
+                    price={price}
+                    money={money}
                     showBreakEven={showBreakEven}
                     isExpanded={expandedIds.has(trade.id)}
                     onToggle={() => toggleExpand(trade.id)}

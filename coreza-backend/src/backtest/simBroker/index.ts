@@ -12,6 +12,7 @@ import { decimal, allocateOpenAmount } from "../../portfolio/decimal";
 import {
   calculateAnnualizedReturn,
   calculateBacktestRisk,
+  calculateProbabilisticSharpeRatio,
   calculateNormalizedTradeMetrics,
   DAILY_EQUITY_TIMEZONE,
   resolveBacktestStatistics,
@@ -1392,7 +1393,7 @@ export class SimBroker {
   /**
    * Get metrics - SYNCHRONOUS (no Redis)
    */
-  getMetrics(): BacktestMetrics {
+  getMetrics(includeProbabilisticSharpe = false): BacktestMetrics {
     this.refreshManualEquitySnapshot();
     const trades = this.state.trades;
     const initialCapital = this.config.initialCapital;
@@ -1474,6 +1475,7 @@ export class SimBroker {
       observedDailyCloses(ecData.timestamps, ecData.totalEquity, ecIdx), statistics.return_sampling, false,
     );
     const { sharpeRatio, sortinoRatio, diagnostics } = calculateBacktestRisk(sampled.returns, statistics);
+    const probabilisticSharpeRatio = includeProbabilisticSharpe ? calculateProbabilisticSharpeRatio(sampled.returns, statistics) : null;
     const elapsedMs = ecIdx > 1 ? ecData.timestamps[lastIdx] - ecData.timestamps[0] : 0;
     const annualizedReturn = calculateAnnualizedReturn(initialCapital, finalEquity, elapsedMs);
 
@@ -1498,6 +1500,7 @@ export class SimBroker {
       maxDrawdownPct,
       sharpeRatio,
       sortinoRatio,
+      probabilisticSharpeRatio,
       calmarRatio,
       totalTrades,
       winningTrades,
@@ -1520,6 +1523,7 @@ export class SimBroker {
         statistics_timezone: DAILY_EQUITY_TIMEZONE,
         baseline_policy: "first_observed_close",
         equity_timezone: DAILY_EQUITY_TIMEZONE,
+        ...(includeProbabilisticSharpe && { probabilistic_sharpe_ratio: probabilisticSharpeRatio, psr_version: 1 }),
         diagnostics: { ...diagnostics, ...sampled.diagnostics },
         trade_statistics: {
           ...calculateNormalizedTradeMetrics(trades, initialCapital),

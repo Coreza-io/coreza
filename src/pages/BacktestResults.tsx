@@ -23,11 +23,10 @@ import {
   Download,
   Workflow,
   Clock3,
-  Calendar,
-  DollarSign,
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/hooks/use-toast";
+import { createBacktestMoneyFormatter, PSR_DESCRIPTION } from "@/lib/backtestFormatting";
 import { DAILY_EQUITY_TIMEZONE, sampleBacktestReturns } from "../../coreza-backend/src/reporting/backtestStatistics";
 
 export type BacktestResultsMode = "backtest" | "live";
@@ -59,6 +58,22 @@ const statusVariants: Record<
   failed: "destructive",
 };
 
+function formatCost(
+  model: string | undefined,
+  amount: number | undefined,
+  money: ReturnType<typeof createBacktestMoneyFormatter>,
+  fixedUnit: string,
+) {
+  if (model === "none") return "None (0)";
+  if (amount == null || !Number.isFinite(amount)) return "Unknown";
+  if (model === "percentage") {
+    return `Percentage · ${(amount * 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 8 })}%`;
+  }
+  if (model === "per_share") return `Per share · ${money(amount)}/share`;
+  if (model === "fixed") return `Fixed · ${money(amount)}/${fixedUnit}`;
+  return `${amount.toLocaleString(undefined, { maximumFractionDigits: 12 })} (model and units unknown)`;
+}
+
 interface BacktestResultsProps {
   mode?: BacktestResultsMode;
 }
@@ -73,13 +88,16 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
   const { backtest, metrics, trades, snapshots, loading, error } = isLive
     ? liveData
     : backtestData;
+  const executionConfig = isLive ? undefined : metrics?.metrics_context?.execution_config;
+  const currency = metrics?.base_currency ?? executionConfig?.base_currency ?? null;
+  const money = createBacktestMoneyFormatter(currency);
   const equityChartContext = useMemo<EquityChartContext>(() => ({
-    runId: `${mode}:${backtest?.id ?? id ?? ""}:${metrics?.base_currency ?? ""}:${isLive ? liveData.chartSourceKey : ""}`,
+    runId: `${mode}:${backtest?.id ?? id ?? ""}:${currency ?? ""}:${isLive ? liveData.chartSourceKey : ""}`,
     mode, active: isLive && backtest?.status === "running",
     initialCapital: backtest?.initial_capital,
     capitalInferred: metrics?.metrics_context?.initial_capital === "inferred",
     inputDiagnostics: isLive ? liveData.chartDiagnostics : undefined,
-  }), [mode, isLive, id, backtest?.id, backtest?.status, backtest?.initial_capital, metrics?.base_currency, metrics?.metrics_context?.initial_capital, liveData.chartSourceKey, liveData.chartDiagnostics]);
+  }), [mode, isLive, id, backtest?.id, backtest?.status, backtest?.initial_capital, currency, metrics?.metrics_context?.initial_capital, liveData.chartSourceKey, liveData.chartDiagnostics]);
   const liveOrdersResult = isLive
     ? aggregateFillsToOrders(liveData.rawFills ?? [])
     : { orders: [] };
@@ -134,7 +152,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
           </div>
           <div className="flex items-center gap-2">
             <span>Currency:</span>
-            <span className="font-medium text-foreground">{metrics?.base_currency || "—"}</span>
+            <span className="font-medium text-foreground">{currency || (isLive ? "—" : "Unknown")}</span>
           </div>
         </div>
       </div>
@@ -144,6 +162,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
   const dailyCount = snapshots.length;
   const isFlatEquity = isFlatEquityCurve(snapshots);
   const statistics = metrics?.metrics_context?.backtest_statistics;
+  const psr = statistics?.probabilistic_sharpe_ratio;
   const hasInsufficientReturns = statistics
     ? statistics.diagnostics.return_sample_count < statistics.diagnostics.minimum_return_samples
     : dailyCount < 30 || isFlatEquity;
@@ -194,7 +213,9 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
     const payload = {
       backtest_id: backtest.id,
       initial_equity: backtest.initial_capital,
-      currency: metrics.base_currency,
+      final_equity: metrics.final_portfolio_value ?? null,
+      currency,
+      execution_config: executionConfig ?? null,
       equity_timezone: statistics?.equity_timezone ?? DAILY_EQUITY_TIMEZONE,
       statistics_timezone: statistics?.statistics_timezone ?? DAILY_EQUITY_TIMEZONE,
       return_sampling: returnSampling,
@@ -203,6 +224,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       statistics: statistics ?? null,
       sharpe_ratio: metrics.sharpe_ratio,
       sortino_ratio: metrics.sortino_ratio,
+      probabilistic_sharpe_ratio: psr ?? null,
       annualized_return_percent: metrics.annualized_return,
       max_drawdown_percent: metrics.max_drawdown,
       daily_equity: dailyEquity,
@@ -216,7 +238,18 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
-  const metricCards = [
+  const metricCards: Array<{
+    label: string;
+    value?: number | null;
+    format: "currency" | "percent" | "number";
+    colored?: boolean;
+    description?: string;
+  }> = [
+    ...(!isLive ? [{
+      label: "Equity",
+      value: backtest?.status === "completed" ? metrics?.final_portfolio_value : undefined,
+      format: "currency" as const,
+    }] : []),
     {
       label: "Net Profit",
       value: metrics?.net_profit,
@@ -234,6 +267,12 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       value: showSharpeInsufficientData ? undefined : metrics?.sharpe_ratio,
       format: "number" as const,
     },
+    ...(!isLive ? [{
+      label: "Probabilistic Sharpe Ratio",
+      value: psr == null ? null : psr * 100,
+      format: "percent" as const,
+      description: PSR_DESCRIPTION,
+    }] : []),
     { label: "Win Rate", value: metrics?.win_rate, format: "percent" as const },
   ];
 
@@ -244,7 +283,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
     if (value === undefined || value === null || !Number.isFinite(value)) return "—";
     if (format === "percent") return formatPercent(value);
     if (format === "currency")
-      return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+      return isLive ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : money(value);
     return value.toFixed(2);
   };
 
@@ -259,6 +298,30 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
     {error ? <p role="alert" className="text-destructive">{error}</p> :
       <div role="status" aria-label="Loading strategy results"><Skeleton className="h-6 w-48" /><Skeleton className="mt-6 h-[360px] w-full" /></div>}
   </div>;
+
+  const costMoney = createBacktestMoneyFormatter(currency, 8);
+  const settingsStatistics = executionConfig?.statistics ?? statistics;
+  const settings = !isLive ? [
+    ["Date Range", `${executionConfig?.start_date ?? backtest.start_date ?? "Unknown"} to ${executionConfig?.end_date ?? backtest.end_date ?? "Unknown"}`],
+    ["Initial Capital", money(executionConfig?.initial_capital ?? backtest.initial_capital)],
+    ["Currency", currency ?? "Unknown"],
+    ["Data Frequency", executionConfig?.interval ?? backtest.data_frequency ?? "Unknown"],
+    ["Provider", executionConfig?.provider ?? "Unknown"],
+    ["Asset Type", executionConfig?.asset_type ?? "Unknown"],
+    ["Symbols", executionConfig?.symbols.join(", ") || "Unknown"],
+    ["Data Feed", executionConfig?.feed ?? "Unknown"],
+    ["Adjustment", executionConfig?.adjustment ?? "Unknown"],
+    ["Warm-up", executionConfig ? `${executionConfig.warmup_days} days` : "Unknown"],
+    ["Fill Model", executionConfig ? executionConfig.fill_model === "immediate" ? "Immediate" : "Next Bar Open" : "Unknown"],
+    ["Short Selling", executionConfig ? executionConfig.allow_short ? "Enabled" : "Disabled" : "Unknown"],
+    ["Commission", formatCost(executionConfig?.commission_model, executionConfig?.commission_value ?? backtest.commission_rate, costMoney, "fill")],
+    ["Slippage", formatCost(executionConfig?.slippage_model, executionConfig?.slippage_value ?? backtest.slippage_rate, costMoney, "unit")],
+    ["Statistics Methodology", settingsStatistics
+      ? `${settingsStatistics.methodology === "compounded" ? "Compounded" : "Coreza"} v${settingsStatistics.version} · ${settingsStatistics.return_sampling === "calendar" ? "Calendar Days" : "Observed Days"}`
+      : "Unknown"],
+    ["Annualization", settingsStatistics ? `${settingsStatistics.periods_per_year} periods/year` : "Unknown"],
+    ["Annual Risk-free Rate", settingsStatistics ? formatPercent(settingsStatistics.annual_risk_free_rate * 100) : "Unknown"],
+  ] : [];
 
   return (
     <div className="space-y-6">
@@ -282,7 +345,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className={`grid grid-cols-1 md:grid-cols-2 gap-4 ${isLive ? "lg:grid-cols-4" : "lg:grid-cols-3 2xl:grid-cols-6"}`}>
         {metricCards.map((metric) => {
           const val = metric.value;
           const colorClass =
@@ -294,7 +357,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
           return (
             <Card key={metric.label}>
               <CardHeader className="pb-2">
-                <CardDescription>{metric.label}</CardDescription>
+                <CardDescription title={metric.description} aria-label={metric.description ? `${metric.label}. ${metric.description}` : undefined} tabIndex={metric.description ? 0 : undefined}>{metric.label}</CardDescription>
                 <CardTitle className={`text-2xl ${colorClass}`}>
                   {formatMetric(val, metric.format)}
                 </CardTitle>
@@ -305,7 +368,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       </div>
 
       {isLive && snapshots.length === 0 && <p role="status" className="text-sm text-muted-foreground">Waiting for portfolio equity snapshots. This view updates automatically when reporting data arrives.</p>}
-      <EquityCurveChart key={equityChartContext.runId} snapshots={snapshots} currency={metrics?.base_currency} context={equityChartContext} />
+      <EquityCurveChart key={equityChartContext.runId} snapshots={snapshots} currency={currency} context={equityChartContext} />
 
       <Tabs defaultValue="performance" className="space-y-4">
         <TabsList>
@@ -318,13 +381,15 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
         <TabsContent value="performance" className="space-y-4">
           <PerformanceMetricsCard
             metrics={metrics}
+            currency={currency}
+            isBacktest={!isLive}
             showSharpeInsufficientData={showSharpeInsufficientData}
             showSortinoInsufficientData={showSortinoInsufficientData}
           />
         </TabsContent>
 
         <TabsContent value="trades">
-          <TradesTable trades={trades} currency={metrics?.base_currency} showBreakEven={!isLive && !!statistics} />
+          <TradesTable trades={trades} currency={currency} quoteCurrency={executionConfig?.quote_currency} isBacktest={!isLive} showBreakEven={!isLive && !!statistics} />
         </TabsContent>
         {isLive && (
           <TabsContent value="orders">
@@ -344,66 +409,20 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                {backtest ? (
-                  <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                    <div className="p-3 rounded-lg border bg-muted/40">
-                      <p className="text-xs text-muted-foreground flex items-center gap-1">
-                        <Calendar className="h-3 w-3" /> Date Range
-                      </p>
-                      <p className="text-sm font-medium">
-                        {backtest.start_date || "Unknown"} to {backtest.end_date || (isLive && backtest.status === "running" ? "Active" : "Unknown")}
-                      </p>
+                <dl className="grid grid-cols-2 md:grid-cols-3 gap-4">
+                  {settings.map(([label, value]) => (
+                    <div key={label} className="p-3 rounded-lg border bg-muted/40">
+                      <dt className="text-xs text-muted-foreground">{label}</dt>
+                      <dd className="text-sm font-medium break-words">{value}</dd>
                     </div>
-                    <div className="p-3 rounded-lg border bg-muted/40">
-                      <p className="text-xs text-muted-foreground flex items-center gap-1">
-                        <DollarSign className="h-3 w-3" /> Initial Capital
-                      </p>
-                      <p className="text-sm font-medium">
-                        {metrics?.base_currency ? metrics.base_currency + " " : "$"}
-                        {backtest.initial_capital?.toLocaleString() ?? "—"}
-                        {isLive && metrics?.metrics_context?.initial_capital === "inferred" && " (inferred)"}
-                      </p>
+                  ))}
+                  {backtest.description && (
+                    <div className="p-3 rounded-lg border bg-muted/40 col-span-full">
+                      <dt className="text-xs text-muted-foreground">Description</dt>
+                      <dd className="text-sm font-medium">{backtest.description}</dd>
                     </div>
-                    <div className="p-3 rounded-lg border bg-muted/40">
-                      <p className="text-xs text-muted-foreground">
-                        Data Frequency
-                      </p>
-                      <p className="text-sm font-medium">
-                        {backtest.data_frequency || (isLive ? "Intraday" : "1d")}
-                      </p>
-                    </div>
-                    <div className="p-3 rounded-lg border bg-muted/40">
-                      <p className="text-xs text-muted-foreground">
-                        Commission Rate
-                      </p>
-                      <p className="text-sm font-medium">
-                        {((backtest.commission_rate || 0) * 100).toFixed(2)}%
-                      </p>
-                    </div>
-                    <div className="p-3 rounded-lg border bg-muted/40">
-                      <p className="text-xs text-muted-foreground">
-                        Slippage Rate
-                      </p>
-                      <p className="text-sm font-medium">
-                        {((backtest.slippage_rate || 0) * 100).toFixed(2)}%
-                      </p>
-                    </div>
-                    {backtest.description && (
-                      <div className="p-3 rounded-lg border bg-muted/40 col-span-full">
-                        <p className="text-xs text-muted-foreground">
-                          Description
-                        </p>
-                        <p className="text-sm font-medium">
-                          {backtest.description}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted-foreground">
-                    No configuration available.
-                  </p>
-                )}
+                  )}
+                </dl>
               </CardContent>
             </Card>
           </TabsContent>

@@ -19,6 +19,11 @@ export const alpacaConfig: BrokerConfig = {
     'APCA-API-SECRET-KEY': creds.secret_key,
   }),
   operations: alpacaOperations,
-  historicalCandles: { timezone: assetType => assetType === 'crypto' ? 'UTC' : ALPACA_STOCK_TIMEZONE },
+  historicalCandles: {
+    timezone: assetType => assetType === 'crypto' ? 'UTC' : ALPACA_STOCK_TIMEZONE,
+    reportingDefaults: assetType => !assetType || assetType === 'stock'
+      ? { assetType: 'stock', portfolioCurrency: 'USD', quoteCurrency: 'USD', adjustment: 'raw' }
+      : undefined,
+  },
   resolvePortfolioInventoryQuantity: resolveAlpacaInventoryQuantity,
 };

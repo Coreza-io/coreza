@@ -1,7 +1,11 @@
 import type { BacktestStatisticsMetadata } from "./backtestStatistics";
+import type { BacktestConfigurationSnapshot } from "./backtestConfiguration";
 
 export interface BacktestResultMetrics {
-  metrics_context?: Record<string, unknown> & { backtest_statistics?: BacktestStatisticsMetadata };
+  metrics_context?: Record<string, unknown> & {
+    backtest_statistics?: BacktestStatisticsMetadata;
+    execution_config?: BacktestConfigurationSnapshot;
+  };
   base_currency?: string | null;
   metrics_updated_at?: string | null;
   total_return?: number;

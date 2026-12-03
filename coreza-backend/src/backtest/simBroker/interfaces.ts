@@ -72,6 +72,7 @@ export interface SimBrokerConfig {
   /** Allow conditional/next-bar orders to fill from the bar they were submitted on */
   sameBarPolicy: "strict" | "allow-close";
   statistics?: BacktestStatisticsConfig;
+  baseCurrency?: string | null;
 }
 
 export const DEFAULT_SIM_BROKER_CONFIG: SimBrokerConfig = {
@@ -300,6 +301,7 @@ export interface BacktestMetrics {
   maxDrawdownPct: number;
   sharpeRatio: number;
   sortinoRatio: number | null;
+  probabilisticSharpeRatio: number | null;
   calmarRatio: number;
 
   // Trade Statistics

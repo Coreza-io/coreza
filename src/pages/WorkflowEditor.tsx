@@ -104,7 +104,7 @@ import { useWorkflowMutationGuard } from "@/hooks/useWorkflowMutationGuard";
 
 // Import node types
 import NodeRouter from "@/components/nodes/NodeRouter";
-import { nodeManifest } from "@/nodes/manifest";
+import { nodeManifest, resolveEditableNodeDefinition } from "@/nodes/manifest";
 import { getTemplate, isValidTemplate } from "@/templates/workflows";
 import { reconcileNodeValues } from "@/utils/reconcileNodeValues";
 import { WorkflowExecutor } from "@/utils/workflowExecutor";
@@ -2031,9 +2031,7 @@ const WorkflowEditorContent = () => {
       // Restore nodes with definitions from manifest
       const nodesWithDefinitions = restoredNodes.map((node) => {
         const nodeName = (node as any).name || node.type || node.id;
-        const definition =
-          node.data?.definition ||
-          nodeManifest[nodeName as keyof typeof nodeManifest];
+        const definition = resolveEditableNodeDefinition(nodeName, node.data?.definition);
 
         const rawValues = (node as any).values || node.data?.values || {};
         const { merged } = reconcileNodeValues(

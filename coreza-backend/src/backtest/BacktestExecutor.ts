@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
-import { dailyCloseReturn, parseBacktestStatistics, type BacktestStatisticsConfig } from "../reporting/backtestStatistics";
+import { dailyCloseReturn, resolveBacktestStatistics } from "../reporting/backtestStatistics";
 import type { ReportingHeaderRow } from "../reporting/database";
 import { finiteMetrics, reportingTradeId } from "../reporting/persistence";
 import { resultSuccess } from "../contracts/nodeResult";
@@ -286,12 +286,8 @@ export class BacktestExecutor implements INodeExecutor {
       } catch (error) {
         return resultFailure((error as Error).message, { details: { field: "warmup_period" } });
       }
-      let statistics: BacktestStatisticsConfig;
-      try {
-        statistics = parseBacktestStatistics(params);
-      } catch (error) {
-        return createErrorOutput(error);
-      }
+      const assetType = params.asset_type;
+      const statistics = resolveBacktestStatistics(assetType);
 
       const userId = context?.userId;
       // Only a trusted persistent-run entry point can opt into reporting writes.
@@ -380,7 +376,6 @@ export class BacktestExecutor implements INodeExecutor {
       const startDate =
         params.start_date || new Date().toISOString().split("T")[0];
       const endDate = params.end_date || new Date().toISOString().split("T")[0];
-      const assetType = params.asset_type;
       const feed = params.feed;
       const adjustment = params.adjustment;
 

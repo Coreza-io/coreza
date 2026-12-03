@@ -27,7 +27,8 @@ import {
   DollarSign,
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
-import { DAILY_EQUITY_TIMEZONE, dailyCloseReturn } from "../../coreza-backend/src/reporting/backtestStatistics";
+import { toast } from "@/hooks/use-toast";
+import { DAILY_EQUITY_TIMEZONE, sampleBacktestReturns } from "../../coreza-backend/src/reporting/backtestStatistics";
 
 export type BacktestResultsMode = "backtest" | "live";
 
@@ -156,19 +157,48 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
   const exportBacktest = () => {
     if (backtest?.status !== "completed" || !metrics) return;
     const rows = backtestData.snapshots;
+    const closes = rows.map(snapshot => ({
+      statistics_date: snapshot.date,
+      snapshot_timestamp: snapshot.snapshot_at ?? null,
+      closing_equity: snapshot.total_value,
+    }));
+    const returnSampling = statistics?.return_sampling ?? "observed";
+    let observed: ReturnType<typeof sampleBacktestReturns>;
+    let selected: ReturnType<typeof sampleBacktestReturns>;
+    try {
+      observed = sampleBacktestReturns(closes, "observed");
+      selected = returnSampling === "observed" ? observed : sampleBacktestReturns(closes, returnSampling);
+      if (statistics?.sampling_version === 1 && (
+        selected.returns.length !== statistics.diagnostics.return_sample_count
+        || selected.diagnostics.observed_day_count !== statistics.diagnostics.observed_day_count
+        || selected.diagnostics.first_statistics_date !== statistics.diagnostics.first_statistics_date
+        || selected.diagnostics.last_statistics_date !== statistics.diagnostics.last_statistics_date
+      )) {
+        throw new Error("Saved equity dates and sample counts differ from the reported statistics.");
+      }
+    } catch (error) {
+      toast({ title: "Could not export backtest statistics", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+      return;
+    }
+    const legacySessionDates = statistics?.sampling_version === undefined;
     const dailyEquity = rows.map((snapshot, index) => ({
-      session_date: snapshot.date,
+      statistics_date: snapshot.date,
+      session_date: legacySessionDates ? snapshot.date : null,
       close_timestamp: snapshot.snapshot_at ?? null,
+      snapshot_timestamp: snapshot.snapshot_at ?? null,
       closing_equity: snapshot.total_value,
       closing_cash: snapshot.cash_balance,
       closing_positions_value: snapshot.stock_value,
-      daily_return: dailyCloseReturn(rows[index - 1]?.total_value, snapshot.total_value),
+      daily_return: observed.series[index].daily_return,
     }));
     const payload = {
       backtest_id: backtest.id,
       initial_equity: backtest.initial_capital,
       currency: metrics.base_currency,
       equity_timezone: statistics?.equity_timezone ?? DAILY_EQUITY_TIMEZONE,
+      statistics_timezone: statistics?.statistics_timezone ?? DAILY_EQUITY_TIMEZONE,
+      return_sampling: returnSampling,
+      session_date_policy: legacySessionDates ? "legacy_utc_bucket" : null,
       return_unit: "decimal",
       statistics: statistics ?? null,
       sharpe_ratio: metrics.sharpe_ratio,
@@ -176,6 +206,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       annualized_return_percent: metrics.annualized_return,
       max_drawdown_percent: metrics.max_drawdown,
       daily_equity: dailyEquity,
+      statistics_series: selected.series,
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
     const link = document.createElement("a");

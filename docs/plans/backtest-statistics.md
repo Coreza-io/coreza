@@ -48,6 +48,8 @@ Record the benchmark version when building regression fixtures.
 
 ## Statistics conventions in version 1
 
+These conventions describe historical reports. New backtests use the [backend statistics defaults](backtest-statistics-backend-defaults.md).
+
 - Backtest Init defaults to Coreza, a fixed annual risk-free rate of `0`, and `252` periods per year. Compounded mode and other annualizations are opt-in. Enter `365` for daily markets that trade every day. The methodology and resolved settings are recorded with each new report.
 - Both methodologies use the last equity observation of each observed UTC date. The first close is the baseline, and dates without a close contribute no samples. Return intervals following a nonpositive previous close are omitted. The chart's first-day return from initial capital remains a separate value. **Export** downloads the UTC date, actual closing observation timestamp when recorded, full-precision equity, cash, positions value, decimal returns, and calculator diagnostics. Older snapshots may have only a date.
 - Coreza keeps its 30-return minimum, `1e-8` deviation floor, and negative excess return RMS for Sortino. Positive excess with no downside is stored as `null`. Compounded Sharpe uses at least two raw returns and their sample standard deviation. Its Sortino uses the sample standard deviation of negative raw returns and reports zero with fewer than two negatives or zero downside variance. Compounded CAGR uses observed elapsed days divided by 365 and is zero for zero duration, nonpositive initial equity, or negative final equity. Drawdown remains an unrounded peak-relative percentage. The benchmark rounds the drawdown fraction to three decimal places for display.

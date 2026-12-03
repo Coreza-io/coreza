@@ -14,8 +14,9 @@ import {
   calculateBacktestRisk,
   calculateNormalizedTradeMetrics,
   DAILY_EQUITY_TIMEZONE,
-  DEFAULT_BACKTEST_STATISTICS,
-  resampleToDailyReturns,
+  resolveBacktestStatistics,
+  observedDailyCloses,
+  sampleBacktestReturns,
 } from "../../reporting/backtestStatistics";
 
 import {
@@ -1395,7 +1396,7 @@ export class SimBroker {
     this.refreshManualEquitySnapshot();
     const trades = this.state.trades;
     const initialCapital = this.config.initialCapital;
-    const statistics = this.config.statistics ?? DEFAULT_BACKTEST_STATISTICS;
+    const statistics = this.config.statistics ?? resolveBacktestStatistics();
     const ecIdx = this.equityCurveIndex;
     const ecData = this.equityCurveData;
 
@@ -1469,11 +1470,12 @@ export class SimBroker {
       }
     }
 
-    // Risk metrics — resample directly from TypedArrays (no sort, no object creation)
-    const dailyReturns = resampleToDailyReturns(ecData.timestamps, ecData.totalEquity, ecIdx);
-    const { sharpeRatio, sortinoRatio, diagnostics } = calculateBacktestRisk(dailyReturns, statistics);
+    const sampled = sampleBacktestReturns(
+      observedDailyCloses(ecData.timestamps, ecData.totalEquity, ecIdx), statistics.return_sampling, false,
+    );
+    const { sharpeRatio, sortinoRatio, diagnostics } = calculateBacktestRisk(sampled.returns, statistics);
     const elapsedMs = ecIdx > 1 ? ecData.timestamps[lastIdx] - ecData.timestamps[0] : 0;
-    const annualizedReturn = calculateAnnualizedReturn(initialCapital, finalEquity, dailyReturns.length, elapsedMs, statistics);
+    const annualizedReturn = calculateAnnualizedReturn(initialCapital, finalEquity, elapsedMs);
 
     const calmarRatio =
       maxDrawdownPct > 0 ? annualizedReturn / maxDrawdownPct : 0;
@@ -1514,8 +1516,11 @@ export class SimBroker {
       totalBars: ecIdx,
       statistics: {
         ...statistics,
+        sampling_version: 1,
+        statistics_timezone: DAILY_EQUITY_TIMEZONE,
+        baseline_policy: "first_observed_close",
         equity_timezone: DAILY_EQUITY_TIMEZONE,
-        diagnostics,
+        diagnostics: { ...diagnostics, ...sampled.diagnostics },
         trade_statistics: {
           ...calculateNormalizedTradeMetrics(trades, initialCapital),
           total_orders: tickets.length,

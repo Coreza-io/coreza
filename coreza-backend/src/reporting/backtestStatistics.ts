@@ -1,8 +1,14 @@
+import { formatInTimeZone } from "date-fns-tz";
+
+export type BacktestReturnSampling = "observed" | "calendar";
+export type BacktestSessionDatePolicy = "alpaca-stock-daily";
+
 export interface BacktestStatisticsConfig {
   version: 1;
   methodology: "coreza" | "compounded";
   annual_risk_free_rate: number;
   periods_per_year: number;
+  return_sampling: BacktestReturnSampling;
 }
 
 export const DEFAULT_BACKTEST_STATISTICS: BacktestStatisticsConfig = {
@@ -10,10 +16,12 @@ export const DEFAULT_BACKTEST_STATISTICS: BacktestStatisticsConfig = {
   methodology: "coreza",
   annual_risk_free_rate: 0,
   periods_per_year: 252,
+  return_sampling: "observed",
 };
 
 export const DAILY_EQUITY_TIMEZONE = "UTC";
 const DAY_MS = 86_400_000;
+const MAX_CALENDAR_DAYS = 200 * 366;
 const COREZA_DEVIATION_FLOOR = 1e-8;
 
 export function parseBacktestStatistics(params: Record<string, unknown>): BacktestStatisticsConfig {
@@ -31,7 +39,12 @@ export function parseBacktestStatistics(params: Record<string, unknown>): Backte
   if (!Number.isFinite(periodsPerYear) || periodsPerYear <= 0) {
     throw new Error("Statistics periods per year must be finite and positive");
   }
-  return { ...defaults, methodology, annual_risk_free_rate: annualRiskFreeRate, periods_per_year: periodsPerYear };
+  const sampling = params.statistics_return_sampling;
+  const returnSampling = sampling === "" ? defaults.return_sampling : sampling ?? defaults.return_sampling;
+  if (returnSampling !== "observed" && returnSampling !== "calendar") {
+    throw new Error("Return sampling must be Observed Days or Calendar Days");
+  }
+  return { ...defaults, methodology, annual_risk_free_rate: annualRiskFreeRate, periods_per_year: periodsPerYear, return_sampling: returnSampling };
 }
 
 function readNumber(value: unknown, fallback: number): number {
@@ -47,21 +60,115 @@ export function dailyCloseReturn(previous: number | undefined, close: number): n
   return previous !== undefined && previous > 0 ? finite((close - previous) / previous) : null;
 }
 
-/** Use observed UTC closes only. The first close establishes the return baseline. */
-export function resampleToDailyReturns(
+export interface DailyEquityClose {
+  statistics_date: string;
+  snapshot_timestamp: string | null;
+  closing_equity: number;
+}
+
+/** Yield the last observation of each UTC date without sorting the replay. */
+export function* observedDailyCloses(
   timestamps: Float64Array,
   equity: Float64Array,
   length: number,
-): number[] {
-  const returns: number[] = [];
-  let previousClose: number | undefined;
+): Generator<DailyEquityClose> {
   for (let i = 0; i < length; i++) {
-    if (i + 1 < length && Math.floor(timestamps[i] / DAY_MS) === Math.floor(timestamps[i + 1] / DAY_MS)) continue;
-    const value = dailyCloseReturn(previousClose, equity[i]);
-    if (value !== null) returns.push(value);
-    previousClose = equity[i];
+    const timestamp = timestamps[i];
+    if (!Number.isFinite(timestamp) || !Number.isFinite(equity[i]) || (i > 0 && timestamp < timestamps[i - 1])) {
+      throw new Error("Backtest equity observations must be finite and chronological");
+    }
+    if (i + 1 < length && Math.floor(timestamp / DAY_MS) === Math.floor(timestamps[i + 1] / DAY_MS)) continue;
+    const iso = new Date(timestamp).toISOString();
+    yield { statistics_date: iso.slice(0, 10), snapshot_timestamp: iso, closing_equity: equity[i] };
   }
-  return returns;
+}
+
+interface StatisticsSample extends DailyEquityClose {
+  is_forward_filled: boolean;
+  source_statistics_date: string;
+  source_snapshot_timestamp: string | null;
+  daily_return: number | null;
+}
+
+/** Take observed UTC dates in order. Fill only dates between the first and last closes. */
+export function sampleBacktestReturns(
+  closes: Iterable<DailyEquityClose>,
+  sampling: BacktestReturnSampling,
+  includeSeries = true,
+) {
+  const series: StatisticsSample[] = [];
+  const returns: number[] = [];
+  let previous: DailyEquityClose | undefined;
+  let previousDay = 0;
+  let firstDay: number | undefined;
+  let firstDate: string | null = null;
+  let observedDays = 0;
+  let syntheticDays = 0;
+  let zeroReturns = 0;
+  let positiveReturns = 0;
+
+  const append = (source: DailyEquityClose, filledDay?: number) => {
+    const dailyReturn = dailyCloseReturn(previous?.closing_equity, source.closing_equity);
+    if (dailyReturn !== null) {
+      returns.push(dailyReturn);
+      if (dailyReturn === 0) zeroReturns++;
+      if (dailyReturn > 0) positiveReturns++;
+    }
+    if (filledDay !== undefined) syntheticDays++;
+    if (includeSeries) {
+      series.push({
+        statistics_date: filledDay === undefined ? source.statistics_date : new Date(filledDay).toISOString().slice(0, 10),
+        snapshot_timestamp: filledDay === undefined ? source.snapshot_timestamp : null,
+        closing_equity: source.closing_equity,
+        daily_return: dailyReturn,
+        is_forward_filled: filledDay !== undefined,
+        source_statistics_date: source.statistics_date,
+        source_snapshot_timestamp: source.snapshot_timestamp,
+      });
+    }
+  };
+
+  for (const close of closes) {
+    const day = Date.parse(close.statistics_date);
+    if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== close.statistics_date
+      || !Number.isFinite(close.closing_equity) || (previous && day <= previousDay)) {
+      throw new Error("Backtest daily closes must have finite equity and unique, ordered UTC dates");
+    }
+    firstDay ??= day;
+    firstDate ??= close.statistics_date;
+    if (sampling === "calendar" && previous) {
+      if ((day - firstDay) / DAY_MS >= MAX_CALENDAR_DAYS) throw new Error("Backtest calendar sampling is limited to 73,200 dates");
+      for (let missing = previousDay + DAY_MS; missing < day; missing += DAY_MS) {
+        append(previous, missing);
+      }
+    }
+    append(close);
+    observedDays++;
+    previous = close;
+    previousDay = day;
+  }
+
+  return {
+    series,
+    returns,
+    diagnostics: {
+      first_statistics_date: firstDate,
+      last_statistics_date: previous?.statistics_date ?? null,
+      observed_day_count: observedDays,
+      synthetic_day_count: syntheticDays,
+      zero_return_count: zeroReturns,
+      positive_return_count: positiveReturns,
+      // Price gaps alone cannot establish which dates had an expected trading session.
+      missing_expected_session_count: null,
+    },
+  };
+}
+
+export function backtestSessionDate(timestamp: string | null, policy?: BacktestSessionDatePolicy | null): string | null {
+  if (policy !== "alpaca-stock-daily" || timestamp === null) return null;
+  const end = Date.parse(timestamp);
+  // A stock daily candle's availability is the end of its trading-date interval.
+  return Number.isFinite(end) ? formatInTimeZone(end - 1, "America/New_York", "yyyy-MM-dd") : null;
 }
 
 function average(values: readonly number[]): number {
@@ -144,8 +251,9 @@ export function calculateAnnualizedReturn(
 ): number {
   if (initialEquity <= 0) return 0;
   const isCompounded = config.methodology === "compounded";
-  const years = isCompounded ? elapsedMs / DAY_MS / 365 : returnCount / config.periods_per_year;
-  if (years <= 0) return isCompounded ? 0 : finite((finalEquity - initialEquity) / initialEquity * 100) ?? 0;
+  const useElapsedTime = isCompounded || config.return_sampling === "calendar";
+  const years = useElapsedTime ? elapsedMs / DAY_MS / 365 : returnCount / config.periods_per_year;
+  if (years <= 0) return useElapsedTime ? 0 : finite((finalEquity - initialEquity) / initialEquity * 100) ?? 0;
   if (finalEquity < 0) return 0;
   if (isCompounded) {
     const change = (finalEquity - initialEquity) / initialEquity;
@@ -187,8 +295,13 @@ export function calculateNormalizedTradeMetrics(trades: readonly { netPnl: numbe
   };
 }
 
-export type BacktestStatisticsMetadata = BacktestStatisticsConfig & {
+export type BacktestStatisticsMetadata = Omit<BacktestStatisticsConfig, "return_sampling"> & {
+  return_sampling?: BacktestReturnSampling;
+  sampling_version?: 1;
+  statistics_timezone?: typeof DAILY_EQUITY_TIMEZONE;
+  baseline_policy?: "first_observed_close";
+  session_date_policy?: BacktestSessionDatePolicy | null;
   equity_timezone: typeof DAILY_EQUITY_TIMEZONE;
-  diagnostics: ReturnType<typeof calculateBacktestRisk>["diagnostics"];
+  diagnostics: ReturnType<typeof calculateBacktestRisk>["diagnostics"] & Partial<ReturnType<typeof sampleBacktestReturns>["diagnostics"]>;
   trade_statistics: ReturnType<typeof calculateNormalizedTradeMetrics> & { total_orders: number; breakeven_trades: number };
 };

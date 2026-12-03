@@ -1,11 +1,11 @@
 # Backtest calendar return sampling and session-date parity
 
-Target: dev. Follow-up to docs/plans/backtest-statistics-lean-parity.md. Documentation only.
+Target: dev. Follow-up to [backtest statistics](backtest-statistics.md).
 
 ## Evidence and objective
 Rotation backtest (AMD/AAPL/TSLA, 2018-01-08 through 2020-09-11, daily, zero costs, zero risk-free rate, 252 periods/year, split adjustment).
 Coreza Compounded v1 export: 674 returns, 309 negative, mean daily return 0.0000013818417264530652, annual performance 0.0003482845114426732, annual volatility 0.00038149968331434634, downside deviation 0.00035972965950505054, Sharpe 0.9129352570, Sortino 0.9681840300, equity 100093.16.
-LEAN reported equity 100093.91, Sharpe 0.764, Sortino 0.673. Prior export analysis identified 977 performance samples including 305 zeros; adding 303 zeros to Coreza's array approximately yields Sharpe 0.758 and Sortino 0.668. Treat this as a diagnostic experiment, not an instruction to pad to a fixed count. Reproduce the exact sample counts and boundary handling from original exports before coding; the LEAN final date may have multiple points. The remaining $0.75 equity difference is not reconciled.
+The external benchmark reported equity 100093.91, Sharpe 0.764, Sortino 0.673. Prior export analysis identified 977 performance samples including 305 zeros; adding 303 zeros to Coreza's array approximately yields Sharpe 0.758 and Sortino 0.668. Treat this as a diagnostic experiment, not an instruction to pad to a fixed count. Reproduce the exact sample counts and boundary handling from original exports before coding; the benchmark’s final date may have multiple points. The remaining $0.75 equity difference is not reconciled.
 Coreza first snapshot is 2018-01-09T05:00:00Z for the January 8 trading session; exported session_date is January 9. This is a timestamp semantics issue, not proof of wrong equity valuation.
 
 ## Scope
@@ -14,10 +14,10 @@ Coreza first snapshot is 2018-01-09T05:00:00Z for the January 8 trading session;
 - Keep existing Coreza and Compounded formulas unchanged, along with order execution, fills, MTM, warm-up, rolling windows, cash ledger and trade statistics. Do not change actual simulation timestamps in this patch. Any fill-time or corporate-action accounting defect discovered should have a separate issue.
 
 ## 1. Reproduce and pin reference
-- Use the original Coreza statistics JSON and LEAN result JSON as local regression fixtures (sanitize identifiers; do not commit credentials). Pin LEAN version and source revision.
+- Use the original Coreza statistics JSON and benchmark result JSON as local regression fixtures (sanitize identifiers; do not commit credentials). Pin the benchmark version and source revision.
 - Extract Strategy Equity daily performance points and replicate StatisticsBuilder's preprocessing, including date dictionary semantics, duplicate points, skipped initial points, percentage-to-decimal conversion and end-of-run sample policy. Record raw vs effective counts, dates and zero counts.
 - Compare Coreza observed closes by actual trading session date, not blindly by UTC snapshot date. Independently compute both formulas using the exact arrays.
-- Establish explicit expected first/last return intervals. The previous zero-padding experiment is approximate; never hardcode 303 or 977 in production. Determine if a boundary policy is required for exact LEAN parity.
+- Establish explicit expected first/last return intervals. The previous zero-padding experiment is approximate; never hardcode 303 or 977 in production. Determine if a boundary policy is required for exact benchmark parity.
 
 ## 2. Add optional configuration
 In src/nodes/BacktestInit.json add statistics_return_sampling select:
@@ -25,7 +25,7 @@ In src/nodes/BacktestInit.json add statistics_return_sampling select:
 - calendar: Calendar Days — forward-fill prior equity on unobserved calendar dates inside the defined backtest sampling range.
 
 Extend BacktestStatisticsConfig, DEFAULT_BACKTEST_STATISTICS, parseBacktestStatistics and metadata in coreza-backend/src/reporting/backtestStatistics.ts. Validate enum, preserve defaults for absent/empty legacy parameters. Persist effective sampling policy with methodology/version, RF and periods per year; bump convention version or add a sampling version if needed, preserving historical interpretation. Verify all execution routes (manual, batch, compiled) use same config. Avoid DB migration unless needed by existing persistence format.
-Keep annualization independently configurable. For LEAN comparison use compounded/calendar/252; for a conventional calendar-daily series use 365 unless explicitly overridden. Document that calendar/252 is a compatibility convention, not a universal statistical correction.
+Keep annualization independently configurable. For comparison with the benchmark use compounded/calendar/252; for a conventional calendar-daily series use 365 unless explicitly overridden. Document that calendar/252 is a compatibility convention, not a universal statistical correction.
 
 ## 3. Sampling implementation
 Keep existing observed return calculation intact. Introduce a pure sampler producing date-keyed observations and returns from ordered snapshots. Reuse the same series for calculator and export, avoiding duplicated implementations.
@@ -36,7 +36,7 @@ Keep existing observed return calculation intact. Introduce a pure sampler produ
 - Use calendar date arithmetic, not local 24-hour milliseconds across DST. Preserve original snapshot instant. Keep UTC observed semantics for legacy mode; define calendar bucketing timezone and boundary behavior explicitly. If session-aware calendar bucketing is introduced, isolate it and test it.
 - Do not write synthetic points into broker equity arrays, portfolio snapshots, trade logs or existing charts by default. Perform sampling only at statistics/reporting time, O(observations + output days), with bounded range and validation of chronological/finite data.
 - Feed selected returns to existing calculateBacktestRisk. CAGR in compounded mode must still use actual elapsed time, not padded sample count. Preserve existing observed-mode CAGR. Define behavior for legacy methodology with calendar sampling (use calendar elapsed time or explicitly reject unsupported combination rather than accidentally changing duration).
-- Drawdown stays on actual observed equity; no rounding to imitate LEAN.
+- Drawdown stays on actual observed equity; no rounding to imitate benchmark display rounding.
 
 ## 4. Session-date semantics
 Inspect BacktestSession.ts buildSnapshotTimestamp, market bar envelope, historical data timestamp normalization, reporting/equityOhlc.ts and export mapping. Identify actual call sites in current dev before implementation.
@@ -57,7 +57,7 @@ Inspect BacktestSession.ts buildSnapshotTimestamp, market bar envelope, historic
 - Legacy observed fixtures must preserve prior results and existing default configuration. Test both methodologies and 252/365 annualization, nonzero RF, and no-downside cases; ensure no NaN/Infinity persistence.
 - Session tests: Jan 8 2018 US daily bar ends Jan 9 05:00Z but session label Jan 8; summer DST midnight 04:00Z; Friday/holiday, early close; crypto and intraday untouched. Verify final Sep 11 session label.
 - Integration: same config across compiled/manual/batch paths, same selected array in export and calculator, stable trade count 19, orders 39, wins 13, losses 6, equity 100093.16, no change to existing actual equity curve or fill events.
-- Reference acceptance: reproduce exact metrics for identical arrays within 1e-10 ordinary finite tolerance. With current different provider equity data, expect calendar-mode Sharpe near 0.758 and Sortino near 0.668 if previous sample experiment is reproduced; compare to LEAN 0.764/0.673 and explain residuals, not force targets. Confirm actual calendar count through boundary analysis. No promise of exact parity on differing data.
+- Reference acceptance: reproduce exact metrics for identical arrays within 1e-10 ordinary finite tolerance. With current different provider equity data, expect calendar-mode Sharpe near 0.758 and Sortino near 0.668 if previous sample experiment is reproduced; compare to the benchmark 0.764/0.673 and explain residuals, not force targets. Confirm actual calendar count through boundary analysis. No promise of exact parity on differing data.
 - Run reporting/backtest regressions and benchmark large intraday and long daily datasets. No meaningful hot-loop regression.
 
 ## Suggested files
@@ -76,4 +76,10 @@ Inspect BacktestSession.ts buildSnapshotTimestamp, market bar envelope, historic
 3. Correct session labels separately and test.
 4. Verify end-to-end export and metrics; document remaining data-provider/dividend differences.
 
-Reference: https://github.com/QuantConnect/Lean/blob/master/Common/Statistics/StatisticsBuilder.cs and https://github.com/QuantConnect/Lean/blob/master/Common/Statistics/PortfolioStatistics.cs
+## Implemented sampling conventions
+
+- Observed Days is the default. Both modes use the last observed equity on each UTC date. Calendar Days carries equity forward only between the first and last observed UTC dates. The first close is the baseline. Intervals following a nonpositive close have no return. Calendar sampling accepts up to 73,200 dates.
+- The export keeps actual equity and cash in `daily_equity`. The `statistics_series` contains the exact selected return inputs, with each forward-filled point marked and linked to its source close. A synthetic point has no market timestamp, cash, or position value. A gap identifies an unobserved date. Expected trading sessions remain unknown because the daily reporting input includes no exchange calendar.
+- The `statistics_date` is the UTC day bucket. For Alpaca daily stock candles, `session_date` identifies the New York date immediately before the exclusive availability boundary. This accounts for local midnight and daylight saving time while preserving the original timestamp. Other inputs have no verified session label. Older exports retain the original date label under the `legacy_utc_bucket` policy.
+- Periods per year remain configurable. Use 365 for a conventional calendar-daily series. Using 252 periods with Calendar Days is a benchmark comparison convention. Calendar Days uses actual elapsed time for CAGR under either methodology. Observed Days retains each methodology’s existing duration convention. Drawdown continues to use actual observations.
+- The original benchmark export and transaction ledgers are needed to establish exact boundary parity and reconcile the equity difference.

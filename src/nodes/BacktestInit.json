@@ -425,6 +425,18 @@
       "required": false
     },
     {
+      "key": "statistics_return_sampling",
+      "label": "Return Sampling",
+      "type": "select",
+      "options": [
+        { "id": "observed", "name": "Observed Days" },
+        { "id": "calendar", "name": "Calendar Days" }
+      ],
+      "default": "observed",
+      "description": "Calendar Days carries forward equity between observed closes. Set periods per year separately.",
+      "required": false
+    },
+    {
       "key": "statistics_risk_free_rate",
       "label": "Annual Risk-Free Rate",
       "type": "text",

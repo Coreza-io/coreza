@@ -68,6 +68,9 @@ export const PerformanceMetricsCard = ({
           <div>
             <p className="text-xs text-muted-foreground">Statistics Methodology</p>
             <p className="text-sm font-medium">{statistics.methodology === "compounded" ? "Compounded" : "Coreza"} v{statistics.version}</p>
+            <p className="text-xs text-muted-foreground">
+              {statistics.return_sampling === "calendar" ? "Calendar Days" : "Observed Days"} · {statistics.periods_per_year} periods/year
+            </p>
           </div>
         )}
         <div>

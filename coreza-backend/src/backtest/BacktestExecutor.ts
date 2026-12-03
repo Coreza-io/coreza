@@ -369,9 +369,6 @@ export class BacktestExecutor implements INodeExecutor {
       const executionId =
         context?.runId ?? context?.workflowSessionId ?? backtestId;
       BacktestExecutor.backtestStartTimes.set(backtestId, Date.now());
-      const simBroker = this.getSimBroker(backtestId, config);
-      if (!persistBacktest) simBroker.editorOwnerId = userId;
-      simBroker.initializePortfolio();
 
       const broker = String(params.broker || "").toLowerCase();
       const credentialId = params.credential_id;
@@ -416,7 +413,13 @@ export class BacktestExecutor implements INodeExecutor {
       }
 
       const historicalDataService = new HistoricalDataService();
-      const intervalMs = parseTimeframe(String(interval).replace("/", "")).milliseconds;
+      const { milliseconds: intervalMs, normalized } = parseTimeframe(String(interval).replace("/", ""));
+      if (broker === "alpaca" && (!assetType || assetType === "stock") && normalized === "1d") {
+        config.sessionDatePolicy = "alpaca-stock-daily";
+      }
+      const simBroker = this.getSimBroker(backtestId, config);
+      if (!persistBacktest) simBroker.editorOwnerId = userId;
+      simBroker.initializePortfolio();
       const shiftBarTime = (time: number, direction: 1 | -1): number =>
         intervalMs >= 86_400_000 && timezone !== "UTC"
           ? shiftCalendarDays(new Date(time), direction * intervalMs / 86_400_000, timezone).getTime()

@@ -27,7 +27,7 @@ import {
   DollarSign,
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
-import { DAILY_EQUITY_TIMEZONE, dailyCloseReturn } from "../../coreza-backend/src/reporting/backtestStatistics";
+import { backtestSessionDate, DAILY_EQUITY_TIMEZONE, sampleBacktestReturns } from "../../coreza-backend/src/reporting/backtestStatistics";
 
 export type BacktestResultsMode = "backtest" | "live";
 
@@ -156,19 +156,36 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
   const exportBacktest = () => {
     if (backtest?.status !== "completed" || !metrics) return;
     const rows = backtestData.snapshots;
+    const closes = rows.map(snapshot => ({
+      statistics_date: snapshot.date,
+      snapshot_timestamp: snapshot.snapshot_at ?? null,
+      closing_equity: snapshot.total_value,
+    }));
+    const returnSampling = statistics?.return_sampling ?? "observed";
+    const observed = sampleBacktestReturns(closes, "observed").series;
+    const selected = returnSampling === "observed" ? observed : sampleBacktestReturns(closes, returnSampling).series;
+    const legacySessionDates = statistics?.sampling_version === undefined;
     const dailyEquity = rows.map((snapshot, index) => ({
-      session_date: snapshot.date,
+      statistics_date: snapshot.date,
+      session_date: legacySessionDates ? snapshot.date : backtestSessionDate(snapshot.snapshot_at ?? null, statistics?.session_date_policy),
       close_timestamp: snapshot.snapshot_at ?? null,
+      snapshot_timestamp: snapshot.snapshot_at ?? null,
       closing_equity: snapshot.total_value,
       closing_cash: snapshot.cash_balance,
       closing_positions_value: snapshot.stock_value,
-      daily_return: dailyCloseReturn(rows[index - 1]?.total_value, snapshot.total_value),
+      daily_return: observed[index].daily_return,
     }));
+    const sessionDates = new Map(dailyEquity.map(point =>
+      [point.statistics_date, legacySessionDates ? null : point.session_date] as const,
+    ));
     const payload = {
       backtest_id: backtest.id,
       initial_equity: backtest.initial_capital,
       currency: metrics.base_currency,
       equity_timezone: statistics?.equity_timezone ?? DAILY_EQUITY_TIMEZONE,
+      statistics_timezone: statistics?.statistics_timezone ?? DAILY_EQUITY_TIMEZONE,
+      return_sampling: returnSampling,
+      session_date_policy: legacySessionDates ? "legacy_utc_bucket" : statistics?.session_date_policy ?? null,
       return_unit: "decimal",
       statistics: statistics ?? null,
       sharpe_ratio: metrics.sharpe_ratio,
@@ -176,6 +193,11 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       annualized_return_percent: metrics.annualized_return,
       max_drawdown_percent: metrics.max_drawdown,
       daily_equity: dailyEquity,
+      statistics_series: selected.map(point => ({
+        ...point,
+        session_date: point.is_forward_filled ? null : sessionDates.get(point.statistics_date) ?? null,
+        source_session_date: sessionDates.get(point.source_statistics_date) ?? null,
+      })),
     };
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
     const link = document.createElement("a");

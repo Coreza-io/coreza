@@ -58,6 +58,7 @@ interface BarHistoryFilters {
   to: string;
   fromTime: string;
   toTime: string;
+  hideWarmupBars: boolean;
 }
 
 export interface ExecutionHistoryFilterValues {
@@ -73,11 +74,11 @@ export const EMPTY_EXECUTION_HISTORY_FILTERS: ExecutionHistoryFilterValues = {
   sort: "newest",
   dateFrom: null,
   dateTo: null,
-  bars: { symbol: "", from: "", to: "", fromTime: "", toTime: "" },
+  bars: { symbol: "", from: "", to: "", fromTime: "", toTime: "", hideWarmupBars: false },
 };
 
 const hasFilters = ({ status, sort, dateFrom, dateTo, bars }: ExecutionHistoryFilterValues) =>
-  status !== "all" || sort !== "newest" || Boolean(dateFrom || dateTo || bars.symbol.trim() || bars.from || bars.to);
+  status !== "all" || sort !== "newest" || Boolean(dateFrom || dateTo || bars.symbol.trim() || bars.from || bars.to || bars.hideWarmupBars);
 
 interface ExecutionHistoryPanelProps {
   workflowId: string | null;
@@ -433,6 +434,16 @@ export function ExecutionHistoryPanel({
 
                   <fieldset className="min-w-0 space-y-2">
                     <legend className="text-sm font-medium">Historical bars ({timezone})</legend>
+                    <div className="flex items-center gap-2">
+                      <Checkbox
+                        id={`${filtersFormId}-hide-warmup-bars`}
+                        checked={bars.hideWarmupBars}
+                        onCheckedChange={(checked) => setDraft({ ...draft, bars: { ...bars, hideWarmupBars: checked === true } })}
+                      />
+                      <label className="cursor-pointer text-xs" htmlFor={`${filtersFormId}-hide-warmup-bars`}>
+                        Hide warm-up bars
+                      </label>
+                    </div>
                     <label className="block text-xs">
                       Symbol
                       <Input

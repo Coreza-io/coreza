@@ -27,6 +27,7 @@ import {
   DollarSign,
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
+import { DAILY_EQUITY_TIMEZONE, dailyCloseReturn } from "../../coreza-backend/src/reporting/backtestStatistics";
 
 export type BacktestResultsMode = "backtest" | "live";
 
@@ -141,12 +142,48 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
 
   const dailyCount = snapshots.length;
   const isFlatEquity = isFlatEquityCurve(snapshots);
+  const statistics = metrics?.metrics_context?.backtest_statistics;
+  const hasInsufficientReturns = statistics
+    ? statistics.diagnostics.return_sample_count < statistics.diagnostics.minimum_return_samples
+    : dailyCount < 30 || isFlatEquity;
   const showSharpeInsufficientData =
     (metrics?.sharpe_ratio === 0 || metrics?.sharpe_ratio == null) &&
-    (dailyCount < 30 || isFlatEquity);
+    hasInsufficientReturns;
   const showSortinoInsufficientData =
     (metrics?.sortino_ratio === 0 || metrics?.sortino_ratio == null) &&
-    (dailyCount < 30 || isFlatEquity);
+    hasInsufficientReturns;
+
+  const exportBacktest = () => {
+    if (backtest?.status !== "completed" || !metrics) return;
+    const rows = backtestData.snapshots;
+    const dailyEquity = rows.map((snapshot, index) => ({
+      session_date: snapshot.date,
+      close_timestamp: snapshot.snapshot_at ?? null,
+      closing_equity: snapshot.total_value,
+      closing_cash: snapshot.cash_balance,
+      closing_positions_value: snapshot.stock_value,
+      daily_return: dailyCloseReturn(rows[index - 1]?.total_value, snapshot.total_value),
+    }));
+    const payload = {
+      backtest_id: backtest.id,
+      initial_equity: backtest.initial_capital,
+      currency: metrics.base_currency,
+      equity_timezone: statistics?.equity_timezone ?? DAILY_EQUITY_TIMEZONE,
+      return_unit: "decimal",
+      statistics: statistics ?? null,
+      sharpe_ratio: metrics.sharpe_ratio,
+      sortino_ratio: metrics.sortino_ratio,
+      annualized_return_percent: metrics.annualized_return,
+      max_drawdown_percent: metrics.max_drawdown,
+      daily_equity: dailyEquity,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `backtest-${backtest.id}-statistics.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  };
 
   const metricCards = [
     {
@@ -208,7 +245,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
             <div>{error ? "Update failed · retrying automatically" : loading ? "Updating…" : "Auto-updating"}</div>
             {liveData.lastCheckedAt !== null && <div className="text-xs">Last checked <time dateTime={new Date(liveData.lastCheckedAt).toISOString()}>{new Date(liveData.lastCheckedAt).toLocaleTimeString()}</time></div>}
           </div>}
-          <Button variant="secondary">
+          <Button variant="secondary" onClick={isLive ? undefined : exportBacktest} disabled={!isLive && (!metrics || backtest.status !== "completed")}>
             <Download className="h-4 w-4 mr-2" /> Export
           </Button>
         </div>
@@ -256,7 +293,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
         </TabsContent>
 
         <TabsContent value="trades">
-          <TradesTable trades={trades} currency={metrics?.base_currency} />
+          <TradesTable trades={trades} currency={metrics?.base_currency} showBreakEven={!isLive && !!statistics} />
         </TabsContent>
         {isLive && (
           <TabsContent value="orders">

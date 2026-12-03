@@ -725,6 +725,8 @@ export class BacktestSession {
     this.stepping = true;
     try {
       this.abortController.signal.throwIfAborted();
+      const broker = BacktestExecutor.getSimBrokerForBacktest(this.backtestId);
+      broker?.completeManualEquitySnapshot();
       if (this.status === "finished" || this.eventIndex >= this.bars.length) {
         this.status = "finished";
         return { isLast: true, total_bars: this.totalBars };
@@ -736,7 +738,6 @@ export class BacktestSession {
       if (manual) {
         const symbolIndex = this.currentSymbolIndex;
         const symbol = event.symbols[symbolIndex];
-        const broker = BacktestExecutor.getSimBrokerForBacktest(this.backtestId);
         const envelope = toMarketBarEnvelope(symbol, event.bars[symbol], event.timestamp, event.fillForwardSourceTimestamps?.[symbol]);
         if (envelope) broker?.onBar(envelope);
 
@@ -744,7 +745,7 @@ export class BacktestSession {
         const consumedTimestamp = this.currentSymbolIndex >= event.symbols.length;
         let isLast = false;
         if (consumedTimestamp) {
-          if (!event.isWarmingUp) broker?.recordEquitySnapshot(event.timestamp);
+          if (!event.isWarmingUp) broker?.recordEquitySnapshot(event.timestamp, true);
           isLast = this.advanceEvent(event);
         }
         await this.reportStepProgress(event, consumedTimestamp, isLast);
@@ -803,6 +804,7 @@ export class BacktestSession {
       throw this.abortController.signal.reason ?? new Error("Workflow cancelled by user");
     }
     if (this.isExecuting) throw new Error("Step already in progress");
+    BacktestExecutor.getSimBrokerForBacktest(this.backtestId)?.completeManualEquitySnapshot();
     if (this.status === "finished") {
       this.setPhase("finished");
       await this.finalize();

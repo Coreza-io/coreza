@@ -19,7 +19,8 @@ const MAX_CACHED_EXECUTIONS = 200;
 const BAR_PARENT = "scope_snapshot->>backtestParentRunId";
 const BAR_SYMBOL = "scope_snapshot->>backtestBarSymbol";
 const BAR_TIME = "scope_snapshot->>backtestBarTime";
-const SUMMARY_COLUMNS = `id,workflow_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory`;
+const BAR_INDEX = "scope_snapshot->backtestBarIndex";
+const SUMMARY_COLUMNS = `id,workflow_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},bar_index:${BAR_INDEX},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory`;
 export type ExecutionSummary = Omit<ExecutionRun, "result" | "nodes" | "edges" | "node_clusters">;
 
 export type ExecutionStatus =
@@ -40,6 +41,7 @@ export interface ExecutionFilters {
   barSymbol?: string;
   barFrom?: string;
   barTo?: string;
+  hideWarmupBars?: boolean;
 }
 
 export interface NodeExecutionLog {
@@ -93,6 +95,7 @@ export interface ExecutionRun {
   parent_run_id: string | null;
   bar_symbol: string | null;
   bar_time: string | null;
+  bar_index: number | null;
   execution_mode: string | null;
   bar_history: boolean | null;
 }
@@ -113,7 +116,7 @@ function sameExecution(previous: ExecutionRun, next: ExecutionRun): boolean {
   };
   const fields: (keyof ExecutionRun)[] = [
     "id", "workflow_id", "status", "started_at", "completed_at", "error_message",
-    "result", "initiated_by", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "execution_mode", "bar_history",
+    "result", "initiated_by", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
   ];
   return fields.every(field => equal(previous[field], next[field]));
 }
@@ -161,6 +164,8 @@ function matchesExecutionFilters(
     }
   }
 
+  if (filters.hideWarmupBars && execution.bar_index !== null && execution.bar_index < 0) return false;
+
   if (filtersBars(filters)) {
     if (!execution.bar_time || (filters.barSymbol && execution.bar_symbol !== filters.barSymbol)) return false;
     const barTime = Date.parse(execution.bar_time);
@@ -195,6 +200,8 @@ function applyFiltersToQuery(workflowId: string, filters: ExecutionFilters) {
   if (filters.barSymbol) query = query.eq(BAR_SYMBOL, filters.barSymbol);
   if (filters.barFrom) query = query.gte(BAR_TIME, filters.barFrom);
   if (filters.barTo) query = query.lte(BAR_TIME, filters.barTo);
+  // Warm-up bars have negative indexes. Runs without a bar index stay visible.
+  if (filters.hideWarmupBars) query = query.or(`${BAR_INDEX}.is.null,${BAR_INDEX}.gte.0`);
   return query;
 }
 
@@ -204,6 +211,7 @@ function barMetadata(snapshot: unknown) {
     parent_run_id: typeof fields.backtestParentRunId === "string" ? fields.backtestParentRunId : null,
     bar_symbol: typeof fields.backtestBarSymbol === "string" ? fields.backtestBarSymbol : null,
     bar_time: typeof fields.backtestBarTime === "string" ? fields.backtestBarTime : null,
+    bar_index: typeof fields.backtestBarIndex === "number" ? fields.backtestBarIndex : null,
     execution_mode: typeof fields.executionMode === "string" ? fields.executionMode : null,
     bar_history: typeof fields.barHistory === "boolean" ? fields.barHistory : null,
   };
@@ -213,7 +221,7 @@ const toSummary = (run: ExecutionSummary): ExecutionSummary => ({
   id: run.id, workflow_id: run.workflow_id, status: run.status, started_at: run.started_at,
   completed_at: run.completed_at, error_message: run.error_message, initiated_by: run.initiated_by,
   node_count: run.node_count, edge_count: run.edge_count,
-  parent_run_id: run.parent_run_id, bar_symbol: run.bar_symbol, bar_time: run.bar_time,
+  parent_run_id: run.parent_run_id, bar_symbol: run.bar_symbol, bar_time: run.bar_time, bar_index: run.bar_index,
   execution_mode: run.execution_mode, bar_history: run.bar_history,
 });
 
@@ -267,14 +275,14 @@ export function useExecutionHistory(
   const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { status, barSymbol, barFrom, barTo } = filters;
+  const { status, barSymbol, barFrom, barTo, hideWarmupBars } = filters;
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
-  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, ascending, enabled }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, ascending, enabled]);
+  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
   const selection = useRef<string | null>(null);
@@ -285,7 +293,7 @@ export function useExecutionHistory(
   const firstFlight = useRef<object | null>(null);
   const pageFlight = useRef<object | null>(null);
   const detailFlight = useRef<{ id: string; promise: Promise<void>; queued: boolean } | null>(null);
-  const normalizedFilters = useMemo(() => ({ status, dateFrom: dateFrom === undefined ? undefined : new Date(dateFrom), dateTo: dateTo === undefined ? undefined : new Date(dateTo), barSymbol, barFrom, barTo }), [status, dateFrom, dateTo, barSymbol, barFrom, barTo]);
+  const normalizedFilters = useMemo(() => ({ status, dateFrom: dateFrom === undefined ? undefined : new Date(dateFrom), dateTo: dateTo === undefined ? undefined : new Date(dateTo), barSymbol, barFrom, barTo, hideWarmupBars }), [status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars]);
   const timeColumn: HistoryTime = filtersBars(normalizedFilters) ? "bar_time" : "started_at";
   const timeQueryColumn = timeColumn === "bar_time" ? BAR_TIME : timeColumn;
   const compare = useCallback((a: ExecutionSummary, b: ExecutionSummary) =>

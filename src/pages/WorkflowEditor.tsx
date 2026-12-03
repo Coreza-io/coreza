@@ -417,6 +417,7 @@ const WorkflowEditorContent = () => {
       barSymbol: bars.symbol.trim().toUpperCase(),
       barFrom: toUtc(bars.from, bars.fromTime || "00:00:00"),
       barTo: toUtc(bars.to, bars.toTime || "23:59:59.999"),
+      hideWarmupBars: bars.hideWarmupBars,
     };
   }, [historyFilters, timezone]);
 

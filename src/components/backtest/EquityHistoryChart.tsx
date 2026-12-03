@@ -33,10 +33,11 @@ function colors() {
 function displayCandles(data: (CandlestickData | WhitespaceData)[], lookup: Map<number, EquityCandle>, palette: ReturnType<typeof colors>, live: boolean) {
   return data.map(point => {
     const candle = typeof point.time === "number" ? lookup.get(point.time) : undefined;
-    if (!candle || (!live && candle.sampleCount !== 1) || !("open" in point)) return point;
+    if (!candle || !("open" in point) || (!live && !candle.displayOhlc && candle.sampleCount !== 1)) return point;
     const color = candle.returnPct === null || candle.returnPct === 0 ? palette.neutral
       : candle.returnPct < 0 ? palette.down : palette.up;
-    // The baseline is a comparison reference; the model retains observed OHLC.
+    if (candle.displayOhlc) return { ...point, color, borderColor: color, wickColor: color };
+    // Live candles and sparse buckets outside completed backtests use their existing display rules.
     const open = candle.returnBaseline ?? (live ? candle.open : candle.close);
     // Keep the time bucket without drawing a flat live candle.
     if (live && candle.returnBaseline !== null && candle.returnBaseline === candle.close
@@ -70,6 +71,8 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
   const money = context.mode === "backtest" ? createBacktestMoneyFormatter(currency)
     : (value: number) => `${prefix}${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
   const latest = model.candles[model.candles.length - 1];
+  const latestOhlc = latest?.displayOhlc ?? latest;
+  const continuousCandles = chartType === "candle" && !!latest?.displayOhlc;
   const allSparse = useMemo(() => model.candles.length > 0 && model.candles.every(candle => candle.quality === "sparse"), [model.candles]);
 
   useEffect(() => {
@@ -165,7 +168,8 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
         candles.push({ time }); line.push({ time }); histogram.push({ time });
       }
       const time = chartTime(candle.startMs);
-      candles.push({ time, open: candle.open, high: candle.high, low: candle.low, close: candle.close });
+      const { open, high, low, close } = candle.displayOhlc ?? candle;
+      candles.push({ time, open, high, low, close });
       line.push({ time, value: candle.close });
       histogram.push(candle.returnPct === null ? { time } : { time, value: candle.returnPct });
       if (candle.returnPct !== null && candle.returnPct !== 0) smallestReturn = Math.min(smallestReturn, Math.abs(candle.returnPct));
@@ -212,19 +216,39 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
 
   const tableStart = Math.min(tablePage * 25, Math.max(0, Math.ceil(model.candles.length / 25) - 1) * 25);
   const tableRows = model.candles.slice(tableStart, tableStart + 25);
-  const candleValues = (candle: EquityCandle) => <>
-    {chartType === "candle" && (context.mode === "live" || candle.sampleCount === 1) && <>
-      <div className="font-medium">Equity change bar</div>
-      <div>Comparison baseline {candle.returnBaseline === null ? "unavailable" : money(candle.returnBaseline)}</div>
-      <div>Equity change {candle.returnBaseline === null ? "—" : `${candle.close < candle.returnBaseline ? "-" : "+"}${money(Math.abs(candle.close - candle.returnBaseline))}`}</div>
-      <div className="mt-1 text-muted-foreground">Observed OHLC{candle.sampleCount === 1 ? " (one sample)" : ""}</div>
-    </>}
-    {chartType === "candle" ? <><div>Open {money(candle.open)}</div><div>High {money(candle.high)}</div>
-    <div>Low {money(candle.low)}</div><div>Close {money(candle.close)}</div></> : <div>Equity {money(candle.close)}</div>}
-    <div>Return {formatEquityReturn(candle.returnPct)}</div>
-    <div>{candle.sampleCount} {candle.sampleCount === 1 ? "sample" : "samples"}{candle.quality === "sparse" ? " · Sparse" : ""}{candle.isProvisional ? " · Provisional" : ""}</div>
-    {candle.returnSpansGap && <div>Return spans a gap since the previous observed bucket.</div>}
-  </>;
+  const candleValues = (candle: EquityCandle) => {
+    const ohlc = candle.displayOhlc ?? candle;
+    const equityChange = candle.returnBaseline === null ? "—"
+      : `${candle.close < candle.returnBaseline ? "-" : "+"}${money(Math.abs(candle.close - candle.returnBaseline))}`;
+    return <>
+      {continuousCandles && <>
+        <div className="font-medium">Continuous equity-change candle</div>
+        {candle.returnBaseline !== null && <div>Observed open {money(candle.open)}</div>}
+      </>}
+      {chartType === "candle" && !continuousCandles && (context.mode === "live" || candle.sampleCount === 1) && <>
+        <div className="font-medium">Equity change bar</div>
+        <div>Comparison baseline {candle.returnBaseline === null ? "unavailable" : money(candle.returnBaseline)}</div>
+        <div>Equity change {equityChange}</div>
+        <div className="mt-1 text-muted-foreground">Observed OHLC{candle.sampleCount === 1 ? " (one sample)" : ""}</div>
+      </>}
+      {chartType === "candle" ? <><div>{continuousCandles ? "Candle open" : "Open"} {money(ohlc.open)}</div><div>High {money(ohlc.high)}</div>
+      <div>Low {money(ohlc.low)}</div><div>Close {money(ohlc.close)}</div></> : <div>Equity {money(candle.close)}</div>}
+      {continuousCandles && <div>Equity change {equityChange}</div>}
+      <div>Return {formatEquityReturn(candle.returnPct)}</div>
+      <div>{candle.sampleCount} {candle.sampleCount === 1 ? "sample" : "samples"}{candle.quality === "sparse" ? " · Sparse" : ""}{candle.isProvisional ? " · Provisional" : ""}{continuousCandles && candle.isPartial ? " · Partial period" : ""}</div>
+      {candle.returnSpansGap && <div>Return spans a gap since the previous observed bucket.</div>}
+    </>;
+  };
+  const candleColumns = continuousCandles
+    ? ["Candle open", "Candle high", "Candle low", "Observed close"]
+    : ["Observed open", "Observed high", "Observed low", "Observed close"];
+  const equityDescription = chartType === "line"
+    ? "Blue line: closing equity. "
+    : continuousCandles
+      ? "Continuous equity-change candles open at the prior observed close, or at initial capital for the first bucket. With no baseline, the candle opens at the first observation. High and low include the opening value and observed range. Green shows a gain, red a loss, and gray zero or unavailable return. "
+      : context.mode === "live"
+        ? "Equity-change candles compare the bucket close with the previous observed bucket close, or initial capital for the first when available. Green shows an increase, red a decline, gray zero or unavailable comparison. Wicks include observed extremes; the baseline is a reference, not an observation. "
+        : "One-sample equity change bars span the return baseline to observed close: height shows currency movement, red for declines, green for increases, gray for zero or unavailable comparison. Multi-sample candles show observed OHLC and open-to-close direction. Bar width follows chart spacing. ";
 
   return <div className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -237,26 +261,28 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
         <Button size="sm" variant="outline" onClick={() => chart.current?.timeScale().fitContent()}>All / reset</Button>
       </div>
     </div>
-    <p className="text-xs text-muted-foreground">{chartType === "line" ? "Blue line: closing equity. " : context.mode === "live" ? "Equity-change candles compare the bucket close with the previous observed bucket close, or initial capital for the first when available. Green shows an increase, red a decline, gray zero or unavailable comparison. Wicks include observed extremes; the baseline is a reference, not an observation. " : "One-sample equity change bars span the return baseline to observed close: height shows currency movement, red for declines, green for increases, gray for zero or unavailable comparison. Multi-sample candles show observed OHLC and open-to-close direction. Bar width follows chart spacing. "}Blue bars below: period return from the previous observed bucket close; the first compares with initial capital when available.</p>
+    <p className="text-xs text-muted-foreground">{equityDescription}Blue bars below: period return from the previous observed bucket close; the first compares with initial capital when available.</p>
     {context.mode === "live" && <p className="text-xs text-muted-foreground">New live equity snapshots are recorded after a closing trade is finalized. Each bucket groups completed-trade snapshots; returns compare with the previous observed bucket or initial capital. Existing saved history is unchanged.</p>}
     {!model.candleAvailable && <p className="text-xs text-muted-foreground">Line uses saved closing equity observations only; unavailable OHLC is not shown.</p>}
-    {chartType === "candle" && context.mode === "backtest" && (model.interval === "1W" || model.interval === "1M") && <p role="note" className="text-xs text-muted-foreground">Observed daily equity grouped into {model.interval === "1W" ? "weekly (Monday–Monday)" : "calendar-month"} candles. High/low reflect saved equity observations, not unobserved intraday extremes.</p>}
-    {chartType === "candle" && context.mode === "backtest" && model.interval === "1D" && allSparse && <p role="note" className="text-xs text-muted-foreground">This run has one equity observation per day, so daily O/H/L/C are equal. Choose Auto, 1W or 1M to group observations, or rerun with intraday input data for daily equity ranges.</p>}
+    {chartType === "candle" && context.mode === "backtest" && (model.interval === "1W" || model.interval === "1M") && <p role="note" className="text-xs text-muted-foreground">Observed daily equity grouped into {model.interval === "1W" ? "weekly (Monday–Monday)" : "calendar-month"} candles. {!continuousCandles && "High/low reflect saved equity observations, not unobserved intraday extremes."}</p>}
+    {chartType === "candle" && context.mode === "backtest" && model.interval === "1D" && allSparse && <p role="note" className="text-xs text-muted-foreground">
+      This run has one equity observation per day. Choose Auto, 1W or 1M to group observations, or rerun with intraday input data for daily equity ranges.
+    </p>}
     {model.candles.length > 1000 && <p className="text-xs text-muted-foreground">Initially showing the most recent 1,000 buckets. Pan to earlier history or choose All / reset; all loaded history is retained.</p>}
     <div className="relative" onMouseLeave={() => setHover(null)}>
-      <div ref={container} className="h-[420px] min-h-[360px] w-full" role="img" aria-label={`Portfolio equity ${chartType === "line" ? "line" : "change bars and observed OHLC candles"} above period return bars`} aria-describedby={summaryId} />
+      <div ref={container} className="h-[420px] min-h-[360px] w-full" role="img" aria-label={`Portfolio equity ${chartType === "line" ? "line" : continuousCandles ? "continuous equity-change candles" : "change bars and observed OHLC candles"} above period return bars`} aria-describedby={summaryId} />
       {!latest && <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">No portfolio snapshots yet.</div>}
       {hover && <div className="pointer-events-none absolute z-10 w-64 max-w-full rounded-md border bg-popover p-3 text-xs text-popover-foreground shadow-md"
         style={{ left: hover.x, top: hover.y }}>
-        <div className="mb-1 font-medium">{utc(hover.candle.startMs)} – {utc(hover.candle.endMs)} UTC</div>
+        <div className="mb-1 font-medium">{continuousCandles && "Bucket · "}{utc(hover.candle.startMs)} – {utc(hover.candle.endMs)} UTC</div>
         {candleValues(hover.candle)}
         {hover.candle.firstObservedMs !== null && <div className="mt-1 text-muted-foreground">Observed {utc(hover.candle.firstObservedMs)} – {utc(hover.candle.lastObservedMs!)} UTC</div>}
       </div>}
     </div>
     <div id={summaryId} className="text-xs text-muted-foreground">
       {latest ? <><span className="font-medium">Latest bucket: {utc(latest.startMs)} UTC. </span>
-        {chartType === "candle" ? <>Observed O {money(latest.open)}, H {money(latest.high)}, L {money(latest.low)}, C {money(latest.close)}</> : <>Equity {money(latest.close)}</>}; return {formatEquityReturn(latest.returnPct)}; {latest.sampleCount} samples{latest.isProvisional ? "; provisional" : ""}.</> : "No valid observed equity data."}
-      {allSparse && <p>Each bucket has one observed valuation{chartType === "candle" ? "; observed O/H/L/C are equal. Equity change bars show movement from the comparison baseline, when available" : ""}.</p>}
+        {chartType === "candle" ? <>{continuousCandles ? "Candle" : "Observed"} O {money(latestOhlc.open)}, H {money(latestOhlc.high)}, L {money(latestOhlc.low)}, C {money(latestOhlc.close)}</> : <>Equity {money(latest.close)}</>}; return {formatEquityReturn(latest.returnPct)}; {latest.sampleCount} samples{latest.isProvisional ? "; provisional" : ""}{continuousCandles && latest.isPartial ? "; partial period" : ""}.</> : "No valid observed equity data."}
+      {allSparse && !continuousCandles && <p>Each bucket has one observed valuation{chartType === "candle" ? "; observed O/H/L/C are equal. Equity change bars show movement from the comparison baseline, when available" : ""}.</p>}
       {(model.diagnostics.invalidRows > 0 || model.diagnostics.duplicateRows > 0 || model.diagnostics.foreignRows > 0) && <p>Excluded invalid rows: {model.diagnostics.invalidRows}; simultaneous duplicates: {model.diagnostics.duplicateRows}; other sources: {model.diagnostics.foreignRows}.</p>}
       <p>Equity observations omit changes between samples. Cash movements may affect returns.</p>
     </div>
@@ -264,13 +290,16 @@ export function EquityHistoryChart({ model, context, currency, chartType }: {
       <summary className="cursor-pointer py-2">Inspect equity buckets as a table</summary>
       <div className="overflow-x-auto">
         <table className="w-full text-left"><caption className="sr-only">Sampled equity and period returns in UTC, {currency || (context.mode === "live" ? "USD" : "currency unknown")}</caption>
-          <thead><tr>{["Start / end (UTC)", ...(chartType === "candle" ? ["Observed open", "Observed high", "Observed low", "Observed close"] : ["Equity"]), "Return", "Samples / status"].map(label => <th key={label} scope="col" className="px-2 py-2">{label}</th>)}</tr></thead>
-          <tbody>{tableRows.map(candle => <tr key={candle.startMs} className="border-t">
-            <th scope="row" className="px-2 py-2 font-normal">{utc(candle.startMs)} / {utc(candle.endMs)}</th>
-            {(chartType === "candle" ? [candle.open, candle.high, candle.low, candle.close] : [candle.close]).map((value, index) => <td key={index} className="px-2 py-2">{money(value)}</td>)}
-            <td className="px-2 py-2">{formatEquityReturn(candle.returnPct)}{candle.returnSpansGap ? " (spans gap)" : ""}</td>
-            <td className="px-2 py-2">{candle.sampleCount} · {candle.quality}{candle.isProvisional ? " · provisional" : ""}</td>
-          </tr>)}</tbody>
+          <thead><tr>{["Start / end (UTC)", ...(chartType === "candle" ? candleColumns : ["Equity"]), "Return", "Samples / status"].map(label => <th key={label} scope="col" className="px-2 py-2">{label}</th>)}</tr></thead>
+          <tbody>{tableRows.map(candle => {
+            const { open, high, low, close } = candle.displayOhlc ?? candle;
+            return <tr key={candle.startMs} className="border-t">
+              <th scope="row" className="px-2 py-2 font-normal">{utc(candle.startMs)} / {utc(candle.endMs)}</th>
+              {(chartType === "candle" ? [open, high, low, close] : [close]).map((value, index) => <td key={index} className="px-2 py-2">{money(value)}</td>)}
+              <td className="px-2 py-2">{formatEquityReturn(candle.returnPct)}{candle.returnSpansGap ? " (spans gap)" : ""}</td>
+              <td className="px-2 py-2">{candle.sampleCount} · {candle.quality}{candle.isProvisional ? " · provisional" : ""}{continuousCandles && candle.isPartial ? " · partial period" : ""}</td>
+            </tr>;
+          })}</tbody>
         </table>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-3">

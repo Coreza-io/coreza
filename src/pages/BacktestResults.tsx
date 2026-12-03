@@ -91,13 +91,15 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
   const executionConfig = isLive ? undefined : metrics?.metrics_context?.execution_config;
   const currency = metrics?.base_currency ?? executionConfig?.base_currency ?? null;
   const money = createBacktestMoneyFormatter(currency);
+  const backtestEndDate = executionConfig?.end_date ?? backtest?.end_date;
   const equityChartContext = useMemo<EquityChartContext>(() => ({
     runId: `${mode}:${backtest?.id ?? id ?? ""}:${currency ?? ""}:${isLive ? liveData.chartSourceKey : ""}`,
     mode, active: isLive && backtest?.status === "running",
+    completedBacktest: !isLive && backtest?.status === "completed" ? { endDate: backtestEndDate } : undefined,
     initialCapital: backtest?.initial_capital,
     capitalInferred: metrics?.metrics_context?.initial_capital === "inferred",
     inputDiagnostics: isLive ? liveData.chartDiagnostics : undefined,
-  }), [mode, isLive, id, backtest?.id, backtest?.status, backtest?.initial_capital, currency, metrics?.metrics_context?.initial_capital, liveData.chartSourceKey, liveData.chartDiagnostics]);
+  }), [mode, isLive, id, backtest?.id, backtest?.status, backtestEndDate, backtest?.initial_capital, currency, metrics?.metrics_context?.initial_capital, liveData.chartSourceKey, liveData.chartDiagnostics]);
   const liveOrdersResult = isLive
     ? aggregateFillsToOrders(liveData.rawFills ?? [])
     : { orders: [] };

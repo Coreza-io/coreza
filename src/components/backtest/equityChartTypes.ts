@@ -6,20 +6,26 @@ export interface EquityChartContext {
   runId: string;
   mode: "backtest" | "live";
   active: boolean;
+  completedBacktest?: { endDate?: string };
   initialCapital?: number | null;
   capitalInferred?: boolean;
   inputDiagnostics?: { invalidRows: number; duplicateRows: number };
 }
 
-export interface EquityCandle {
-  startMs: number;
-  endMs: number;
+interface EquityOhlc {
   open: number;
   high: number;
   low: number;
   close: number;
+}
+
+export interface EquityCandle extends EquityOhlc {
+  startMs: number;
+  endMs: number;
+  displayOhlc?: EquityOhlc;
+  isPartial?: boolean;
   returnPct: number | null;
-  // Valid comparison used by period return; never substitutes for observed OHLC.
+  // Valid comparison used by period return and the continuous candle open.
   returnBaseline: number | null;
   sampleCount: number;
   // Daily persisted rows do not retain individual observation timestamps.

@@ -5,9 +5,19 @@
 The latest user request supersedes the orange cumulative-return Line amendment.
 Both modes now share EquityHistoryChart, native equity/return panes, Auto/interval
 controls, UTC aggregation, crosshair, theme, resize/disposal, visibility controls
-and an accessible table. Line's upper series is blue closing equity; Candle's is
-observed equity OHLC. Both lower series are blue bucket-to-bucket percentage
-return bars, comparing the first bucket with valid initial capital when available.
+and an accessible table. Line shows blue closing equity in the upper pane.
+Both lower panes show blue close-to-close return bars. The first return uses
+initial capital when available.
+
+Completed backtests use continuous equity-change candles at every supported
+interval. The candle opens at the previous observed bucket's close, or at
+initial capital for the first bucket. When that baseline is unavailable, the
+candle opens at the first observation and the return is unavailable. Candle high
+and low include both the opening value and the observed range. The close is the
+last observed equity. The tooltip and table show these candle values. Sample
+counts describe actual observations. Gaps and returns spanning them remain
+visible, and the chart labels a partial final period when the saved end date
+falls before the last day of its bucket. Live candles use their existing rules.
 There is no cumulative-return overlay. Data refresh preserves the viewport;
 switching upper series may reset it, without fetching or changing execution.
 
@@ -16,7 +26,6 @@ Historical daily-close-only backtests remain readable as a Line plus period bars
 that path exposes no OHLC values or invented intra-day observation timestamps.
 Candle stays unavailable without full OHLC. Saved reporting data, metrics, market
 subscriptions and trading are unchanged. No migration or backend update is needed.
-Source/type review only; tests and visual/performance validation remain unrun.
 
 
 ## Superseded Line-mode cumulative return amendment (historical)
@@ -50,10 +59,9 @@ combines observations, Auto keeps 1D. Explicit choices are never changed by zoom
 
 Weeks start Monday 00:00 UTC; months use UTC calendar boundaries. Coarser candles
 aggregate saved daily OHLC, sum sample counts and recompute returns from closes.
-The chart labels the sampling basis and explains single-sample daily dojis above
-the canvas. Existing Line values and the daily reporting rows remain unchanged.
-This is observed weekly/monthly equity, not recovered intraday equity. Rerun with
-intraday inputs to obtain observed ranges within each day. No historical backfill,
+The chart labels the sampling interval and the number of observations. Saved daily
+OHLC and raw exports preserve the observed values. Rerun with intraday inputs to
+obtain observed ranges within each day. No historical backfill,
 additional market-data requests or trading changes are introduced. Backtests
 without saved OHLC retain their existing unavailable-Candle behavior.
 

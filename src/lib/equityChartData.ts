@@ -147,6 +147,7 @@ export function buildEquityChartData(
   const closeOnly = context.mode === "backtest" && !!(incompleteOhlc || diagnostics.invalidRows || diagnostics.foreignRows);
   const unavailableReason = closeOnly ? completeOhlcRows > 0 ? "Candle data has incomplete OHLC coverage for this backtest. Run it again to capture every day." : LEGACY_CANDLE_MESSAGE : undefined;
   if (closeOnly && !allowCloseOnlyLine) return { candles: [], interval, candleAvailable: false, unavailableReason, diagnostics };
+  const completedBacktest = context.mode === "backtest" && !closeOnly ? context.completedBacktest : undefined;
   const candles: EquityCandle[] = [];
   for (const { row, ts, equity } of unique) {
     const [startMs, endMs] = bucketBounds(ts, interval);
@@ -180,8 +181,23 @@ export function buildEquityChartData(
       : null;
     candle.returnPct = result !== null && Number.isFinite(result) ? result : null;
     candle.returnBaseline = candle.returnPct !== null ? baseline : null;
+    if (completedBacktest) {
+      const open = candle.returnBaseline ?? candle.open;
+      candle.displayOhlc = {
+        open,
+        high: Math.max(open, candle.high),
+        low: Math.min(open, candle.low),
+        close: candle.close,
+      };
+    }
     candle.returnSpansGap = index > 0 && candles[index - 1].endMs < candle.startMs;
     candle.isProvisional = context.mode === "live" && context.active && index === candles.length - 1 && now >= candle.startMs && now < candle.endMs;
+  }
+  const last = candles[candles.length - 1];
+  if (last && completedBacktest?.endDate) {
+    // Count the configured end date inclusively when labeling wider UTC buckets.
+    const endOfRunDay = parseEquityTimestamp(completedBacktest.endDate.slice(0, 10)) + EQUITY_INTERVALS["1D"];
+    if (endOfRunDay > unique[unique.length - 1].ts && endOfRunDay < last.endMs) last.isPartial = true;
   }
   // Filter only after computing returns from the complete observation history.
   // Flat live buckets must not enter the chart, histogram, tooltip lookup or table.

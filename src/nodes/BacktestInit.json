@@ -419,7 +419,7 @@
       "type": "select",
       "options": [
         { "id": "coreza", "name": "Coreza" },
-        { "id": "lean-compatible", "name": "LEAN-compatible" }
+        { "id": "compounded", "name": "Compounded" }
       ],
       "default": "coreza",
       "required": false

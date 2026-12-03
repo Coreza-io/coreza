@@ -1,6 +1,6 @@
 export interface BacktestStatisticsConfig {
   version: 1;
-  methodology: "coreza" | "lean-compatible";
+  methodology: "coreza" | "compounded";
   annual_risk_free_rate: number;
   periods_per_year: number;
 }
@@ -20,8 +20,8 @@ export function parseBacktestStatistics(params: Record<string, unknown>): Backte
   const defaults = DEFAULT_BACKTEST_STATISTICS;
   const requestedMethodology = params.statistics_methodology;
   const methodology = requestedMethodology === "" ? defaults.methodology : requestedMethodology ?? defaults.methodology;
-  if (methodology !== "coreza" && methodology !== "lean-compatible") {
-    throw new Error("Statistics methodology must be Coreza or LEAN-compatible");
+  if (methodology !== "coreza" && methodology !== "compounded") {
+    throw new Error("Statistics methodology must be Coreza or Compounded");
   }
   const annualRiskFreeRate = readNumber(params.statistics_risk_free_rate, defaults.annual_risk_free_rate);
   if (!Number.isFinite(annualRiskFreeRate) || annualRiskFreeRate <= -1) {
@@ -83,7 +83,7 @@ function compoundReturn(rate: number, periods: number): number {
 }
 
 export function calculateBacktestRisk(returns: readonly number[], config: BacktestStatisticsConfig) {
-  const lean = config.methodology === "lean-compatible";
+  const isCompounded = config.methodology === "compounded";
   const periods = config.periods_per_year;
   const annualRate = config.annual_risk_free_rate;
   const annualization = Math.sqrt(periods);
@@ -93,18 +93,18 @@ export function calculateBacktestRisk(returns: readonly number[], config: Backte
   const downsideRms = rootMeanSquare(negativeReturns);
   const downsideSampleDeviation = sampleStandardDeviation(negativeReturns);
   const annualPerformance = compoundReturn(mean, periods);
-  const dailyRate = lean || annualRate === 0 ? 0 : compoundReturn(annualRate, 1 / periods);
+  const dailyRate = isCompounded || annualRate === 0 ? 0 : compoundReturn(annualRate, 1 / periods);
   const excessReturns = dailyRate === 0 ? returns : returns.map(value => value - dailyRate);
   const meanExcess = excessReturns === returns ? mean : average(excessReturns);
   const excessDeviation = excessReturns === returns ? deviation : sampleStandardDeviation(excessReturns, meanExcess);
   const negativeExcess = excessReturns === returns ? negativeReturns : excessReturns.filter(value => value < 0);
-  const downside = lean ? downsideSampleDeviation : excessReturns === returns ? downsideRms : rootMeanSquare(negativeExcess);
-  const minimumSamples = lean ? 2 : 30;
+  const downside = isCompounded ? downsideSampleDeviation : excessReturns === returns ? downsideRms : rootMeanSquare(negativeExcess);
+  const minimumSamples = isCompounded ? 2 : 30;
 
   let sharpeRatio = 0;
   let sortinoRatio: number | null = 0;
   if (returns.length >= minimumSamples) {
-    if (lean) {
+    if (isCompounded) {
       const annualExcess = annualPerformance - annualRate;
       if (deviation > 0) sharpeRatio = finite(annualExcess / (deviation * annualization)) ?? 0;
       if (downside > 0) sortinoRatio = finite(annualExcess / (downside * annualization)) ?? 0;
@@ -126,7 +126,7 @@ export function calculateBacktestRisk(returns: readonly number[], config: Backte
       daily_sample_standard_deviation: finite(deviation),
       annualized_volatility: finite(deviation * annualization),
       negative_return_count: negativeReturns.length,
-      negative_excess_return_count: lean ? null : negativeExcess.length,
+      negative_excess_return_count: isCompounded ? null : negativeExcess.length,
       negative_return_rms: finite(downsideRms),
       negative_return_sample_standard_deviation: finite(downsideSampleDeviation),
       annualized_downside_deviation: finite(downside * annualization),
@@ -143,11 +143,11 @@ export function calculateAnnualizedReturn(
   config: BacktestStatisticsConfig,
 ): number {
   if (initialEquity <= 0) return 0;
-  const lean = config.methodology === "lean-compatible";
-  const years = lean ? elapsedMs / DAY_MS / 365 : returnCount / config.periods_per_year;
-  if (years <= 0) return lean ? 0 : finite((finalEquity - initialEquity) / initialEquity * 100) ?? 0;
+  const isCompounded = config.methodology === "compounded";
+  const years = isCompounded ? elapsedMs / DAY_MS / 365 : returnCount / config.periods_per_year;
+  if (years <= 0) return isCompounded ? 0 : finite((finalEquity - initialEquity) / initialEquity * 100) ?? 0;
   if (finalEquity < 0) return 0;
-  if (lean) {
+  if (isCompounded) {
     const change = (finalEquity - initialEquity) / initialEquity;
     const logGrowth = Math.abs(change) <= 0.5
       ? Math.log1p(change)

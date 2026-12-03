@@ -67,7 +67,7 @@ export const PerformanceMetricsCard = ({
         {statistics && (
           <div>
             <p className="text-xs text-muted-foreground">Statistics Methodology</p>
-            <p className="text-sm font-medium">{statistics.methodology === "lean-compatible" ? "LEAN-compatible" : "Coreza"} v{statistics.version}</p>
+            <p className="text-sm font-medium">{statistics.methodology === "compounded" ? "Compounded" : "Coreza"} v{statistics.version}</p>
           </div>
         )}
         <div>

@@ -1,3 +1,4 @@
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
 import { supabase } from "../config/supabase";
 import { createError } from "../middleware/errorHandler";
@@ -6,7 +7,6 @@ import type { WorkflowExecutionResult } from "../engine/types";
 import type { Database } from "../types/supabase";
 
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
-const COMPLETED_RUN_STATUSES = ["success", "failed", "cancelled"];
 const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
 const HISTORY_DELETE_BATCH_SIZE = 50;
 const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -174,66 +174,140 @@ export class WorkflowRunRepository {
     return data;
   }
 
-  async clearExecutionHistory(workflowId: string, backtestRunId?: string): Promise<number> {
-    if (backtestRunId) {
-      const { data: run, error } = await supabase.from("workflow_runs")
-        .select("status,scope_snapshot").eq("workflow_id", workflowId)
-        .eq("id", backtestRunId).is(BACKTEST_PARENT, null).maybeSingle()
-        .overrideTypes<Pick<WorkflowRunRow, "status" | "scope_snapshot">, { merge: false }>();
-      if (error) throw createError("Failed to find backtest history", 500);
-      if (!run) throw createError("Backtest run not found", 404);
-      if (run.scope_snapshot?.executionMode !== "backtest" && run.scope_snapshot?.barHistory !== true) {
-        const { data: bars, error: barsError } = await supabase.from("workflow_runs")
-          .select("id").eq("workflow_id", workflowId).eq(BACKTEST_PARENT, backtestRunId).limit(1);
-        if (barsError) throw createError("Failed to find backtest history", 500);
-        if (!bars?.length) throw createError("Backtest run not found", 404);
+  async getExecutionHistoryScope(
+    userId: string, workflowId: string, activeId: string | null,
+    target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string },
+  ) {
+    const db = supabase as any;
+    const ownedBacktests = () => db.from("backtests")
+      .select("id,workflow_run_id,status,started_at,completed_at")
+      .eq("workflow_id", workflowId).eq("user_id", userId);
+    const ownedLive = () => db.from("live_strategies")
+      .select("id,status,started_at,completed_at,history_cleared_at,workflow_version_id")
+      .eq("workflow_id", workflowId).eq("user_id", userId).eq("mode", "live");
+    const backtestParents = () => db.from("workflow_runs")
+      .select("id,status,started_at,completed_at,workflow_version_id")
+      .eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_snapshot->>executionMode", "backtest").is(BACKTEST_PARENT, null);
+    const read = async (query: PromiseLike<{ data: any; error: unknown }>) => {
+      const { data, error } = await query;
+      if (error) throw error;
+      return data;
+    };
+    const graph = (row: any) => Array.isArray(row?.nodes) && Array.isArray(row?.edges)
+      ? { nodes: row.nodes, edges: row.edges, node_clusters: row.node_clusters }
+      : null;
+    const backtestScope = async (report: any, parent?: any) => {
+      const id = report?.workflow_run_id ?? parent?.id ?? null;
+      const run = parent ?? (id ? await read(backtestParents().eq("id", id).maybeSingle()) : null);
+      let snapshot = null;
+      if (run && id !== target.knownRunId) {
+        snapshot = run.workflow_version_id
+          ? await read(db.from("workflow_versions").select("nodes,edges,node_clusters")
+            .eq("id", run.workflow_version_id).eq("workflow_id", workflowId).maybeSingle())
+          : await read(backtestParents().select("nodes,edges,node_clusters").eq("id", id).maybeSingle());
       }
-      if (!COMPLETED_RUN_STATUSES.includes(run.status)) {
-        throw createError("Wait for the backtest to finish before clearing its history", 409);
-      }
-      return this.deleteCompletedRuns(workflowId, [backtestRunId]);
-    }
+      return {
+        kind: "backtest" as const, id, reportId: report?.id ?? null, versionId: run?.workflow_version_id ?? null,
+        status: run?.status ?? report?.status ?? "pending", startedAt: run?.started_at ?? report?.started_at ?? null,
+        completedAt: run?.completed_at ?? report?.completed_at ?? null, graph: graph(snapshot),
+      };
+    };
+    const liveScope = async (run: any) => ({
+      kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
+      historyCleared: Boolean(run.history_cleared_at), versionId: run.workflow_version_id ?? null,
+      startedAt: run.started_at, completedAt: run.completed_at,
+      graph: run.id === target.knownRunId ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
+    });
 
+    if (target.backtestId) {
+      const report = await read(ownedBacktests().eq("id", target.backtestId).maybeSingle());
+      if (!report) throw createError("Backtest not found", 404);
+      return backtestScope(report);
+    }
+    if (target.liveExecutionId) {
+      const run = await read(ownedLive().eq("id", target.liveExecutionId).maybeSingle());
+      if (!run) throw createError("Live activation not found", 404);
+      return liveScope(run);
+    }
+    if (activeId) {
+      const [parent, live] = await Promise.all([
+        read(backtestParents().eq("id", activeId).in("status", ["pending", "queued", "running", "cancelling"]).maybeSingle()),
+        read(ownedLive().eq("id", activeId).in("status", ["pending", "running"]).maybeSingle()),
+      ]);
+      if (parent) return backtestScope(null, parent);
+      if (live) return liveScope(live);
+    }
+    const newest = (query: any) => read(query.not("started_at", "is", null)
+      .order("started_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle());
+    const [backtest, startedParent, live] = await Promise.all([
+      newest(ownedBacktests()),
+      newest(backtestParents().eq("scope_snapshot->>backtestStarted", "true")),
+      newest(ownedLive()),
+    ]);
+    const isLater = (candidate: { id: string; started_at: string }, other: { id: string; started_at: string } | null) => {
+      if (!other) return true;
+      const candidateTime = Date.parse(candidate.started_at);
+      const otherTime = Date.parse(other.started_at);
+      return candidateTime > otherTime || (candidateTime === otherTime && candidate.id > other.id);
+    };
+    const linkedParent = startedParent && backtest?.workflow_run_id === startedParent.id;
+    const parent = startedParent && (linkedParent || isLater(startedParent, backtest)) ? startedParent : null;
+    const newestBacktest = parent ?? backtest;
+    if (newestBacktest && isLater(newestBacktest, live)) {
+      return backtestScope(parent && !linkedParent ? null : backtest, parent);
+    }
+    return live ? liveScope(live) : null;
+  }
+
+  async clearExecutionHistory(userId: string, workflowId: string, backtestRunId?: string, liveExecutionId?: string): Promise<number> {
+    const db = supabase as any;
+    if (liveExecutionId) {
+      const { data: activation, error } = await db.from("live_strategies").select("status")
+        .eq("id", liveExecutionId).eq("mode", "live").eq("workflow_id", workflowId)
+        .eq("user_id", userId).maybeSingle();
+      if (error) throw createError("Failed to find Live history", 500);
+      if (!activation) throw createError("Live activation not found", 404);
+      if (!["completed", "failed", "cancelled"].includes(activation.status)) {
+        throw createError("Wait for the activation to finish before clearing its history", 409);
+      }
+      const { data: deleted, error: clearError } = await db.rpc("clear_live_execution_history", {
+        p_user_id: userId, p_workflow_id: workflowId, p_execution_id: liveExecutionId,
+      });
+      if (clearError) throw createError(clearError.message, clearError.code === "40001" ? 409 : 500);
+      return deleted;
+    }
+    if (backtestRunId) {
+      const { data: deleted, error } = await db.rpc("clear_backtest_execution_history", {
+        p_user_id: userId, p_workflow_id: workflowId, p_run_id: backtestRunId,
+      });
+      if (error) {
+        const status = error.code === "P0002" ? 404 : error.code === "40001" ? 409 : 500;
+        throw createError(error.message, status);
+      }
+      return deleted;
+    }
     const cutoff = new Date().toISOString();
     let deleted = 0;
-    let cursor: string | undefined;
     for (;;) {
-      let query = supabase.from("workflow_runs").select("id")
-        .eq("workflow_id", workflowId).is(BACKTEST_PARENT, null)
-        .in("status", COMPLETED_RUN_STATUSES)
-        .or(`completed_at.is.null,completed_at.lte.${cutoff}`)
-        .order("id").limit(HISTORY_DELETE_BATCH_SIZE);
-      if (cursor) query = query.gt("id", cursor);
-      const { data: runs, error } = await query.overrideTypes<Pick<WorkflowRunRow, "id">[], { merge: false }>();
-      if (error) throw createError("Failed to find completed execution history", 500);
-      const ids = (runs ?? []).map(run => run.id);
-      if (!ids.length) return deleted;
-      deleted += await this.deleteCompletedRuns(workflowId, ids);
-      cursor = ids[ids.length - 1];
+      const batch = await this.pruneUnlinkedHistory(cutoff, workflowId);
+      deleted += batch.deleted;
+      if (batch.roots < HISTORY_DELETE_BATCH_SIZE) return deleted;
     }
   }
 
   async expireExecutionHistory(): Promise<boolean> {
     const cutoff = new Date(Date.now() - HISTORY_RETENTION_MS).toISOString();
-    const { data, error } = await supabase.from("workflow_runs").select("id")
-      .is(BACKTEST_PARENT, null).in("status", COMPLETED_RUN_STATUSES)
-      .lte("completed_at", cutoff).order("completed_at").limit(HISTORY_DELETE_BATCH_SIZE);
-    if (error) throw error;
-    const ids = (data ?? []).map(run => run.id);
-    if (ids.length) await this.deleteCompletedRuns(undefined, ids);
-    return ids.length === HISTORY_DELETE_BATCH_SIZE;
+    const batch = await this.pruneUnlinkedHistory(cutoff);
+    return batch.roots === HISTORY_DELETE_BATCH_SIZE;
   }
 
-  private async deleteCompletedRuns(workflowId: string | undefined, rootIds: string[]): Promise<number> {
-    // Delete parent snapshots and their historical bars in the same statement.
-    const ids = rootIds.join(",");
-    let query = supabase.from("workflow_runs").delete({ count: "exact" })
-      .in("status", COMPLETED_RUN_STATUSES)
-      .or(`id.in.(${ids}),${BACKTEST_PARENT}.in.(${ids})`);
-    if (workflowId) query = query.eq("workflow_id", workflowId);
-    const { count, error } = await query;
-    if (error) throw createError("Failed to clear execution history", 500);
-    return count ?? 0;
+  private async pruneUnlinkedHistory(cutoff: string, workflowId?: string): Promise<{ roots: number; deleted: number }> {
+    const { data, error } = await (supabase as any).rpc("prune_unlinked_execution_history", {
+      p_cutoff: cutoff, p_batch_size: HISTORY_DELETE_BATCH_SIZE, ...(workflowId ? { p_workflow_id: workflowId } : {}),
+    });
+    if (error) throw error;
+    return data;
   }
 
   async getRunStatus(workflowId: string, runId: string) {

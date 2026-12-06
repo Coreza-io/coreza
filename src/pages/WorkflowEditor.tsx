@@ -1,4 +1,3 @@
-import { fromZonedTime } from "date-fns-tz";
 import { useUserPreferences } from "@/contexts/UserPreferencesContext";
 import { selectEditorBatchExecution } from "@/services/editorNodeExecution";
 import { activateEditorSessionVariables, releaseEditorVariableLock } from "@/services/editorVariableScopes";
@@ -96,9 +95,10 @@ import {
   ExecutionSummary,
   useExecutionHistory,
 } from "@/hooks/useExecutionHistory";
-import { EMPTY_EXECUTION_HISTORY_FILTERS, ExecutionHistoryPanel } from "@/components/workflow/ExecutionHistoryPanel";
+import { snapshotExecution, useExecutionHistoryScope } from "@/hooks/useExecutionHistoryScope";
+import { EMPTY_EXECUTION_HISTORY_FILTERS, ExecutionHistoryPanel, toExecutionFilters } from "@/components/workflow/ExecutionHistoryPanel";
 import { ExecutionDetailView } from "@/components/workflow/ExecutionDetailView";
-import { WorkflowVersionHistory } from "@/components/workflow/WorkflowVersionHistory";
+import { readRestorableWorkflowVersion, WorkflowVersionHistory } from "@/components/workflow/WorkflowVersionHistory";
 import { ClusterMetadataEditor, type ClusterMetadataEditIntent } from "@/components/workflow/ClusterMetadataEditor";
 import { useWorkflowMutationGuard } from "@/hooks/useWorkflowMutationGuard";
 
@@ -282,7 +282,11 @@ type HistoryEntry =
 
 const WorkflowEditorContent = () => {
   const { id } = useParams();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedRestoreVersion = searchParams.get("restoreVersion");
+  const restoreVersionRef = useRef(requestedRestoreVersion);
+  restoreVersionRef.current = requestedRestoreVersion;
+  const [restoringRunVersion, setRestoringRunVersion] = useState(false);
   const navigate = useNavigate();
   const { user: authUser, session, loading: authLoading } = useAuth();
   const executionStore = useExecutionStore();
@@ -402,24 +406,10 @@ const WorkflowEditorContent = () => {
     checkNodeReduction,
   } = useWorkflowPersistence({ projectId, workflowId });
 
-  const executionFilters = useMemo(() => {
-    const toUtc = (day: string, time: string) => {
-      if (!day) return undefined;
-      const date = fromZonedTime(`${day}T${time}`, timezone);
-      return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
-    };
-    const { status, sort, dateFrom, dateTo, bars } = historyFilters;
-    return {
-      status,
-      sort,
-      dateFrom,
-      dateTo,
-      barSymbol: bars.symbol.trim().toUpperCase(),
-      barFrom: toUtc(bars.from, bars.fromTime || "00:00:00"),
-      barTo: toUtc(bars.to, bars.toTime || "23:59:59.999"),
-      hideWarmupBars: bars.hideWarmupBars,
-    };
-  }, [historyFilters, timezone]);
+  const executionFilters = useMemo(() => toExecutionFilters(historyFilters, timezone), [historyFilters, timezone]);
+  const historyRun = useExecutionHistoryScope(workflowId, activeTab === "executions");
+  const historySnapshot = useMemo(() => workflowId && historyRun.scope
+    ? snapshotExecution(workflowId, historyRun.scope) : null, [workflowId, historyRun.scope]);
 
   // Execution history hook
   const {
@@ -439,7 +429,7 @@ const WorkflowEditorContent = () => {
     getNodeExecutions,
     error: executionsError,
     detailLoading,
-  } = useExecutionHistory(workflowId, executionFilters, activeTab === "executions");
+  } = useExecutionHistory(workflowId, executionFilters, activeTab === "executions" && historyRun.scope !== undefined, historyRun.scope);
 
   const selectedNodeExecutions = useMemo(
     () => selectedExecution ? getNodeExecutions(selectedExecution) : [],
@@ -2034,6 +2024,7 @@ const WorkflowEditorContent = () => {
         const definition = resolveEditableNodeDefinition(nodeName, node.data?.definition);
 
         const rawValues = (node as any).values || node.data?.values || {};
+        const pinnedOutput = (node as Node & { pinnedOutput?: unknown }).pinnedOutput ?? node.data?.pinnedOutput;
         const { merged } = reconcileNodeValues(
           definition,
           rawValues,
@@ -2048,6 +2039,7 @@ const WorkflowEditorContent = () => {
             definition,
             values: merged,
             fieldState: merged,
+            ...(pinnedOutput != null ? { pinnedOutput, output: pinnedOutput } : {}),
             displayName: (node as Node & { displayName?: string }).displayName || node.data?.displayName || node.id,
           },
         };
@@ -2075,6 +2067,44 @@ const WorkflowEditorContent = () => {
     },
     [removeEdge, saveHistorySnapshot, restoreDocument, toast, canMutateDocument],
   );
+
+  const closeRestore = () => {
+    setShowRestoreConfirm(false);
+    if (requestedRestoreVersion) {
+      setSearchParams(current => {
+        const params = new URLSearchParams(current);
+        params.delete("restoreVersion");
+        return params;
+      }, { replace: true });
+    }
+  };
+
+  const restoreRunVersion = async () => {
+    if (!workflowId || !requestedRestoreVersion || restoringRunVersion ||
+      !canMutateDocument({ allowInvalidMetadata: true })) return;
+    const sessionId = currentWorkflowSessionRef.current;
+    setRestoringRunVersion(true);
+    try {
+      const version = await readRestorableWorkflowVersion(workflowId, requestedRestoreVersion);
+      if (currentWorkflowSessionRef.current !== sessionId || restoreVersionRef.current !== requestedRestoreVersion) return;
+      if (!canMutateDocument({ allowInvalidMetadata: true })) {
+        throw new Error("The editor became busy. Try restoring again after it finishes.");
+      }
+      handleRestoreFromVersion(version.nodes, version.edges, version.clusters);
+      setActiveTab("editor");
+      closeRestore();
+    } catch (error) {
+      if (currentWorkflowSessionRef.current === sessionId && restoreVersionRef.current === requestedRestoreVersion) {
+        toast({
+          title: "Could not restore workflow version",
+          description: error instanceof Error ? error.message : undefined,
+          variant: "destructive",
+        });
+      }
+    } finally {
+      setRestoringRunVersion(false);
+    }
+  };
 
   // Check for user authentication and load latest workflow
 
@@ -3008,15 +3038,20 @@ const WorkflowEditorContent = () => {
         <div className="flex flex-1 overflow-hidden">
           <ExecutionHistoryPanel
             workflowId={workflowId}
+            runScope={historyRun.scope}
             selectedExecution={selectedExecution}
             selectedExecutionId={selectedExecutionId}
             onSelectExecution={handleSelectExecution}
             autoRefresh={autoRefresh}
             onAutoRefreshChange={setAutoRefresh}
-            onRefresh={refreshExecutions}
-            onClearHistory={clearExecutionHistory}
+            onRefresh={() => { historyRun.refresh(); void refreshExecutions(); }}
+            onClearHistory={async (runId) => {
+              const deleted = await clearExecutionHistory(runId);
+              historyRun.refresh();
+              return deleted;
+            }}
             executions={executions}
-            loading={executionsLoading}
+            loading={historyRun.loading || executionsLoading}
             getDuration={getDuration}
             hasMore={hasMore}
             loadingMore={loadingMore}
@@ -3024,26 +3059,26 @@ const WorkflowEditorContent = () => {
             filters={historyFilters}
             onApplyFilters={setHistoryFilters}
             timezone={timezone}
-            error={executionsError}
-            onRetry={refreshExecutions}
+            error={historyRun.error ?? executionsError}
+            onRetry={() => { historyRun.refresh(); void refreshExecutions(); }}
           />
 
-          {selectedExecution ? (
+          {selectedExecution || historySnapshot ? (
             <ExecutionDetailView
-              execution={selectedExecution}
+              execution={(selectedExecution ?? historySnapshot)!}
               timezone={timezone}
-              nodes={nodes}
-              edges={edges}
+              nodes={historyRun.scope ? [] : nodes}
+              edges={historyRun.scope ? [] : edges}
               nodeExecutions={selectedNodeExecutions}
               loading={detailLoading}
-              onCopyToEditor={() => setShowRestoreConfirm(true)}
+              onCopyToEditor={selectedExecution && (!historyRun.scope || selectedExecution.nodes) ? () => setShowRestoreConfirm(true) : undefined}
             />
           ) : (
             <div className="flex-1 flex items-center justify-center text-muted-foreground bg-trading-grid">
               <div className="text-center">
                 <p className="text-lg">Select an execution to view details</p>
                 <p className="text-sm mt-1">
-                  Click on any execution from the list on the left
+                  {historyRun.scope && !historyRun.scope.graph ? "Workflow snapshot unavailable" : "Click on any execution from the list on the left"}
                 </p>
               </div>
             </div>
@@ -3069,38 +3104,41 @@ const WorkflowEditorContent = () => {
 
       {/* Restore Confirmation Dialog */}
       <AlertDialog
-        open={showRestoreConfirm}
-        onOpenChange={setShowRestoreConfirm}
+        open={showRestoreConfirm || Boolean(requestedRestoreVersion && !isNewWorkflow &&
+          workflowId === id && hasLoadedWorkflowId === workflowLoadKey)}
+        onOpenChange={open => { if (!open && !restoringRunVersion) closeRestore(); }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Restore workflow from snapshot?</AlertDialogTitle>
             <AlertDialogDescription>
-              This will replace your current workflow with{" "}
-              {(selectedExecution?.nodes as any[])?.length || 0} nodes and{" "}
-              {(selectedExecution?.edges as any[])?.length || 0} edges from the
-              execution snapshot. Your current unsaved changes will be lost.
+              {requestedRestoreVersion
+                ? "Load the workflow version used by this run into the editor. Save it to make it your current version."
+                : `This will replace your current workflow with ${selectedExecution?.nodes?.length ?? 0} nodes and ${selectedExecution?.edges?.length ?? 0} edges from the execution snapshot.`}
+              {" Your current unsaved changes will be replaced."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={restoringRunVersion}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => {
+              disabled={restoringRunVersion}
+              onClick={event => {
+                if (requestedRestoreVersion) {
+                  event.preventDefault();
+                  void restoreRunVersion();
+                  return;
+                }
                 if (selectedExecution?.nodes && selectedExecution?.edges) {
                   handleRestoreFromVersion(
                     selectedExecution.nodes as Node[],
                     selectedExecution.edges as Edge[],
                     parseNodeClusters(selectedExecution.node_clusters).clusters,
                   );
-                  toast({
-                    title: "Workflow restored",
-                    description: `Restored ${(selectedExecution.nodes as any[]).length} nodes from execution snapshot`,
-                  });
+                  setActiveTab("editor");
                 }
-                setActiveTab("editor");
               }}
             >
-              Restore
+              {restoringRunVersion ? "Restoring…" : "Restore"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

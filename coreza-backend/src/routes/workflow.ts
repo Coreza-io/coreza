@@ -124,11 +124,27 @@ router.get("/:workflowId/runs", async (req, res, next) => {
   }
 });
 
+router.get("/:workflowId/execution-history-scope", async (req, res, next) => {
+  try {
+    const target = z.object({
+      backtestId: z.string().uuid().optional(), liveExecutionId: z.string().uuid().optional(),
+      knownRunId: z.string().uuid().optional(),
+    })
+      .strict().refine(value => !value.backtestId || !value.liveExecutionId).parse(req.query);
+    const scope = await queryService.getExecutionHistoryScope(requireUserId(req), req.params.workflowId, target);
+    res.json({ scope });
+  } catch (error) {
+    next(normalizeValidationError(error));
+  }
+});
+
 router.delete("/:workflowId/runs", async (req, res, next) => {
   try {
     const userId = requireUserId(req);
-    const { backtestRunId } = z.object({ backtestRunId: z.string().uuid().optional() }).strict().parse(req.query);
-    const deleted = await queryService.clearExecutionHistory(userId, req.params.workflowId, backtestRunId);
+    const { backtestRunId, liveExecutionId } = z.object({
+      backtestRunId: z.string().uuid().optional(), liveExecutionId: z.string().uuid().optional(),
+    }).strict().refine(value => !value.backtestRunId || !value.liveExecutionId).parse(req.query);
+    const deleted = await queryService.clearExecutionHistory(userId, req.params.workflowId, backtestRunId, liveExecutionId);
     res.json({ deleted });
   } catch (error) {
     next(normalizeValidationError(error));

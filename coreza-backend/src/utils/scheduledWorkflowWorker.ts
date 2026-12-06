@@ -1,4 +1,4 @@
-import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -46,19 +46,22 @@ export function createScheduledWorkflowWorker({
 
       try {
         // Get workflow details
-        const { data: workflow, error } = await supabase
+        const { data: current, error } = await supabase
           .from("workflows")
           .select("*")
           .eq("id", workflowId)
+          .eq("user_id", userId)
           .eq("is_active", true)
           .single();
 
-        if (error || !workflow) {
+        if (error || !current) {
           console.error(`Workflow ${workflowId} not found or not active`);
           return;
         }
 
-        // Create workflow run with snapshot of current workflow state
+        const { workflow, reportingExecutionId } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current);
+
+        // Record the same workflow graph supplied to the execution job.
         const { data: run, error: runError } = await supabase
           .from("workflow_runs")
           .insert({
@@ -66,6 +69,7 @@ export function createScheduledWorkflowWorker({
             status: "queued",
             initiated_by: userId,
             schedule_key: job.id,
+            execution_id: reportingExecutionId,
             nodes: (workflow as any).nodes,
             edges: (workflow as any).edges,
             node_clusters: (workflow as any).node_clusters,
@@ -103,7 +107,7 @@ export function createScheduledWorkflowWorker({
           edges: (workflow as any).edges,
           trigger: "scheduled",
           executionMode: "manual" as const,
-          reportingExecutionId: isBrokerPortfolioWorkflow(workflow) ? (workflow as any).active_execution_id ?? undefined : undefined,
+          reportingExecutionId,
         };
 
         workflowQueue.add("execute-workflow", data, {

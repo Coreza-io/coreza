@@ -1,3 +1,5 @@
+import { fromZonedTime } from "date-fns-tz";
+import type { ExecutionHistoryScope } from "@/hooks/useExecutionHistoryScope";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -77,11 +79,27 @@ export const EMPTY_EXECUTION_HISTORY_FILTERS: ExecutionHistoryFilterValues = {
   bars: { symbol: "", from: "", to: "", fromTime: "", toTime: "", hideWarmupBars: false },
 };
 
+export function toExecutionFilters(filters: ExecutionHistoryFilterValues, timezone: string) {
+  const toUtc = (day: string, time: string) => {
+    if (!day) return undefined;
+    const date = fromZonedTime(`${day}T${time}`, timezone);
+    return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+  };
+  const { status, sort, dateFrom, dateTo, bars } = filters;
+  return {
+    status, sort, dateFrom, dateTo, barSymbol: bars.symbol.trim().toUpperCase(),
+    barFrom: toUtc(bars.from, bars.fromTime || "00:00:00"),
+    barTo: toUtc(bars.to, bars.toTime || "23:59:59.999"),
+    hideWarmupBars: bars.hideWarmupBars,
+  };
+}
+
 const hasFilters = ({ status, sort, dateFrom, dateTo, bars }: ExecutionHistoryFilterValues) =>
   status !== "all" || sort !== "newest" || Boolean(dateFrom || dateTo || bars.symbol.trim() || bars.from || bars.to || bars.hideWarmupBars);
 
 interface ExecutionHistoryPanelProps {
   workflowId: string | null;
+  runScope?: ExecutionHistoryScope | null;
   selectedExecution: ExecutionRun | null;
   selectedExecutionId?: string | null;
   onSelectExecution: (execution: ExecutionSummary) => void;
@@ -104,6 +122,7 @@ interface ExecutionHistoryPanelProps {
 
 export function ExecutionHistoryPanel({
   workflowId,
+  runScope,
   selectedExecution,
   selectedExecutionId,
   onSelectExecution,
@@ -128,15 +147,17 @@ export function ExecutionHistoryPanel({
   const [draft, setDraft] = useState(filters);
   const [isFromOpen, setIsFromOpen] = useState(false);
   const [isToOpen, setIsToOpen] = useState(false);
-  const [clearTarget, setClearTarget] = useState<{ workflowId: string; backtestRunId?: string } | null>(null);
+  const [clearTarget, setClearTarget] = useState<{ workflowId: string; backtestRunId?: string; scopeKey: string } | null>(null);
   const [clearingHistory, setClearingHistory] = useState<"backtest" | "workflow" | null>(null);
   const listParentRef = useRef<HTMLDivElement | null>(null);
 
   const filtersActive = hasFilters(filters);
+  const scopeKey = JSON.stringify([runScope?.kind, runScope?.id, runScope?.reportId]);
+  const scopeActive = runScope && ["pending", "queued", "running", "cancelling"].includes(runScope.status);
   const { dateFrom, dateTo, bars } = draft;
 
   const clearHistory = async (backtestRunId?: string) => {
-    if (!clearTarget || clearTarget.workflowId !== workflowId || clearingHistory) return;
+    if (!clearTarget || clearTarget.workflowId !== workflowId || clearTarget.scopeKey !== scopeKey || clearingHistory || scopeActive) return;
     setClearingHistory(backtestRunId ? "backtest" : "workflow");
     try {
       const deleted = await onClearHistory(backtestRunId);
@@ -190,6 +211,8 @@ export function ExecutionHistoryPanel({
     switch (status) {
       case "success":
         return "Succeeded";
+      case "completed":
+        return "Completed";
       case "failed":
         return "Failed";
       case "running":
@@ -243,7 +266,7 @@ export function ExecutionHistoryPanel({
           <div>
             <div className="text-sm font-semibold">Executions</div>
             <div className="text-xs text-muted-foreground">
-              No active executions
+              {runScope ? `${runScope.kind === "live" ? "Live" : "Backtest"} · ${getStatusLabel(runScope.status)}` : "No active executions"}
             </div>
           </div>
           <div className="flex items-center gap-1">
@@ -257,7 +280,7 @@ export function ExecutionHistoryPanel({
               <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
             </Button>
             <AlertDialog
-              open={clearTarget !== null && clearTarget.workflowId === workflowId}
+              open={clearTarget !== null && clearTarget.workflowId === workflowId && clearTarget.scopeKey === scopeKey}
               onOpenChange={(open) => {
                 if (clearingHistory) return;
                 if (!open || !workflowId) {
@@ -268,11 +291,11 @@ export function ExecutionHistoryPanel({
                   (selectedExecution?.id === selectedExecutionId ? selectedExecution : null);
                 const backtestRunId = selectedRun?.parent_run_id ??
                   (selectedRun?.execution_mode === "backtest" || selectedRun?.bar_history === true ? selectedRun.id : undefined);
-                setClearTarget({ workflowId, backtestRunId });
+                setClearTarget({ workflowId, backtestRunId, scopeKey });
               }}
             >
               <AlertDialogTrigger asChild>
-                <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Clear execution history" title="Clear execution history" disabled={!workflowId || !!clearingHistory}>
+                <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Clear execution history" title="Clear execution history" disabled={!workflowId || loading || !!error || !!clearingHistory || Boolean(scopeActive || runScope?.historyCleared || (runScope && !runScope.id))}>
                   <Trash2 className="h-4 w-4" />
                 </Button>
               </AlertDialogTrigger>
@@ -280,7 +303,9 @@ export function ExecutionHistoryPanel({
                 <AlertDialogHeader>
                   <AlertDialogTitle>Clear execution history?</AlertDialogTitle>
                   <AlertDialogDescription>
-                    {clearTarget?.backtestRunId
+                    {runScope
+                      ? "Permanently delete the captured logs for this run and keep its saved workflow."
+                      : clearTarget?.backtestRunId
                       ? "Permanently delete completed execution logs for the selected backtest or for the entire workflow."
                       : "Permanently delete all completed execution logs for this workflow, including historical bars."}
                     {" Active runs will be kept."}
@@ -288,7 +313,7 @@ export function ExecutionHistoryPanel({
                 </AlertDialogHeader>
                 <AlertDialogFooter className="sm:flex-wrap sm:gap-2 sm:space-x-0">
                   <AlertDialogCancel disabled={!!clearingHistory}>Cancel</AlertDialogCancel>
-                  {clearTarget?.backtestRunId && (
+                  {!runScope && clearTarget?.backtestRunId && (
                     <Button variant="destructive" disabled={!!clearingHistory} onClick={() => void clearHistory(clearTarget.backtestRunId)}>
                       {clearingHistory === "backtest" && <Loader2 className="h-4 w-4 animate-spin" />}
                       Clear selected backtest
@@ -296,7 +321,7 @@ export function ExecutionHistoryPanel({
                   )}
                   <Button variant="destructive" disabled={!!clearingHistory} onClick={() => void clearHistory()}>
                     {clearingHistory === "workflow" && <Loader2 className="h-4 w-4 animate-spin" />}
-                    Clear workflow history
+                    {runScope ? "Clear run history" : "Clear workflow history"}
                   </Button>
                 </AlertDialogFooter>
               </AlertDialogContent>

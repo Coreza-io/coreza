@@ -322,18 +322,15 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     backtestInitNode: any,
     abortSignal?: AbortSignal,
   ): Promise<NodeResult> {
-    const { data: started, error: startError } = await (supabase.from("workflow_runs") as any)
-      .update({
-        status: "running",
-        started_at: new Date().toISOString(),
-      })
-      .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null)
-      .eq("status", "queued").select("id,scope_snapshot").maybeSingle();
+    if (abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
+    const { data: scopeSnapshot, error: startError } = await (supabase as any).rpc("start_backtest_history_run", {
+      p_user_id: userId, p_workflow_id: workflowId, p_run_id: runId,
+    });
     if (startError) throw new Error(`Failed to start backtest run: ${startError.message}`);
-    if (!started || abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
+    if (!scopeSnapshot || abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
 
     const backtestExecutor = new BacktestExecutor();
-    const barHistory = started.scope_snapshot?.barHistory;
+    const barHistory = scopeSnapshot.barHistory;
     const resolver = new ParameterResolver([backtestInitNode]);
     const context = {
       userId, workflowId, runId, nodes, edges, abortSignal, persistence: "database" as const,

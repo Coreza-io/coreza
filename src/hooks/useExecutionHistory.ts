@@ -8,10 +8,11 @@
  * See the LICENSE file for details.
  */
 
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { useId, useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiClient } from "@/lib/apiClient";
+import type { ExecutionHistoryScope } from "./useExecutionHistoryScope";
 import { normalizePersistedNodeResult } from "@/utils/persistedNodeResult";
 
 const PAGE_SIZE = 20;
@@ -20,7 +21,7 @@ const BAR_PARENT = "scope_snapshot->>backtestParentRunId";
 const BAR_SYMBOL = "scope_snapshot->>backtestBarSymbol";
 const BAR_TIME = "scope_snapshot->>backtestBarTime";
 const BAR_INDEX = "scope_snapshot->backtestBarIndex";
-const SUMMARY_COLUMNS = `id,workflow_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},bar_index:${BAR_INDEX},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory`;
+const SUMMARY_COLUMNS: string = `id,workflow_id,execution_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},bar_index:${BAR_INDEX},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory`;
 export type ExecutionSummary = Omit<ExecutionRun, "result" | "nodes" | "edges" | "node_clusters">;
 
 export type ExecutionStatus =
@@ -80,6 +81,8 @@ export interface ExecutionResultPayload {
 export interface ExecutionRun {
   id: string;
   workflow_id: string;
+  execution_id?: string | null;
+  workflow_version_id?: string | null;
   status: string;
   started_at: string;
   completed_at: string | null;
@@ -175,11 +178,19 @@ function matchesExecutionFilters(
   return true;
 }
 
-function applyFiltersToQuery(workflowId: string, filters: ExecutionFilters) {
+function inHistoryScope(run: ExecutionSummary, kind?: ExecutionHistoryScope["kind"], id?: string | null): boolean {
+  if (!kind) return true;
+  if (!id) return false;
+  return kind === "backtest" ? run.id === id || run.parent_run_id === id : run.execution_id === id && !run.parent_run_id;
+}
+
+function applyFiltersToQuery(workflowId: string, filters: ExecutionFilters, runKind?: ExecutionHistoryScope["kind"], scopeId?: string | null) {
   let query = supabase
     .from("workflow_runs")
     .select(SUMMARY_COLUMNS)
     .eq("workflow_id", workflowId);
+  if (runKind === "backtest" && scopeId) query = query.or(`id.eq.${scopeId},${BAR_PARENT}.eq.${scopeId}`);
+  if (runKind === "live" && scopeId) query = query.eq("execution_id", scopeId).is(BAR_PARENT, null);
 
   if (filters.status && filters.status !== "all") {
     query = query.eq("status", filters.status);
@@ -218,7 +229,7 @@ function barMetadata(snapshot: unknown) {
 }
 
 const toSummary = (run: ExecutionSummary): ExecutionSummary => ({
-  id: run.id, workflow_id: run.workflow_id, status: run.status, started_at: run.started_at,
+  id: run.id, workflow_id: run.workflow_id, execution_id: run.execution_id, status: run.status, started_at: run.started_at,
   completed_at: run.completed_at, error_message: run.error_message, initiated_by: run.initiated_by,
   node_count: run.node_count, edge_count: run.edge_count,
   parent_run_id: run.parent_run_id, bar_symbol: run.bar_symbol, bar_time: run.bar_time, bar_index: run.bar_index,
@@ -262,8 +273,13 @@ export function useExecutionHistory(
   workflowId: string | null,
   filters: ExecutionFilters = {},
   enabled = true,
+  runScope?: ExecutionHistoryScope | null,
 ) {
   const { user, session } = useAuth();
+  const runKind = runScope?.kind;
+  const scopeId = runScope?.id;
+  const scopeGraph = runScope?.graph;
+  const canRead = enabled && !runScope?.historyCleared && (!runKind || Boolean(scopeId));
   const [executions, setExecutions] = useState<ExecutionSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -279,10 +295,10 @@ export function useExecutionHistory(
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
-  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled]);
+  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
   const selection = useRef<string | null>(null);
@@ -292,6 +308,8 @@ export function useExecutionHistory(
   const firstRow = useRef<ExecutionSummary | null>(null);
   const firstFlight = useRef<object | null>(null);
   const pageFlight = useRef<object | null>(null);
+  const channelId = useId();
+  const subscriptionVersion = useRef(0);
   const detailFlight = useRef<{ id: string; promise: Promise<void>; queued: boolean } | null>(null);
   const normalizedFilters = useMemo(() => ({ status, dateFrom: dateFrom === undefined ? undefined : new Date(dateFrom), dateTo: dateTo === undefined ? undefined : new Date(dateTo), barSymbol, barFrom, barTo, hideWarmupBars }), [status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars]);
   const timeColumn: HistoryTime = filtersBars(normalizedFilters) ? "bar_time" : "started_at";
@@ -309,16 +327,32 @@ export function useExecutionHistory(
     setDetailLoading(true); setError(null);
     const promise = (async () => {
       try {
-        const { data, error: queryError } = await supabase.from("workflow_runs")
-          .select("*").eq("workflow_id", scope.workflowId!).eq("id", runId).single();
+        let query = supabase.from("workflow_runs").select("*")
+          .eq("workflow_id", scope.workflowId!).eq("id", runId);
+        if (scope.runKind === "backtest" && scope.scopeId) query = query.or(
+          `id.eq.${scope.scopeId},${BAR_PARENT}.eq.${scope.scopeId}`,
+        );
+        if (scope.runKind === "live" && scope.scopeId) query = query.eq("execution_id", scope.scopeId).is(BAR_PARENT, null);
+        const { data, error: queryError } = await query.single();
         if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
         if (queryError) throw queryError;
         let next: ExecutionRun = { ...(data as Omit<ExecutionRun, keyof ReturnType<typeof barMetadata>>), ...barMetadata(data?.scope_snapshot) };
-        if (next.parent_run_id) {
-          const { data: graph, error: graphError } = await supabase.from("workflow_runs")
-            .select("nodes,edges,node_clusters")
-            .eq("workflow_id", scope.workflowId!).eq("id", next.parent_run_id).is(BAR_PARENT, null)
-            .maybeSingle();
+        if (!inHistoryScope(next, scope.runKind, scope.scopeId)) throw new Error("Execution is outside the selected run");
+        if (scopeGraph) {
+          next = { ...next, ...scopeGraph };
+        } else if (next.parent_run_id || next.workflow_version_id) {
+          const { data: parent, error: parentError } = next.parent_run_id
+            ? await supabase.from("workflow_runs")
+              .select("nodes,edges,node_clusters,workflow_version_id")
+              .eq("workflow_id", scope.workflowId!).eq("id", next.parent_run_id).is(BAR_PARENT, null)
+              .maybeSingle()
+            : { data: next, error: null };
+          if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
+          if (parentError) throw parentError;
+          const { data: graph, error: graphError } = parent?.workflow_version_id
+            ? await supabase.from("workflow_versions").select("nodes,edges,node_clusters")
+              .eq("workflow_id", scope.workflowId!).eq("id", parent.workflow_version_id).maybeSingle()
+            : { data: parent, error: null };
           if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
           if (graphError || !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
             throw new Error("The backtest graph snapshot is unavailable");
@@ -349,10 +383,11 @@ export function useExecutionHistory(
     })();
     detailFlight.current = { id: runId, promise, queued: false };
     return promise;
-  }, [scope, isCurrent, normalizedFilters]);
+  }, [scope, scopeGraph, isCurrent, normalizedFilters]);
 
   const setSelectedExecution = useCallback((run: ExecutionSummary | null) => {
     if (!isCurrent()) return Promise.resolve();
+    if (run && !inHistoryScope(run, runKind, scopeId)) return Promise.resolve();
     if (run && selection.current === run.id && detailFlight.current?.id === run.id) return detailFlight.current.promise;
     selection.current = run?.id ?? null;
     setSelectedExecutionId(run?.id ?? null);
@@ -362,15 +397,15 @@ export function useExecutionHistory(
     publishSelectedExecution(details.current.get(run.id) ?? null);
     // Selection is an explicit refresh boundary, even for cached terminal runs.
     return loadDetail(run.id, true);
-  }, [loadDetail, isCurrent]);
+  }, [loadDetail, isCurrent, runKind, scopeId]);
 
   const fetchExecutions = useCallback(async (manual = false) => {
-    if (!isCurrent() || !enabled || !workflowId || !scope.owner || firstFlight.current) return;
+    if (!isCurrent() || !canRead || !workflowId || !scope.owner || firstFlight.current) return;
     if (manual) { pageFlight.current = null; setLoadingMore(false); }
     const flight = {}; firstFlight.current = flight;
     setLoading(true); setError(null);
     try {
-      const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters)
+      const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
         .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
       if (!isCurrent() || firstFlight.current !== flight) return;
       if (queryError) throw queryError;
@@ -403,7 +438,7 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && firstFlight.current === flight) { firstFlight.current = null; setLoading(false); }
     }
-  }, [enabled, workflowId, scope.owner, normalizedFilters, ascending, compare, timeQueryColumn, isCurrent, loadDetail]);
+  }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail]);
 
   const refreshClearedHistory = useRef<(owner: string, workflowId: string) => Promise<void>>();
   refreshClearedHistory.current = async (owner, clearedWorkflowId) => {
@@ -421,9 +456,12 @@ export function useExecutionHistory(
 
   const clearHistory = useCallback(async (backtestRunId?: string): Promise<number> => {
     const token = session?.access_token;
-    if (!workflowId || !scope.owner || !token || !isCurrent()) throw new Error("Sign in to clear execution history");
+    if (!canRead || !workflowId || !scope.owner || !token || !isCurrent()) throw new Error("Sign in to clear execution history");
 
-    const query = backtestRunId ? `?backtestRunId=${encodeURIComponent(backtestRunId)}` : "";
+    if (runKind && !scopeId) throw new Error("No execution history is available for this run");
+    const id = runKind ? scopeId : backtestRunId;
+    const key = runKind === "live" ? "liveExecutionId" : "backtestRunId";
+    const query = id ? `?${key}=${encodeURIComponent(id)}` : "";
     try {
       const response = await apiClient.delete(`/workflows/${encodeURIComponent(workflowId)}/runs${query}`, token);
       const result = await response.json().catch(() => null);
@@ -435,17 +473,17 @@ export function useExecutionHistory(
       // Earlier batches may have succeeded even if the request failed.
       await refreshClearedHistory.current?.(scope.owner, workflowId);
     }
-  }, [workflowId, scope.owner, session?.access_token, isCurrent]);
+  }, [canRead, workflowId, scope.owner, session?.access_token, isCurrent, runKind, scopeId]);
 
   const loadMore = useCallback(async () => {
-    if (!isCurrent() || !enabled || !workflowId || !scope.owner || !hasMore || pageFlight.current || firstFlight.current || !cursor.current) return;
+    if (!isCurrent() || !canRead || !workflowId || !scope.owner || !hasMore || pageFlight.current || firstFlight.current || !cursor.current) return;
     const flight = {}; pageFlight.current = flight;
     const after = cursor.current;
     setLoadingMore(true);
     try {
       const afterTime = after[timeColumn];
       const operator = ascending ? "gt" : "lt";
-      const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters)
+      const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
         .or(`${timeQueryColumn}.${operator}.${afterTime},and(${timeQueryColumn}.eq.${afterTime},id.${operator}.${after.id})`)
         .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
       if (!isCurrent() || pageFlight.current !== flight) return;
@@ -460,7 +498,7 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && pageFlight.current === flight) { pageFlight.current = null; setLoadingMore(false); }
     }
-  }, [enabled, workflowId, scope.owner, hasMore, normalizedFilters, ascending, compare, timeColumn, timeQueryColumn, isCurrent]);
+  }, [canRead, workflowId, scope.owner, hasMore, normalizedFilters, runKind, scopeId, ascending, compare, timeColumn, timeQueryColumn, isCurrent]);
 
   useEffect(() => {
     currentScope.current = scope;
@@ -483,7 +521,7 @@ export function useExecutionHistory(
   }, [scope, dataScope, ascending, fetchExecutions, enabled, loadDetail]);
 
   useEffect(() => {
-    if (!enabled || !workflowId || !scope.owner) return;
+    if (!canRead || !workflowId || !scope.owner) return;
     let disposed = false;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     let summaryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -491,10 +529,12 @@ export function useExecutionHistory(
       summaryTimer = null;
       if (disposed || !isCurrent()) return;
       if (firstFlight.current) summaryTimer = setTimeout(refreshAfterBatch, 300);
-      else void fetchExecutions(true);
+      else void fetchExecutions();
     };
-    const channel = supabase.channel(`workflow-runs-${scope.owner}-${workflowId}`).on("postgres_changes", {
-      event: "*", schema: "public", table: "workflow_runs", filter: `workflow_id=eq.${workflowId}`,
+    // Supabase can return the previous channel until its unsubscribe is acknowledged.
+    const channel = supabase.channel(`workflow-runs-${channelId}-${++subscriptionVersion.current}`).on("postgres_changes", {
+      event: "*", schema: "public", table: "workflow_runs",
+      filter: runKind === "live" && scopeId ? `execution_id=eq.${scopeId}` : `workflow_id=eq.${workflowId}`,
     }, payload => {
       if (disposed || !isCurrent()) return;
       const id = String((payload.eventType === "DELETE" ? payload.old : payload.new)?.id ?? "");
@@ -509,8 +549,12 @@ export function useExecutionHistory(
       }
       // Retain only summary fields from full realtime payloads.
       const bar = barMetadata(payload.new.scope_snapshot);
-      if (bar.parent_run_id) return;
       const summary = toSummary({ ...payload.new as ExecutionRun, ...bar });
+      if (summary.workflow_id !== workflowId || !inHistoryScope(summary, runKind, scopeId)) return;
+      if (bar.parent_run_id) {
+        if (runKind === "backtest" && !summaryTimer) summaryTimer = setTimeout(refreshAfterBatch, 300);
+        return;
+      }
       if (payload.eventType === "UPDATE" && payload.new.scope_snapshot?.barHistory === true
         && summary.completed_at && !summaryTimer) {
         summaryTimer = setTimeout(refreshAfterBatch, 300);
@@ -529,14 +573,17 @@ export function useExecutionHistory(
         refreshTimer = null;
         if (!disposed && isCurrent() && selection.current) void loadDetail(selection.current, true);
       }, 100);
-    }).subscribe();
+    }).subscribe(status => {
+      // Pick up events committed while the subscription was changing or reconnecting.
+      if (!disposed && status === "SUBSCRIBED" && !summaryTimer) summaryTimer = setTimeout(refreshAfterBatch, 300);
+    });
     return () => {
       disposed = true;
       if (refreshTimer) clearTimeout(refreshTimer);
       if (summaryTimer) clearTimeout(summaryTimer);
       void supabase.removeChannel(channel);
     };
-  }, [enabled, workflowId, scope.owner, isCurrent, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions]);
+  }, [canRead, workflowId, scope.owner, isCurrent, runKind, scopeId, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions, channelId]);
 
   useEffect(() => {
     if (!enabled || !autoRefresh || !workflowId) return;
@@ -624,13 +671,14 @@ export function useExecutionHistory(
   );
 
   return {
-    executions,
+    executions: canRead ? executions.filter(run => run.workflow_id === workflowId && inHistoryScope(run, runKind, scopeId)) : [],
     loading,
     loadingMore,
     hasMore,
     loadMore,
-    selectedExecution,
-    selectedExecutionId,
+    selectedExecution: canRead && selectedExecution?.workflow_id === workflowId &&
+      inHistoryScope(selectedExecution, runKind, scopeId) ? selectedExecution : null,
+    selectedExecutionId: canRead ? selectedExecutionId : null,
     setSelectedExecution,
     autoRefresh,
     setAutoRefresh,

@@ -5,6 +5,8 @@ export type ReportingHeaderRow = MetricColumns & {
   id: string; backtest_id: string | null; execution_id: string | null;
   mode: "backtest" | "live"; user_id: string; workflow_id: string; name: string;
   source_workflow_revision: number | null;
+  history_cleared_at: string | null;
+  workflow_version_id: string | null;
   status: "pending" | "running" | "completed" | "failed" | "cancelled";
   started_at: string | null; completed_at: string | null; updated_at: string; created_at: string;
   error_message: string | null; initial_capital: number | null; base_currency: string | null;
@@ -45,6 +47,9 @@ export type ReportingTables = {
   }, {
     foreignKeyName: "live_strategies_workflow_id_fkey"; columns: ["workflow_id"];
     isOneToOne: false; referencedRelation: "workflows"; referencedColumns: ["id"];
+  }, {
+    foreignKeyName: "live_strategies_workflow_version_id_fkey"; columns: ["workflow_version_id"];
+    isOneToOne: false; referencedRelation: "workflow_versions"; referencedColumns: ["id"];
   }]>;
   trades: ReportingTable<ReportingTradeRow, "live_strategy_id" | "symbol" | "action" | "quantity" | "exitPrice" | "exitTime", [{
     foreignKeyName: "trades_live_strategy_id_fkey"; columns: ["live_strategy_id"];

@@ -37,6 +37,18 @@ interface WorkflowVersion {
   change_description: string | null;
 }
 
+export async function readRestorableWorkflowVersion(workflowId: string, versionId: string) {
+  const { data, error } = await supabase.from("workflow_versions")
+    .select("nodes,edges,node_clusters").eq("workflow_id", workflowId).eq("id", versionId).single();
+  if (error) throw error;
+  if (!data || !Array.isArray(data.nodes) || !Array.isArray(data.edges)) {
+    throw new Error("Workflow version unavailable");
+  }
+  const parsed = parseNodeClusters(data.node_clusters);
+  if (parsed.invalidEntries.length) throw new Error("This version contains invalid cluster metadata.");
+  return { nodes: data.nodes as unknown as Node[], edges: data.edges as unknown as Edge[], clusters: parsed.clusters };
+}
+
 interface WorkflowVersionHistoryProps {
   workflowId: string | null;
   onRestore: (nodes: Node[], edges: Edge[], clusters: NodeCluster[]) => void;
@@ -97,29 +109,16 @@ export const WorkflowVersionHistory: React.FC<WorkflowVersionHistoryProps> = ({
   }, [open, workflowId, fetchVersions]);
 
   const handleRestore = async (version: WorkflowVersion) => {
+    if (!workflowId) return;
     setRestoring(version.id);
     try {
-      const { data, error } = await supabase
-        .from("workflow_versions")
-        .select("nodes, edges, node_clusters")
-        .eq("id", version.id)
-        .single();
-
-      if (error) throw error;
-
-      if (data) {
-        const nodes = data.nodes as unknown as Node[];
-        const edges = data.edges as unknown as Edge[];
-
-        const parsed = parseNodeClusters(data.node_clusters);
-        if (parsed.invalidEntries.length) throw new Error('This version contains invalid cluster metadata. Export and repair it before restoring.');
-        onRestore(nodes, edges, parsed.clusters);
-        setOpen(false);
-        toast({
-          title: "Version Restored",
-          description: `Restored to version ${version.version_number} (${version.node_count} nodes). Remember to save your workflow.`,
-        });
-      }
+      const { nodes, edges, clusters } = await readRestorableWorkflowVersion(workflowId, version.id);
+      onRestore(nodes, edges, clusters);
+      setOpen(false);
+      toast({
+        title: "Version Restored",
+        description: `Restored to version ${version.version_number} (${version.node_count} nodes). Remember to save your workflow.`,
+      });
     } catch (error: any) {
       console.error("Failed to restore version:", error);
       toast({

@@ -3,7 +3,16 @@ import { supabase } from "../config/supabase";
 import { buildLiveMetrics, liveTradeMetricInput, normalizeLiveEquitySnapshots, LiveTradeAggregate } from "../reporting/liveMetrics";
 import { finiteMetrics, reportingPages } from "../reporting/persistence";
 
+import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
+
 const db = supabase as any;
+
+interface LiveWorkflowSnapshot {
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  node_clusters: unknown;
+  source_workflow_revision: number | null;
+}
 
 export class LiveStrategiesRepository {
   private static dirty = new Set<string>();
@@ -11,11 +20,40 @@ export class LiveStrategiesRepository {
 
   static markDirty(id: string): void { this.dirty.add(id); }
 
-  static async claim(userId: string, workflowId: string, executionId: string): Promise<void> {
+  static async claim(userId: string, workflowId: string, executionId: string, revision: number): Promise<void> {
     const { error } = await db.rpc("claim_reporting_activation", {
-      p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId,
+      p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId, p_expected_revision: revision,
     });
-    if (error) throw new Error(error.message);
+    if (error) throw createError(error.message, error.code === "40001" ? 409 : 500);
+  }
+
+  static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
+    const { data, error } = await db.from("live_strategies")
+      .select("workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .eq("id", executionId).eq("mode", "live").eq("user_id", userId).eq("workflow_id", workflowId)
+      .eq("workflow_versions.workflow_id", workflowId).maybeSingle();
+    if (error) throw error;
+    return data?.workflow_versions ?? null;
+  }
+
+  static async getExecutionGraph<T extends { active_execution_id?: string | null; revision?: number | null; nodes?: unknown }>(
+    userId: string, workflowId: string, current: T,
+  ) {
+    const activationId = current.active_execution_id ?? undefined;
+    const snapshot = activationId ? await this.getSnapshot(userId, workflowId, activationId) : null;
+    const workflow = snapshot ? {
+      ...current, nodes: snapshot.nodes, edges: snapshot.edges, node_clusters: snapshot.node_clusters,
+      revision: snapshot.source_workflow_revision,
+    } : current;
+    if (snapshot || !activationId) return { workflow, reportingExecutionId: activationId };
+
+    // Existing activations may predate snapshots. Check the owned Live record
+    // before assigning its ID to scheduled or webhook history.
+    const { data: activation, error } = await db.from("live_strategies").select("id")
+      .eq("id", activationId).eq("mode", "live")
+      .eq("user_id", userId).eq("workflow_id", workflowId).maybeSingle();
+    if (error) throw error;
+    return { workflow, reportingExecutionId: activation ? activationId : undefined };
   }
 
   static async status(id: string): Promise<string | null> {

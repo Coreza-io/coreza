@@ -226,7 +226,7 @@ describe("Rolling Window operations", () => {
     expect(returnedWindow).not.toBe(storedWindow.values());
   });
 
-  it("returns an explicit not-found result and requires a symbol", () => {
+  it("returns an empty result for a missing window and requires a symbol and timeframe", () => {
     const executor = new IndicatorsExecutor();
     const context = createContext("run-2");
 
@@ -237,7 +237,7 @@ describe("Rolling Window operations", () => {
         context,
       ),
     ).toMatchObject({
-      success: false,
+      status: "success",
       data: {
         window: [],
         count: 0,
@@ -246,14 +246,14 @@ describe("Rolling Window operations", () => {
         remaining: 0,
         latest: null,
         found: false,
-        ready: false,
-        reason: "no window for ETHUSDT/1h in this execution",
+        symbol: "ETHUSDT",
+        timeframe: "1h",
       },
     });
 
     expect(executor.execute(node, { operation: "get" }, context)).toMatchObject(
       {
-        success: false,
+        status: "error",
         error: "symbol is required for get operation",
       },
     );
@@ -261,7 +261,7 @@ describe("Rolling Window operations", () => {
     expect(
       executor.execute(node, { operation: "get", symbol: "ETHUSDT" }, context),
     ).toMatchObject({
-      success: false,
+      status: "error",
       error: "timeframe is required for get operation",
     });
   });
@@ -287,12 +287,10 @@ describe("Rolling Window operations", () => {
     );
 
     expect(result).toMatchObject({
-      success: false,
+      status: "success",
       data: {
         found: false,
         window: [],
-        ready: false,
-        reason: "no window for SOLUSDT/1m in this execution",
       },
     });
   });
@@ -367,7 +365,7 @@ describe("Rolling Window operations", () => {
     DataContextManager.getInstance().destroyContext(executionId);
   });
 
-  it("returns an explicit not-found response for an unseeded route key", async () => {
+  it("returns an empty result for an unseeded route key", async () => {
     const executionId = "unseeded-storage-run";
     const manager = DataContextManager.getInstance();
     manager.getContext({
@@ -386,19 +384,21 @@ describe("Rolling Window operations", () => {
         timeframe: "4h",
       });
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(200);
     expect(response.body).toMatchObject({
-      success: false,
+      status: "success",
       data: {
         found: false,
-        ready: false,
-        reason: "no window for ETHUSDT/4h in this execution",
+        count: 0,
+        isReady: false,
+        latest: null,
+        window: [],
       },
     });
     manager.destroyContext(executionId);
   });
 
-  it("returns 404 without creating an unknown execution context", async () => {
+  it("returns an empty result without creating an unknown execution context", async () => {
     const executionId = "missing-storage-run";
     const manager = DataContextManager.getInstance();
 
@@ -412,10 +412,16 @@ describe("Rolling Window operations", () => {
         timeframe: "1h",
       });
 
-    expect(response.status).toBe(404);
-    expect(response.body).toEqual({
-      success: false,
-      error: "Execution context not found or already completed",
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      status: "success",
+      data: {
+        found: false,
+        count: 0,
+        isReady: false,
+        latest: null,
+        window: [],
+      },
     });
     expect(manager.hasContext(executionId)).toBe(false);
   });

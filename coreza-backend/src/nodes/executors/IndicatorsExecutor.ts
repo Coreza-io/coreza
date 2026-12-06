@@ -1,4 +1,4 @@
-import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
+import { resultSuccess } from "../../contracts/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -32,7 +32,6 @@ import {
   normalizeTimeframe,
   parseCandleData,
   ROLLING_WINDOW_ERRORS,
-  buildRollingWindowNotFoundPayload,
 } from "../../engine/rollingWindowHelpers";
 
 export class IndicatorsExecutor implements INodeExecutor {
@@ -563,20 +562,10 @@ export class IndicatorsExecutor implements INodeExecutor {
         | RollingWindow<unknown>
         | undefined;
 
-      if (!window) {
-        return resultFailure("Node execution failed", { data: buildRollingWindowNotFoundPayload(
-            requestedSymbol,
-            requestedTimeframe,
-          ), meta: {
-            key: storeKey,
-            timeframe: requestedTimeframe,
-          } });
-      }
-
-      return resultSuccess(buildRollingWindowPayload(window, requestedSymbol, requestedTimeframe), { meta: {
-          key: storeKey,
-          timeframe: requestedTimeframe,
-        } });
+      return resultSuccess(
+        buildRollingWindowPayload(window, requestedSymbol, requestedTimeframe),
+        { meta: { key: storeKey, timeframe: requestedTimeframe } },
+      );
     }
 
     const size = clampWindowSize(params.size);

@@ -31,7 +31,6 @@ import {
   normalizeTimeframe,
   parseCandleData,
   ROLLING_WINDOW_ERRORS,
-  buildRollingWindowNotFoundPayload,
 } from "../engine/rollingWindowHelpers";
 import { ConsolidationError } from "../engine/consolidation/TimeBarConsolidator";
 import {
@@ -278,29 +277,20 @@ router.post("/rolling-window", async (req: Request, res: Response) => {
       });
       const dataContext =
         DataContextManager.getInstance().getExistingContext(executionId);
-      if (!dataContext) {
-        return res.status(404).json(resultFailure("Execution context not found or already completed", { data: null }));
-      }
-      const window = dataContext.getDataByKey(storeKey) as
+      const window = dataContext?.getDataByKey(storeKey) as
         | RollingWindow<unknown>
         | undefined;
 
-      if (!window) {
-        return res.status(404).json(resultFailure("Node operation failed", { data: buildRollingWindowNotFoundPayload(
-            normalizedSymbol,
-            normalizedTimeframe,
-          ), meta: {
+      return res.json(resultSuccess(
+        buildRollingWindowPayload(window, normalizedSymbol, normalizedTimeframe),
+        {
+          meta: {
             key: storeKey,
             timeframe: normalizedTimeframe,
             timestamp: new Date().toISOString(),
-          } }));
-      }
-
-      return res.json(resultSuccess(buildRollingWindowPayload(window, normalizedSymbol, normalizedTimeframe), { meta: {
-          key: storeKey,
-          timeframe: normalizedTimeframe,
-          timestamp: new Date().toISOString(),
-        } }));
+          },
+        },
+      ));
     }
 
     const windowSize = clampWindowSize(size);

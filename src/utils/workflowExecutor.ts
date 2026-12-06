@@ -10,7 +10,6 @@ import { hasStreamingData, isFailedResult, type NodeResult } from "./nodeResult"
  */
 
 import { Node, Edge } from "@xyflow/react";
-import { startTransition } from "react";
 import { DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS } from "@/domain/workflowExecutionSettings";
 import ExecutionContext from "./executionContext";
 import { acceptEditorExecution } from "./executionGeneration";
@@ -84,14 +83,13 @@ export class WorkflowExecutor {
     if (this.visualFrame !== null) return;
     const generation = this.visualGeneration;
     this.visualFrame = requestAnimationFrame(() => {
-      this.visualFrame = null;
       if (generation !== this.visualGeneration || !this.visualsEnabled) return;
+      this.visualFrame = null;
       const latest = this.pendingVisual;
       this.pendingVisual = null;
-      startTransition(() => {
-        if (this.context.setExecutionVisuals) this.context.setExecutionVisuals(latest);
-        else this.context.setExecutingNode(latest?.nodeId ?? null);
-      });
+      // Keep progress responsive while execution results are rendering in a transition.
+      if (this.context.setExecutionVisuals) this.context.setExecutionVisuals(latest);
+      else this.context.setExecutingNode(latest?.nodeId ?? null);
     });
   }
 

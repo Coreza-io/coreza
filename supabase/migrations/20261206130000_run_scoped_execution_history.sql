@@ -77,27 +77,49 @@ CREATE INDEX IF NOT EXISTS workflow_runs_version_ref_idx
 CREATE INDEX IF NOT EXISTS live_strategies_version_ref_idx
   ON public.live_strategies (workflow_version_id) WHERE workflow_version_id IS NOT NULL;
 
-ALTER POLICY "Users can insert their workflow versions" ON public.workflow_versions
-  WITH CHECK (source_workflow_revision IS NULL AND EXISTS (
+-- The installer and the earlier migration used different policy names.
+DROP POLICY IF EXISTS "Users can insert versions for their own workflows" ON public.workflow_versions;
+DROP POLICY IF EXISTS "Users can insert their workflow versions" ON public.workflow_versions;
+CREATE POLICY "Users can insert their workflow versions" ON public.workflow_versions
+  FOR INSERT TO authenticated WITH CHECK (source_workflow_revision IS NULL AND EXISTS (
     SELECT 1 FROM public.workflows w WHERE w.id = workflow_versions.workflow_id AND w.user_id = auth.uid()
   ));
-ALTER POLICY "Users can delete their workflow versions" ON public.workflow_versions
-  USING (
+DROP POLICY IF EXISTS "Users can delete versions of their own workflows" ON public.workflow_versions;
+DROP POLICY IF EXISTS "Users can delete their workflow versions" ON public.workflow_versions;
+CREATE POLICY "Users can delete their workflow versions" ON public.workflow_versions
+  FOR DELETE TO authenticated USING (
     EXISTS (SELECT 1 FROM public.workflows w WHERE w.id = workflow_versions.workflow_id AND w.user_id = auth.uid())
     AND NOT EXISTS (SELECT 1 FROM public.workflow_runs r WHERE r.workflow_version_id = workflow_versions.id)
     AND NOT EXISTS (SELECT 1 FROM public.live_strategies s WHERE s.workflow_version_id = workflow_versions.id)
   );
 REVOKE UPDATE ON public.workflow_versions FROM PUBLIC, anon, authenticated;
 
-CREATE OR REPLACE FUNCTION public.capture_run_workflow_version(
+-- Identify a linked Backtest by the revision its parent actually ran.
+CREATE OR REPLACE FUNCTION public.mirror_backtest_reporting() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+BEGIN
+  IF auth.uid() IS NOT NULL AND auth.uid()<>NEW.user_id THEN RAISE EXCEPTION 'Backtest ownership mismatch'; END IF;
+  INSERT INTO public.live_strategies(backtest_id,mode,user_id,workflow_id,name,status,started_at,completed_at,error_message,initial_capital,source_workflow_revision,metrics_context)
+  VALUES(NEW.id,'backtest',NEW.user_id,NEW.workflow_id,NEW.name,NEW.status,NEW.started_at,NEW.completed_at,NEW.error_message,NEW.initial_capital,
+    CASE WHEN NEW.workflow_run_id IS NOT NULL THEN (
+      SELECT r.source_workflow_revision FROM public.workflow_runs r
+      WHERE r.id=NEW.workflow_run_id AND r.workflow_id=NEW.workflow_id AND r.initiated_by=NEW.user_id
+    ) ELSE (SELECT revision FROM public.workflows WHERE id=NEW.workflow_id) END,
+    '{"source":"backtest","granularity":"daily","average_trade_return_unit":"currency","avg_holding_period_unit":"bars"}')
+  ON CONFLICT(backtest_id) DO UPDATE SET status=EXCLUDED.status,started_at=EXCLUDED.started_at,
+    completed_at=EXCLUDED.completed_at,error_message=EXCLUDED.error_message,updated_at=now();
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION public.mirror_backtest_reporting() FROM PUBLIC,anon,authenticated;
+
+CREATE OR REPLACE FUNCTION public.capture_workflow_version(
   p_user_id uuid, p_workflow_id uuid, p_revision bigint,
-  p_name text, p_nodes jsonb, p_edges jsonb, p_clusters jsonb
+  p_name text, p_nodes jsonb, p_edges jsonb, p_clusters jsonb, p_is_active boolean DEFAULT false
 ) RETURNS uuid LANGUAGE plpgsql SET search_path='' AS $$
 DECLARE current_name text; existing public.workflow_versions; version_id uuid;
 BEGIN
   IF p_revision IS NULL THEN RETURN NULL; END IF;
 
-  -- Serialize version numbering with the workflow save RPC.
+  -- Serialize version numbering across saves and run starts.
   SELECT w.name INTO STRICT current_name
   FROM public.workflows w WHERE w.id = p_workflow_id AND w.user_id = p_user_id FOR UPDATE;
   SELECT * INTO existing FROM public.workflow_versions
@@ -113,17 +135,90 @@ BEGIN
 
   INSERT INTO public.workflow_versions (
     workflow_id, version_number, source_workflow_revision, name, nodes, edges,
-    node_clusters, node_count, edge_count, created_by
+    node_clusters, is_active, node_count, edge_count, created_by
   )
   SELECT p_workflow_id, COALESCE(MAX(version_number), 0) + 1, p_revision,
-    COALESCE(p_name, current_name), p_nodes, p_edges, p_clusters,
+    COALESCE(p_name, current_name), p_nodes, p_edges, p_clusters, p_is_active,
     jsonb_array_length(p_nodes), jsonb_array_length(p_edges), p_user_id
   FROM public.workflow_versions WHERE workflow_id = p_workflow_id
   RETURNING id INTO version_id;
   RETURN version_id;
 END $$;
-REVOKE ALL ON FUNCTION public.capture_run_workflow_version(uuid,uuid,bigint,text,jsonb,jsonb,jsonb) FROM PUBLIC,anon,authenticated;
-GRANT EXECUTE ON FUNCTION public.capture_run_workflow_version(uuid,uuid,bigint,text,jsonb,jsonb,jsonb) TO service_role;
+REVOKE ALL ON FUNCTION public.capture_workflow_version(uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.capture_workflow_version(uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.save_workflow_document(
+  p_workflow_id uuid,
+  p_user_id uuid,
+  p_expected_revision bigint,
+  p_name text DEFAULT NULL,
+  p_nodes jsonb DEFAULT NULL,
+  p_edges jsonb DEFAULT NULL,
+  p_node_clusters jsonb DEFAULT NULL,
+  p_project_id uuid DEFAULT NULL,
+  p_cluster_format_version integer DEFAULT NULL
+) RETURNS public.workflows
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  current_row public.workflows%ROWTYPE;
+  next_name text;
+  next_nodes jsonb;
+  next_edges jsonb;
+  next_clusters jsonb;
+  next_project_id uuid;
+BEGIN
+  SELECT * INTO current_row FROM public.workflows
+    WHERE id = p_workflow_id AND user_id = p_user_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'workflow-not-found'; END IF;
+  IF current_row.revision <> p_expected_revision THEN
+    RAISE EXCEPTION 'workflow-revision-conflict' USING ERRCODE = '40001';
+  END IF;
+
+  IF (EXISTS (SELECT 1 FROM jsonb_array_elements(current_row.node_clusters) c WHERE c ? 'parentClusterId')
+      OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(p_node_clusters, '[]'::jsonb)) c WHERE c ? 'parentClusterId'))
+      AND p_cluster_format_version IS DISTINCT FROM 2 THEN
+    RAISE EXCEPTION 'cluster-writer-upgrade-required';
+  END IF;
+  PERFORM set_config('coreza.cluster_format_version', COALESCE(p_cluster_format_version::text, ''), true);
+
+  next_name := COALESCE(p_name, current_row.name);
+  next_nodes := COALESCE(p_nodes, current_row.nodes);
+  next_edges := COALESCE(p_edges, current_row.edges);
+  next_clusters := COALESCE(p_node_clusters, current_row.node_clusters);
+  next_project_id := p_project_id;
+
+  IF jsonb_array_length(current_row.nodes) > 0 AND jsonb_array_length(next_nodes) = 0 THEN
+    RAISE EXCEPTION 'empty-workflow';
+  END IF;
+
+  IF next_name = current_row.name AND next_nodes = current_row.nodes
+     AND next_edges = current_row.edges AND next_clusters = current_row.node_clusters
+     AND next_project_id IS NOT DISTINCT FROM current_row.project_id THEN
+    RETURN current_row;
+  END IF;
+
+  PERFORM public.capture_workflow_version(
+    p_user_id, current_row.id, current_row.revision, current_row.name,
+    current_row.nodes, current_row.edges, current_row.node_clusters, current_row.is_active
+  );
+
+  UPDATE public.workflows SET
+    name = next_name, nodes = next_nodes, edges = next_edges,
+    node_clusters = next_clusters, project_id = next_project_id,
+    revision = revision + 1, updated_at = now()
+  WHERE id = current_row.id
+  RETURNING * INTO current_row;
+  RETURN current_row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.save_workflow_document(uuid, uuid, bigint, text, jsonb, jsonb, jsonb, uuid, integer)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.save_workflow_document(uuid, uuid, bigint, text, jsonb, jsonb, jsonb, uuid, integer)
+  TO service_role;
 
 DROP FUNCTION IF EXISTS public.claim_reporting_activation(uuid,uuid,uuid);
 CREATE OR REPLACE FUNCTION public.claim_reporting_activation(
@@ -136,7 +231,7 @@ BEGIN
   IF p_expected_revision IS NOT NULL AND w.revision IS DISTINCT FROM p_expected_revision THEN
     RAISE EXCEPTION 'Workflow changed during activation. Retry with the latest revision.' USING ERRCODE='40001';
   END IF;
-  version_id := public.capture_run_workflow_version(p_user_id,w.id,w.revision,w.name,w.nodes,w.edges,w.node_clusters);
+  version_id := public.capture_workflow_version(p_user_id,w.id,w.revision,w.name,w.nodes,w.edges,w.node_clusters);
   INSERT INTO public.live_strategies(id,mode,user_id,workflow_id,execution_id,name,status,started_at,source_workflow_revision,workflow_version_id,metrics_context)
   VALUES(p_execution_id,'live',p_user_id,p_workflow_id,p_execution_id,w.name,'pending',now(),w.revision,version_id,
     '{"source":"live","granularity":"intraday","initial_capital":"unavailable","average_trade_return_unit":"percent","avg_holding_period_unit":"milliseconds"}');
@@ -162,7 +257,7 @@ BEGIN
   FOR UPDATE;
   IF NOT FOUND THEN RETURN NULL; END IF;
 
-  version_id := public.capture_run_workflow_version(
+  version_id := public.capture_workflow_version(
     p_user_id, p_workflow_id, run.source_workflow_revision, run.scope_snapshot ->> 'workflowName',
     run.nodes, run.edges, run.node_clusters
   );

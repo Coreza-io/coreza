@@ -693,24 +693,27 @@ export class WorkflowExecutor {
       );
     }
 
-    const execData = this.nodeStore.getNodeData(nodeId);
-    const defName = (node.data.definition as any)?.name;
-    const fieldState = node.data.fieldState || node.data.values || {};
-
     this.highlightEdges(nodeId);
 
+    const definition = node.data.definition as { name?: string } | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let result: any;
     try {
-      result = await Promise.race([
-        this.invokeNormalNode(nodeId, signal),
-        new Promise((_, reject) => {
-          timeout = setTimeout(
-            () => reject(new Error(`Node ${nodeId} execution timed out after 30s`)),
-            30000,
-          );
-        }),
-      ]);
+      const action = this.invokeNormalNode(nodeId, signal);
+      if (definition?.name === "BacktestInit") {
+        // Historical data loading and warm-up can take longer than a normal node action.
+        result = await action;
+      } else {
+        result = await Promise.race([
+          action,
+          new Promise((_, reject) => {
+            timeout = setTimeout(
+              () => reject(new Error(`Node ${nodeId} execution timed out after 30s`)),
+              30000,
+            );
+          }),
+        ]);
+      }
     } finally {
       if (timeout !== undefined) clearTimeout(timeout);
     }

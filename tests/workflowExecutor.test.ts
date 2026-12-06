@@ -167,6 +167,26 @@ describe("Execute All failure handling", () => {
     expectFailure(h.context, "slow", "Node slow execution timed out after 30s");
   });
 
+  it("waits for BacktestInit to finish after the normal action timeout", async () => {
+    const h = setup(
+      [node("slow-init", "backtest", "BacktestInit"), node("downstream")],
+      [edge("slow-init", "downstream")],
+    );
+    h.action("slow-init", async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, 31_000));
+      return { nodeId: "slow-init", status: "success", output: "ready" };
+    });
+
+    const run = h.run();
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(h.calls).toEqual(["slow-init"]);
+    expect(h.context.toast).not.toHaveBeenCalled();
+
+    await finish(run);
+    expect(h.calls).toEqual(["slow-init", "downstream"]);
+    expect(h.store.getNodeData("slow-init").output).toBe("ready");
+  });
+
   it("stops queued work when a streaming subscription fails", async () => {
     const streaming = node("stream", "trigger");
     streaming.data.definition = {

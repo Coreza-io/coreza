@@ -840,6 +840,11 @@ CREATE INDEX IF NOT EXISTS workflow_runs_activation_history_idx
 CREATE INDEX IF NOT EXISTS workflow_runs_backtest_parent_history_idx
   ON public.workflow_runs (workflow_id, (scope_snapshot ->> 'backtestParentRunId'), started_at, id)
   WHERE scope_snapshot ->> 'backtestParentRunId' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS workflow_runs_started_backtest_history_idx
+  ON public.workflow_runs (workflow_id, started_at DESC, id DESC)
+  WHERE scope_snapshot ->> 'executionMode' = 'backtest'
+    AND scope_snapshot ->> 'backtestStarted' = 'true'
+    AND scope_snapshot ->> 'backtestParentRunId' IS NULL;
 CREATE INDEX IF NOT EXISTS live_strategies_workflow_history_idx
   ON public.live_strategies (workflow_id, mode, started_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS backtests_workflow_history_idx
@@ -920,6 +925,46 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public.claim_reporting_activation(uuid,uuid,uuid,bigint) FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_reporting_activation(uuid,uuid,uuid,bigint) TO service_role;
+
+-- Record the start even when initialization fails before writing a backtest result.
+CREATE OR REPLACE FUNCTION public.start_backtest_history_run(
+  p_user_id uuid, p_workflow_id uuid, p_run_id uuid
+) RETURNS jsonb LANGUAGE sql SET search_path='' AS $$
+  UPDATE public.workflow_runs
+  SET status = 'running', started_at = now(),
+      scope_snapshot = scope_snapshot || '{"backtestStarted":true}'::jsonb
+  WHERE id = p_run_id AND workflow_id = p_workflow_id AND initiated_by = p_user_id
+    AND status = 'queued' AND scope_snapshot ->> 'executionMode' = 'backtest'
+    AND scope_snapshot ->> 'backtestParentRunId' IS NULL
+  RETURNING scope_snapshot;
+$$;
+REVOKE ALL ON FUNCTION public.start_backtest_history_run(uuid,uuid,uuid) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.start_backtest_history_run(uuid,uuid,uuid) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.clear_backtest_execution_history(
+  p_user_id uuid, p_workflow_id uuid, p_run_id uuid
+) RETURNS bigint LANGUAGE plpgsql SET search_path='' AS $$
+DECLARE run_status text; deleted bigint; cleared bigint;
+BEGIN
+  SELECT r.status INTO run_status FROM public.workflow_runs r
+  WHERE r.id = p_run_id AND r.workflow_id = p_workflow_id AND r.initiated_by = p_user_id
+    AND r.scope_snapshot ->> 'backtestParentRunId' IS NULL
+    AND (r.scope_snapshot ->> 'executionMode' = 'backtest' OR r.scope_snapshot ->> 'barHistory' = 'true')
+  FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Backtest run not found' USING ERRCODE='P0002'; END IF;
+  IF run_status NOT IN ('success','failed','cancelled') THEN
+    RAISE EXCEPTION 'Wait for the backtest to finish before clearing its history' USING ERRCODE='40001';
+  END IF;
+  DELETE FROM public.workflow_runs
+  WHERE workflow_id = p_workflow_id AND initiated_by = p_user_id
+    AND scope_snapshot ->> 'backtestParentRunId' = p_run_id::text AND status IN ('success','failed','cancelled');
+  GET DIAGNOSTICS deleted = ROW_COUNT;
+  UPDATE public.workflow_runs SET result = NULL WHERE id = p_run_id AND result IS NOT NULL;
+  GET DIAGNOSTICS cleared = ROW_COUNT;
+  RETURN deleted + cleared;
+END $$;
+REVOKE ALL ON FUNCTION public.clear_backtest_execution_history(uuid,uuid,uuid) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.clear_backtest_execution_history(uuid,uuid,uuid) TO service_role;
 
 -- Keep the activation snapshot, including when buffered event rows arrive after Clear.
 CREATE OR REPLACE FUNCTION public.clear_live_execution_history(

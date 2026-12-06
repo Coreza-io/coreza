@@ -3,7 +3,6 @@ import { supabase } from "../config/supabase";
 import { buildLiveMetrics, liveTradeMetricInput, normalizeLiveEquitySnapshots, LiveTradeAggregate } from "../reporting/liveMetrics";
 import { finiteMetrics, reportingPages } from "../reporting/persistence";
 
-import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
 
 const db = supabase as any;
@@ -48,8 +47,15 @@ export class LiveStrategiesRepository {
       ...current, nodes: snapshot.nodes, edges: snapshot.edges, node_clusters: snapshot.node_clusters,
       revision: snapshot.source_workflow_revision,
     } : current;
-    const reportingExecutionId = snapshot || isBrokerPortfolioWorkflow(current) ? activationId : undefined;
-    return { workflow, reportingExecutionId };
+    if (snapshot || !activationId) return { workflow, reportingExecutionId: activationId };
+
+    // Existing activations may predate snapshots. Check the owned Live record
+    // before assigning its ID to scheduled or webhook history.
+    const { data: activation, error } = await db.from("live_strategies").select("id")
+      .eq("id", activationId).eq("mode", "live")
+      .eq("user_id", userId).eq("workflow_id", workflowId).maybeSingle();
+    if (error) throw error;
+    return { workflow, reportingExecutionId: activation ? activationId : undefined };
   }
 
   static async status(id: string): Promise<string | null> {

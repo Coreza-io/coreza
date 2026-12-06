@@ -23,13 +23,21 @@ export function useExecutionHistoryScope(
   const [state, setState] = useState<{ key: string; scope: ExecutionHistoryScope | null | undefined; error: string | null }>();
   const refreshRef = useRef<() => void>();
   useEffect(() => {
-    if (!enabled || !workflowId || !user?.id || !token) return;
+    if (!enabled || !workflowId || !user?.id || !token) {
+      setState(undefined);
+      return;
+    }
     let active = true;
     let loading = false;
+    let refreshQueued = false;
     let previous: ExecutionHistoryScope | null | undefined;
     const controller = new AbortController();
-    const refresh = async () => {
-      if (!active || loading) return;
+    const refresh = async (manual = false) => {
+      if (!active) return;
+      if (loading) {
+        refreshQueued ||= manual;
+        return;
+      }
       loading = true;
       try {
         const query = new URLSearchParams();
@@ -40,6 +48,7 @@ export function useExecutionHistoryScope(
           `/workflows/${encodeURIComponent(workflowId)}/execution-history-scope?${query}`,
           { token, signal: controller.signal },
         );
+        if ([401, 403, 404].includes(response.status)) previous = undefined;
         const data = await response.json();
         if (!response.ok) throw new Error(data.message || "Could not load execution history");
         if (!active) return;
@@ -53,9 +62,13 @@ export function useExecutionHistoryScope(
         if (active) setState({ key, scope: previous, error: error instanceof Error ? error.message : "Could not load execution history" });
       } finally {
         loading = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          void refresh();
+        }
       }
     };
-    refreshRef.current = refresh;
+    refreshRef.current = () => { void refresh(true); };
     void refresh();
     const interval = window.setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
     return () => {

@@ -8,7 +8,7 @@
  * See the LICENSE file for details.
  */
 
-import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { useId, useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiClient } from "@/lib/apiClient";
@@ -21,7 +21,7 @@ const BAR_PARENT = "scope_snapshot->>backtestParentRunId";
 const BAR_SYMBOL = "scope_snapshot->>backtestBarSymbol";
 const BAR_TIME = "scope_snapshot->>backtestBarTime";
 const BAR_INDEX = "scope_snapshot->backtestBarIndex";
-const SUMMARY_COLUMNS = `id,workflow_id,execution_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},bar_index:${BAR_INDEX},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory`;
+const SUMMARY_COLUMNS: string = `id,workflow_id,execution_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},bar_index:${BAR_INDEX},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory`;
 export type ExecutionSummary = Omit<ExecutionRun, "result" | "nodes" | "edges" | "node_clusters">;
 
 export type ExecutionStatus =
@@ -307,6 +307,8 @@ export function useExecutionHistory(
   const firstRow = useRef<ExecutionSummary | null>(null);
   const firstFlight = useRef<object | null>(null);
   const pageFlight = useRef<object | null>(null);
+  const channelId = useId();
+  const subscriptionVersion = useRef(0);
   const detailFlight = useRef<{ id: string; promise: Promise<void>; queued: boolean } | null>(null);
   const normalizedFilters = useMemo(() => ({ status, dateFrom: dateFrom === undefined ? undefined : new Date(dateFrom), dateTo: dateTo === undefined ? undefined : new Date(dateTo), barSymbol, barFrom, barTo, hideWarmupBars }), [status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars]);
   const timeColumn: HistoryTime = filtersBars(normalizedFilters) ? "bar_time" : "started_at";
@@ -520,8 +522,10 @@ export function useExecutionHistory(
       if (firstFlight.current) summaryTimer = setTimeout(refreshAfterBatch, 300);
       else void fetchExecutions();
     };
-    const channel = supabase.channel(`workflow-runs-${scope.owner}-${workflowId}`).on("postgres_changes", {
-      event: "*", schema: "public", table: "workflow_runs", filter: `workflow_id=eq.${workflowId}`,
+    // Supabase can return the previous channel until its unsubscribe is acknowledged.
+    const channel = supabase.channel(`workflow-runs-${channelId}-${++subscriptionVersion.current}`).on("postgres_changes", {
+      event: "*", schema: "public", table: "workflow_runs",
+      filter: runKind === "live" && scopeId ? `execution_id=eq.${scopeId}` : `workflow_id=eq.${workflowId}`,
     }, payload => {
       if (disposed || !isCurrent()) return;
       const id = String((payload.eventType === "DELETE" ? payload.old : payload.new)?.id ?? "");
@@ -537,7 +541,7 @@ export function useExecutionHistory(
       // Retain only summary fields from full realtime payloads.
       const bar = barMetadata(payload.new.scope_snapshot);
       const summary = toSummary({ ...payload.new as ExecutionRun, ...bar });
-      if (!inHistoryScope(summary, runKind, scopeId)) return;
+      if (summary.workflow_id !== workflowId || !inHistoryScope(summary, runKind, scopeId)) return;
       if (bar.parent_run_id) {
         if (runKind === "backtest" && !summaryTimer) summaryTimer = setTimeout(refreshAfterBatch, 300);
         return;
@@ -560,14 +564,17 @@ export function useExecutionHistory(
         refreshTimer = null;
         if (!disposed && isCurrent() && selection.current) void loadDetail(selection.current, true);
       }, 100);
-    }).subscribe();
+    }).subscribe(status => {
+      // Pick up events committed while the subscription was changing or reconnecting.
+      if (!disposed && status === "SUBSCRIBED" && !summaryTimer) summaryTimer = setTimeout(refreshAfterBatch, 300);
+    });
     return () => {
       disposed = true;
       if (refreshTimer) clearTimeout(refreshTimer);
       if (summaryTimer) clearTimeout(summaryTimer);
       void supabase.removeChannel(channel);
     };
-  }, [canRead, workflowId, scope.owner, isCurrent, runKind, scopeId, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions]);
+  }, [canRead, workflowId, scope.owner, isCurrent, runKind, scopeId, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions, channelId]);
 
   useEffect(() => {
     if (!enabled || !autoRefresh || !workflowId) return;

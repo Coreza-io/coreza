@@ -7,7 +7,6 @@ import type { WorkflowExecutionResult } from "../engine/types";
 import type { Database } from "../types/supabase";
 
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
-const COMPLETED_RUN_STATUSES = ["success", "failed", "cancelled"];
 const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
 const HISTORY_DELETE_BATCH_SIZE = 50;
 const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -237,12 +236,24 @@ export class WorkflowRunRepository {
     }
     const newest = (query: any) => read(query.not("started_at", "is", null)
       .order("started_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle());
-    const [backtest, live] = await Promise.all([newest(ownedBacktests()), newest(ownedLive())]);
-    if (!backtest && !live) return null;
-    const backtestIsLatest = backtest && (!live ||
-      Date.parse(backtest.started_at) > Date.parse(live.started_at) ||
-      (Date.parse(backtest.started_at) === Date.parse(live.started_at) && backtest.id > live.id));
-    return backtestIsLatest ? backtestScope(backtest) : liveScope(live);
+    const [backtest, startedParent, live] = await Promise.all([
+      newest(ownedBacktests()),
+      newest(backtestParents().eq("scope_snapshot->>backtestStarted", "true")),
+      newest(ownedLive()),
+    ]);
+    const isLater = (candidate: { id: string; started_at: string }, other: { id: string; started_at: string } | null) => {
+      if (!other) return true;
+      const candidateTime = Date.parse(candidate.started_at);
+      const otherTime = Date.parse(other.started_at);
+      return candidateTime > otherTime || (candidateTime === otherTime && candidate.id > other.id);
+    };
+    const linkedParent = startedParent && backtest?.workflow_run_id === startedParent.id;
+    const parent = startedParent && (linkedParent || isLater(startedParent, backtest)) ? startedParent : null;
+    const newestBacktest = parent ?? backtest;
+    if (newestBacktest && isLater(newestBacktest, live)) {
+      return backtestScope(parent && !linkedParent ? null : backtest, parent);
+    }
+    return live ? liveScope(live) : null;
   }
 
   async clearExecutionHistory(userId: string, workflowId: string, backtestRunId?: string, liveExecutionId?: string): Promise<number> {
@@ -263,26 +274,14 @@ export class WorkflowRunRepository {
       return deleted;
     }
     if (backtestRunId) {
-      const { data: run, error } = await supabase.from("workflow_runs")
-        .select("status,scope_snapshot").eq("workflow_id", workflowId).eq("initiated_by", userId)
-        .eq("id", backtestRunId).is(BACKTEST_PARENT, null).maybeSingle()
-        .overrideTypes<Pick<WorkflowRunRow, "status" | "scope_snapshot">, { merge: false }>();
-      if (error) throw createError("Failed to find Backtest history", 500);
-      if (!run || (run.scope_snapshot?.executionMode !== "backtest" && run.scope_snapshot?.barHistory !== true)) {
-        throw createError("Backtest run not found", 404);
+      const { data: deleted, error } = await db.rpc("clear_backtest_execution_history", {
+        p_user_id: userId, p_workflow_id: workflowId, p_run_id: backtestRunId,
+      });
+      if (error) {
+        const status = error.code === "P0002" ? 404 : error.code === "40001" ? 409 : 500;
+        throw createError(error.message, status);
       }
-      if (!COMPLETED_RUN_STATUSES.includes(run.status)) {
-        throw createError("Wait for the backtest to finish before clearing its history", 409);
-      }
-      const { count, error: clearError } = await supabase.from("workflow_runs").delete({ count: "exact" })
-        .eq("workflow_id", workflowId).eq("initiated_by", userId).eq(BACKTEST_PARENT, backtestRunId)
-        .in("status", COMPLETED_RUN_STATUSES);
-      if (clearError) throw createError("Failed to clear Backtest history", 500);
-      const { count: parentCount, error: parentError } = await supabase.from("workflow_runs")
-        .update({ result: null }, { count: "exact" }).eq("workflow_id", workflowId)
-        .eq("initiated_by", userId).eq("id", backtestRunId).not("result", "is", null);
-      if (parentError) throw createError("Failed to clear Backtest summary output", 500);
-      return (count ?? 0) + (parentCount ?? 0);
+      return deleted;
     }
     const cutoff = new Date().toISOString();
     let deleted = 0;

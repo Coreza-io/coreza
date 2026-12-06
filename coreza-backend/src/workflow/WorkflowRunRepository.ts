@@ -183,10 +183,10 @@ export class WorkflowRunRepository {
       .select("id,workflow_run_id,status,started_at,completed_at")
       .eq("workflow_id", workflowId).eq("user_id", userId);
     const ownedLive = () => db.from("live_strategies")
-      .select("id,status,started_at,completed_at,history_cleared_at")
+      .select("id,status,started_at,completed_at,history_cleared_at,workflow_version_id")
       .eq("workflow_id", workflowId).eq("user_id", userId).eq("mode", "live");
     const backtestParents = () => db.from("workflow_runs")
-      .select("id,status,started_at,completed_at")
+      .select("id,status,started_at,completed_at,workflow_version_id")
       .eq("workflow_id", workflowId).eq("initiated_by", userId)
       .eq("scope_snapshot->>executionMode", "backtest").is(BACKTEST_PARENT, null);
     const read = async (query: PromiseLike<{ data: any; error: unknown }>) => {
@@ -200,18 +200,22 @@ export class WorkflowRunRepository {
     const backtestScope = async (report: any, parent?: any) => {
       const id = report?.workflow_run_id ?? parent?.id ?? null;
       const run = parent ?? (id ? await read(backtestParents().eq("id", id).maybeSingle()) : null);
-      const snapshot = run && id !== target.knownRunId
-        ? await read(backtestParents().select("nodes,edges,node_clusters").eq("id", id).maybeSingle())
-        : null;
+      let snapshot = null;
+      if (run && id !== target.knownRunId) {
+        snapshot = run.workflow_version_id
+          ? await read(db.from("workflow_versions").select("nodes,edges,node_clusters")
+            .eq("id", run.workflow_version_id).eq("workflow_id", workflowId).maybeSingle())
+          : await read(backtestParents().select("nodes,edges,node_clusters").eq("id", id).maybeSingle());
+      }
       return {
-        kind: "backtest" as const, id, reportId: report?.id ?? null,
+        kind: "backtest" as const, id, reportId: report?.id ?? null, versionId: run?.workflow_version_id ?? null,
         status: run?.status ?? report?.status ?? "pending", startedAt: run?.started_at ?? report?.started_at ?? null,
         completedAt: run?.completed_at ?? report?.completed_at ?? null, graph: graph(snapshot),
       };
     };
     const liveScope = async (run: any) => ({
       kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
-      historyCleared: Boolean(run.history_cleared_at),
+      historyCleared: Boolean(run.history_cleared_at), versionId: run.workflow_version_id ?? null,
       startedAt: run.started_at, completedAt: run.completed_at,
       graph: run.id === target.knownRunId ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
     });

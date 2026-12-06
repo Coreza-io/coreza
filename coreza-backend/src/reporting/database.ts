@@ -6,6 +6,7 @@ export type ReportingHeaderRow = MetricColumns & {
   mode: "backtest" | "live"; user_id: string; workflow_id: string; name: string;
   source_workflow_revision: number | null;
   history_cleared_at: string | null;
+  workflow_version_id: string | null;
   status: "pending" | "running" | "completed" | "failed" | "cancelled";
   started_at: string | null; completed_at: string | null; updated_at: string; created_at: string;
   error_message: string | null; initial_capital: number | null; base_currency: string | null;
@@ -39,24 +40,16 @@ type ReportingTable<Row, Required extends keyof Row, Relationships extends reado
   Row: Row; Insert: Pick<Row, Required> & Partial<Omit<Row, Required>>;
   Update: Partial<Row>; Relationships: Relationships;
 };
-type LiveWorkflowSnapshotRow = {
-  activation_id: string;
-  nodes: unknown[];
-  edges: unknown[];
-  node_clusters: unknown[];
-  source_workflow_revision: number | null;
-};
 export type ReportingTables = {
-  live_workflow_snapshots: ReportingTable<LiveWorkflowSnapshotRow, "activation_id" | "nodes" | "edges" | "node_clusters", [{
-    foreignKeyName: "live_workflow_snapshots_activation_id_fkey"; columns: ["activation_id"];
-    isOneToOne: true; referencedRelation: "live_strategies"; referencedColumns: ["id"];
-  }]>;
   live_strategies: ReportingTable<ReportingHeaderRow, "mode" | "user_id" | "workflow_id" | "name", [{
     foreignKeyName: "live_strategies_backtest_id_fkey"; columns: ["backtest_id"];
     isOneToOne: true; referencedRelation: "backtests"; referencedColumns: ["id"];
   }, {
     foreignKeyName: "live_strategies_workflow_id_fkey"; columns: ["workflow_id"];
     isOneToOne: false; referencedRelation: "workflows"; referencedColumns: ["id"];
+  }, {
+    foreignKeyName: "live_strategies_workflow_version_id_fkey"; columns: ["workflow_version_id"];
+    isOneToOne: false; referencedRelation: "workflow_versions"; referencedColumns: ["id"];
   }]>;
   trades: ReportingTable<ReportingTradeRow, "live_strategy_id" | "symbol" | "action" | "quantity" | "exitPrice" | "exitTime", [{
     foreignKeyName: "trades_live_strategy_id_fkey"; columns: ["live_strategy_id"];

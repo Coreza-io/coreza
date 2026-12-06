@@ -7,6 +7,7 @@ export interface ExecutionHistoryScope {
   kind: "backtest" | "live";
   id: string | null;
   reportId: string | null;
+  versionId: string | null;
   status: string;
   historyCleared?: boolean;
   startedAt: string | null;

@@ -82,6 +82,7 @@ export interface ExecutionRun {
   id: string;
   workflow_id: string;
   execution_id?: string | null;
+  workflow_version_id?: string | null;
   status: string;
   started_at: string;
   completed_at: string | null;
@@ -339,11 +340,19 @@ export function useExecutionHistory(
         if (!inHistoryScope(next, scope.runKind, scope.scopeId)) throw new Error("Execution is outside the selected run");
         if (scopeGraph) {
           next = { ...next, ...scopeGraph };
-        } else if (next.parent_run_id) {
-          const { data: graph, error: graphError } = await supabase.from("workflow_runs")
-            .select("nodes,edges,node_clusters")
-            .eq("workflow_id", scope.workflowId!).eq("id", next.parent_run_id).is(BAR_PARENT, null)
-            .maybeSingle();
+        } else if (next.parent_run_id || next.workflow_version_id) {
+          const { data: parent, error: parentError } = next.parent_run_id
+            ? await supabase.from("workflow_runs")
+              .select("nodes,edges,node_clusters,workflow_version_id")
+              .eq("workflow_id", scope.workflowId!).eq("id", next.parent_run_id).is(BAR_PARENT, null)
+              .maybeSingle()
+            : { data: next, error: null };
+          if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
+          if (parentError) throw parentError;
+          const { data: graph, error: graphError } = parent?.workflow_version_id
+            ? await supabase.from("workflow_versions").select("nodes,edges,node_clusters")
+              .eq("workflow_id", scope.workflowId!).eq("id", parent.workflow_version_id).maybeSingle()
+            : { data: parent, error: null };
           if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
           if (graphError || !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
             throw new Error("The backtest graph snapshot is unavailable");

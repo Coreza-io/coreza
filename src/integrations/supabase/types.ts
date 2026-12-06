@@ -344,6 +344,7 @@ export type Database = {
       }
       workflow_runs: {
         Row: {
+          workflow_version_id: string | null
           cancel_acknowledged_at: string | null
           cancel_requested_at: string | null
           completed_at: string | null
@@ -369,6 +370,7 @@ export type Database = {
           workflow_id: string
         }
         Insert: {
+          workflow_version_id?: string | null
           cancel_acknowledged_at?: string | null
           cancel_requested_at?: string | null
           completed_at?: string | null
@@ -394,6 +396,7 @@ export type Database = {
           workflow_id: string
         }
         Update: {
+          workflow_version_id?: string | null
           cancel_acknowledged_at?: string | null
           cancel_requested_at?: string | null
           completed_at?: string | null
@@ -420,6 +423,13 @@ export type Database = {
         }
         Relationships: [
           {
+            foreignKeyName: "workflow_runs_workflow_version_id_fkey"
+            columns: ["workflow_version_id"]
+            isOneToOne: false
+            referencedRelation: "workflow_versions"
+            referencedColumns: ["id"]
+          },
+          {
             foreignKeyName: "workflow_runs_initiated_by_fkey"
             columns: ["initiated_by"]
             isOneToOne: false
@@ -437,6 +447,7 @@ export type Database = {
       }
       workflow_versions: {
         Row: {
+          source_workflow_revision: number | null
           change_description: string | null
           created_at: string | null
           created_by: string | null
@@ -452,6 +463,7 @@ export type Database = {
           workflow_id: string
         }
         Insert: {
+          source_workflow_revision?: number | null
           change_description?: string | null
           created_at?: string | null
           created_by?: string | null
@@ -467,6 +479,7 @@ export type Database = {
           workflow_id: string
         }
         Update: {
+          source_workflow_revision?: number | null
           change_description?: string | null
           created_at?: string | null
           created_by?: string | null

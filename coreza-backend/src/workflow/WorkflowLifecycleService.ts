@@ -154,6 +154,7 @@ export class WorkflowLifecycleService {
             scopeKind: "workflow",
             scopeSnapshot: {
               executionMode: "backtest",
+              workflowName: workflow.name,
               barHistory: workflow.backtest_execution_history_enabled === true,
             },
           },

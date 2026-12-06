@@ -28,14 +28,12 @@ export class LiveStrategiesRepository {
   }
 
   static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
-    const { data, error } = await db.from("live_workflow_snapshots")
-      .select("nodes,edges,node_clusters,source_workflow_revision,live_strategies!inner(id)")
-      .eq("activation_id", executionId).eq("live_strategies.mode", "live")
-      .eq("live_strategies.user_id", userId).eq("live_strategies.workflow_id", workflowId).maybeSingle();
+    const { data, error } = await db.from("live_strategies")
+      .select("workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .eq("id", executionId).eq("mode", "live").eq("user_id", userId).eq("workflow_id", workflowId)
+      .eq("workflow_versions.workflow_id", workflowId).maybeSingle();
     if (error) throw error;
-    if (!data) return null;
-    const { nodes, edges, node_clusters, source_workflow_revision } = data;
-    return { nodes, edges, node_clusters, source_workflow_revision };
+    return data?.workflow_versions ?? null;
   }
 
   static async getExecutionGraph<T extends { active_execution_id?: string | null; revision?: number | null; nodes?: unknown }>(

@@ -67,6 +67,7 @@ export interface Database {
       };
       workflow_runs: {
         Row: {
+          workflow_version_id: string | null;
           id: string;
           workflow_id: string;
           status: string;
@@ -92,6 +93,7 @@ export interface Database {
           edge_count: number | null;
         };
         Insert: {
+          workflow_version_id?: string | null;
           id?: string;
           workflow_id: string;
           status: string;
@@ -117,6 +119,7 @@ export interface Database {
           edge_count?: number | null;
         };
         Update: {
+          workflow_version_id?: string | null;
           id?: string;
           workflow_id?: string;
           status?: string;

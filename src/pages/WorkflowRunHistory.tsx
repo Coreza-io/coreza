@@ -32,6 +32,14 @@ export default function WorkflowRunHistory() {
       <header className="flex items-center gap-4 border-b py-4 pl-16 pr-4">
         <Link to={backUrl} className="text-sm text-primary hover:underline">Back to results</Link>
         <h1 className="text-sm font-semibold">Workflow at run</h1>
+        {run.scope?.versionId && run.scope.graph && (
+          <Link
+            to={`/dashboard/workflow/${id}?restoreVersion=${encodeURIComponent(run.scope.versionId)}`}
+            className="ml-auto text-sm text-primary hover:underline"
+          >
+            Restore to Editor
+          </Link>
+        )}
       </header>
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <ExecutionHistoryPanel

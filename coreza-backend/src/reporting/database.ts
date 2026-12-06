@@ -5,6 +5,7 @@ export type ReportingHeaderRow = MetricColumns & {
   id: string; backtest_id: string | null; execution_id: string | null;
   mode: "backtest" | "live"; user_id: string; workflow_id: string; name: string;
   source_workflow_revision: number | null;
+  history_cleared_at: string | null;
   status: "pending" | "running" | "completed" | "failed" | "cancelled";
   started_at: string | null; completed_at: string | null; updated_at: string; created_at: string;
   error_message: string | null; initial_capital: number | null; base_currency: string | null;
@@ -38,7 +39,18 @@ type ReportingTable<Row, Required extends keyof Row, Relationships extends reado
   Row: Row; Insert: Pick<Row, Required> & Partial<Omit<Row, Required>>;
   Update: Partial<Row>; Relationships: Relationships;
 };
+type LiveWorkflowSnapshotRow = {
+  activation_id: string;
+  nodes: unknown[];
+  edges: unknown[];
+  node_clusters: unknown[];
+  source_workflow_revision: number | null;
+};
 export type ReportingTables = {
+  live_workflow_snapshots: ReportingTable<LiveWorkflowSnapshotRow, "activation_id" | "nodes" | "edges" | "node_clusters", [{
+    foreignKeyName: "live_workflow_snapshots_activation_id_fkey"; columns: ["activation_id"];
+    isOneToOne: true; referencedRelation: "live_strategies"; referencedColumns: ["id"];
+  }]>;
   live_strategies: ReportingTable<ReportingHeaderRow, "mode" | "user_id" | "workflow_id" | "name", [{
     foreignKeyName: "live_strategies_backtest_id_fkey"; columns: ["backtest_id"];
     isOneToOne: true; referencedRelation: "backtests"; referencedColumns: ["id"];

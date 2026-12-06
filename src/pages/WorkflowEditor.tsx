@@ -1,4 +1,3 @@
-import { fromZonedTime } from "date-fns-tz";
 import { useUserPreferences } from "@/contexts/UserPreferencesContext";
 import { selectEditorBatchExecution } from "@/services/editorNodeExecution";
 import { activateEditorSessionVariables, releaseEditorVariableLock } from "@/services/editorVariableScopes";
@@ -96,7 +95,8 @@ import {
   ExecutionSummary,
   useExecutionHistory,
 } from "@/hooks/useExecutionHistory";
-import { EMPTY_EXECUTION_HISTORY_FILTERS, ExecutionHistoryPanel } from "@/components/workflow/ExecutionHistoryPanel";
+import { snapshotExecution, useExecutionHistoryScope } from "@/hooks/useExecutionHistoryScope";
+import { EMPTY_EXECUTION_HISTORY_FILTERS, ExecutionHistoryPanel, toExecutionFilters } from "@/components/workflow/ExecutionHistoryPanel";
 import { ExecutionDetailView } from "@/components/workflow/ExecutionDetailView";
 import { WorkflowVersionHistory } from "@/components/workflow/WorkflowVersionHistory";
 import { ClusterMetadataEditor, type ClusterMetadataEditIntent } from "@/components/workflow/ClusterMetadataEditor";
@@ -402,24 +402,10 @@ const WorkflowEditorContent = () => {
     checkNodeReduction,
   } = useWorkflowPersistence({ projectId, workflowId });
 
-  const executionFilters = useMemo(() => {
-    const toUtc = (day: string, time: string) => {
-      if (!day) return undefined;
-      const date = fromZonedTime(`${day}T${time}`, timezone);
-      return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
-    };
-    const { status, sort, dateFrom, dateTo, bars } = historyFilters;
-    return {
-      status,
-      sort,
-      dateFrom,
-      dateTo,
-      barSymbol: bars.symbol.trim().toUpperCase(),
-      barFrom: toUtc(bars.from, bars.fromTime || "00:00:00"),
-      barTo: toUtc(bars.to, bars.toTime || "23:59:59.999"),
-      hideWarmupBars: bars.hideWarmupBars,
-    };
-  }, [historyFilters, timezone]);
+  const executionFilters = useMemo(() => toExecutionFilters(historyFilters, timezone), [historyFilters, timezone]);
+  const historyRun = useExecutionHistoryScope(workflowId, activeTab === "executions");
+  const historySnapshot = useMemo(() => workflowId && historyRun.scope
+    ? snapshotExecution(workflowId, historyRun.scope) : null, [workflowId, historyRun.scope]);
 
   // Execution history hook
   const {
@@ -439,7 +425,7 @@ const WorkflowEditorContent = () => {
     getNodeExecutions,
     error: executionsError,
     detailLoading,
-  } = useExecutionHistory(workflowId, executionFilters, activeTab === "executions");
+  } = useExecutionHistory(workflowId, executionFilters, activeTab === "executions" && historyRun.scope !== undefined, historyRun.scope);
 
   const selectedNodeExecutions = useMemo(
     () => selectedExecution ? getNodeExecutions(selectedExecution) : [],
@@ -3008,15 +2994,20 @@ const WorkflowEditorContent = () => {
         <div className="flex flex-1 overflow-hidden">
           <ExecutionHistoryPanel
             workflowId={workflowId}
+            runScope={historyRun.scope}
             selectedExecution={selectedExecution}
             selectedExecutionId={selectedExecutionId}
             onSelectExecution={handleSelectExecution}
             autoRefresh={autoRefresh}
             onAutoRefreshChange={setAutoRefresh}
-            onRefresh={refreshExecutions}
-            onClearHistory={clearExecutionHistory}
+            onRefresh={() => { historyRun.refresh(); void refreshExecutions(); }}
+            onClearHistory={async (runId) => {
+              const deleted = await clearExecutionHistory(runId);
+              historyRun.refresh();
+              return deleted;
+            }}
             executions={executions}
-            loading={executionsLoading}
+            loading={historyRun.loading || executionsLoading}
             getDuration={getDuration}
             hasMore={hasMore}
             loadingMore={loadingMore}
@@ -3024,26 +3015,26 @@ const WorkflowEditorContent = () => {
             filters={historyFilters}
             onApplyFilters={setHistoryFilters}
             timezone={timezone}
-            error={executionsError}
-            onRetry={refreshExecutions}
+            error={historyRun.error ?? executionsError}
+            onRetry={() => { historyRun.refresh(); void refreshExecutions(); }}
           />
 
-          {selectedExecution ? (
+          {selectedExecution || historySnapshot ? (
             <ExecutionDetailView
-              execution={selectedExecution}
+              execution={(selectedExecution ?? historySnapshot)!}
               timezone={timezone}
-              nodes={nodes}
-              edges={edges}
+              nodes={historyRun.scope ? [] : nodes}
+              edges={historyRun.scope ? [] : edges}
               nodeExecutions={selectedNodeExecutions}
               loading={detailLoading}
-              onCopyToEditor={() => setShowRestoreConfirm(true)}
+              onCopyToEditor={selectedExecution && (!historyRun.scope || selectedExecution.nodes) ? () => setShowRestoreConfirm(true) : undefined}
             />
           ) : (
             <div className="flex-1 flex items-center justify-center text-muted-foreground bg-trading-grid">
               <div className="text-center">
                 <p className="text-lg">Select an execution to view details</p>
                 <p className="text-sm mt-1">
-                  Click on any execution from the list on the left
+                  {historyRun.scope && !historyRun.scope.graph ? "Workflow snapshot unavailable" : "Click on any execution from the list on the left"}
                 </p>
               </div>
             </div>

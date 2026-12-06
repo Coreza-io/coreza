@@ -149,7 +149,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
             <Workflow className="h-4 w-4" />
             <span>Workflow:</span>
             <Link
-              to={`/dashboard/workflow/${backtest.workflow_id}`}
+              to={`/dashboard/workflow/${backtest.workflow_id}/run?${isLive ? "liveExecutionId" : "backtestId"}=${encodeURIComponent(backtest.id)}`}
               className="text-primary hover:underline"
             >
               {backtest.workflow_id}

@@ -327,7 +327,7 @@ export function ExecutionDetailView({
               </div>
             )}
             <div className="text-xs text-muted-foreground">
-              {format(
+              {execution.started_at && format(
                 new Date(execution.started_at),
                 "MMM d, yyyy 'at' HH:mm:ss",
               )}

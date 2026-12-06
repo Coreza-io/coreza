@@ -20,6 +20,7 @@ export type Database = {
 
       backtests: {
         Row: {
+          workflow_run_id: string | null
           commission_rate: number | null
           completed_at: string | null
           created_at: string
@@ -38,6 +39,7 @@ export type Database = {
           workflow_id: string
         }
         Insert: {
+          workflow_run_id?: string | null
           commission_rate?: number | null
           completed_at?: string | null
           created_at?: string
@@ -56,6 +58,7 @@ export type Database = {
           workflow_id: string
         }
         Update: {
+          workflow_run_id?: string | null
           commission_rate?: number | null
           completed_at?: string | null
           created_at?: string
@@ -74,6 +77,13 @@ export type Database = {
           workflow_id?: string
         }
         Relationships: [
+          {
+            foreignKeyName: "backtests_workflow_run_id_fkey"
+            columns: ["workflow_run_id"]
+            isOneToOne: true
+            referencedRelation: "workflow_runs"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "backtests_workflow_id_fkey"
             columns: ["workflow_id"]

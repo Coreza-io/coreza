@@ -21,6 +21,7 @@ const Dashboard = lazy(() => import("./Dashboard"));
 const Projects = lazy(() => import("./Projects"));
 const Workflows = lazy(() => import("./Workflows"));
 const WorkflowEditor = lazy(() => import("./WorkflowEditor"));
+const WorkflowRunHistory = lazy(() => import("./WorkflowRunHistory"));
 const Profile = lazy(() => import("./Profile"));
 const Settings = lazy(() => import("./Settings"));
 const MarketSubscriptions = lazy(() => import("./MarketSubscriptions"));
@@ -74,6 +75,7 @@ const Interface = () => {
               <Route path="workflows" element={<RouteBoundary><Workflows /></RouteBoundary>} />
               <Route path="workflow/new" element={<RouteBoundary><WorkflowEditor /></RouteBoundary>} />
               <Route path="workflow/:id" element={<RouteBoundary><WorkflowEditor /></RouteBoundary>} />
+              <Route path="workflow/:id/run" element={<RouteBoundary><WorkflowRunHistory /></RouteBoundary>} />
               <Route path="backtests" element={<RouteBoundary><Backtests /></RouteBoundary>} />
               <Route path="backtests/:id" element={<RouteBoundary><BacktestResults /></RouteBoundary>} />
               <Route path="live" element={<RouteBoundary><LiveStrategies /></RouteBoundary>} />

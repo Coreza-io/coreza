@@ -179,6 +179,7 @@ export interface Database {
       };
       backtests: {
         Row: {
+          workflow_run_id: string | null;
           id: string;
           user_id: string;
           workflow_id: string;
@@ -197,6 +198,7 @@ export interface Database {
           completed_at: string | null;
         };
         Insert: {
+          workflow_run_id?: string | null;
           id?: string;
           user_id: string;
           workflow_id: string;
@@ -215,6 +217,7 @@ export interface Database {
           completed_at?: string | null;
         };
         Update: {
+          workflow_run_id?: string | null;
           id?: string;
           user_id?: string;
           workflow_id?: string;

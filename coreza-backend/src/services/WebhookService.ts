@@ -1,4 +1,4 @@
-import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -335,16 +335,17 @@ export class WebhookService {
         .eq("user_id", userId)
         .single();
 
-      const workflow = data as WorkflowWebhookRow | null;
+      const current = data as WorkflowWebhookRow | null;
 
-      if (workflowError || !workflow) {
+      if (workflowError || !current) {
         logger.warn({ workflowId, nodeId }, "Workflow not found");
         return; // Return 200 to prevent external service retries
       }
 
-      // Find node configuration in workflow
-      const nodes = ((workflow as { nodes?: any[] } | null)?.nodes ??
-        []) as any[];
+      const { workflow, reportingExecutionId } = current.is_active
+        ? await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current)
+        : { workflow: current, reportingExecutionId: undefined };
+      const nodes = workflow.nodes ?? [];
       const node = nodes.find((n: any) => n.id === nodeId);
 
       if (!node) {
@@ -396,6 +397,7 @@ export class WebhookService {
             workflow_id: workflowId,
             status: "queued",
             initiated_by: userId,
+            execution_id: reportingExecutionId,
             nodes: workflow.nodes,
             edges: workflow.edges,
             node_clusters: workflow.node_clusters ?? [],
@@ -426,7 +428,7 @@ export class WebhookService {
           edges: workflow.edges ?? [],
           trigger: "webhook",
           executionMode: "manual",
-          reportingExecutionId: isBrokerPortfolioWorkflow(workflow) ? workflow.active_execution_id ?? undefined : undefined,
+          reportingExecutionId,
           initialInput: {
             webhookPayload: normalizedPayload,
           },

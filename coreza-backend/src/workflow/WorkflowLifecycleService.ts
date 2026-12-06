@@ -44,7 +44,10 @@ export class WorkflowLifecycleService {
       "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,backtest_execution_history_enabled",
     )) as any;
 
-    const trigger = detectSingleTriggerOrThrow(workflow.nodes ?? []);
+    const activation = workflow.is_active && !input.isActive
+      ? (await LiveStrategiesRepository.getExecutionGraph(input.userId, workflow.id, workflow)).workflow
+      : workflow;
+    const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
 
     const existingReportingStatus = workflow.active_execution_id ? await LiveStrategiesRepository.status(workflow.active_execution_id) : null;
     const reporting = (trigger.kind !== "backtest" && isBrokerPortfolioWorkflow(workflow)) || ((workflow.is_active || !input.isActive) && existingReportingStatus !== null);
@@ -57,7 +60,7 @@ export class WorkflowLifecycleService {
       }
       claimedId = input.executionId ?? randomUUID();
       // Keep claim failures outside cleanup: a competing request owns resources.
-      await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId);
+      await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId, workflow.revision);
     } else if (!input.isActive && reporting && workflow.active_execution_id &&
       await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
       throw createError("Activation is still starting; retry stop after startup settles", 409);
@@ -73,7 +76,7 @@ export class WorkflowLifecycleService {
         );
       }
 
-      return await this.deactivate(workflow, trigger, input.userId);
+      return await this.deactivate(activation, trigger, input.userId);
     } catch (error) {
       // Backtests release only the activation claimed by their own run.
       if (trigger.kind === "backtest" || (error as { statusCode?: number })?.statusCode === 409) throw error;
@@ -290,11 +293,12 @@ export class WorkflowLifecycleService {
     )) as any;
 
     if (workflow.is_active) {
-      const trigger = detectSingleTriggerOrThrow(workflow.nodes ?? []);
+      const { workflow: activation } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, workflow);
+      const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
       if (workflow.active_execution_id && await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
         throw createError("Activation is still starting; retry deletion after startup settles", 409);
       }
-      await this.deactivate(workflow, trigger, userId);
+      await this.deactivate(activation, trigger, userId);
     }
 
     await this.streaming.fullCleanup(

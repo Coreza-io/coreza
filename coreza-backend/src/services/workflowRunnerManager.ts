@@ -59,6 +59,9 @@ export class WorkflowRunnerManager {
       }
     }
 
+    const snapshot = executionId ? await LiveStrategiesRepository.getSnapshot(userId, workflowId, executionId) : null;
+    if (snapshot) ({ nodes, edges } = snapshot);
+
     const usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);
     if (usesVariables) {
       if (!executionId) throw new Error("Variable-dependent live strategies require a new activation ID");

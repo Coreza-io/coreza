@@ -271,6 +271,7 @@ export class BacktestExecutor implements INodeExecutor {
     context?: BacktestInitContext,
   ): Promise<NodeResult> {
     const startedAt = new Date().toISOString();
+    const initializationStartedAt = performance.now();
     let createdBacktestId: string | undefined;
     let persistBacktest = false;
     let initialized = false;
@@ -506,10 +507,11 @@ export class BacktestExecutor implements INodeExecutor {
       );
       const warmupEvents = barEvents.filter((event) => event.isWarmingUp);
       const strategyEvents = barEvents.length - warmupEvents.length;
-      console.log(`[BacktestExecutor] BacktestInit timing for ${backtestId}`, {
+      const preparationTiming = {
         candleFetchMs: Math.round(dataPreparationStartedAt - candleFetchStartedAt),
         dataPreparationMs: Math.round(performance.now() - dataPreparationStartedAt),
-      });
+      };
+      console.log(`[BacktestExecutor] BacktestInit timing for ${backtestId}`, preparationTiming);
 
       // Build the BacktestInit result that downstream nodes need via templates
       const backtestInitData = {
@@ -636,6 +638,10 @@ export class BacktestExecutor implements INodeExecutor {
           },
           status: "ready",
         });
+      session.setInitializationTiming({
+        ...preparationTiming,
+        totalMs: Math.round(performance.now() - initializationStartedAt),
+      });
       initialized = true;
       return initResult;
     } catch (error) {

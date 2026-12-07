@@ -36,7 +36,7 @@ import { createSuccessOutput, createErrorOutput, resultFailure } from "../utils/
 import { discoverWarmupNodes } from "../nodes/executors/InitializeIndicatorsExecutor";
 import { IndicatorStateManager, requiredWarmupBars } from "../engine/indicatorStateManager";
 import { parseBar, parsePrices, toPercent } from "../utils/barParser";
-import { formatPositionWithPnlPercent } from "../utils/portfolioHelpers";
+import { getBacktestPortfolioSnapshot, formatPositionWithPnlPercent } from "../utils/portfolioHelpers";
 
 import { BacktestSessionManager } from "./session";
 import { isReplayCandle, toMarketBarEnvelope } from "./simBroker/marketEnvelope";
@@ -1193,7 +1193,7 @@ export class BacktestExecutor implements INodeExecutor {
 
       switch (operation) {
         case "get_portfolio":
-          return this.portfolioGetAll(simBroker);
+          return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
 
         case "get_position":
           return this.portfolioGetPosition(simBroker, symbol);
@@ -1220,42 +1220,6 @@ export class BacktestExecutor implements INodeExecutor {
       console.error("[BacktestExecutor] BacktestPortfolio failed:", error);
       return resultFailure(error instanceof Error ? error.message : String(error));
     }
-  }
-
-  private portfolioGetAll(simBroker: SimBroker): NodeResult {
-    const state = simBroker.getPortfolioState();
-    const positions = Object.values(state.positions);
-    const formattedPositions = positions.map((position) =>
-      formatPositionWithPnlPercent(position),
-    );
-    const positionsValue = positions.reduce(
-      (sum, pos) => sum + pos.marketValue,
-      0,
-    );
-    const initialCapital = simBroker.getConfig().initialCapital;
-    const unrealizedPnlValue = positions.reduce(
-      (sum, pos) => sum + pos.unrealizedPnl,
-      0,
-    );
-    const realizedPnlValue = state.cumulativeRealizedPnl;
-    const pendingOrders = simBroker.getOpenOrders();
-
-    return resultSuccess({
-      cash: state.cash,
-      initial_capital: initialCapital,
-      positions: formattedPositions,
-      positions_count: positions.length,
-      positions_value: positionsValue,
-      unrealized_pnl_pct: toPercent(unrealizedPnlValue, initialCapital),
-      unrealized_pnl: unrealizedPnlValue,
-      realized_pnl_pct: toPercent(realizedPnlValue, initialCapital),
-      realized_pnl: realizedPnlValue,
-      total_equity: state.cash + positionsValue,
-      pending_orders: pendingOrders,
-      pending_orders_count: pendingOrders.length,
-      trades: state.trades,
-      trades_count: state.trades.length,
-    });
   }
 
   private portfolioGetPosition(
@@ -1316,7 +1280,7 @@ export class BacktestExecutor implements INodeExecutor {
     }
 
     // MTM was already applied in the main dispatch path
-    return this.portfolioGetAll(simBroker);
+    return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
   }
 
   private portfolioGetCash(simBroker: SimBroker): NodeResult {

@@ -19,10 +19,10 @@ import { PortfolioManager } from "../../simulation/PortfolioManager";
 import { decimal } from "../../portfolio/decimal";
 import { createSuccessOutput, createErrorOutput, resultSuccess } from "../../utils/nodeResultHelpers";
 import { Bar } from "../../backtest/simBroker/interfaces";
-import { parseBar, parsePrices, toPercent } from "../../utils/barParser";
+import { parseBar, parsePrices } from "../../utils/barParser";
 import {
-  FormattedPosition,
-  formatPositionWithPnlPercent,
+  buildPortfolioSnapshot,
+  getBacktestPortfolioSnapshot,
   shapePositionQuery,
 } from "../../utils/portfolioHelpers";
 import { isOurOrder } from "../../utils/orderIdempotency";
@@ -329,7 +329,7 @@ export class PortfolioExecutor implements INodeExecutor {
 
     switch (operation) {
       case "get_portfolio":
-        return this.backtestGetAll(simBroker);
+        return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
       case "get_position":
         return this.backtestGetPosition(simBroker, symbol);
       case "update_mtm":
@@ -1391,66 +1391,6 @@ export class PortfolioExecutor implements INodeExecutor {
 
   // ============== BACKTEST HELPERS ==============
 
-  private backtestGetAll(simBroker: SimBroker): NodeResult {
-    const state = simBroker.getPortfolioState();
-    const positions = Object.values(state.positions);
-    const formattedPositions: FormattedPosition[] = [];
-    let positionsValue = 0;
-    let unrealizedPnlValue = 0;
-    const realizedPnlValue = state.cumulativeRealizedPnl;
-
-    for (const position of positions) {
-      formattedPositions.push(formatPositionWithPnlPercent(position));
-      positionsValue += position.marketValue;
-      unrealizedPnlValue += position.unrealizedPnl;
-    }
-
-    const initialCapital = simBroker.getConfig().initialCapital;
-    const pendingOrders = simBroker.getOpenOrders();
-    const totalEquity = state.cash + positionsValue;
-    const drawdownPct =
-      state.peakEquity > 0
-        ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
-        : 0;
-    const tradeStats = this.calculateTradeAnalytics(
-      state.trades,
-      initialCapital,
-    );
-
-    return resultSuccess({
-      cash: state.cash,
-      initial_capital: initialCapital,
-      positions: formattedPositions,
-      positions_count: positions.length,
-      positions_value: positionsValue,
-      unrealized_pnl_pct: toPercent(unrealizedPnlValue, initialCapital),
-      unrealized_pnl: unrealizedPnlValue,
-      realized_pnl_pct: toPercent(realizedPnlValue, initialCapital),
-      realized_pnl: realizedPnlValue,
-      total_equity: totalEquity,
-      peak_equity: state.peakEquity,
-      drawdown_pct: drawdownPct,
-      net_profit: state.cumulativeRealizedPnl,
-      trades_count: tradeStats.totalTrades,
-      total_trades: tradeStats.totalTrades,
-      profitable_trades: tradeStats.profitableTrades,
-      losing_trades: tradeStats.losingTrades,
-      win_rate: tradeStats.winRate,
-      profit_factor: Number.isFinite(tradeStats.profitFactor)
-        ? tradeStats.profitFactor
-        : null,
-      avg_win: tradeStats.avgWin,
-      avg_loss: tradeStats.avgLoss,
-      largest_win: tradeStats.largestWin,
-      largest_loss: tradeStats.largestLoss,
-      average_trade_return: tradeStats.averageTradeReturn,
-      expectancy: tradeStats.expectancy,
-      pending_orders: pendingOrders,
-      pending_orders_count: pendingOrders.length,
-      trades: state.trades,
-    });
-  }
-
   private backtestGetPosition(
     simBroker: SimBroker,
     symbol?: string,
@@ -1475,7 +1415,7 @@ export class PortfolioExecutor implements INodeExecutor {
           "Provide either 'prices' map or both 'symbol' and 'currentBar' for update_mtm",
         );
     }
-    return this.backtestGetAll(simBroker);
+    return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
   }
 
   private backtestGetCash(simBroker: SimBroker): NodeResult {
@@ -1556,16 +1496,6 @@ export class PortfolioExecutor implements INodeExecutor {
   private getPortfolioSummaryFromState(
     state: BrokerPortfolioState,
   ): Record<string, any> {
-    const formattedPositions: FormattedPosition[] = [];
-    let positionsValue = 0;
-    let unrealizedPnl = 0;
-
-    for (const position of state.positions) {
-      formattedPositions.push(formatPositionWithPnlPercent(position));
-      positionsValue += position.marketValue;
-      unrealizedPnl += position.unrealizedPnl;
-    }
-
     const startingEquity = state.startingEquity;
     const tradeStats = this.calculateTradeAnalytics(
       state.trades,
@@ -1577,14 +1507,7 @@ export class PortfolioExecutor implements INodeExecutor {
         : undefined;
 
     return {
-      cash: state.cash,
-      positions: formattedPositions,
-      positions_count: state.positions.length,
-      positions_value: positionsValue,
-      unrealized_pnl: unrealizedPnl,
-      realized_pnl: state.cumulativeRealizedPnl,
-      total_equity: state.totalEquity,
-      peak_equity: state.peakEquity,
+      ...buildPortfolioSnapshot(state),
       initial_capital: startingEquity,
       starting_equity: startingEquity,
       total_return: totalReturn,

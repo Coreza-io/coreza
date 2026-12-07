@@ -8,7 +8,7 @@
  * See the LICENSE file for details.
  */
 
-import { Position } from "../backtest/simBroker";
+import type { Position, SimBroker } from "../backtest/simBroker";
 import { toPercent } from "./barParser";
 
 export interface FormattedPosition extends Position {
@@ -48,5 +48,52 @@ export function shapePositionQuery(
     has_position: formattedPositions.length > 0,
     count: formattedPositions.length,
     position: formattedPositions[0] ?? null,
+  };
+}
+
+/** Format the common valuation fields using the equity supplied by the caller. */
+export function buildPortfolioSnapshot<Cash extends number | Record<string, number>>(state: {
+  cash: Cash;
+  positions: readonly Position[];
+  cumulativeRealizedPnl: number;
+  totalEquity: number;
+  peakEquity: number;
+}) {
+  const positions: FormattedPosition[] = [];
+  let positionsValue = 0;
+  let unrealizedPnl = 0;
+  for (const position of state.positions) {
+    positions.push(formatPositionWithPnlPercent(position));
+    positionsValue += position.marketValue;
+    unrealizedPnl += position.unrealizedPnl;
+  }
+
+  return {
+    cash: state.cash,
+    positions,
+    positions_count: positions.length,
+    positions_value: positionsValue,
+    unrealized_pnl: unrealizedPnl,
+    realized_pnl: state.cumulativeRealizedPnl,
+    total_equity: state.totalEquity,
+    peak_equity: state.peakEquity,
+  };
+}
+
+export function getBacktestPortfolioSnapshot(simBroker: SimBroker) {
+  const state = simBroker.getPortfolioState();
+  const positions = Object.values(state.positions);
+  const initialCapital = simBroker.getConfig().initialCapital;
+  const totalEquity = state.cash + positions.reduce((sum, position) => sum + position.marketValue, 0);
+  const snapshot = buildPortfolioSnapshot({ ...state, positions, totalEquity });
+  return {
+    ...snapshot,
+    initial_capital: initialCapital,
+    unrealized_pnl_pct: toPercent(snapshot.unrealized_pnl, initialCapital),
+    realized_pnl_pct: toPercent(snapshot.realized_pnl, initialCapital),
+    drawdown_pct: state.peakEquity > 0
+      ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
+      : 0,
+    net_profit: state.cumulativeRealizedPnl,
   };
 }

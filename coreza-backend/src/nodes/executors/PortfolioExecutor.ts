@@ -21,9 +21,8 @@ import { createSuccessOutput, createErrorOutput, resultSuccess } from "../../uti
 import { Bar } from "../../backtest/simBroker/interfaces";
 import { parseBar, parsePrices } from "../../utils/barParser";
 import {
-  FormattedPosition,
-  buildBacktestPortfolioSnapshot,
-  formatPositionWithPnlPercent,
+  buildPortfolioSnapshot,
+  getBacktestPortfolioSnapshot,
   shapePositionQuery,
 } from "../../utils/portfolioHelpers";
 import { isOurOrder } from "../../utils/orderIdempotency";
@@ -330,7 +329,7 @@ export class PortfolioExecutor implements INodeExecutor {
 
     switch (operation) {
       case "get_portfolio":
-        return resultSuccess(buildBacktestPortfolioSnapshot(simBroker));
+        return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
       case "get_position":
         return this.backtestGetPosition(simBroker, symbol);
       case "update_mtm":
@@ -1416,7 +1415,7 @@ export class PortfolioExecutor implements INodeExecutor {
           "Provide either 'prices' map or both 'symbol' and 'currentBar' for update_mtm",
         );
     }
-    return resultSuccess(buildBacktestPortfolioSnapshot(simBroker));
+    return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
   }
 
   private backtestGetCash(simBroker: SimBroker): NodeResult {
@@ -1497,16 +1496,6 @@ export class PortfolioExecutor implements INodeExecutor {
   private getPortfolioSummaryFromState(
     state: BrokerPortfolioState,
   ): Record<string, any> {
-    const formattedPositions: FormattedPosition[] = [];
-    let positionsValue = 0;
-    let unrealizedPnl = 0;
-
-    for (const position of state.positions) {
-      formattedPositions.push(formatPositionWithPnlPercent(position));
-      positionsValue += position.marketValue;
-      unrealizedPnl += position.unrealizedPnl;
-    }
-
     const startingEquity = state.startingEquity;
     const tradeStats = this.calculateTradeAnalytics(
       state.trades,
@@ -1518,14 +1507,7 @@ export class PortfolioExecutor implements INodeExecutor {
         : undefined;
 
     return {
-      cash: state.cash,
-      positions: formattedPositions,
-      positions_count: state.positions.length,
-      positions_value: positionsValue,
-      unrealized_pnl: unrealizedPnl,
-      realized_pnl: state.cumulativeRealizedPnl,
-      total_equity: state.totalEquity,
-      peak_equity: state.peakEquity,
+      ...buildPortfolioSnapshot(state),
       initial_capital: startingEquity,
       starting_equity: startingEquity,
       total_return: totalReturn,

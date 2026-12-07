@@ -36,7 +36,7 @@ import { createSuccessOutput, createErrorOutput, resultFailure } from "../utils/
 import { discoverWarmupNodes } from "../nodes/executors/InitializeIndicatorsExecutor";
 import { IndicatorStateManager, requiredWarmupBars } from "../engine/indicatorStateManager";
 import { parseBar, parsePrices, toPercent } from "../utils/barParser";
-import { buildBacktestPortfolioSnapshot, formatPositionWithPnlPercent } from "../utils/portfolioHelpers";
+import { getBacktestPortfolioSnapshot, formatPositionWithPnlPercent } from "../utils/portfolioHelpers";
 
 import { BacktestSessionManager } from "./session";
 import { isReplayCandle, toMarketBarEnvelope } from "./simBroker/marketEnvelope";
@@ -1193,7 +1193,7 @@ export class BacktestExecutor implements INodeExecutor {
 
       switch (operation) {
         case "get_portfolio":
-          return resultSuccess(buildBacktestPortfolioSnapshot(simBroker));
+          return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
 
         case "get_position":
           return this.portfolioGetPosition(simBroker, symbol);
@@ -1280,7 +1280,7 @@ export class BacktestExecutor implements INodeExecutor {
     }
 
     // MTM was already applied in the main dispatch path
-    return resultSuccess(buildBacktestPortfolioSnapshot(simBroker));
+    return resultSuccess(getBacktestPortfolioSnapshot(simBroker));
   }
 
   private portfolioGetCash(simBroker: SimBroker): NodeResult {

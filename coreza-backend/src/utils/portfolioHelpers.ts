@@ -51,40 +51,49 @@ export function shapePositionQuery(
   };
 }
 
-/** Return the valuation fields shared by Get Portfolio and Update MTM in backtests. */
-export function buildBacktestPortfolioSnapshot(simBroker: SimBroker) {
-  const state = simBroker.getPortfolioState();
-  const positions = Object.values(state.positions);
-  const formattedPositions: FormattedPosition[] = [];
+/** Format the common valuation fields using the equity supplied by the caller. */
+export function buildPortfolioSnapshot<Cash extends number | Record<string, number>>(state: {
+  cash: Cash;
+  positions: readonly Position[];
+  cumulativeRealizedPnl: number;
+  totalEquity: number;
+  peakEquity: number;
+}) {
+  const positions: FormattedPosition[] = [];
   let positionsValue = 0;
-  let unrealizedPnlValue = 0;
-  const realizedPnlValue = state.cumulativeRealizedPnl;
-
-  for (const position of positions) {
-    formattedPositions.push(formatPositionWithPnlPercent(position));
+  let unrealizedPnl = 0;
+  for (const position of state.positions) {
+    positions.push(formatPositionWithPnlPercent(position));
     positionsValue += position.marketValue;
-    unrealizedPnlValue += position.unrealizedPnl;
+    unrealizedPnl += position.unrealizedPnl;
   }
 
-  const initialCapital = simBroker.getConfig().initialCapital;
-  const totalEquity = state.cash + positionsValue;
-  const drawdownPct =
-    state.peakEquity > 0
-      ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
-      : 0;
   return {
     cash: state.cash,
-    initial_capital: initialCapital,
-    positions: formattedPositions,
+    positions,
     positions_count: positions.length,
     positions_value: positionsValue,
-    unrealized_pnl_pct: toPercent(unrealizedPnlValue, initialCapital),
-    unrealized_pnl: unrealizedPnlValue,
-    realized_pnl_pct: toPercent(realizedPnlValue, initialCapital),
-    realized_pnl: realizedPnlValue,
-    total_equity: totalEquity,
+    unrealized_pnl: unrealizedPnl,
+    realized_pnl: state.cumulativeRealizedPnl,
+    total_equity: state.totalEquity,
     peak_equity: state.peakEquity,
-    drawdown_pct: drawdownPct,
+  };
+}
+
+export function getBacktestPortfolioSnapshot(simBroker: SimBroker) {
+  const state = simBroker.getPortfolioState();
+  const positions = Object.values(state.positions);
+  const initialCapital = simBroker.getConfig().initialCapital;
+  const totalEquity = state.cash + positions.reduce((sum, position) => sum + position.marketValue, 0);
+  const snapshot = buildPortfolioSnapshot({ ...state, positions, totalEquity });
+  return {
+    ...snapshot,
+    initial_capital: initialCapital,
+    unrealized_pnl_pct: toPercent(snapshot.unrealized_pnl, initialCapital),
+    realized_pnl_pct: toPercent(snapshot.realized_pnl, initialCapital),
+    drawdown_pct: state.peakEquity > 0
+      ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
+      : 0,
     net_profit: state.cumulativeRealizedPnl,
   };
 }

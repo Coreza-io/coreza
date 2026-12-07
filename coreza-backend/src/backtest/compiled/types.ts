@@ -119,8 +119,6 @@ export interface CompiledPlan {
   instructionTimingCount: Uint32Array;
   /** Ordered instructions in topological order */
   instructions: Instruction[];
-  /** Switch plans finish independent branches before reporting a node failure. */
-  hasSwitch?: boolean;
   /** Dense result array — one slot per node + extras for input/pinned */
   slots: any[];
   /** Activation flags — active[i] = 1 means instruction i should execute */

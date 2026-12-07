@@ -306,7 +306,6 @@ export function compilePlan(
 
   const plan: CompiledPlan = {
     instructions,
-    ...(hasSwitch ? { hasSwitch: true } : {}),
     barCount: 0,
     timingSampleRate:
       Number.isFinite(timingSampleRate) && timingSampleRate > 0

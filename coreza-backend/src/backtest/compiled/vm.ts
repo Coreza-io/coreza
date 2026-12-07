@@ -102,7 +102,7 @@ export async function runBar(
 
     const instr = instructions[i];
 
-    if ((plan.hasSwitch || observe || scheduled) && ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
+    if (ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
     const resolveStart = timingEnabled || observe ? performance.now() : 0;
     let execStart = resolveStart;
     let result: NodeResult;
@@ -121,10 +121,6 @@ export async function runBar(
     } catch (error) {
       result = error instanceof NodeResultError ? error.result
         : resultFailure(error instanceof Error ? error.message : String(error));
-      if (!plan.hasSwitch) {
-        observe?.(instr.node.id, result, performance.now() - execStart);
-        throw error;
-      }
     }
     if (timingEnabled || observe) {
       const elapsed = performance.now() - execStart;
@@ -143,9 +139,8 @@ export async function runBar(
     // Propagate activation to downstream nodes
     const activateStart = timingEnabled ? performance.now() : 0;
     if (isFailedResult(result)) {
-      // Owned sessions must propagate failures before reporting completion.
+      // Let other ready branches finish before the bar reports its first failure.
       if (throwOnNodeFailure) {
-        if (!plan.hasSwitch) throw new NodeResultError(result);
         deferredFailure ??= new NodeResultError(result);
       }
       if (timingEnabled) {
@@ -153,7 +148,7 @@ export async function runBar(
       }
       continue;
     }
-    if (plan.hasSwitch && result.control?.suppressRouting) continue;
+    if (result.control?.suppressRouting) continue;
     if (instr.op === OpCode.BRANCH) {
       // Conditional node: selectively activate based on result
       const resultData = result?.data;
@@ -243,6 +238,6 @@ export async function runBar(
     plan.vmTimingCount[1] += 1;
     plan.vmTimingCount[2] += 1;
   }
-  if (plan.hasSwitch && ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
+  if (ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
   if (deferredFailure) throw deferredFailure;
 }

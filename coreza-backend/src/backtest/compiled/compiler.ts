@@ -289,7 +289,10 @@ export function compilePlan(
     getAllNodeResults: () => {
       if (plan.nodeResultsDirty) {
         for (const [nodeId, slotIdx] of slotMap.entries()) {
-          plan.allNodeResultsCache[nodeId] = slots[slotIdx];
+          const result = slots[slotIdx];
+          // A queued node can run before an upstream node has produced a result.
+          if (useQueue && result === null) delete plan.allNodeResultsCache[nodeId];
+          else plan.allNodeResultsCache[nodeId] = result;
         }
         plan.nodeResultsDirty = false;
       }

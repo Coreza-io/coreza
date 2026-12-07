@@ -88,7 +88,7 @@ const statusConfig: Record<
 const fmt = (val: number | undefined, suffix = "", decimals = 2) =>
   val !== undefined && val !== null ? `${val.toFixed(decimals)}${suffix}` : "—";
 
-const formatExecutionTime = (startedAt?: string, completedAt?: string) => {
+const formatTotalTime = (startedAt?: string, completedAt?: string) => {
   if (!startedAt || !completedAt) return "—";
   const elapsedMs = Date.parse(completedAt) - Date.parse(startedAt);
   if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return "—";
@@ -321,7 +321,7 @@ const Backtests = ({ mode = "backtest" }: BacktestsProps) => {
                     <TableHead className="text-right">Total Return</TableHead>
                     <TableHead className="text-right">Sharpe Ratio</TableHead>
                     <TableHead className="text-right">Trades</TableHead>
-                    {!isLive && <TableHead className="text-right">Execution Time</TableHead>}
+                    {!isLive && <TableHead className="text-right">Total Time</TableHead>}
                     <TableHead>{isLive ? "Started / Ended" : "Created"}</TableHead>
                     <TableHead className="w-10"></TableHead>
                   </TableRow>
@@ -377,9 +377,7 @@ const Backtests = ({ mode = "backtest" }: BacktestsProps) => {
                       </TableCell>
                       {!isLive && (
                         <TableCell className="whitespace-nowrap text-right font-mono text-sm text-muted-foreground">
-                          {backtest.status === "completed"
-                            ? formatExecutionTime(backtest.execution_started_at, backtest.completed_at)
-                            : "—"}
+                          {formatTotalTime(backtest.started_at, backtest.completed_at)}
                         </TableCell>
                       )}
                       <TableCell className="text-sm text-muted-foreground">

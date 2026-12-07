@@ -68,15 +68,12 @@ export function compilePlan(
 ): CompiledPlan | null {
   const nodes = [...graph.nodeById.values()];
   const hasSwitch = nodes.some(node => node.name === "Switch");
-  // A single-entry graph without joins keeps the same ready order in the VM scan.
-  // Leave joins and pinned executable nodes to the dynamic runtime.
-  if (hasSwitch && (entryNodeIds.length !== 1 || nodes.some(node =>
-    graph.getIncomingEdges(node.id).length > 1 || Object.hasOwn(pinnedResults, node.id)
-  ))) return null;
+  const useQueue = nodes.some(node => node.values?.checkDependency) || (hasSwitch &&
+    (entryNodeIds.length > 1 || nodes.some(node => graph.getIncomingEdges(node.id).length > 1)));
+  // The dynamic runtime bypasses executor invocation for pins inside the strategy.
+  if ((hasSwitch || useQueue) && nodes.some(node => Object.hasOwn(pinnedResults, node.id))) return null;
   // The dynamic runtime owns per-node error continuation and its routing.
   if (nodes.some(node => node.values?.__continueOnError === true)) return null;
-  // Dependency skipping requires the dynamic runtime's queue ordering and input routing.
-  if (nodes.some(node => node.values?.checkDependency)) return null;
 
   for (const node of nodes) {
     if (INELIGIBLE_NODE_NAMES.has(node.name ?? "")) {
@@ -160,6 +157,11 @@ export function compilePlan(
   let dependencyGroupCount = 0;
 
   for (const nodeId of topoOrder) {
+    const index = nodeIdToInstrIndex.get(nodeId)!;
+    if (useQueue) {
+      requiredActivationCounts[index] = graph.requiredEdgeCounts.get(nodeId) ?? 0;
+      continue;
+    }
     const groups = new Map<string | WorkflowEdge, number>();
     const branchOrigins = graph.branchOrigins.get(nodeId);
     for (const edge of graph.getIncomingEdges(nodeId)) {
@@ -173,8 +175,7 @@ export function compilePlan(
       }
       dependencyGroupByEdge.set(edge, groupIndex);
     }
-    requiredActivationCounts[nodeIdToInstrIndex.get(nodeId)!] =
-      Math.max(1, groups.size);
+    requiredActivationCounts[index] = Math.max(1, groups.size);
   }
 
   for (const nodeId of topoOrder) {
@@ -192,14 +193,14 @@ export function compilePlan(
 
     if (isConditional) {
       const branchTargets: ActivationTarget[][] = [[], [], [], []];
-      const exactBranches: Instruction["exactBranches"] = node.name === "Switch"
+      const exactBranches: Instruction["exactBranches"] = node.name === "Switch" || useQueue
         ? { byHandle: new Map(), inEdgeOrder: [] }
         : undefined;
       for (const edge of graph.getOutgoingEdges(nodeId)) {
-        if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
+        if (graph.isSubNode(edge.source) || ((hasSwitch || useQueue) && graph.isSubNode(edge.target))) continue;
         const handle = edge.sourceHandle ?? "";
         const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
-        const dependencyGroupIndex = dependencyGroupByEdge.get(edge);
+        const dependencyGroupIndex = useQueue ? -1 : dependencyGroupByEdge.get(edge);
         if (targetInstrIdx === undefined || dependencyGroupIndex === undefined) continue;
         const target = {
           instructionIndex: targetInstrIdx,
@@ -235,9 +236,9 @@ export function compilePlan(
 
     const downstream: ActivationTarget[] = [];
     for (const edge of graph.getOutgoingEdges(nodeId)) {
-      if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
+      if (graph.isSubNode(edge.source) || ((hasSwitch || useQueue) && graph.isSubNode(edge.target))) continue;
       const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
-      const dependencyGroupIndex = dependencyGroupByEdge.get(edge);
+      const dependencyGroupIndex = useQueue ? -1 : dependencyGroupByEdge.get(edge);
       if (targetInstrIdx !== undefined && dependencyGroupIndex !== undefined) {
         downstream.push({
           instructionIndex: targetInstrIdx,
@@ -288,7 +289,10 @@ export function compilePlan(
     getAllNodeResults: () => {
       if (plan.nodeResultsDirty) {
         for (const [nodeId, slotIdx] of slotMap.entries()) {
-          plan.allNodeResultsCache[nodeId] = slots[slotIdx];
+          const result = slots[slotIdx];
+          // A queued node can run before an upstream node has produced a result.
+          if (useQueue && result === null) delete plan.allNodeResultsCache[nodeId];
+          else plan.allNodeResultsCache[nodeId] = result;
         }
         plan.nodeResultsDirty = false;
       }
@@ -306,6 +310,7 @@ export function compilePlan(
 
   const plan: CompiledPlan = {
     instructions,
+    ...(useQueue && { queuedExecution: { priorities: graph.orderedBranches?.priorities } }),
     barCount: 0,
     timingSampleRate:
       Number.isFinite(timingSampleRate) && timingSampleRate > 0

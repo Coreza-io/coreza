@@ -9,6 +9,7 @@
  */
 
 import { WorkflowNode, NodeResult } from "../../nodes/types";
+import type { BranchOrders } from "../../engine/branchOrder";
 import { ExecutionMode } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
 
@@ -88,7 +89,7 @@ export interface Instruction {
    * e.g. [falseTargets, trueTargets, defaultTargets, emptyTargets]
    */
   branchTargets?: ActivationTarget[][];
-  /** Exact Switch output handles and their targets in outgoing edge order. */
+  /** Exact conditional output handles and their targets in outgoing edge order. */
   exactBranches?: {
     byHandle: Map<string, ActivationTarget[]>;
     inEdgeOrder: Array<{ handle: string; target: ActivationTarget }>;
@@ -119,6 +120,8 @@ export interface CompiledPlan {
   instructionTimingCount: Uint32Array;
   /** Ordered instructions in topological order */
   instructions: Instruction[];
+  /** Use arrival order and preserve separate invocations when a scan cannot represent them. */
+  queuedExecution?: { priorities?: BranchOrders };
   /** Dense result array — one slot per node + extras for input/pinned */
   slots: any[];
   /** Activation flags — active[i] = 1 means instruction i should execute */

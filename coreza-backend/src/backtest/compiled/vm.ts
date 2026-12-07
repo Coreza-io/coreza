@@ -13,12 +13,14 @@ import { OpCode, BranchEnum, CompiledPlan, type ActivationTarget } from "./types
 import type { NodeResultObserver } from "../../engine/types";
 import type { NodeResult } from "../../nodes/types";
 import { selectConditionalHandles } from "../../engine/graphRuntime";
+import { NodeQueueManager } from "../../engine/nodeQueueManager";
 
 /**
  * Compiled Plan VM
  * ================
  * The tight per-bar execution loop uses dense typed dependency counters
- * and a single topological scan.
+ * and a single topological scan. Plans with dependency skipping or Switch joins
+ * use the backtest runtime's ready queue to preserve individual arrivals.
  *
  * Per-bar cost:
  * - active.fill(0)             → single native memset
@@ -42,7 +44,8 @@ export async function runBar(
     requiredActivationCounts, activeInputSlots, entryIndices, inputSlot, ctx,
   } = plan;
   const len = instructions.length;
-  let deferredFailure: NodeResultError | undefined;
+  const ready = plan.queuedExecution ? new NodeQueueManager() : undefined;
+  let firstFailure: { index: number; error: NodeResultError } | undefined;
 
   // ── Reset ─────────────────────────────────────────────────────────
   active.fill(0);
@@ -65,8 +68,20 @@ export async function runBar(
     activationCounts[index] += 1;
     if (activationCounts[index] >= requiredActivationCounts[index]) active[index] = 1;
   };
-  const activateTarget = (target: ActivationTarget): void =>
-    activate(target.instructionIndex, target.dependencyGroupIndex, target.inputSlot);
+  const activateTarget = (target: ActivationTarget): void => {
+    const index = target.instructionIndex;
+    if (!ready) {
+      activate(index, target.dependencyGroupIndex, target.inputSlot);
+      return;
+    }
+
+    // Match BacktestExecutionRuntime: count every arrival and pass along its input.
+    const arrivals = ++activationCounts[index];
+    const node = instructions[index].node;
+    if (node.values?.checkDependency || arrivals >= requiredActivationCounts[index]) {
+      ready.enqueue({ nodeId: node.id, input: slots[target.inputSlot] });
+    }
+  };
 
 
   // ── Write bar input ───────────────────────────────────────────────
@@ -89,16 +104,21 @@ export async function runBar(
     }
     // The consolidator already produced this result. Its input edges were
     // satisfied on the original candle, and are not part of this dispatch.
-    active[index] = 1;
+    if (ready) ready.enqueue({ nodeId: scheduled.nodeId });
+    else active[index] = 1;
   } else {
     for (let e = 0; e < entryIndices.length; e++) {
-      activate(entryIndices[e], -1, inputSlot);
+      const index = entryIndices[e];
+      if (ready) ready.enqueue({ nodeId: instructions[index].node.id, input: barInput });
+      else activate(index, -1, inputSlot);
     }
   }
 
-  // ── Execute instruction scan ──────────────────────────────────────
-  for (let i = 0; i < len; i++) {
-    if (!active[i]) continue;
+  let scanIndex = 0;
+  while (ready ? ready.length > 0 : scanIndex < len) {
+    const invocation = ready?.dequeue(plan.queuedExecution?.priorities);
+    const i = invocation ? plan.nodeIdToInstrIndex.get(invocation.nodeId)! : scanIndex++;
+    if (!invocation && !active[i]) continue;
 
     const instr = instructions[i];
 
@@ -114,7 +134,8 @@ export async function runBar(
         if (timingEnabled) resolveParamsMs += performance.now() - resolveStart;
         if (timingEnabled || observe) execStart = performance.now();
 
-        const execution = instr.exec(instr.node, slots[activeInputSlots[i]], params, ctx);
+        const input = invocation ? invocation.input : slots[activeInputSlots[i]];
+        const execution = instr.exec(instr.node, input, params, ctx);
         // Sync adapters retain the thenable guard for contract regressions.
         result = instr.isAsyncNode ? await execution : (execution as NodeResult);
       }
@@ -140,8 +161,8 @@ export async function runBar(
     const activateStart = timingEnabled ? performance.now() : 0;
     if (isFailedResult(result)) {
       // Let other ready branches finish before the bar reports its first failure.
-      if (throwOnNodeFailure) {
-        deferredFailure ??= new NodeResultError(result);
+      if (throwOnNodeFailure && (!firstFailure || firstFailure.index === i)) {
+        firstFailure = { index: i, error: new NodeResultError({ ...result }) };
       }
       if (timingEnabled) {
         activateMs += performance.now() - activateStart;
@@ -239,5 +260,5 @@ export async function runBar(
     plan.vmTimingCount[2] += 1;
   }
   if (ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
-  if (deferredFailure) throw deferredFailure;
+  if (firstFailure) throw firstFailure.error;
 }

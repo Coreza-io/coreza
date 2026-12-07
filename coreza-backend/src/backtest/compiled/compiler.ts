@@ -68,8 +68,11 @@ export function compilePlan(
 ): CompiledPlan | null {
   const nodes = [...graph.nodeById.values()];
   const hasSwitch = nodes.some(node => node.name === "Switch");
-  // Pins within the graph bypass executor invocation in the dynamic runtime.
-  if (hasSwitch && nodes.some(node => Object.hasOwn(pinnedResults, node.id))) return null;
+  // A single-entry graph without joins keeps the same ready order in the VM scan.
+  // Leave joins and pinned executable nodes to the dynamic runtime.
+  if (hasSwitch && (entryNodeIds.length !== 1 || nodes.some(node =>
+    graph.getIncomingEdges(node.id).length > 1 || Object.hasOwn(pinnedResults, node.id)
+  ))) return null;
   // The dynamic runtime owns per-node error continuation and its routing.
   if (nodes.some(node => node.values?.__continueOnError === true)) return null;
   // Dependency skipping requires the dynamic runtime's queue ordering and input routing.
@@ -162,7 +165,7 @@ export function compilePlan(
     const branchOrigins = graph.branchOrigins.get(nodeId);
     for (const edge of graph.getIncomingEdges(nodeId)) {
       if (graph.isSubNode(edge.source)) continue;
-      const origin = hasSwitch ? undefined : branchOrigins?.get(edge.id);
+      const origin = branchOrigins?.get(edge.id);
       const groupKey = origin ? `branch:${origin.ifNodeId}` : `edge:${edge.id}`;
       let groupIndex = groups.get(groupKey);
       if (groupIndex === undefined) {
@@ -190,7 +193,7 @@ export function compilePlan(
 
     if (isConditional) {
       const branchTargets: ActivationTarget[][] = [[], [], [], []];
-      const exactBranches: Instruction["exactBranches"] = hasSwitch
+      const exactBranches: Instruction["exactBranches"] = node.name === "Switch"
         ? { byHandle: new Map(), inEdgeOrder: [] }
         : undefined;
       for (const edge of graph.getOutgoingEdges(nodeId)) {
@@ -304,7 +307,7 @@ export function compilePlan(
 
   const plan: CompiledPlan = {
     instructions,
-    ...(hasSwitch ? { switchRouting: { priorities: graph.orderedBranches?.priorities } } : {}),
+    ...(hasSwitch ? { hasSwitch: true } : {}),
     barCount: 0,
     timingSampleRate:
       Number.isFinite(timingSampleRate) && timingSampleRate > 0

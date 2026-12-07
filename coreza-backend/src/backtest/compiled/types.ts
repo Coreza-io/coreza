@@ -1,4 +1,3 @@
-import type { BranchOrders } from "../../engine/branchOrder";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -120,8 +119,8 @@ export interface CompiledPlan {
   instructionTimingCount: Uint32Array;
   /** Ordered instructions in topological order */
   instructions: Instruction[];
-  /** Switch graphs use the dynamic backtest runtime's ready order and edge counts. */
-  switchRouting?: { priorities?: BranchOrders };
+  /** Switch plans finish independent branches before reporting a node failure. */
+  hasSwitch?: boolean;
   /** Dense result array — one slot per node + extras for input/pinned */
   slots: any[];
   /** Activation flags — active[i] = 1 means instruction i should execute */

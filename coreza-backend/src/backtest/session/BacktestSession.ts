@@ -689,7 +689,7 @@ export class BacktestSession {
         }
       }
     } catch (error) {
-      strategyError = this.compiledPlan?.switchRouting && error instanceof NodeResultError
+      strategyError = this.compiledPlan?.hasSwitch && error instanceof NodeResultError
         ? { code: "NODE_FAILED", message: error.result.error || "Workflow completed with failures", phase: "execute" }
         : toExecutionError(error, "execute");
     } finally {

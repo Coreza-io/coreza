@@ -10,7 +10,7 @@ import type { BranchOrderEntry } from "../../engine/graphRuntime";
 import { WorkflowRun } from "../../engine/workflowRun";
 import { toExecutionError, type ExecutionError } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
-import { BacktestBarCapture, BacktestBarHistory } from "./BacktestBarHistory";
+import { BacktestBarHistory } from "./BacktestBarHistory";
 import { compilePlan, runBar, CompiledPlan } from "../compiled";
 import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
@@ -56,6 +56,12 @@ interface PendingConsolidatorClose {
   context: MultiBarExecutionContext;
 }
 
+interface InitializationTiming {
+  totalMs: number;
+  candleFetchMs: number;
+  dataPreparationMs: number;
+}
+
 export type BacktestSessionStatus = "ready" | "running" | "finished";
 
 export class BacktestSession {
@@ -70,10 +76,12 @@ export class BacktestSession {
   indicatorsReadyAtStart = 0;
   editorConsolidatorScope = randomUUID();
   private abortController = new AbortController();
+  private cancelled = false;
   private eventIndex = 0;
   private indicatorWarmupCompleted = false;
   readonly totalBars: number;
   private currentSymbolIndex = 0;
+  private initializationTiming?: InitializationTiming;
   private stepping = false;
   private initializing = false;
   get isExecuting(): boolean {
@@ -125,6 +133,7 @@ export class BacktestSession {
   };
   private perf = {
     totalStart: 0,
+    compilationMs: 0,
     mode: "ENGINE" as "COMPILED" | "ENGINE",
     simBrokerOnBarMs: 0,
     resetMs: 0,
@@ -366,6 +375,10 @@ export class BacktestSession {
     }
   }
 
+  setInitializationTiming(timing: InitializationTiming): void {
+    this.initializationTiming = timing;
+  }
+
   private async initializeState(): Promise<void> {
     await this.run.initialize();
     await this.initializeIndicatorStates();
@@ -480,16 +493,20 @@ export class BacktestSession {
     this.perf.yieldCount += 1;
   }
 
-  private logRunAllBenchmark(elapsed: number): void {
+  private logRunAllBenchmark(
+    elapsed: number, completedStrategyTimestamps: number, outcome: "success" | "failed" | "cancelled",
+  ): void {
     const p = this.perf;
+    const history = this.barHistory?.metrics.summary();
+    const captureMs = history?.observeMs ?? 0;
+    // The observer runs inside executeLoopMs and recordMs includes inline flush waits.
+    const historyMs = history ? history.captureSetupMs + captureMs + history.recordMs + history.finalDrainMs : 0;
     const hotPathTrackedMs =
       p.simBrokerOnBarMs +
       p.resetMs +
-      p.executeLoopMs +
+      (p.executeLoopMs - captureMs) +
       p.contextBuildMs +
       p.equitySnapshotMs +
-      p.buildResultMs +
-      p.storeClearMs +
       p.symbolEventBuildMs +
       p.snapshotTimestampMs;
     const runnerControlMs =
@@ -497,17 +514,25 @@ export class BacktestSession {
     const finalizeMs = p.finalizeMs + p.timingPersistMs + p.progressCleanupMs;
     const unknownMs = Math.max(
       0,
-      elapsed - hotPathTrackedMs - runnerControlMs - finalizeMs,
+      elapsed - p.compilationMs - hotPathTrackedMs - runnerControlMs - finalizeMs - historyMs,
     );
+    const percent = (ms: number) => `${(elapsed > 0 ? ms / elapsed * 100 : 0).toFixed(1)}%`;
     const timing = this.run.getNodeTiming();
     console.log(`[BacktestBenchmark] Mode: ${p.mode}`, {
+      backtestId: this.backtestId,
+      outcome,
       totalRuntimeMs: +elapsed.toFixed(1),
+      initialization: this.initializationTiming,
+      historyEnabled: !!history,
+      ...(history && { history }),
       totalBars: this.totalBars,
-      barsPerSec: +(this.totalBars / (elapsed / 1000)).toFixed(0),
-      symbolsPerSec: +(p.symbolExecutions / (elapsed / 1000)).toFixed(0),
-      avgPerBarMs: +(elapsed / this.totalBars).toFixed(4),
+      barsPerSec: elapsed > 0 ? +(completedStrategyTimestamps / (elapsed / 1000)).toFixed(0) : 0,
+      symbolsPerSec: elapsed > 0 ? +(p.symbolExecutions / (elapsed / 1000)).toFixed(0) : 0,
+      avgPerBarMs: completedStrategyTimestamps > 0 ? +(elapsed / completedStrategyTimestamps).toFixed(4) : null,
       breakdown: {
+        compilationMs: +p.compilationMs.toFixed(1),
         hotPathTrackedMs: +hotPathTrackedMs.toFixed(1),
+        historyMs: +historyMs.toFixed(1),
         runnerControlMs: +runnerControlMs.toFixed(1),
         finalizeMs: +finalizeMs.toFixed(1),
         unknownMs: +unknownMs.toFixed(1),
@@ -516,9 +541,11 @@ export class BacktestSession {
           symbolEventBuildMs: +p.symbolEventBuildMs.toFixed(1),
           contextBuildMs: +p.contextBuildMs.toFixed(1),
           executeLoopMs: +p.executeLoopMs.toFixed(1),
+          strategyLoopMs: +Math.max(0, p.executeLoopMs - p.buildResultMs - captureMs).toFixed(1),
+          executeLoopResultBuildMs: +p.buildResultMs.toFixed(1),
+          executeLoopHistoryCaptureMs: +captureMs.toFixed(1),
           resetMs: +p.resetMs.toFixed(1),
-          buildResultMs: +p.buildResultMs.toFixed(1),
-          storeClearMs: +p.storeClearMs.toFixed(1),
+          resetStoreClearMs: +p.storeClearMs.toFixed(1),
           snapshotTimestampMs: +p.snapshotTimestampMs.toFixed(1),
           equitySnapshotMs: +p.equitySnapshotMs.toFixed(1),
         },
@@ -536,12 +563,15 @@ export class BacktestSession {
         },
       },
       pctBreakdown: {
-        hotPathTracked: `${((hotPathTrackedMs / elapsed) * 100).toFixed(1)}%`,
-        runnerControl: `${((runnerControlMs / elapsed) * 100).toFixed(1)}%`,
-        finalize: `${((finalizeMs / elapsed) * 100).toFixed(1)}%`,
-        unknown: `${((unknownMs / elapsed) * 100).toFixed(1)}%`,
+        compilation: percent(p.compilationMs),
+        hotPathTracked: percent(hotPathTrackedMs),
+        history: percent(historyMs),
+        runnerControl: percent(runnerControlMs),
+        finalize: percent(finalizeMs),
+        unknown: percent(unknownMs),
       },
       symbolExecutions: p.symbolExecutions,
+      completedStrategyTimestamps,
     });
     if (this.compiledPlan && this.compiledPlan.timingSampleRate > 0) {
       const sampled: Record<
@@ -587,14 +617,19 @@ export class BacktestSession {
         vmTiming,
       );
     }
-    console.log(
-      `[BacktestSession] runAll completed for ${this.backtestId}${this.compiledPlan ? " (compiled plan)" : " (dynamic engine)"}`,
-      timing,
-    );
+    if (outcome === "success") {
+      console.log(
+        `[BacktestSession] runAll completed for ${this.backtestId}${this.compiledPlan ? " (compiled plan)" : " (dynamic engine)"}`,
+        timing,
+      );
+    }
   }
 
   private async executeTimestamp(event: MultiBarEvent): Promise<void> {
     const symbols = this.currentSymbolIndex ? event.symbols.slice(this.currentSymbolIndex) : event.symbols;
+    const history = this.barHistory;
+    const phase = event.isWarmingUp ? "warmup" : "strategy";
+    if (history) history.metrics.alignedTimestamps[phase]++;
     let t0 = performance.now();
 
     for (const symbol of symbols) {
@@ -637,23 +672,30 @@ export class BacktestSession {
       this.perf.contextBuildMs += performance.now() - t0;
 
       this.abortController.signal.throwIfAborted();
-      if (this.barHistory && !this.barHistory.failure) {
-        await this.executeCapturedBar(this.barHistory, symbolEvent, event.timestamp);
+      if (history) history.metrics.eligibleSymbolInvocations[phase]++;
+      if (history && !history.failure) {
+        await this.executeCapturedBar(history, symbolEvent, event.timestamp, phase === "warmup");
       } else if (this.compiledPlan) {
         t0 = performance.now();
         this.reusableBarInput.data = symbolEvent;
-        await runBar(this.compiledPlan, this.reusableBarInput, true);
-        this.perf.executeLoopMs += performance.now() - t0;
+        try {
+          await runBar(this.compiledPlan, this.reusableBarInput, true);
+        } finally {
+          this.perf.executeLoopMs += performance.now() - t0;
+        }
       } else {
         t0 = performance.now();
         this.run.resetForNextBar();
         this.perf.resetMs += performance.now() - t0;
         this.perf.storeClearMs += this.run.lastStoreClearMs;
         t0 = performance.now();
-        const result = await this.run.executeFromEntries({ data: symbolEvent }, this.entryNodeIds);
-        this.perf.buildResultMs += this.run.lastBuildResultMs;
-        if (!result.success) throw new Error(result.error?.message ?? "Backtest strategy failed");
-        this.perf.executeLoopMs += performance.now() - t0;
+        try {
+          const result = await this.run.executeFromEntries({ data: symbolEvent }, this.entryNodeIds);
+          this.perf.buildResultMs += this.run.lastBuildResultMs;
+          if (!result.success) throw new Error(result.error?.message ?? "Backtest strategy failed");
+        } finally {
+          this.perf.executeLoopMs += performance.now() - t0;
+        }
       }
 
       this.perf.symbolExecutions += 1;
@@ -669,10 +711,10 @@ export class BacktestSession {
   }
 
   private async executeCapturedBar(
-    history: BacktestBarHistory, event: BarEvent, eventTimestamp: string,
+    history: BacktestBarHistory, event: BarEvent, eventTimestamp: string, isWarmingUp: boolean,
   ): Promise<void> {
-    const capture = new BacktestBarCapture();
-    const startedAt = performance.now();
+    const capture = history.createCapture(isWarmingUp);
+    let startedAt = performance.now();
     let strategyError: ExecutionError | undefined;
     try {
       if (this.compiledPlan) {
@@ -680,6 +722,9 @@ export class BacktestSession {
         await runBar(this.compiledPlan, this.reusableBarInput, true, capture.observe);
       } else {
         this.run.resetForNextBar();
+        const resetFinishedAt = performance.now();
+        this.perf.resetMs += resetFinishedAt - startedAt;
+        startedAt = resetFinishedAt;
         this.perf.storeClearMs += this.run.lastStoreClearMs;
         this.run.setNodeResultObserver(capture.observe);
         const result = await this.run.executeFromEntries({ data: event }, this.entryNodeIds);
@@ -788,15 +833,32 @@ export class BacktestSession {
   }
 
   async runAll(): Promise<void> {
+    const previousPerf = this.perf;
+    const wasExecuting = this.isExecuting;
+    const startIndex = this.currentIndex;
+    const startedAt = performance.now();
+    let failed = false;
     try {
       await this.runBatch();
     } catch (error) {
+      failed = true;
       const historyFailure = this.barHistory?.failure;
       if (historyFailure) {
         const executionError = error instanceof Error ? error.message : String(error);
         throw new Error(`${historyFailure.message}. Backtest: ${executionError}`, { cause: error });
       }
       throw error;
+    } finally {
+      const ranBatch = this.perf !== previousPerf;
+      if (!wasExecuting && (ranBatch || (this.cancelled && previousPerf.totalStart === 0))) {
+        const batchFailed = failed || !!this.barHistory?.failure;
+        const outcome = this.cancelled ? "cancelled" : batchFailed ? "failed" : "success";
+        this.logRunAllBenchmark(
+          performance.now() - (ranBatch ? this.perf.totalStart : startedAt),
+          this.currentIndex - startIndex,
+          outcome,
+        );
+      }
     }
     if (this.barHistory?.failure) throw this.barHistory.failure;
   }
@@ -815,13 +877,15 @@ export class BacktestSession {
 
     // Manual BacktestInit/OnBar sessions do not need strategy compilation.
     // Promote the same session lazily only at the explicit historical entry point.
+    const totalStart = performance.now();
     this.tryCompilePlan();
 
     this.stepping = true;
     try {
       const signal = this.abortController.signal;
       this.perf = {
-        totalStart: performance.now(),
+        totalStart,
+        compilationMs: performance.now() - totalStart,
         mode: this.compiledPlan ? "COMPILED" : "ENGINE",
         simBrokerOnBarMs: 0,
         resetMs: 0,
@@ -867,6 +931,7 @@ export class BacktestSession {
           lastProgressTime = now;
         }
         if (this.eventIndex < this.bars.length && !signal.aborted) await this.yieldToEventLoop();
+        this.barHistory?.metrics.sampleProcessMemory();
       }
       if (this.strategyStartTime !== undefined && !signal.aborted) {
         await this.scanWarmupConsolidators(Math.min(this.strategyStartTime, Date.now()));
@@ -878,7 +943,7 @@ export class BacktestSession {
       this.status = "finished";
       this.setPhase("finished");
       try {
-        if (this.barHistory) await this.barHistory.flush();
+        if (this.barHistory) await this.barHistory.flush(true);
       } finally {
         this.stepping = false;
       }
@@ -886,7 +951,6 @@ export class BacktestSession {
 
     this.abortController.signal.throwIfAborted();
     await this.finalize();
-    this.logRunAllBenchmark(performance.now() - this.perf.totalStart);
   }
 
   getLatestNodeSnapshots(): Record<string, NodeResult> {
@@ -931,6 +995,7 @@ export class BacktestSession {
     this.indicatorsReadyAtStart = 0;
     this.editorConsolidatorScope = randomUUID();
     this.abortController = new AbortController();
+    this.cancelled = false;
 
     BacktestExecutor.resetBacktestState(this.backtestId);
     this.run.destroy();
@@ -963,6 +1028,7 @@ export class BacktestSession {
   }
 
   cancel(reason?: unknown): void {
+    if (!this.abortController.signal.aborted) this.cancelled = true;
     this.abortController.abort(reason);
     if (!this.isExecuting) {
       this.status = "finished";

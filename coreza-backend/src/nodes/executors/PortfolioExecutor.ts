@@ -19,9 +19,10 @@ import { PortfolioManager } from "../../simulation/PortfolioManager";
 import { decimal } from "../../portfolio/decimal";
 import { createSuccessOutput, createErrorOutput, resultSuccess } from "../../utils/nodeResultHelpers";
 import { Bar } from "../../backtest/simBroker/interfaces";
-import { parseBar, parsePrices, toPercent } from "../../utils/barParser";
+import { parseBar, parsePrices } from "../../utils/barParser";
 import {
   FormattedPosition,
+  buildBacktestPortfolioSnapshot,
   formatPositionWithPnlPercent,
   shapePositionQuery,
 } from "../../utils/portfolioHelpers";
@@ -329,7 +330,7 @@ export class PortfolioExecutor implements INodeExecutor {
 
     switch (operation) {
       case "get_portfolio":
-        return this.backtestGetAll(simBroker);
+        return resultSuccess(buildBacktestPortfolioSnapshot(simBroker));
       case "get_position":
         return this.backtestGetPosition(simBroker, symbol);
       case "update_mtm":
@@ -1391,69 +1392,6 @@ export class PortfolioExecutor implements INodeExecutor {
 
   // ============== BACKTEST HELPERS ==============
 
-  private backtestPortfolioSnapshot(simBroker: SimBroker) {
-    const state = simBroker.getPortfolioState();
-    const positions = Object.values(state.positions);
-    const formattedPositions: FormattedPosition[] = [];
-    let positionsValue = 0;
-    let unrealizedPnlValue = 0;
-    const realizedPnlValue = state.cumulativeRealizedPnl;
-
-    for (const position of positions) {
-      formattedPositions.push(formatPositionWithPnlPercent(position));
-      positionsValue += position.marketValue;
-      unrealizedPnlValue += position.unrealizedPnl;
-    }
-
-    const initialCapital = simBroker.getConfig().initialCapital;
-    const totalEquity = state.cash + positionsValue;
-    const drawdownPct =
-      state.peakEquity > 0
-        ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
-        : 0;
-    return {
-      cash: state.cash,
-      initial_capital: initialCapital,
-      positions: formattedPositions,
-      positions_count: positions.length,
-      positions_value: positionsValue,
-      unrealized_pnl_pct: toPercent(unrealizedPnlValue, initialCapital),
-      unrealized_pnl: unrealizedPnlValue,
-      realized_pnl_pct: toPercent(realizedPnlValue, initialCapital),
-      realized_pnl: realizedPnlValue,
-      total_equity: totalEquity,
-      peak_equity: state.peakEquity,
-      drawdown_pct: drawdownPct,
-      net_profit: state.cumulativeRealizedPnl,
-    };
-  }
-
-  private backtestGetAll(simBroker: SimBroker): NodeResult {
-    const portfolio = this.backtestPortfolioSnapshot(simBroker);
-    const pendingOrders = simBroker.getOpenOrders();
-    const tradeStats = simBroker.getTradeAnalytics();
-    return resultSuccess({
-      ...portfolio,
-      trades_count: tradeStats.totalTrades,
-      total_trades: tradeStats.totalTrades,
-      profitable_trades: tradeStats.profitableTrades,
-      losing_trades: tradeStats.losingTrades,
-      win_rate: tradeStats.winRate,
-      profit_factor: Number.isFinite(tradeStats.profitFactor)
-        ? tradeStats.profitFactor
-        : null,
-      avg_win: tradeStats.avgWin,
-      avg_loss: tradeStats.avgLoss,
-      largest_win: tradeStats.largestWin,
-      largest_loss: tradeStats.largestLoss,
-      average_trade_return: tradeStats.averageTradeReturn,
-      expectancy: tradeStats.expectancy,
-      pending_orders: pendingOrders,
-      pending_orders_count: pendingOrders.length,
-      trades: simBroker.getTrades(),
-    });
-  }
-
   private backtestGetPosition(
     simBroker: SimBroker,
     symbol?: string,
@@ -1478,7 +1416,7 @@ export class PortfolioExecutor implements INodeExecutor {
           "Provide either 'prices' map or both 'symbol' and 'currentBar' for update_mtm",
         );
     }
-    return resultSuccess(this.backtestPortfolioSnapshot(simBroker));
+    return resultSuccess(buildBacktestPortfolioSnapshot(simBroker));
   }
 
   private backtestGetCash(simBroker: SimBroker): NodeResult {
@@ -1517,7 +1455,13 @@ export class PortfolioExecutor implements INodeExecutor {
   private backtestGetTrades(simBroker: SimBroker): NodeResult {
     const state = simBroker.getPortfolioState();
     const trades = simBroker.getTrades();
-    const { profitableTrades: winningTrades, losingTrades } = simBroker.getTradeAnalytics();
+    let winningTrades = 0;
+    let losingTrades = 0;
+
+    for (const trade of trades) {
+      if (trade.netPnl > 0) winningTrades += 1;
+      else if (trade.netPnl < 0) losingTrades += 1;
+    }
 
     return resultSuccess({
       trades,

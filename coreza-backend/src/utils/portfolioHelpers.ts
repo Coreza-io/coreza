@@ -8,7 +8,7 @@
  * See the LICENSE file for details.
  */
 
-import { Position } from "../backtest/simBroker";
+import type { Position, SimBroker } from "../backtest/simBroker";
 import { toPercent } from "./barParser";
 
 export interface FormattedPosition extends Position {
@@ -48,5 +48,43 @@ export function shapePositionQuery(
     has_position: formattedPositions.length > 0,
     count: formattedPositions.length,
     position: formattedPositions[0] ?? null,
+  };
+}
+
+/** Return the valuation fields shared by Get Portfolio and Update MTM in backtests. */
+export function buildBacktestPortfolioSnapshot(simBroker: SimBroker) {
+  const state = simBroker.getPortfolioState();
+  const positions = Object.values(state.positions);
+  const formattedPositions: FormattedPosition[] = [];
+  let positionsValue = 0;
+  let unrealizedPnlValue = 0;
+  const realizedPnlValue = state.cumulativeRealizedPnl;
+
+  for (const position of positions) {
+    formattedPositions.push(formatPositionWithPnlPercent(position));
+    positionsValue += position.marketValue;
+    unrealizedPnlValue += position.unrealizedPnl;
+  }
+
+  const initialCapital = simBroker.getConfig().initialCapital;
+  const totalEquity = state.cash + positionsValue;
+  const drawdownPct =
+    state.peakEquity > 0
+      ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
+      : 0;
+  return {
+    cash: state.cash,
+    initial_capital: initialCapital,
+    positions: formattedPositions,
+    positions_count: positions.length,
+    positions_value: positionsValue,
+    unrealized_pnl_pct: toPercent(unrealizedPnlValue, initialCapital),
+    unrealized_pnl: unrealizedPnlValue,
+    realized_pnl_pct: toPercent(realizedPnlValue, initialCapital),
+    realized_pnl: realizedPnlValue,
+    total_equity: totalEquity,
+    peak_equity: state.peakEquity,
+    drawdown_pct: drawdownPct,
+    net_profit: state.cumulativeRealizedPnl,
   };
 }

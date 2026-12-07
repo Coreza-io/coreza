@@ -1,7 +1,7 @@
-# Backtest Portfolio MTM output
+# Backtest Portfolio output
 
-**Update MTM** returns portfolio values such as cash, positions, P&L, and equity. This applies to **Portfolio** in Backtest mode and to **Backtest Portfolio**. The output omits pending orders, closed-trade records, and trade statistics.
+**Get Portfolio** and **Update MTM** return the same valuation snapshot in **Portfolio** Backtest mode and in **Backtest Portfolio**. It contains cash, positions, P&L, equity, and drawdown.
 
-If an existing workflow reads trade fields from Update MTM, use **Get Portfolio** on a **Portfolio** node in Backtest mode for statistics such as trade count, win rate, and profit factor. Use **Get Trades** for individual trade records. Use **Get Pending Orders** on a **Backtest Portfolio** node or **Get Portfolio** on a **Portfolio** node in Backtest mode for pending orders.
+Use **Get Trades** for individual closed trades and win/loss counts. Use **Get Pending Orders** on a **Backtest Portfolio** node for pending orders. Final trade statistics are available in the completed Backtest report.
 
-Existing history rows keep their stored outputs. Final trades are available on the **Trades** tab of a completed Backtest report.
+If an existing workflow reads order or trade fields from Get Portfolio or Update MTM, update those references to use the relevant operation. Existing execution history keeps its stored outputs.

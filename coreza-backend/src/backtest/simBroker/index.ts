@@ -149,10 +149,6 @@ export class SimBroker {
 
   // IN-MEMORY STATE - no Redis!
   private state: PortfolioState;
-  private readonly tradeTotals = {
-    totalTrades: 0, netProfit: 0, profitableTrades: 0, losingTrades: 0,
-    sumWins: 0, sumLosses: 0, largestWin: 0, largestLoss: 0,
-  };
 
   constructor(backtestId: string, config: Partial<SimBrokerConfig> = {}) {
     this.backtestId = backtestId;
@@ -216,7 +212,7 @@ export class SimBroker {
   /**
    * Get portfolio state - SYNCHRONOUS (direct memory access)
    */
-  getPortfolioState(): Readonly<Omit<PortfolioState, "trades"> & { trades: readonly Readonly<Trade>[] }> {
+  getPortfolioState(): PortfolioState {
     return this.state;
   }
 
@@ -1054,10 +1050,6 @@ export class SimBroker {
       this.tradeIdCounter = before.tradeCounter;
       throw error;
     }
-
-    // Closing fills can append one trade. Count it only after financial validation.
-    const closedTrade = this.state.trades[before.trades];
-    if (closedTrade) this.recordClosedTrade(closedTrade.netPnl);
   }
 
   private applyFillUnchecked(
@@ -1579,39 +1571,8 @@ export class SimBroker {
     return this.state.tickets;
   }
 
-  getTrades(): readonly Readonly<Trade>[] {
+  getTrades(): Trade[] {
     return this.state.trades;
-  }
-
-  private recordClosedTrade(pnl: number): void {
-    const totals = this.tradeTotals;
-    totals.totalTrades += 1;
-    totals.netProfit += pnl;
-    if (pnl > 0) {
-      totals.profitableTrades += 1;
-      totals.sumWins += pnl;
-      totals.largestWin = Math.max(totals.largestWin, pnl);
-    } else if (pnl < 0) {
-      totals.losingTrades += 1;
-      totals.sumLosses += pnl;
-      totals.largestLoss = Math.min(totals.largestLoss, pnl);
-    }
-  }
-
-  getTradeAnalytics() {
-    const { totalTrades, netProfit, profitableTrades, losingTrades, sumWins, sumLosses, largestWin, largestLoss } = this.tradeTotals;
-    const initialCapital = this.config.initialCapital;
-    const lossesAbs = Math.abs(sumLosses);
-    return {
-      totalTrades, netProfit, profitableTrades, losingTrades, largestWin, largestLoss,
-      winRate: totalTrades > 0 ? (profitableTrades / totalTrades) * 100 : 0,
-      profitFactor: lossesAbs > 0 ? sumWins / lossesAbs : sumWins > 0 ? Infinity : 0,
-      avgWin: profitableTrades > 0 ? sumWins / profitableTrades : 0,
-      avgLoss: losingTrades > 0 ? sumLosses / losingTrades : 0,
-      averageTradeReturn: totalTrades > 0 && initialCapital && initialCapital > 0
-        ? (netProfit / initialCapital) * 100 / totalTrades : 0,
-      expectancy: totalTrades > 0 ? netProfit / totalTrades : 0,
-    };
   }
 
   getEquityCurve(): EquityPoint[] {

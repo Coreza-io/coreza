@@ -1199,7 +1199,7 @@ export class BacktestExecutor implements INodeExecutor {
           return this.portfolioGetPosition(simBroker, symbol);
 
         case "update_mtm":
-          return this.portfolioUpdateMTM(simBroker, symbol, currentBar, prices);
+          return this.portfolioUpdateMTM(simBroker, symbol, currentBar, prices, params.mtmOutput === "summary");
 
         case "get_cash":
           return this.portfolioGetCash(simBroker);
@@ -1222,7 +1222,7 @@ export class BacktestExecutor implements INodeExecutor {
     }
   }
 
-  private portfolioGetAll(simBroker: SimBroker): NodeResult {
+  private portfolioGetAll(simBroker: SimBroker, summary = false): NodeResult {
     const state = simBroker.getPortfolioState();
     const positions = Object.values(state.positions);
     const formattedPositions = positions.map((position) =>
@@ -1253,9 +1253,9 @@ export class BacktestExecutor implements INodeExecutor {
       total_equity: state.cash + positionsValue,
       pending_orders: pendingOrders,
       pending_orders_count: pendingOrders.length,
-      trades: state.trades,
+      ...(!summary ? { trades: state.trades } : {}),
       trades_count: state.trades.length,
-    });
+    }, summary ? { meta: { portfolioMtmOutput: "summary" } } : undefined);
   }
 
   private portfolioGetPosition(
@@ -1308,6 +1308,7 @@ export class BacktestExecutor implements INodeExecutor {
     symbol?: string,
     bar?: Bar | null,
     prices?: Record<string, number> | null,
+    summary = false,
   ): NodeResult {
     if (!(prices && Object.keys(prices).length > 0) && !(symbol && bar)) {
       return resultFailure(
@@ -1316,7 +1317,7 @@ export class BacktestExecutor implements INodeExecutor {
     }
 
     // MTM was already applied in the main dispatch path
-    return this.portfolioGetAll(simBroker);
+    return this.portfolioGetAll(simBroker, summary);
   }
 
   private portfolioGetCash(simBroker: SimBroker): NodeResult {
@@ -1364,12 +1365,13 @@ export class BacktestExecutor implements INodeExecutor {
     const state = simBroker.getPortfolioState();
     const trades = simBroker.getTrades();
 
+    const { profitableTrades, losingTrades } = simBroker.getTradeAnalytics();
     return resultSuccess({
       trades,
       count: trades.length,
       total_realized_pnl: state.cumulativeRealizedPnl,
-      winning_trades: trades.filter((trade) => trade.netPnl > 0).length,
-      losing_trades: trades.filter((trade) => trade.netPnl < 0).length,
+      winning_trades: profitableTrades,
+      losing_trades: losingTrades,
     });
   }
 }

@@ -10,6 +10,7 @@
 
 import { pickJsonSource, resolveNodeKey } from "./referenceResolution";
 import type { ReferenceNode } from "./referenceResolution";
+import { isNodeResult } from "./nodeResult";
 import { compileComputedSliceReference, evaluateComputedSliceReference } from "../../coreza-backend/src/utils/computedSliceReferences";
 
 type SliceObject = { type: "slice"; start: number | null; end: number | null };
@@ -60,6 +61,7 @@ export function resolveReferences(
   allNodeData?: Record<string, any>,
   nodes?: readonly ReferenceNode[],
   variables?: Readonly<Record<string, unknown>>,
+  onMissingPortfolioTrades?: () => void,
 ): unknown {
   if (typeof expr !== "string") {
     return expr;
@@ -183,6 +185,10 @@ export function resolveReferences(
       return targetData;
     }
 
+    if (onMissingPortfolioTrades && isNodeResult(targetData) && targetData.meta?.portfolioMtmOutput === "summary") {
+      const [root, property] = parsePath(cleanPath);
+      if (root === "data" && property === "trades") onMissingPortfolioTrades();
+    }
     return getValueByPath(targetData, cleanPath);
   }
 

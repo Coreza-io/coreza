@@ -249,6 +249,9 @@ const OutputPanel: React.FC<OutputPanelProps> = ({
       {/* Main content area - scrollable, accounts for footer height when streaming */}
       <div className={`p-3 flex-1 overflow-auto ${showStreamingFooter ? 'pb-20' : ''}`}>
         {readOnly && <HistoryOmissionNotice omissions={historyOmissions} backtestTradesUrl={backtestTradesUrl} />}
+        {isNodeResult(internalData) && internalData.meta?.portfolioMtmOutput === "summary" && (
+          <p className="mb-2 text-xs text-muted-foreground">MTM summary. Use Get Trades for the full trade list.</p>
+        )}
         {isEditing ? (
           <div className="space-y-3">
             <textarea

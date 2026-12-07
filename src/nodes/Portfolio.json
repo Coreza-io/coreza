@@ -139,6 +139,23 @@
       ]
     },
     {
+      "key": "mtmOutput",
+      "label": "MTM output",
+      "type": "select",
+      "default": "full",
+      "description": "Summary keeps portfolio values and trades_count. Use Get Trades when a workflow needs the full trade list.",
+      "options": [
+        { "id": "full", "name": "Full (legacy)" },
+        { "id": "summary", "name": "Summary" }
+      ],
+      "displayOptions": {
+        "show": {
+          "mode": ["backtest"],
+          "operation": ["update_mtm"]
+        }
+      }
+    },
+    {
       "key": "base_currency",
       "label": "Base Currency",
       "type": "select",

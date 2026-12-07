@@ -333,7 +333,7 @@ export class PortfolioExecutor implements INodeExecutor {
       case "get_position":
         return this.backtestGetPosition(simBroker, symbol);
       case "update_mtm":
-        return this.backtestUpdateMTM(simBroker, symbol, currentBar, prices);
+        return this.backtestUpdateMTM(simBroker, symbol, currentBar, prices, params.mtmOutput === "summary");
       case "get_cash":
         return this.backtestGetCash(simBroker);
       case "get_equity":
@@ -1391,7 +1391,7 @@ export class PortfolioExecutor implements INodeExecutor {
 
   // ============== BACKTEST HELPERS ==============
 
-  private backtestGetAll(simBroker: SimBroker): NodeResult {
+  private backtestGetAll(simBroker: SimBroker, summary = false): NodeResult {
     const state = simBroker.getPortfolioState();
     const positions = Object.values(state.positions);
     const formattedPositions: FormattedPosition[] = [];
@@ -1412,10 +1412,7 @@ export class PortfolioExecutor implements INodeExecutor {
       state.peakEquity > 0
         ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
         : 0;
-    const tradeStats = this.calculateTradeAnalytics(
-      state.trades,
-      initialCapital,
-    );
+    const tradeStats = simBroker.getTradeAnalytics();
 
     return resultSuccess({
       cash: state.cash,
@@ -1447,8 +1444,8 @@ export class PortfolioExecutor implements INodeExecutor {
       expectancy: tradeStats.expectancy,
       pending_orders: pendingOrders,
       pending_orders_count: pendingOrders.length,
-      trades: state.trades,
-    });
+      ...(!summary ? { trades: state.trades } : {}),
+    }, summary ? { meta: { portfolioMtmOutput: "summary" } } : undefined);
   }
 
   private backtestGetPosition(
@@ -1469,13 +1466,14 @@ export class PortfolioExecutor implements INodeExecutor {
     symbol?: string,
     bar?: Bar | null,
     prices?: Record<string, number> | null,
+    summary = false,
   ): NodeResult {
     if (!(prices && Object.keys(prices).length > 0) && !(symbol && bar)) {
       return createErrorOutput(
           "Provide either 'prices' map or both 'symbol' and 'currentBar' for update_mtm",
         );
     }
-    return this.backtestGetAll(simBroker);
+    return this.backtestGetAll(simBroker, summary);
   }
 
   private backtestGetCash(simBroker: SimBroker): NodeResult {
@@ -1514,13 +1512,7 @@ export class PortfolioExecutor implements INodeExecutor {
   private backtestGetTrades(simBroker: SimBroker): NodeResult {
     const state = simBroker.getPortfolioState();
     const trades = simBroker.getTrades();
-    let winningTrades = 0;
-    let losingTrades = 0;
-
-    for (const trade of trades) {
-      if (trade.netPnl > 0) winningTrades += 1;
-      else if (trade.netPnl < 0) losingTrades += 1;
-    }
+    const { profitableTrades: winningTrades, losingTrades } = simBroker.getTradeAnalytics();
 
     return resultSuccess({
       trades,

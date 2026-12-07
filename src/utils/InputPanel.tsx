@@ -22,6 +22,7 @@ import { useOptionalTopologyGraphSnapshot } from "@/contexts/StableNodeContext";
 import { getPreviousNodes, getUpstreamDistances, resolveLiveInputData, resolvePreviousNodeId } from "./inputPanelSelection";
 
 import { HistoryOmissionNotice } from "./HistoryOmissionNotice";
+import { isNodeResult } from "@/utils/nodeResult";
 import type { HistoryOmission } from "../../coreza-backend/src/engine/types";
 
 type NodeExecutionLog = {
@@ -191,6 +192,9 @@ const InputPanel: React.FC<InputPanelProps> = ({
         <TabsContent value="previous">
           {readOnly && (
             <HistoryOmissionNotice omissions={selectedExecution?.historyOmissions} backtestTradesUrl={backtestTradesUrl} />
+          )}
+          {isNodeResult(outputData) && outputData.meta?.portfolioMtmOutput === "summary" && (
+            <p className="mb-2 text-xs text-muted-foreground">MTM summary. Use Get Trades for the full trade list.</p>
           )}
           {nodeOptions.length > 0 && setSelectedPrevNodeId && (
             <div className="mb-3">

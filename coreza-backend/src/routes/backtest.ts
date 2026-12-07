@@ -329,7 +329,7 @@ router.post("/portfolio", async (req: Request, res: Response) => {
       return res.status(401).json(resultFailure("Unauthorized", { data: null }));
     }
 
-    const { backtest_id, operation, symbol, current_bar, prices } = req.body;
+    const { backtest_id, operation, symbol, current_bar, prices, mtmOutput } = req.body;
 
     if (!backtest_id) {
       return res.status(400).json(resultFailure("backtest_id is required", { data: null }));
@@ -344,7 +344,7 @@ router.post("/portfolio", async (req: Request, res: Response) => {
         id: "api-portfolio",
         name: "BacktestPortfolio",
         node_type: "BacktestPortfolio",
-        values: { backtest_id, operation, symbol, current_bar, prices },
+        values: { backtest_id, operation, symbol, current_bar, prices, mtmOutput },
       } as any,
       {},
       { userId },

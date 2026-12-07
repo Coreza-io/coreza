@@ -152,6 +152,7 @@
         "mode": "backtest",
         "symbol": "{{ $('OnBar').json.data.BarSeries.[0].symbol }}",
         "operation": "update_mtm",
+        "mtmOutput": "summary",
         "backtestId": "{{ $('BacktestInit').json.data.backtest_id }}",
         "currentBar": "{{ $('OnBar').json.data.BarSeries.[0].bars.[0] }}",
         "marketPrice": "{{ $('OnBar').json.data.BarSeries.[0].bars.[0].close }}",

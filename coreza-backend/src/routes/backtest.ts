@@ -14,7 +14,6 @@ import { Router, Request, Response } from "express";
 import { requireAuth } from "../middleware/jwtAuth";
 import {
   BacktestExecutor,
-  SimBroker,
   BacktestSessionManager,
 } from "../backtest";
 import { supabase } from "../config/supabase";
@@ -420,10 +419,6 @@ router.delete("/:id", async (req: Request, res: Response) => {
       return res.status(409).json({ error: "Backtest is still running" });
     }
 
-    // Cleanup Redis state
-    const simBroker = new SimBroker(id);
-    await simBroker.cleanup();
-
     // Delete from Supabase (cascades to related tables via foreign keys)
     const { error: deleteError } = await supabase
       .from("backtests")
@@ -435,6 +430,7 @@ router.delete("/:id", async (req: Request, res: Response) => {
       return res.status(500).json({ error: "Failed to delete backtest" });
     }
 
+    BacktestExecutor.cleanupBacktestResources(id);
     return res.json({ success: true, message: "Backtest deleted" });
   } catch (error) {
     console.error("[BacktestRoutes] DELETE /:id error:", error);

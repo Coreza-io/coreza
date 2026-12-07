@@ -206,8 +206,7 @@ export class ControlFlowExecutor implements INodeExecutor {
       ? context.resolveNodeParameters(node, input)
       : { ...node.values, ...input };
 
-    // Backtest outputs may hold references to SimBroker state.
-    const result = ComputeService.compute(resolvedParams, context?.executionMode === "backtest");
+    const result = ComputeService.compute(resolvedParams);
 
     return result.status === "success"
       ? resultSuccess(result.data)

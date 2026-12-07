@@ -216,7 +216,7 @@ export class ComputeService {
     return [];
   }
 
-  static compute(input: ComputeInput, preserveInput = false): NodeResult {
+  static compute(input: ComputeInput): NodeResult {
     try {
       const {
         value,
@@ -1338,7 +1338,7 @@ export class ComputeService {
           const parsedPath = this.parseSafePath(path);
           if ("error" in parsedPath) return createErrorOutput(parsedPath.error);
           const newValue = this.parseValue(arg2);
-          this.setNestedValue(obj, parsedPath.keys, newValue, preserveInput);
+          this.setNestedValue(obj, path, newValue);
           return createSuccessOutput(obj);
         }
 
@@ -1349,7 +1349,7 @@ export class ComputeService {
           const path = String(arg1 || "");
           const parsedPath = this.parseSafePath(path);
           if ("error" in parsedPath) return createErrorOutput(parsedPath.error);
-          this.deleteNestedValue(obj, parsedPath.keys, preserveInput);
+          this.deleteNestedValue(obj, path);
           return createSuccessOutput(obj);
         }
 
@@ -1700,33 +1700,31 @@ export class ComputeService {
     return current;
   }
 
-  // Copy only the edited path. Upstream outputs may share objects with a live broker.
-  private static copyPropertyContainer(value: unknown): unknown {
-    if (Array.isArray(value)) return Object.assign(new Array(value.length), value);
-    if (value instanceof Date) return Object.assign(new Date(value.getTime()), value);
-    return value !== null && typeof value === "object" ? { ...value } : value;
-  }
-
-  private static setNestedValue(obj: any, keys: readonly string[], value: any, preserveInput: boolean): void {
+  // Helper: Set nested value in object
+  private static setNestedValue(obj: any, path: string, value: any): void {
+    const parsed = this.parseSafePath(path);
+    if ("error" in parsed) return;
+    const { keys } = parsed;
     let current = obj;
     for (let i = 0; i < keys.length - 1; i++) {
       const key = keys[i];
       if (!(key in current) || typeof current[key] !== "object") {
         current[key] = {};
-      } else if (preserveInput) {
-        current[key] = this.copyPropertyContainer(current[key]);
       }
       current = current[key];
     }
     current[keys[keys.length - 1]] = value;
   }
 
-  private static deleteNestedValue(obj: any, keys: readonly string[], preserveInput: boolean): void {
+  // Helper: Delete nested value from object
+  private static deleteNestedValue(obj: any, path: string): void {
+    const parsed = this.parseSafePath(path);
+    if ("error" in parsed) return;
+    const { keys } = parsed;
     let current = obj;
     for (let i = 0; i < keys.length - 1; i++) {
       const key = keys[i];
       if (!(key in current)) return;
-      if (preserveInput) current[key] = this.copyPropertyContainer(current[key]);
       current = current[key];
     }
     delete current[keys[keys.length - 1]];

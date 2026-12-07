@@ -9,6 +9,7 @@ import type { Database } from "../types/supabase";
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
 const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
 const HISTORY_DELETE_BATCH_SIZE = 50;
+const RUN_HISTORY_DELETE_BATCH_SIZE = 250;
 const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export class WorkflowRunRepository {
@@ -260,7 +261,9 @@ export class WorkflowRunRepository {
     return live ? liveScope(live) : null;
   }
 
-  async clearExecutionHistory(userId: string, workflowId: string, backtestRunId?: string, liveExecutionId?: string): Promise<number> {
+  async clearExecutionHistory(
+    userId: string, workflowId: string, backtestRunId?: string, liveExecutionId?: string, singleBatch = false,
+  ): Promise<{ deleted: number; hasMore: boolean }> {
     const db = supabase as any;
     if (liveExecutionId) {
       const { data: activation, error } = await db.from("live_strategies").select("status")
@@ -271,28 +274,34 @@ export class WorkflowRunRepository {
       if (!["completed", "failed", "cancelled"].includes(activation.status)) {
         throw createError("Wait for the activation to finish before clearing its history", 409);
       }
-      const { data: deleted, error: clearError } = await db.rpc("clear_live_execution_history", {
-        p_user_id: userId, p_workflow_id: workflowId, p_execution_id: liveExecutionId,
-      });
-      if (clearError) throw createError(clearError.message, clearError.code === "40001" ? 409 : 500);
-      return deleted;
     }
-    if (backtestRunId) {
-      const { data: deleted, error } = await db.rpc("clear_backtest_execution_history", {
-        p_user_id: userId, p_workflow_id: workflowId, p_run_id: backtestRunId,
-      });
-      if (error) {
-        const status = error.code === "P0002" ? 404 : error.code === "40001" ? 409 : 500;
-        throw createError(error.message, status);
+    if (backtestRunId || liveExecutionId) {
+      const rpc = liveExecutionId ? "clear_live_execution_history" : "clear_backtest_execution_history";
+      const args = {
+        p_user_id: userId,
+        p_workflow_id: workflowId,
+        p_batch_size: RUN_HISTORY_DELETE_BATCH_SIZE,
+        ...(liveExecutionId ? { p_execution_id: liveExecutionId } : { p_run_id: backtestRunId }),
+      };
+
+      let deleted = 0;
+      for (;;) {
+        const { data: count, error } = await db.rpc(rpc, args);
+        if (error) {
+          const status = error.code === "P0002" ? 404 : error.code === "40001" ? 409 : 500;
+          throw createError(error.message, status);
+        }
+        deleted += count;
+        const hasMore = count === RUN_HISTORY_DELETE_BATCH_SIZE;
+        if (singleBatch || !hasMore) return { deleted, hasMore };
       }
-      return deleted;
     }
     const cutoff = new Date().toISOString();
     let deleted = 0;
     for (;;) {
       const batch = await this.pruneUnlinkedHistory(cutoff, workflowId);
       deleted += batch.deleted;
-      if (batch.roots < HISTORY_DELETE_BATCH_SIZE) return deleted;
+      if (batch.roots < HISTORY_DELETE_BATCH_SIZE) return { deleted, hasMore: false };
     }
   }
 

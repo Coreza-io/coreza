@@ -141,11 +141,14 @@ router.get("/:workflowId/execution-history-scope", async (req, res, next) => {
 router.delete("/:workflowId/runs", async (req, res, next) => {
   try {
     const userId = requireUserId(req);
-    const { backtestRunId, liveExecutionId } = z.object({
+    const { backtestRunId, liveExecutionId, batch } = z.object({
       backtestRunId: z.string().uuid().optional(), liveExecutionId: z.string().uuid().optional(),
+      batch: z.literal("1").optional(),
     }).strict().refine(value => !value.backtestRunId || !value.liveExecutionId).parse(req.query);
-    const deleted = await queryService.clearExecutionHistory(userId, req.params.workflowId, backtestRunId, liveExecutionId);
-    res.json({ deleted });
+    const result = await queryService.clearExecutionHistory(
+      userId, req.params.workflowId, backtestRunId, liveExecutionId, batch === "1",
+    );
+    res.json(batch ? result : { deleted: result.deleted });
   } catch (error) {
     next(normalizeValidationError(error));
   }

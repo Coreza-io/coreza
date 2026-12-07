@@ -31,15 +31,6 @@ const TEMPLATE_REGEX = /\{\{\s*(?:(?:\$\(\s*(?:'([^']+)'|"([^"]+)")\s*\)\s*\.jso
 // Detects unsupported dynamic patterns that must fall back to runtime resolution
 const UNSUPPORTED_PATTERNS = /\$parentStore|\$env|\$execution/;
 
-/** Detect interpolation that the compiled slot resolver would leave as literal text. */
-export function hasUnsupportedSlotTemplates(value: unknown): boolean {
-  if (typeof value === "string") {
-    return value.includes("{{") && value.replace(TEMPLATE_REGEX, "").includes("{{");
-  }
-  return value !== null && typeof value === "object"
-    && Object.values(value).some(hasUnsupportedSlotTemplates);
-}
-
 type AccessorFn = (allNodeData: Record<string, any>) => any;
 
 export interface CompiledNodeParams {

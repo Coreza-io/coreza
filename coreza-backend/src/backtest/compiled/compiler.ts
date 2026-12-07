@@ -11,7 +11,7 @@ import { readNodeResult } from "../../contracts/nodeResult";
 
 import { WorkflowNode, WorkflowEdge, INodeExecutor } from "../../nodes/types";
 import { CompiledNodeParams } from "../../utils/templateCompiler";
-import { compileParamsToSlots, hasUnsupportedSlotTemplates } from "../../utils/templateCompiler";
+import { compileParamsToSlots } from "../../utils/templateCompiler";
 import { GraphRuntime } from "../../engine/graphRuntime";
 import {
   OpCode,
@@ -96,7 +96,6 @@ export function compilePlan(
     }
 
     const cp = compiledParams.get(node.id);
-    if (hasSwitch && cp?.hasTemplates && hasUnsupportedSlotTemplates(node.values)) return null;
     if (cp?.fallbackKeys && cp.fallbackKeys.length > 0) {
       console.log(
         `[CompiledPlan] Ineligible: node "${node.id}" has fallback template keys: ${cp.fallbackKeys.map((key) => {

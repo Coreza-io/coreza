@@ -15,6 +15,8 @@ import { isNodeResult } from "@/utils/nodeResult";
 import { canEditJson } from "./preview";
 import { AgentResponseContent, isAgentResponse } from "@/components/nodes/AgentResponseContent";
 import DraggableFieldsPanel from "./DraggableFieldsPanel";
+import { HistoryOmissionNotice } from "./HistoryOmissionNotice";
+import type { HistoryOmission } from "../../coreza-backend/src/engine/types";
 
 
 // Props strongly typed, mirroring InputPanel
@@ -31,6 +33,8 @@ export type OutputPanelProps = {
   onPinToggle?: () => void;
   /** Read-only mode (for execution view) - hides edit/pin buttons */
   readOnly?: boolean;
+  historyOmissions?: readonly HistoryOmission[];
+  backtestTradesUrl?: string;
   /** Whether the node is in test listening mode */
   isTestListening?: boolean;
   /** Callback to stop test listening */
@@ -119,6 +123,8 @@ const OutputPanel: React.FC<OutputPanelProps> = ({
   onSave = () => {},
   onPinToggle = () => {},
   readOnly = false,
+  historyOmissions,
+  backtestTradesUrl,
   isTestListening = false,
   onStopListening,
   isStreamPaused = false,
@@ -242,6 +248,7 @@ const OutputPanel: React.FC<OutputPanelProps> = ({
       
       {/* Main content area - scrollable, accounts for footer height when streaming */}
       <div className={`p-3 flex-1 overflow-auto ${showStreamingFooter ? 'pb-20' : ''}`}>
+        {readOnly && <HistoryOmissionNotice omissions={historyOmissions} backtestTradesUrl={backtestTradesUrl} />}
         {isEditing ? (
           <div className="space-y-3">
             <textarea

@@ -10,7 +10,7 @@ import type { BranchOrderEntry } from "../../engine/graphRuntime";
 import { WorkflowRun } from "../../engine/workflowRun";
 import { toExecutionError, type ExecutionError } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
-import { BacktestBarCapture, BacktestBarHistory } from "./BacktestBarHistory";
+import { BacktestBarHistory } from "./BacktestBarHistory";
 import { compilePlan, runBar, CompiledPlan } from "../compiled";
 import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
@@ -166,7 +166,7 @@ export class BacktestSession {
     entryFork?: BranchOrderEntry,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId);
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.nodes);
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
@@ -671,7 +671,7 @@ export class BacktestSession {
   private async executeCapturedBar(
     history: BacktestBarHistory, event: BarEvent, eventTimestamp: string,
   ): Promise<void> {
-    const capture = new BacktestBarCapture();
+    const capture = history.createCapture();
     const startedAt = performance.now();
     let strategyError: ExecutionError | undefined;
     try {

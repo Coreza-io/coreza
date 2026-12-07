@@ -15,6 +15,12 @@ export interface ExecutionHistoryScope {
   graph: Pick<ExecutionRun, "nodes" | "edges" | "node_clusters"> | null;
 }
 
+export function backtestTradesHistoryUrl(scope: ExecutionHistoryScope | null | undefined): string | undefined {
+  if (scope?.kind === "backtest" && scope.reportId && ["success", "completed"].includes(scope.status)) {
+    return `/dashboard/backtests/${encodeURIComponent(scope.reportId)}?tab=trades`;
+  }
+}
+
 export function useExecutionHistoryScope(
   workflowId: string | null, enabled: boolean, backtestId?: string | null, liveExecutionId?: string | null,
 ) {

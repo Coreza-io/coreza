@@ -54,6 +54,7 @@ function withVariableInputs(result: NodeResult, inputs?: ResultMeta["variableInp
 
 export abstract class BaseExecutionRuntime {
   nodeResultObserver?: NodeResultObserver;
+  private observedParameterVersion = 0;
   private readonly variableInvocations = new Map<string, number>();
   protected readonly queue = new NodeQueueManager();
   protected readonly nodeExecutorMap = new Map<string, INodeExecutor>();
@@ -205,6 +206,7 @@ export abstract class BaseExecutionRuntime {
             ctx.variables,
           );
           ctx.resolvedParams = resolved;
+          if (this.nodeResultObserver) this.observedParameterVersion++;
           return resolved;
         },
         getAllNodeResults: () => this.store.getAllResults() ?? {},
@@ -363,6 +365,7 @@ export abstract class BaseExecutionRuntime {
       }
 
       const context = this.getExecutionContext(node.id);
+      const parameterVersion = this.observedParameterVersion;
       if (context.variables && (this.options.executionMode !== "backtest" || this.nodeResultObserver)) {
         // The expression evaluator reads named variables through own descriptors.
         // Record those reads for this invocation using its immutable input values.
@@ -381,6 +384,7 @@ export abstract class BaseExecutionRuntime {
       const t0 = performance.now();
       startedAt = t0;
       const raw = executor.execute(node, item.input, context);
+      const observedParams = parameterVersion !== this.observedParameterVersion ? context.resolvedParams : undefined;
 
       if (raw instanceof Promise) {
         const pending = node.name === "BacktestInit"
@@ -394,6 +398,7 @@ export abstract class BaseExecutionRuntime {
               t0,
               item.meta,
               variableInputs,
+              observedParams,
             ),
           )
           .catch((error) => this.handleError(node.id, error, item.meta, startedAt, variableInputs));
@@ -405,6 +410,7 @@ export abstract class BaseExecutionRuntime {
         t0,
         item.meta,
         variableInputs,
+        observedParams,
       );
     } catch (error) {
       this.handleError(node.id, error, item.meta, startedAt, variableInputs);
@@ -417,6 +423,7 @@ export abstract class BaseExecutionRuntime {
     t0: number,
     meta?: IterMeta,
     variableInputs?: ResultMeta["variableInputs"],
+    _resolvedParams?: Readonly<Record<string, unknown>>,
   ): void {
     const elapsed = performance.now() - t0;
     const prev = this.nodeTiming.get(node.id) ?? { totalMs: 0, count: 0 };
@@ -585,6 +592,7 @@ export class BacktestExecutionRuntime extends BaseExecutionRuntime {
     t0: number,
     meta?: IterMeta,
     variableInputs?: ResultMeta["variableInputs"],
+    resolvedParams?: Readonly<Record<string, unknown>>,
   ): void {
     const elapsed = performance.now() - t0;
     if (!this.executionContextExtras.isWarmingUp) {
@@ -597,7 +605,7 @@ export class BacktestExecutionRuntime extends BaseExecutionRuntime {
     this.executionOrder.push(node.id);
     const recorded = withVariableInputs(result, variableInputs);
     this.store.setNodeResult(node.id, recorded);
-    this.nodeResultObserver?.(node.id, recorded, elapsed);
+    this.nodeResultObserver?.(node.id, recorded, elapsed, resolvedParams);
 
     this.recordOwnedResults(result, node.id);
     if (result.control?.suppressRouting) return;

@@ -73,6 +73,7 @@ interface ExecutionDetailViewProps {
   edges: Edge[];
   nodeExecutions: NodeExecutionLog[];
   onCopyToEditor?: () => void;
+  backtestTradesUrl?: string;
   loading?: boolean;
 }
 
@@ -83,6 +84,7 @@ export function ExecutionDetailView({
   edges,
   nodeExecutions,
   onCopyToEditor,
+  backtestTradesUrl,
   loading = false,
 }: ExecutionDetailViewProps) {
   const resolvedTheme = useResolvedTheme();
@@ -178,6 +180,8 @@ export function ExecutionDetailView({
           output: nodeExec?.output,
           // Use execution input for input panel
           executionInput: nodeExec?.input,
+          historyOmissions: nodeExec?.historyOmissions,
+          backtestTradesUrl,
           executionVariableInputs: nodeExec && readNodeResult(nodeExec.output).meta?.variableInputs,
           // Options use saved topology; values use only this run's recorded executions.
           allNodeExecutions: nodeExecutions,
@@ -190,7 +194,7 @@ export function ExecutionDetailView({
         },
       };
     });
-  }, [hydratedNodes, nodeExecutionMap, nodeExecutions, sourceEdges, execution.edges, execution.nodes, historyReferenceNodes]);
+  }, [hydratedNodes, nodeExecutionMap, nodeExecutions, sourceEdges, execution.edges, execution.nodes, historyReferenceNodes, backtestTradesUrl]);
 
   // Transform edges to show item counts
   const executionEdges = useMemo(() => {

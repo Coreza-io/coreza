@@ -5,6 +5,9 @@ import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResu
 import type { Database } from "../../types/supabase";
 import { serializeWorkflowRunResult } from "../../utils/workflowRunResultContract";
 
+import type { WorkflowNode } from "../../nodes/types";
+import { backtestHistoryPortfolioNodes, projectBacktestHistoryNodeResult } from "./projectBacktestHistoryNodeResult";
+
 const MAX_BATCH_ROWS = 200;
 const MAX_BATCH_BYTES = 1024 * 1024;
 const MAX_ATTEMPTS = 3;
@@ -31,9 +34,20 @@ export class BacktestBarCapture {
   private readonly executionOrder: string[] = [];
   private readonly timing: NonNullable<WorkflowExecutionResult["timing"]> = Object.create(null);
 
-  readonly observe: NodeResultObserver = (nodeId, result, elapsedMs) => {
+  private readonly historyOmissions: NonNullable<WorkflowExecutionResult["historyOmissions"]> = Object.create(null);
+
+  constructor(private readonly portfolioNodes?: ReturnType<typeof backtestHistoryPortfolioNodes>) {}
+
+  readonly observe: NodeResultObserver = (nodeId, result, elapsedMs, params) => {
+    const projected = projectBacktestHistoryNodeResult(result, this.portfolioNodes?.get(nodeId), params);
     // Executors can mutate and return the same object on a later invocation.
-    this.nodeResults[nodeId] = JSON.parse(stringifyNodeResult(result));
+    const snapshot = JSON.parse(stringifyNodeResult(projected?.result ?? result));
+    this.nodeResults[nodeId] = snapshot;
+    if (projected && snapshot.status === "success") {
+      this.historyOmissions[nodeId] = [projected.omission];
+    } else {
+      delete this.historyOmissions[nodeId];
+    }
     this.executionOrder.push(nodeId);
     const totalMs = (this.timing[nodeId]?.totalMs ?? 0) + elapsedMs;
     const count = (this.timing[nodeId]?.count ?? 0) + 1;
@@ -48,6 +62,7 @@ export class BacktestBarCapture {
       executionOrder: this.executionOrder,
       nodeOutcomes: createNodeOutcomes(Object.keys(this.nodeResults), this.nodeResults, "skipped"),
       timing: this.timing,
+      ...(Object.keys(this.historyOmissions).length ? { historyOmissions: this.historyOmissions } : {}),
       error,
     });
   }
@@ -58,6 +73,7 @@ export class BacktestBarHistory {
   private rows: BarRow[] = [];
   private batchBytes = 2; // JSON array brackets
   private writeError?: Error;
+  private readonly portfolioNodes: ReturnType<typeof backtestHistoryPortfolioNodes>;
 
   get failure(): Error | undefined {
     return this.writeError;
@@ -67,7 +83,14 @@ export class BacktestBarHistory {
     private readonly parentRunId: string,
     private readonly workflowId: string,
     private readonly userId: string,
-  ) {}
+    nodes: readonly WorkflowNode[] = [],
+  ) {
+    this.portfolioNodes = backtestHistoryPortfolioNodes(nodes);
+  }
+
+  createCapture(): BacktestBarCapture {
+    return new BacktestBarCapture(this.portfolioNodes);
+  }
 
   async record(
     barIndex: number, symbol: string, barTime: string, capture: BacktestBarCapture,

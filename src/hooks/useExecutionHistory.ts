@@ -13,6 +13,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiClient } from "@/lib/apiClient";
 import type { ExecutionHistoryScope } from "./useExecutionHistoryScope";
+import type { HistoryOmission } from "../../coreza-backend/src/engine/types";
 import { normalizePersistedNodeResult } from "@/utils/persistedNodeResult";
 
 const PAGE_SIZE = 20;
@@ -55,6 +56,7 @@ export interface NodeExecutionLog {
   input: unknown;
   output: unknown;
   itemCount: number;
+  historyOmissions?: HistoryOmission[];
   error?: string;
 }
 
@@ -72,6 +74,7 @@ export interface ExecutionResultPayload {
   success?: boolean;
   nodeResults?: Record<string, ExecutionNodeResult>;
   executionOrder?: string[];
+  historyOmissions?: Record<string, HistoryOmission[]>;
   timing?: Record<string, { avgMs: number; totalMs: number; count: number }>;
   error?: string | { code?: string; phase?: string; message?: string };
   data?: Record<string, unknown>;
@@ -653,6 +656,11 @@ export function useExecutionHistory(
         if (!Object.prototype.hasOwnProperty.call(nodeResults, nodeId)) continue;
         const rawOutput = nodeResults[nodeId];
         const output = normalizePersistedNodeResult(rawOutput);
+        const omissions = payload.historyOmissions?.[nodeId];
+        const historyOmissions = Array.isArray(omissions) ? omissions.filter(omission =>
+          omission?.path === "data.trades" && omission.reason === "cumulative_trade_history" &&
+          Number.isSafeInteger(omission.itemCount) && omission.itemCount >= 0,
+        ) : undefined;
 
         nodeExecutions.push({
           nodeId,
@@ -667,6 +675,7 @@ export function useExecutionHistory(
           input: null,
           output,
           itemCount: getItemCount(output.data),
+          historyOmissions,
           error: output.error,
         });
       }

@@ -340,12 +340,15 @@ const NodeRouter: React.FC<NodeRouterProps> = ({ data, selected, workflowId }) =
             executionInput: data.executionInput,
             executionVariableInputs: data.executionVariableInputs,
             allNodeExecutions: data.allNodeExecutions,
+            backtestTradesUrl: data.backtestTradesUrl,
             historyNodes: data.historyNodes,
             historyEdges: data.historyEdges,
           }}
           outputPanelProps={{
             sourceNodeId: nodeId,
             data: renderProps.displayedData,
+            historyOmissions: data.historyOmissions,
+            backtestTradesUrl: data.backtestTradesUrl,
             position: "right",
             pinned: renderProps.isPinned,
             onSave: renderProps.handlePanelSave,

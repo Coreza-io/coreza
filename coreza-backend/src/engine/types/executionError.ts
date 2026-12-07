@@ -12,7 +12,15 @@ export interface ExecutionError {
   cause?: unknown;
 }
 
-export type NodeResultObserver = (nodeId: string, result: NodeResult, elapsedMs: number) => void;
+export type NodeResultObserver = (
+  nodeId: string, result: NodeResult, elapsedMs: number, resolvedParams?: Readonly<Record<string, unknown>>,
+) => void;
+
+export interface HistoryOmission {
+  path: "data.trades";
+  reason: "cumulative_trade_history";
+  itemCount: number;
+}
 
 export interface WorkflowExecutionResult {
   success: boolean;
@@ -22,6 +30,7 @@ export interface WorkflowExecutionResult {
   executionOrder: string[];
   nodeOutcomes: Record<string, NodeExecutionOutcome>;
   error?: ExecutionError;
+  historyOmissions?: Record<string, HistoryOmission[]>;
   timing?: Record<string, { avgMs: number; totalMs: number; count: number }>;
   boundaryOutputs?: Record<string, {
     sourceNodeId: string;

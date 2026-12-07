@@ -88,8 +88,11 @@ export interface Instruction {
    * e.g. [falseTargets, trueTargets, defaultTargets, emptyTargets]
    */
   branchTargets?: ActivationTarget[][];
-  /** For Switch BRANCH nodes: maps result string → target instruction indices. */
-  branchStringMap?: Map<string, ActivationTarget[]>;
+  /** Exact Switch output handles and their targets in outgoing edge order. */
+  exactBranches?: {
+    byHandle: Map<string, ActivationTarget[]>;
+    inEdgeOrder: Array<{ handle: string; target: ActivationTarget }>;
+  };
 }
 
 /**

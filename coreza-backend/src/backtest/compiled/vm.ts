@@ -12,12 +12,13 @@ import { isFailedResult, NodeResultError, resultFailure } from "../../contracts/
 import { OpCode, BranchEnum, CompiledPlan, type ActivationTarget } from "./types";
 import type { NodeResultObserver } from "../../engine/types";
 import type { NodeResult } from "../../nodes/types";
+import { selectConditionalHandles } from "../../engine/graphRuntime";
 
 /**
  * Compiled Plan VM
  * ================
- * The tight per-bar execution loop. No Maps, no Sets, no queue,
- * dependency counters use dense typed arrays rather than per-bar Maps or Sets.
+ * The tight per-bar execution loop uses dense typed dependency counters
+ * and a single topological scan.
  *
  * Per-bar cost:
  * - active.fill(0)             → single native memset
@@ -41,6 +42,7 @@ export async function runBar(
     requiredActivationCounts, activeInputSlots, entryIndices, inputSlot, ctx,
   } = plan;
   const len = instructions.length;
+  let deferredFailure: NodeResultError | undefined;
 
   // ── Reset ─────────────────────────────────────────────────────────
   active.fill(0);
@@ -100,7 +102,7 @@ export async function runBar(
 
     const instr = instructions[i];
 
-    if ((observe || scheduled) && ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
+    if (ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
     const resolveStart = timingEnabled || observe ? performance.now() : 0;
     let execStart = resolveStart;
     let result: NodeResult;
@@ -117,9 +119,8 @@ export async function runBar(
         result = instr.isAsyncNode ? await execution : (execution as NodeResult);
       }
     } catch (error) {
-      observe?.(instr.node.id, error instanceof NodeResultError ? error.result
-        : resultFailure(error instanceof Error ? error.message : String(error)), performance.now() - execStart);
-      throw error;
+      result = error instanceof NodeResultError ? error.result
+        : resultFailure(error instanceof Error ? error.message : String(error));
     }
     if (timingEnabled || observe) {
       const elapsed = performance.now() - execStart;
@@ -138,23 +139,30 @@ export async function runBar(
     // Propagate activation to downstream nodes
     const activateStart = timingEnabled ? performance.now() : 0;
     if (isFailedResult(result)) {
-      // Owned sessions must propagate failures before reporting completion.
-      if (throwOnNodeFailure) throw new NodeResultError(result);
+      // Let other ready branches finish before the bar reports its first failure.
+      if (throwOnNodeFailure) {
+        deferredFailure ??= new NodeResultError(result);
+      }
       if (timingEnabled) {
         activateMs += performance.now() - activateStart;
       }
       continue;
     }
+    if (result.control?.suppressRouting) continue;
     if (instr.op === OpCode.BRANCH) {
       // Conditional node: selectively activate based on result
       const resultData = result?.data;
       const branchTargets = instr.branchTargets!;
 
-      if (instr.branchStringMap && typeof resultData === "string") {
-        const targets = instr.branchStringMap.get(resultData)
-          ?? branchTargets[BranchEnum.DEFAULT];
-        for (let t = 0; t < targets.length; t++) {
-          activateTarget(targets[t]);
+      if (instr.exactBranches) {
+        const handles = selectConditionalHandles(resultData);
+        if (handles.length === 1) {
+          for (const target of instr.exactBranches.byHandle.get(handles[0]) ?? []) activateTarget(target);
+        } else if (handles.length > 1) {
+          const selected = new Set(handles);
+          for (const { handle, target } of instr.exactBranches.inEdgeOrder) {
+            if (selected.has(handle)) activateTarget(target);
+          }
         }
       } else if (typeof resultData === "boolean") {
         const targets = branchTargets[resultData ? BranchEnum.TRUE : BranchEnum.FALSE];
@@ -230,4 +238,6 @@ export async function runBar(
     plan.vmTimingCount[1] += 1;
     plan.vmTimingCount[2] += 1;
   }
+  if (ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
+  if (deferredFailure) throw deferredFailure;
 }

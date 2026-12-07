@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { stringifyNodeResult } from "../../contracts/nodeResult";
+import { NodeResultError, stringifyNodeResult } from "../../contracts/nodeResult";
 import { getRedisCache } from "../../config/redis";
 import { BacktestExecutor } from "../BacktestExecutor";
 import { NodeResult, WorkflowEdge, WorkflowNode } from "../../nodes/types";
@@ -689,7 +689,9 @@ export class BacktestSession {
         }
       }
     } catch (error) {
-      strategyError = toExecutionError(error, "execute");
+      strategyError = error instanceof NodeResultError
+        ? { code: "NODE_FAILED", message: error.result.error || "Workflow completed with failures", phase: "execute" }
+        : toExecutionError(error, "execute");
     } finally {
       if (!this.compiledPlan) this.run.setNodeResultObserver();
       this.perf.executeLoopMs += performance.now() - startedAt;

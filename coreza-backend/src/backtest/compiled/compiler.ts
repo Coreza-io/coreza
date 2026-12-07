@@ -42,7 +42,6 @@ function branchHandleToEnum(handle: string): BranchEnum {
 
 const INELIGIBLE_NODE_NAMES = new Set([
   "Loop",
-  "Switch",
   "AIAgent",
   "LLM",
   "InitializeIndicators",
@@ -68,6 +67,12 @@ export function compilePlan(
   },
 ): CompiledPlan | null {
   const nodes = [...graph.nodeById.values()];
+  const hasSwitch = nodes.some(node => node.name === "Switch");
+  // A single-entry graph without joins keeps the same ready order in the VM scan.
+  // Leave joins and pinned executable nodes to the dynamic runtime.
+  if (hasSwitch && (entryNodeIds.length !== 1 || nodes.some(node =>
+    graph.getIncomingEdges(node.id).length > 1 || Object.hasOwn(pinnedResults, node.id)
+  ))) return null;
   // The dynamic runtime owns per-node error continuation and its routing.
   if (nodes.some(node => node.values?.__continueOnError === true)) return null;
   // Dependency skipping requires the dynamic runtime's queue ordering and input routing.
@@ -151,22 +156,22 @@ export function compilePlan(
 
   const instructions: Instruction[] = [];
   const requiredActivationCounts = new Uint32Array(topoOrder.length);
-  const dependencyGroupByEdgeId = new Map<string, number>();
+  const dependencyGroupByEdge = new Map<WorkflowEdge, number>();
   let dependencyGroupCount = 0;
 
   for (const nodeId of topoOrder) {
-    const groups = new Map<string, number>();
+    const groups = new Map<string | WorkflowEdge, number>();
     const branchOrigins = graph.branchOrigins.get(nodeId);
     for (const edge of graph.getIncomingEdges(nodeId)) {
       if (graph.isSubNode(edge.source)) continue;
       const origin = branchOrigins?.get(edge.id);
-      const groupKey = origin ? `branch:${origin.ifNodeId}` : `edge:${edge.id}`;
+      const groupKey = origin ? origin.ifNodeId : edge;
       let groupIndex = groups.get(groupKey);
       if (groupIndex === undefined) {
         groupIndex = dependencyGroupCount++;
         groups.set(groupKey, groupIndex);
       }
-      dependencyGroupByEdgeId.set(edge.id, groupIndex);
+      dependencyGroupByEdge.set(edge, groupIndex);
     }
     requiredActivationCounts[nodeIdToInstrIndex.get(nodeId)!] =
       Math.max(1, groups.size);
@@ -187,13 +192,14 @@ export function compilePlan(
 
     if (isConditional) {
       const branchTargets: ActivationTarget[][] = [[], [], [], []];
-      const branchStringMap =
-        node.name === "Switch" ? new Map<string, ActivationTarget[]>() : undefined;
+      const exactBranches: Instruction["exactBranches"] = node.name === "Switch"
+        ? { byHandle: new Map(), inEdgeOrder: [] }
+        : undefined;
       for (const edge of graph.getOutgoingEdges(nodeId)) {
-        if (graph.isSubNode(edge.source)) continue;
+        if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
         const handle = edge.sourceHandle ?? "";
         const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
-        const dependencyGroupIndex = dependencyGroupByEdgeId.get(edge.id);
+        const dependencyGroupIndex = dependencyGroupByEdge.get(edge);
         if (targetInstrIdx === undefined || dependencyGroupIndex === undefined) continue;
         const target = {
           instructionIndex: targetInstrIdx,
@@ -201,14 +207,11 @@ export function compilePlan(
           inputSlot: outSlot,
         };
 
-        if (branchStringMap) {
-          const targets = branchStringMap.get(handle);
+        if (exactBranches) {
+          const targets = exactBranches.byHandle.get(handle);
           if (targets) targets.push(target);
-          else branchStringMap.set(handle, [target]);
-
-          if (handle === "" || handle === "default" || handle === "fallback") {
-            branchTargets[BranchEnum.DEFAULT].push(target);
-          }
+          else exactBranches.byHandle.set(handle, [target]);
+          exactBranches.inEdgeOrder.push({ handle, target });
           continue;
         }
 
@@ -225,16 +228,16 @@ export function compilePlan(
         resolveParams,
         downstreamSlots: [],
         branchTargets,
-        branchStringMap,
+        exactBranches,
       });
       continue;
     }
 
     const downstream: ActivationTarget[] = [];
     for (const edge of graph.getOutgoingEdges(nodeId)) {
-      if (graph.isSubNode(edge.source)) continue;
+      if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
       const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
-      const dependencyGroupIndex = dependencyGroupByEdgeId.get(edge.id);
+      const dependencyGroupIndex = dependencyGroupByEdge.get(edge);
       if (targetInstrIdx !== undefined && dependencyGroupIndex !== undefined) {
         downstream.push({
           instructionIndex: targetInstrIdx,

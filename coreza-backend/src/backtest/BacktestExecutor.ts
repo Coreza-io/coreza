@@ -1254,7 +1254,7 @@ export class BacktestExecutor implements INodeExecutor {
       pending_orders: pendingOrders,
       pending_orders_count: pendingOrders.length,
       ...(!summary ? { trades: state.trades, trades_count: state.trades.length } : {}),
-    }, summary ? { meta: { portfolioMtmOutput: "summary" } } : undefined);
+    });
   }
 
   private portfolioGetPosition(

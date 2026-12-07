@@ -30,7 +30,6 @@ export interface ResultMeta {
   invocationId?: string;
   cached?: boolean;
   persistentVariableKeys?: string[];
-  portfolioMtmOutput?: "summary";
   variableInputs?: Readonly<Record<string, string | number | boolean | null>>;
   smoothing?: string;
   series?: unknown[];

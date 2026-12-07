@@ -1429,7 +1429,7 @@ export class PortfolioExecutor implements INodeExecutor {
     };
     const orders = { pending_orders: pendingOrders, pending_orders_count: pendingOrders.length };
     if (summary) {
-      return resultSuccess({ ...portfolio, ...orders }, { meta: { portfolioMtmOutput: "summary" } });
+      return resultSuccess({ ...portfolio, ...orders });
     }
 
     const tradeStats = simBroker.getTradeAnalytics();

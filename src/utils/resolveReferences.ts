@@ -10,17 +10,10 @@
 
 import { pickJsonSource, resolveNodeKey } from "./referenceResolution";
 import type { ReferenceNode } from "./referenceResolution";
-import { isNodeResult } from "./nodeResult";
 import { compileComputedSliceReference, evaluateComputedSliceReference } from "../../coreza-backend/src/utils/computedSliceReferences";
 
 type SliceObject = { type: "slice"; start: number | null; end: number | null };
 type PathKey = string | number | SliceObject;
-
-const mtmTradeFields = new Set([
-  "trades", "trades_count", "total_trades", "profitable_trades", "losing_trades",
-  "win_rate", "profit_factor", "avg_win", "avg_loss", "largest_win", "largest_loss",
-  "average_trade_return", "expectancy",
-]);
 
 /**
  * Turn a path like "0.candles[1].value" or "['foo'].bar" into an array of keys/indexes.
@@ -67,7 +60,6 @@ export function resolveReferences(
   allNodeData?: Record<string, any>,
   nodes?: readonly ReferenceNode[],
   variables?: Readonly<Record<string, unknown>>,
-  onMissingMtmTradeField?: (field: string) => void,
 ): unknown {
   if (typeof expr !== "string") {
     return expr;
@@ -191,13 +183,6 @@ export function resolveReferences(
       return targetData;
     }
 
-    if (onMissingMtmTradeField && isNodeResult(targetData) && targetData.meta?.portfolioMtmOutput === "summary") {
-      const [root, property] = parsePath(cleanPath);
-      if (root === "data" && typeof property === "string" && mtmTradeFields.has(property) &&
-          !Object.prototype.hasOwnProperty.call(targetData.data ?? {}, property)) {
-        onMissingMtmTradeField(property);
-      }
-    }
     return getValueByPath(targetData, cleanPath);
   }
 

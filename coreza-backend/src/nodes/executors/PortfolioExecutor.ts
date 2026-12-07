@@ -333,7 +333,7 @@ export class PortfolioExecutor implements INodeExecutor {
       case "get_position":
         return this.backtestGetPosition(simBroker, symbol);
       case "update_mtm":
-        return this.backtestUpdateMTM(simBroker, symbol, currentBar, prices, params.mtmOutput === "summary");
+        return this.backtestUpdateMTM(simBroker, symbol, currentBar, prices);
       case "get_cash":
         return this.backtestGetCash(simBroker);
       case "get_equity":
@@ -1391,7 +1391,7 @@ export class PortfolioExecutor implements INodeExecutor {
 
   // ============== BACKTEST HELPERS ==============
 
-  private backtestGetAll(simBroker: SimBroker, summary = false): NodeResult {
+  private backtestPortfolioSnapshot(simBroker: SimBroker) {
     const state = simBroker.getPortfolioState();
     const positions = Object.values(state.positions);
     const formattedPositions: FormattedPosition[] = [];
@@ -1427,11 +1427,11 @@ export class PortfolioExecutor implements INodeExecutor {
       drawdown_pct: drawdownPct,
       net_profit: state.cumulativeRealizedPnl,
     };
-    const orders = { pending_orders: pendingOrders, pending_orders_count: pendingOrders.length };
-    if (summary) {
-      return resultSuccess({ ...portfolio, ...orders });
-    }
+    return { portfolio, orders: { pending_orders: pendingOrders, pending_orders_count: pendingOrders.length } };
+  }
 
+  private backtestGetAll(simBroker: SimBroker): NodeResult {
+    const { portfolio, orders } = this.backtestPortfolioSnapshot(simBroker);
     const tradeStats = simBroker.getTradeAnalytics();
     return resultSuccess({
       ...portfolio,
@@ -1450,7 +1450,7 @@ export class PortfolioExecutor implements INodeExecutor {
       average_trade_return: tradeStats.averageTradeReturn,
       expectancy: tradeStats.expectancy,
       ...orders,
-      trades: state.trades,
+      trades: simBroker.getTrades(),
     });
   }
 
@@ -1472,14 +1472,14 @@ export class PortfolioExecutor implements INodeExecutor {
     symbol?: string,
     bar?: Bar | null,
     prices?: Record<string, number> | null,
-    summary = false,
   ): NodeResult {
     if (!(prices && Object.keys(prices).length > 0) && !(symbol && bar)) {
       return createErrorOutput(
           "Provide either 'prices' map or both 'symbol' and 'currentBar' for update_mtm",
         );
     }
-    return this.backtestGetAll(simBroker, summary);
+    const { portfolio, orders } = this.backtestPortfolioSnapshot(simBroker);
+    return resultSuccess({ ...portfolio, ...orders });
   }
 
   private backtestGetCash(simBroker: SimBroker): NodeResult {

@@ -104,12 +104,11 @@ export async function runBar(
     const resolveStart = timingEnabled || observe ? performance.now() : 0;
     let execStart = resolveStart;
     let result: NodeResult;
-    let params: Record<string, unknown> | undefined;
     try {
       if (scheduled && scheduled.nodeId === instr.node.id) {
         result = scheduled.result;
       } else {
-        params = instr.resolveParams(slots);
+        const params = instr.resolveParams(slots);
         if (timingEnabled) resolveParamsMs += performance.now() - resolveStart;
         if (timingEnabled || observe) execStart = performance.now();
 
@@ -129,7 +128,7 @@ export async function runBar(
         plan.instructionTimingCount[i] += 1;
         execMs += elapsed;
       }
-      observe?.(instr.node.id, result, elapsed, params);
+      observe?.(instr.node.id, result, elapsed);
     }
 
     // Store result in slot

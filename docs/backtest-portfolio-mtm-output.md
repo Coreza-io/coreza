@@ -1,12 +1,7 @@
 # Backtest Portfolio MTM output
 
-Backtest **Portfolio** and **Backtest Portfolio** nodes offer an **MTM output** setting for **Update MTM**.
+**Update MTM** returns portfolio values such as cash, positions, P&L, and equity, along with pending orders. This applies to **Portfolio** in Backtest mode and to **Backtest Portfolio**. The output omits closed-trade records and statistics.
 
-- **Full (legacy)** includes the cumulative closed-trade list in `data.trades`. Saved nodes with no setting use Full. **Get Portfolio** continues to return its full output.
-- **Summary** returns portfolio values such as positions, P&L, and equity. It omits the closed-trade list and statistics such as trade count, win rate, and profit factor. The Backtest starter template opts into Summary. Existing workflows can opt in per node.
+If an existing workflow reads trade fields from Update MTM, use **Get Portfolio** on a **Portfolio** node in Backtest mode for statistics such as trade count, win rate, and profit factor. Use **Get Trades** when the workflow needs individual trade records.
 
-Before switching an existing node to Summary, check downstream references to its trade fields. For trade statistics, add a **Portfolio** node in Backtest mode with **Get Portfolio** selected and reference its output. For individual trades, use **Get Trades** and reference its `data.trades`.
-
-Captured Backtest bars can omit cumulative trades even when the node uses Full. The history panels show the number omitted and link to final trades when a completed result is available. Final trades reflect the whole backtest. Failed or cancelled backtests may have no final trade list. Existing history rows stay readable.
-
-For rollback, select Full on affected nodes or revert the runtime change independently of history compaction.
+Existing history rows keep their stored outputs. Final trades are available on the **Trades** tab of a completed Backtest report.

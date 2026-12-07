@@ -10,7 +10,7 @@ import type { BranchOrderEntry } from "../../engine/graphRuntime";
 import { WorkflowRun } from "../../engine/workflowRun";
 import { toExecutionError, type ExecutionError } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
-import { BacktestBarHistory } from "./BacktestBarHistory";
+import { BacktestBarCapture, BacktestBarHistory } from "./BacktestBarHistory";
 import { compilePlan, runBar, CompiledPlan } from "../compiled";
 import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
@@ -165,12 +165,12 @@ export class BacktestSession {
     logBacktestExecutionHistory = false,
     entryFork?: BranchOrderEntry,
   ) {
+    if (persistResults && parentRunId && logBacktestExecutionHistory) {
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId);
+    }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
     this.plan = WorkflowPlan.compile(this.nodes, this.edges, "backtest", entryFork);
-    if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.plan);
-    }
     this.consolidatorCloseOrder = new Map(this.plan.graph.topoSort().map((id, index) => [id, index]));
     this.run = this.plan.createRun({
       executionId: this.executionId,
@@ -671,7 +671,7 @@ export class BacktestSession {
   private async executeCapturedBar(
     history: BacktestBarHistory, event: BarEvent, eventTimestamp: string,
   ): Promise<void> {
-    const capture = history.createCapture();
+    const capture = new BacktestBarCapture();
     const startedAt = performance.now();
     let strategyError: ExecutionError | undefined;
     try {

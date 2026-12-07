@@ -37,22 +37,6 @@
       ]
     },
     {
-      "key": "mtmOutput",
-      "label": "MTM output",
-      "type": "select",
-      "default": "full",
-      "description": "Summary returns portfolio values. Use Get Portfolio for trade statistics or Get Trades for individual trades.",
-      "options": [
-        { "id": "full", "name": "Full (legacy)" },
-        { "id": "summary", "name": "Summary" }
-      ],
-      "displayOptions": {
-        "show": {
-          "operation": ["update_mtm"]
-        }
-      }
-    },
-    {
       "key": "symbol",
       "label": "Symbol",
       "type": "text",

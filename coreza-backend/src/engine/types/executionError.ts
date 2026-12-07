@@ -12,9 +12,7 @@ export interface ExecutionError {
   cause?: unknown;
 }
 
-export type NodeResultObserver = (
-  nodeId: string, result: NodeResult, elapsedMs: number, resolvedParams?: Readonly<Record<string, unknown>>,
-) => void;
+export type NodeResultObserver = (nodeId: string, result: NodeResult, elapsedMs: number) => void;
 
 export interface HistoryOmission {
   path: "data.trades";

@@ -1238,7 +1238,6 @@ export class BacktestExecutor implements INodeExecutor {
       0,
     );
     const realizedPnlValue = state.cumulativeRealizedPnl;
-    const pendingOrders = simBroker.getOpenOrders();
 
     return {
       cash: state.cash,
@@ -1251,14 +1250,20 @@ export class BacktestExecutor implements INodeExecutor {
       realized_pnl_pct: toPercent(realizedPnlValue, initialCapital),
       realized_pnl: realizedPnlValue,
       total_equity: state.cash + positionsValue,
-      pending_orders: pendingOrders,
-      pending_orders_count: pendingOrders.length,
     };
   }
 
   private portfolioGetAll(simBroker: SimBroker): NodeResult {
+    const portfolio = this.portfolioSnapshot(simBroker);
+    const pendingOrders = simBroker.getOpenOrders();
     const trades = simBroker.getTrades();
-    return resultSuccess({ ...this.portfolioSnapshot(simBroker), trades, trades_count: trades.length });
+    return resultSuccess({
+      ...portfolio,
+      pending_orders: pendingOrders,
+      pending_orders_count: pendingOrders.length,
+      trades,
+      trades_count: trades.length,
+    });
   }
 
   private portfolioGetPosition(

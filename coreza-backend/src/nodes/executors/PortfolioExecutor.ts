@@ -1406,13 +1406,12 @@ export class PortfolioExecutor implements INodeExecutor {
     }
 
     const initialCapital = simBroker.getConfig().initialCapital;
-    const pendingOrders = simBroker.getOpenOrders();
     const totalEquity = state.cash + positionsValue;
     const drawdownPct =
       state.peakEquity > 0
         ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
         : 0;
-    const portfolio = {
+    return {
       cash: state.cash,
       initial_capital: initialCapital,
       positions: formattedPositions,
@@ -1427,11 +1426,11 @@ export class PortfolioExecutor implements INodeExecutor {
       drawdown_pct: drawdownPct,
       net_profit: state.cumulativeRealizedPnl,
     };
-    return { portfolio, orders: { pending_orders: pendingOrders, pending_orders_count: pendingOrders.length } };
   }
 
   private backtestGetAll(simBroker: SimBroker): NodeResult {
-    const { portfolio, orders } = this.backtestPortfolioSnapshot(simBroker);
+    const portfolio = this.backtestPortfolioSnapshot(simBroker);
+    const pendingOrders = simBroker.getOpenOrders();
     const tradeStats = simBroker.getTradeAnalytics();
     return resultSuccess({
       ...portfolio,
@@ -1449,7 +1448,8 @@ export class PortfolioExecutor implements INodeExecutor {
       largest_loss: tradeStats.largestLoss,
       average_trade_return: tradeStats.averageTradeReturn,
       expectancy: tradeStats.expectancy,
-      ...orders,
+      pending_orders: pendingOrders,
+      pending_orders_count: pendingOrders.length,
       trades: simBroker.getTrades(),
     });
   }
@@ -1478,8 +1478,7 @@ export class PortfolioExecutor implements INodeExecutor {
           "Provide either 'prices' map or both 'symbol' and 'currentBar' for update_mtm",
         );
     }
-    const { portfolio, orders } = this.backtestPortfolioSnapshot(simBroker);
-    return resultSuccess({ ...portfolio, ...orders });
+    return resultSuccess(this.backtestPortfolioSnapshot(simBroker));
   }
 
   private backtestGetCash(simBroker: SimBroker): NodeResult {

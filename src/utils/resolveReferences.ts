@@ -193,7 +193,8 @@ export function resolveReferences(
 
     if (onMissingMtmTradeField && isNodeResult(targetData) && targetData.meta?.portfolioMtmOutput === "summary") {
       const [root, property] = parsePath(cleanPath);
-      if (root === "data" && typeof property === "string" && mtmTradeFields.has(property)) {
+      if (root === "data" && typeof property === "string" && mtmTradeFields.has(property) &&
+          !Object.prototype.hasOwnProperty.call(targetData.data ?? {}, property)) {
         onMissingMtmTradeField(property);
       }
     }

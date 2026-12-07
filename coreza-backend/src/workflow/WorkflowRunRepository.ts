@@ -9,7 +9,6 @@ import type { Database } from "../types/supabase";
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
 const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
 const HISTORY_DELETE_BATCH_SIZE = 50;
-const RUN_HISTORY_DELETE_BATCH_SIZE = 250;
 const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export class WorkflowRunRepository {
@@ -276,24 +275,22 @@ export class WorkflowRunRepository {
       }
     }
     if (backtestRunId || liveExecutionId) {
-      const rpc = liveExecutionId ? "clear_live_execution_history" : "clear_backtest_execution_history";
+      const rpc = liveExecutionId ? "clear_live_execution_history_batch" : "clear_backtest_execution_history_batch";
       const args = {
         p_user_id: userId,
         p_workflow_id: workflowId,
-        p_batch_size: RUN_HISTORY_DELETE_BATCH_SIZE,
         ...(liveExecutionId ? { p_execution_id: liveExecutionId } : { p_run_id: backtestRunId }),
       };
 
       let deleted = 0;
       for (;;) {
-        const { data: count, error } = await db.rpc(rpc, args);
+        const { data: batch, error } = await db.rpc(rpc, args);
         if (error) {
           const status = error.code === "P0002" ? 404 : error.code === "40001" ? 409 : 500;
           throw createError(error.message, status);
         }
-        deleted += count;
-        const hasMore = count === RUN_HISTORY_DELETE_BATCH_SIZE;
-        if (singleBatch || !hasMore) return { deleted, hasMore };
+        deleted += batch.deleted;
+        if (singleBatch || !batch.hasMore) return { deleted, hasMore: batch.hasMore };
       }
     }
     const cutoff = new Date().toISOString();

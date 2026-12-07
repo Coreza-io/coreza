@@ -815,7 +815,6 @@ export class BacktestSession {
 
     // Manual BacktestInit/OnBar sessions do not need strategy compilation.
     // Promote the same session lazily only at the explicit historical entry point.
-    const executionStartedAt = new Date();
     this.tryCompilePlan();
 
     this.stepping = true;
@@ -886,7 +885,7 @@ export class BacktestSession {
     }
 
     this.abortController.signal.throwIfAborted();
-    await this.finalize(executionStartedAt);
+    await this.finalize();
     this.logRunAllBenchmark(performance.now() - this.perf.totalStart);
   }
 
@@ -993,16 +992,16 @@ export class BacktestSession {
     );
   }
 
-  private finalize(executionStartedAt?: Date): Promise<void> {
+  private finalize(): Promise<void> {
     // Repeated completion calls share the same persistence operation, including failures.
-    return this.finalization ??= this.finalizeResults(executionStartedAt);
+    return this.finalization ??= this.finalizeResults();
   }
 
-  private async finalizeResults(executionStartedAt?: Date): Promise<void> {
+  private async finalizeResults(): Promise<void> {
     let t0 = performance.now();
     try {
       const backtestExecutor = new BacktestExecutor();
-      await backtestExecutor.finalizeBacktestById(this.backtestId, this.abortController.signal, executionStartedAt);
+      await backtestExecutor.finalizeBacktestById(this.backtestId, this.abortController.signal);
     } finally {
       this.perf.finalizeMs += performance.now() - t0;
     }

@@ -28,6 +28,8 @@ WITH required_tables(name) AS (
     ('start_backtest_history_run(uuid,uuid,uuid)'),
     ('clear_backtest_execution_history(uuid,uuid,uuid)'),
     ('clear_live_execution_history(uuid,uuid,uuid)'),
+    ('clear_backtest_execution_history_batch(uuid,uuid,uuid)'),
+    ('clear_live_execution_history_batch(uuid,uuid,uuid)'),
     ('prune_unlinked_execution_history(timestamptz,integer,uuid)'),
     ('complete_reporting_activation(uuid,uuid,uuid,text)'),
     ('reporting_trade_aggregate(uuid)'), ('mark_reporting_changes()'),

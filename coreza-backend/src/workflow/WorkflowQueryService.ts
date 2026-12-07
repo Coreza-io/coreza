@@ -145,9 +145,11 @@ export class WorkflowQueryService {
       workflow.is_active ? workflow.active_execution_id : null, target);
   }
 
-  async clearExecutionHistory(userId: string, workflowId: string, backtestRunId?: string, liveExecutionId?: string) {
+  async clearExecutionHistory(
+    userId: string, workflowId: string, backtestRunId?: string, liveExecutionId?: string, singleBatch = false,
+  ) {
     await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id");
-    return this.runRepo.clearExecutionHistory(userId, workflowId, backtestRunId, liveExecutionId);
+    return this.runRepo.clearExecutionHistory(userId, workflowId, backtestRunId, liveExecutionId, singleBatch);
   }
 
   async getRunStatus(userId: string, workflowId: string, runId: string) {

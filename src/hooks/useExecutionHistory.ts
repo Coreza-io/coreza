@@ -461,14 +461,20 @@ export function useExecutionHistory(
     if (runKind && !scopeId) throw new Error("No execution history is available for this run");
     const id = runKind ? scopeId : backtestRunId;
     const key = runKind === "live" ? "liveExecutionId" : "backtestRunId";
-    const query = id ? `?${key}=${encodeURIComponent(id)}` : "";
+    const query = id ? `?${key}=${encodeURIComponent(id)}&batch=1` : "";
+    let deleted = 0;
     try {
-      const response = await apiClient.delete(`/workflows/${encodeURIComponent(workflowId)}/runs${query}`, token);
-      const result = await response.json().catch(() => null);
-      if (!response.ok || typeof result?.deleted !== "number") {
-        throw new Error(result?.message || "Failed to clear execution history");
+      for (;;) {
+        const response = await apiClient.delete(`/workflows/${encodeURIComponent(workflowId)}/runs${query}`, token);
+        const result = await response.json().catch(() => null);
+        if (!response.ok || typeof result?.deleted !== "number") {
+          throw new Error(result?.message || "Failed to clear execution history");
+        }
+        deleted += result.deleted;
+        if (!result.hasMore) return deleted;
+        // Leave room for history refreshes under the API rate limit.
+        await new Promise<void>(resolve => setTimeout(resolve, 150));
       }
-      return result.deleted;
     } finally {
       // Earlier batches may have succeeded even if the request failed.
       await refreshClearedHistory.current?.(scope.owner, workflowId);

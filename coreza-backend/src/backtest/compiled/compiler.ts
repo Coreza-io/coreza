@@ -11,7 +11,7 @@ import { readNodeResult } from "../../contracts/nodeResult";
 
 import { WorkflowNode, WorkflowEdge, INodeExecutor } from "../../nodes/types";
 import { CompiledNodeParams } from "../../utils/templateCompiler";
-import { compileParamsToSlots } from "../../utils/templateCompiler";
+import { compileParamsToSlots, hasUnsupportedSlotTemplates } from "../../utils/templateCompiler";
 import { GraphRuntime } from "../../engine/graphRuntime";
 import {
   OpCode,
@@ -42,7 +42,6 @@ function branchHandleToEnum(handle: string): BranchEnum {
 
 const INELIGIBLE_NODE_NAMES = new Set([
   "Loop",
-  "Switch",
   "AIAgent",
   "LLM",
   "InitializeIndicators",
@@ -68,6 +67,9 @@ export function compilePlan(
   },
 ): CompiledPlan | null {
   const nodes = [...graph.nodeById.values()];
+  const hasSwitch = nodes.some(node => node.name === "Switch");
+  // Pins within the graph bypass executor invocation in the dynamic runtime.
+  if (hasSwitch && nodes.some(node => Object.hasOwn(pinnedResults, node.id))) return null;
   // The dynamic runtime owns per-node error continuation and its routing.
   if (nodes.some(node => node.values?.__continueOnError === true)) return null;
   // Dependency skipping requires the dynamic runtime's queue ordering and input routing.
@@ -91,6 +93,7 @@ export function compilePlan(
     }
 
     const cp = compiledParams.get(node.id);
+    if (hasSwitch && cp?.hasTemplates && hasUnsupportedSlotTemplates(node.values)) return null;
     if (cp?.fallbackKeys && cp.fallbackKeys.length > 0) {
       console.log(
         `[CompiledPlan] Ineligible: node "${node.id}" has fallback template keys: ${cp.fallbackKeys.map((key) => {
@@ -159,7 +162,7 @@ export function compilePlan(
     const branchOrigins = graph.branchOrigins.get(nodeId);
     for (const edge of graph.getIncomingEdges(nodeId)) {
       if (graph.isSubNode(edge.source)) continue;
-      const origin = branchOrigins?.get(edge.id);
+      const origin = hasSwitch ? undefined : branchOrigins?.get(edge.id);
       const groupKey = origin ? `branch:${origin.ifNodeId}` : `edge:${edge.id}`;
       let groupIndex = groups.get(groupKey);
       if (groupIndex === undefined) {
@@ -187,10 +190,11 @@ export function compilePlan(
 
     if (isConditional) {
       const branchTargets: ActivationTarget[][] = [[], [], [], []];
-      const branchStringMap =
-        node.name === "Switch" ? new Map<string, ActivationTarget[]>() : undefined;
+      const exactBranches: Instruction["exactBranches"] = hasSwitch
+        ? { byHandle: new Map(), inEdgeOrder: [] }
+        : undefined;
       for (const edge of graph.getOutgoingEdges(nodeId)) {
-        if (graph.isSubNode(edge.source)) continue;
+        if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
         const handle = edge.sourceHandle ?? "";
         const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
         const dependencyGroupIndex = dependencyGroupByEdgeId.get(edge.id);
@@ -201,14 +205,11 @@ export function compilePlan(
           inputSlot: outSlot,
         };
 
-        if (branchStringMap) {
-          const targets = branchStringMap.get(handle);
+        if (exactBranches) {
+          const targets = exactBranches.byHandle.get(handle);
           if (targets) targets.push(target);
-          else branchStringMap.set(handle, [target]);
-
-          if (handle === "" || handle === "default" || handle === "fallback") {
-            branchTargets[BranchEnum.DEFAULT].push(target);
-          }
+          else exactBranches.byHandle.set(handle, [target]);
+          exactBranches.inEdgeOrder.push({ handle, target });
           continue;
         }
 
@@ -225,14 +226,14 @@ export function compilePlan(
         resolveParams,
         downstreamSlots: [],
         branchTargets,
-        branchStringMap,
+        exactBranches,
       });
       continue;
     }
 
     const downstream: ActivationTarget[] = [];
     for (const edge of graph.getOutgoingEdges(nodeId)) {
-      if (graph.isSubNode(edge.source)) continue;
+      if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
       const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
       const dependencyGroupIndex = dependencyGroupByEdgeId.get(edge.id);
       if (targetInstrIdx !== undefined && dependencyGroupIndex !== undefined) {
@@ -303,6 +304,7 @@ export function compilePlan(
 
   const plan: CompiledPlan = {
     instructions,
+    ...(hasSwitch ? { switchRouting: { priorities: graph.orderedBranches?.priorities } } : {}),
     barCount: 0,
     timingSampleRate:
       Number.isFinite(timingSampleRate) && timingSampleRate > 0

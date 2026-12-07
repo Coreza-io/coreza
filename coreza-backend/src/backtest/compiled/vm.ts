@@ -12,12 +12,14 @@ import { isFailedResult, NodeResultError, resultFailure } from "../../contracts/
 import { OpCode, BranchEnum, CompiledPlan, type ActivationTarget } from "./types";
 import type { NodeResultObserver } from "../../engine/types";
 import type { NodeResult } from "../../nodes/types";
+import { orderedReadyIndex } from "../../engine/branchOrder";
+import { selectConditionalHandles } from "../../engine/graphRuntime";
 
 /**
  * Compiled Plan VM
  * ================
- * The tight per-bar execution loop. No Maps, no Sets, no queue,
- * dependency counters use dense typed arrays rather than per-bar Maps or Sets.
+ * The per-bar execution loop uses dense typed dependency counters.
+ * Switch graphs also track the dynamic runtime's ready order.
  *
  * Per-bar cost:
  * - active.fill(0)             → single native memset
@@ -41,6 +43,10 @@ export async function runBar(
     requiredActivationCounts, activeInputSlots, entryIndices, inputSlot, ctx,
   } = plan;
   const len = instructions.length;
+  const ready: number[] | undefined = plan.switchRouting ? [] : undefined;
+  const priorities = plan.switchRouting?.priorities;
+  const instructionNodeId = (index: number) => instructions[index].node.id;
+  let deferredFailure: NodeResultError | undefined;
 
   // ── Reset ─────────────────────────────────────────────────────────
   active.fill(0);
@@ -61,7 +67,10 @@ export async function runBar(
     }
     activeInputSlots[index] = activatingInputSlot;
     activationCounts[index] += 1;
-    if (activationCounts[index] >= requiredActivationCounts[index]) active[index] = 1;
+    if (activationCounts[index] >= requiredActivationCounts[index]) {
+      active[index] = 1;
+      ready?.push(index);
+    }
   };
   const activateTarget = (target: ActivationTarget): void =>
     activate(target.instructionIndex, target.dependencyGroupIndex, target.inputSlot);
@@ -88,19 +97,26 @@ export async function runBar(
     // The consolidator already produced this result. Its input edges were
     // satisfied on the original candle, and are not part of this dispatch.
     active[index] = 1;
+    ready?.push(index);
   } else {
     for (let e = 0; e < entryIndices.length; e++) {
       activate(entryIndices[e], -1, inputSlot);
     }
   }
 
-  // ── Execute instruction scan ──────────────────────────────────────
-  for (let i = 0; i < len; i++) {
+  // Execute in ready order for Switch graphs and scan the other plans in topological order.
+  let head = 0;
+  for (let cursor = 0; ready ? head < ready.length : cursor < len; cursor++) {
+    let i = cursor;
+    if (ready) {
+      const next = priorities ? orderedReadyIndex(ready, head, priorities, instructionNodeId) : head;
+      i = next === head ? ready[head++] : ready.splice(next, 1)[0];
+    }
     if (!active[i]) continue;
 
     const instr = instructions[i];
 
-    if ((observe || scheduled) && ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
+    if ((ready || observe || scheduled) && ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
     const resolveStart = timingEnabled || observe ? performance.now() : 0;
     let execStart = resolveStart;
     let result: NodeResult;
@@ -117,9 +133,12 @@ export async function runBar(
         result = instr.isAsyncNode ? await execution : (execution as NodeResult);
       }
     } catch (error) {
-      observe?.(instr.node.id, error instanceof NodeResultError ? error.result
-        : resultFailure(error instanceof Error ? error.message : String(error)), performance.now() - execStart);
-      throw error;
+      result = error instanceof NodeResultError ? error.result
+        : resultFailure(error instanceof Error ? error.message : String(error));
+      if (!ready) {
+        observe?.(instr.node.id, result, performance.now() - execStart);
+        throw error;
+      }
     }
     if (timingEnabled || observe) {
       const elapsed = performance.now() - execStart;
@@ -139,22 +158,30 @@ export async function runBar(
     const activateStart = timingEnabled ? performance.now() : 0;
     if (isFailedResult(result)) {
       // Owned sessions must propagate failures before reporting completion.
-      if (throwOnNodeFailure) throw new NodeResultError(result);
+      if (throwOnNodeFailure) {
+        if (!ready) throw new NodeResultError(result);
+        deferredFailure ??= new NodeResultError(result);
+      }
       if (timingEnabled) {
         activateMs += performance.now() - activateStart;
       }
       continue;
     }
+    if (ready && result.control?.suppressRouting) continue;
     if (instr.op === OpCode.BRANCH) {
       // Conditional node: selectively activate based on result
       const resultData = result?.data;
       const branchTargets = instr.branchTargets!;
 
-      if (instr.branchStringMap && typeof resultData === "string") {
-        const targets = instr.branchStringMap.get(resultData)
-          ?? branchTargets[BranchEnum.DEFAULT];
-        for (let t = 0; t < targets.length; t++) {
-          activateTarget(targets[t]);
+      if (instr.exactBranches) {
+        const handles = selectConditionalHandles(resultData);
+        if (handles.length === 1) {
+          for (const target of instr.exactBranches.byHandle.get(handles[0]) ?? []) activateTarget(target);
+        } else if (handles.length > 1) {
+          const selected = new Set(handles);
+          for (const { handle, target } of instr.exactBranches.inEdgeOrder) {
+            if (selected.has(handle)) activateTarget(target);
+          }
         }
       } else if (typeof resultData === "boolean") {
         const targets = branchTargets[resultData ? BranchEnum.TRUE : BranchEnum.FALSE];
@@ -230,4 +257,6 @@ export async function runBar(
     plan.vmTimingCount[1] += 1;
     plan.vmTimingCount[2] += 1;
   }
+  if (ready && ctx.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
+  if (deferredFailure) throw deferredFailure;
 }

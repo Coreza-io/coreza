@@ -20,6 +20,16 @@ export interface BranchOrderEntry {
   edges: readonly WorkflowEdge[];
 }
 
+/** Select handles without changing the graph's outgoing edge order. */
+export function selectConditionalHandles(data: unknown): string[] {
+  if (typeof data === "boolean") return [data ? "true" : "false"];
+  if (typeof data === "string") return [data];
+  if (data && typeof data === "object" && ("true" in data || "false" in data)) {
+    return Object.entries(data).filter(([, value]) => !!value).map(([key]) => key);
+  }
+  return ["default", ""];
+}
+
 export class GraphRuntime {
   readonly nodeById = new Map<string, WorkflowNode>();
   readonly subNodeIds = new Set<string>();
@@ -202,24 +212,7 @@ export class GraphRuntime {
     const outgoingEdges = this.getOutgoingEdges(node.id);
     if (node.name !== "If" && node.name !== "Switch") return outgoingEdges;
 
-    const resultData = result?.data;
-    let chosen: string[] = ["default", ""];
-
-    if (typeof resultData === "boolean") {
-      chosen = [resultData ? "true" : "false"];
-    } else if (typeof resultData === "string") {
-      chosen = [resultData];
-    } else if (
-      resultData &&
-      typeof resultData === "object" &&
-      ("true" in resultData || "false" in resultData)
-    ) {
-      chosen = Object.entries(resultData)
-        .filter(([, value]) => !!value)
-        .map(([key]) => key);
-    }
-
-    const allowed = new Set(chosen);
+    const allowed = new Set(selectConditionalHandles(result?.data));
     return outgoingEdges.filter((edge) => allowed.has(edge.sourceHandle ?? ""));
   }
 

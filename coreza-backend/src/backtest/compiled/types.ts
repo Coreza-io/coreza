@@ -1,3 +1,4 @@
+import type { BranchOrders } from "../../engine/branchOrder";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -89,7 +90,10 @@ export interface Instruction {
    */
   branchTargets?: ActivationTarget[][];
   /** For Switch BRANCH nodes: maps result string → target instruction indices. */
-  branchStringMap?: Map<string, ActivationTarget[]>;
+  exactBranches?: {
+    byHandle: Map<string, ActivationTarget[]>;
+    inEdgeOrder: Array<{ handle: string; target: ActivationTarget }>;
+  };
 }
 
 /**
@@ -116,6 +120,8 @@ export interface CompiledPlan {
   instructionTimingCount: Uint32Array;
   /** Ordered instructions in topological order */
   instructions: Instruction[];
+  /** Switch graphs use the dynamic backtest runtime's ready order and edge counts. */
+  switchRouting?: { priorities?: BranchOrders };
   /** Dense result array — one slot per node + extras for input/pinned */
   slots: any[];
   /** Activation flags — active[i] = 1 means instruction i should execute */

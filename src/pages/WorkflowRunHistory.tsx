@@ -6,7 +6,7 @@ import {
   EMPTY_EXECUTION_HISTORY_FILTERS, ExecutionHistoryPanel, toExecutionFilters,
 } from "@/components/workflow/ExecutionHistoryPanel";
 import { useExecutionHistory } from "@/hooks/useExecutionHistory";
-import { backtestTradesHistoryUrl, snapshotExecution, useExecutionHistoryScope } from "@/hooks/useExecutionHistoryScope";
+import { snapshotExecution, useExecutionHistoryScope } from "@/hooks/useExecutionHistoryScope";
 
 export default function WorkflowRunHistory() {
   const { id } = useParams();
@@ -62,7 +62,6 @@ export default function WorkflowRunHistory() {
             execution={execution} timezone={timezone} nodes={[]} edges={[]}
             nodeExecutions={history.selectedExecution ? history.getNodeExecutions(history.selectedExecution) : []}
             loading={history.detailLoading}
-            backtestTradesUrl={backtestTradesHistoryUrl(run.scope)}
           />
         ) : (
           <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">

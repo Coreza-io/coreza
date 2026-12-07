@@ -14,12 +14,6 @@ export interface ExecutionError {
 
 export type NodeResultObserver = (nodeId: string, result: NodeResult, elapsedMs: number) => void;
 
-export interface HistoryOmission {
-  path: "data.trades";
-  reason: "cumulative_trade_history";
-  itemCount: number;
-}
-
 export interface WorkflowExecutionResult {
   success: boolean;
   /** True once this envelope contains the worker's final available snapshots. */
@@ -28,7 +22,6 @@ export interface WorkflowExecutionResult {
   executionOrder: string[];
   nodeOutcomes: Record<string, NodeExecutionOutcome>;
   error?: ExecutionError;
-  historyOmissions?: Record<string, HistoryOmission[]>;
   timing?: Record<string, { avgMs: number; totalMs: number; count: number }>;
   boundaryOutputs?: Record<string, {
     sourceNodeId: string;

@@ -21,16 +21,12 @@ import { useExecutionNodeData } from "@/contexts/ExecutionStoreContext";
 import { useOptionalTopologyGraphSnapshot } from "@/contexts/StableNodeContext";
 import { getPreviousNodes, getUpstreamDistances, resolveLiveInputData, resolvePreviousNodeId } from "./inputPanelSelection";
 
-import { HistoryOmissionNotice } from "./HistoryOmissionNotice";
-import type { HistoryOmission } from "../../coreza-backend/src/engine/types";
-
 type NodeExecutionLog = {
   nodeId: string;
   nodeName: string;
   output?: any;
   input?: any;
   completedAt?: string;
-  historyOmissions?: readonly HistoryOmission[];
   startedAt?: string;
 };
 
@@ -59,7 +55,6 @@ type InputPanelProps = {
   executionVariableInputs?: Readonly<Record<string, unknown>>;
   // Recorded values are separate from the historical topology used for options.
   allNodeExecutions?: NodeExecutionLog[];
-  backtestTradesUrl?: string;
   historyNodes?: readonly SemanticNode[];
   historyEdges?: readonly { source: string; target: string; sourceHandle?: string | null }[];
 };
@@ -79,7 +74,6 @@ const InputPanel: React.FC<InputPanelProps> = ({
   readOnly = false,
   executionVariableInputs,
   allNodeExecutions,
-  backtestTradesUrl,
   historyNodes,
   historyEdges,
 }) => {
@@ -189,9 +183,6 @@ const InputPanel: React.FC<InputPanelProps> = ({
           <TabsTrigger value="variables" className="rounded-none border-b-2 border-transparent px-1 py-2 text-xs data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none">Variables</TabsTrigger>
         </TabsList>
         <TabsContent value="previous">
-          {readOnly && (
-            <HistoryOmissionNotice omissions={selectedExecution?.historyOmissions} backtestTradesUrl={backtestTradesUrl} />
-          )}
           {nodeOptions.length > 0 && setSelectedPrevNodeId && (
             <div className="mb-3">
               <NodeInputSelector options={nodeOptions} value={selectedId} onChange={setSelectedPrevNodeId} />

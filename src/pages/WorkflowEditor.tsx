@@ -95,7 +95,7 @@ import {
   ExecutionSummary,
   useExecutionHistory,
 } from "@/hooks/useExecutionHistory";
-import { backtestTradesHistoryUrl, snapshotExecution, useExecutionHistoryScope } from "@/hooks/useExecutionHistoryScope";
+import { snapshotExecution, useExecutionHistoryScope } from "@/hooks/useExecutionHistoryScope";
 import { EMPTY_EXECUTION_HISTORY_FILTERS, ExecutionHistoryPanel, toExecutionFilters } from "@/components/workflow/ExecutionHistoryPanel";
 import { ExecutionDetailView } from "@/components/workflow/ExecutionDetailView";
 import { readRestorableWorkflowVersion, WorkflowVersionHistory } from "@/components/workflow/WorkflowVersionHistory";
@@ -3071,7 +3071,6 @@ const WorkflowEditorContent = () => {
               edges={historyRun.scope ? [] : edges}
               nodeExecutions={selectedNodeExecutions}
               loading={detailLoading}
-              backtestTradesUrl={backtestTradesHistoryUrl(historyRun.scope)}
               onCopyToEditor={selectedExecution && (!historyRun.scope || selectedExecution.nodes) ? () => setShowRestoreConfirm(true) : undefined}
             />
           ) : (

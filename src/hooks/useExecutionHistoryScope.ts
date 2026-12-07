@@ -7,19 +7,12 @@ export interface ExecutionHistoryScope {
   kind: "backtest" | "live";
   id: string | null;
   reportId: string | null;
-  reportStatus?: string | null;
   versionId: string | null;
   status: string;
   historyCleared?: boolean;
   startedAt: string | null;
   completedAt: string | null;
   graph: Pick<ExecutionRun, "nodes" | "edges" | "node_clusters"> | null;
-}
-
-export function backtestTradesHistoryUrl(scope: ExecutionHistoryScope | null | undefined): string | undefined {
-  if (scope?.kind === "backtest" && scope.reportId && scope.reportStatus === "completed") {
-    return `/dashboard/backtests/${encodeURIComponent(scope.reportId)}?tab=trades`;
-  }
 }
 
 export function useExecutionHistoryScope(

@@ -376,7 +376,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
       {isLive && snapshots.length === 0 && <p role="status" className="text-sm text-muted-foreground">Waiting for portfolio equity snapshots. This view updates automatically when reporting data arrives.</p>}
       <EquityCurveChart key={equityChartContext.runId} snapshots={snapshots} currency={currency} context={equityChartContext} />
 
-      <Tabs defaultValue={searchParams.get("tab") === "trades" ? "trades" : "performance"} className="space-y-4">
+      <Tabs defaultValue="performance" className="space-y-4">
         <TabsList>
           <TabsTrigger value="performance">Performance</TabsTrigger>
           <TabsTrigger value="trades">Trades</TabsTrigger>

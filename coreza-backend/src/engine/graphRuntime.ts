@@ -222,7 +222,7 @@ export class GraphRuntime {
     for (const edge of edges) {
       const sourceNode = this.nodeById.get(edge.source);
       if (!(sourceNode?.name === "If" || sourceNode?.name === "Switch") || !edge.sourceHandle) continue;
-      const entry = conditionalMap.get(edge.source) ?? {};
+      const entry: Record<string, string[]> = conditionalMap.get(edge.source) ?? Object.create(null);
       (entry[edge.sourceHandle] ??= []).push(edge.target);
       conditionalMap.set(edge.source, entry);
     }

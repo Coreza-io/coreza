@@ -156,22 +156,22 @@ export function compilePlan(
 
   const instructions: Instruction[] = [];
   const requiredActivationCounts = new Uint32Array(topoOrder.length);
-  const dependencyGroupByEdgeId = new Map<string, number>();
+  const dependencyGroupByEdge = new Map<WorkflowEdge, number>();
   let dependencyGroupCount = 0;
 
   for (const nodeId of topoOrder) {
-    const groups = new Map<string, number>();
+    const groups = new Map<string | WorkflowEdge, number>();
     const branchOrigins = graph.branchOrigins.get(nodeId);
     for (const edge of graph.getIncomingEdges(nodeId)) {
       if (graph.isSubNode(edge.source)) continue;
       const origin = branchOrigins?.get(edge.id);
-      const groupKey = origin ? `branch:${origin.ifNodeId}` : `edge:${edge.id}`;
+      const groupKey = origin ? origin.ifNodeId : edge;
       let groupIndex = groups.get(groupKey);
       if (groupIndex === undefined) {
         groupIndex = dependencyGroupCount++;
         groups.set(groupKey, groupIndex);
       }
-      dependencyGroupByEdgeId.set(edge.id, groupIndex);
+      dependencyGroupByEdge.set(edge, groupIndex);
     }
     requiredActivationCounts[nodeIdToInstrIndex.get(nodeId)!] =
       Math.max(1, groups.size);
@@ -199,7 +199,7 @@ export function compilePlan(
         if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
         const handle = edge.sourceHandle ?? "";
         const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
-        const dependencyGroupIndex = dependencyGroupByEdgeId.get(edge.id);
+        const dependencyGroupIndex = dependencyGroupByEdge.get(edge);
         if (targetInstrIdx === undefined || dependencyGroupIndex === undefined) continue;
         const target = {
           instructionIndex: targetInstrIdx,
@@ -237,7 +237,7 @@ export function compilePlan(
     for (const edge of graph.getOutgoingEdges(nodeId)) {
       if (graph.isSubNode(edge.source) || (hasSwitch && graph.isSubNode(edge.target))) continue;
       const targetInstrIdx = nodeIdToInstrIndex.get(edge.target);
-      const dependencyGroupIndex = dependencyGroupByEdgeId.get(edge.id);
+      const dependencyGroupIndex = dependencyGroupByEdge.get(edge);
       if (targetInstrIdx !== undefined && dependencyGroupIndex !== undefined) {
         downstream.push({
           instructionIndex: targetInstrIdx,

@@ -1,17 +1,15 @@
 import type { NodeResult } from "../../contracts/nodeResult";
 import type { HistoryOmission } from "../../engine/types";
-import { resolveCategory } from "../../nodes/categoryMap";
-import { getNodeExecutor } from "../../nodes/registry";
-import type { WorkflowNode } from "../../nodes/types";
+import type { WorkflowPlan } from "../../engine/workflowPlan";
 import { BacktestExecutor } from "../BacktestExecutor";
 import { PortfolioExecutor } from "../../nodes/executors/PortfolioExecutor";
 
 type PortfolioExecutorKind = "portfolio" | "backtestPortfolio";
 
-export function backtestHistoryPortfolioNodes(nodes: readonly WorkflowNode[]): ReadonlyMap<string, PortfolioExecutorKind> {
+export function backtestHistoryPortfolioNodes(plan: WorkflowPlan): ReadonlyMap<string, PortfolioExecutorKind> {
   const identities = new Map<string, PortfolioExecutorKind>();
-  for (const node of nodes) {
-    const executor = getNodeExecutor(resolveCategory(node));
+  for (const node of plan.graph.nodeById.values()) {
+    const executor = plan.nodeExecutorMap.get(node.id);
     if (executor instanceof PortfolioExecutor) identities.set(node.id, "portfolio");
     if (executor instanceof BacktestExecutor && (node.name === "BacktestPortfolio" || node.name === "Portfolio")) {
       identities.set(node.id, "backtestPortfolio");

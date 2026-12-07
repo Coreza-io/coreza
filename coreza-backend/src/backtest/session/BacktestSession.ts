@@ -165,12 +165,12 @@ export class BacktestSession {
     logBacktestExecutionHistory = false,
     entryFork?: BranchOrderEntry,
   ) {
-    if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.nodes);
-    }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
     this.plan = WorkflowPlan.compile(this.nodes, this.edges, "backtest", entryFork);
+    if (persistResults && parentRunId && logBacktestExecutionHistory) {
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.plan);
+    }
     this.consolidatorCloseOrder = new Map(this.plan.graph.topoSort().map((id, index) => [id, index]));
     this.run = this.plan.createRun({
       executionId: this.executionId,

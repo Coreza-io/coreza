@@ -209,7 +209,8 @@ export class WorkflowRunRepository {
       }
       return {
         kind: "backtest" as const, id, reportId: report?.id ?? null, versionId: run?.workflow_version_id ?? null,
-        status: run?.status ?? report?.status ?? "pending", startedAt: run?.started_at ?? report?.started_at ?? null,
+        status: run?.status ?? report?.status ?? "pending", reportStatus: report?.status ?? null,
+        startedAt: run?.started_at ?? report?.started_at ?? null,
         completedAt: run?.completed_at ?? report?.completed_at ?? null, graph: graph(snapshot),
       };
     };

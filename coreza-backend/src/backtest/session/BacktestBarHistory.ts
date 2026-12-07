@@ -5,7 +5,7 @@ import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResu
 import type { Database } from "../../types/supabase";
 import { serializeWorkflowRunResult } from "../../utils/workflowRunResultContract";
 
-import type { WorkflowNode } from "../../nodes/types";
+import type { WorkflowPlan } from "../../engine/workflowPlan";
 import { backtestHistoryPortfolioNodes, projectBacktestHistoryNodeResult } from "./projectBacktestHistoryNodeResult";
 
 const MAX_BATCH_ROWS = 200;
@@ -83,9 +83,9 @@ export class BacktestBarHistory {
     private readonly parentRunId: string,
     private readonly workflowId: string,
     private readonly userId: string,
-    nodes: readonly WorkflowNode[] = [],
+    plan: WorkflowPlan,
   ) {
-    this.portfolioNodes = backtestHistoryPortfolioNodes(nodes);
+    this.portfolioNodes = backtestHistoryPortfolioNodes(plan);
   }
 
   createCapture(): BacktestBarCapture {

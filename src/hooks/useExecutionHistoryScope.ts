@@ -7,6 +7,7 @@ export interface ExecutionHistoryScope {
   kind: "backtest" | "live";
   id: string | null;
   reportId: string | null;
+  reportStatus?: string | null;
   versionId: string | null;
   status: string;
   historyCleared?: boolean;
@@ -16,7 +17,7 @@ export interface ExecutionHistoryScope {
 }
 
 export function backtestTradesHistoryUrl(scope: ExecutionHistoryScope | null | undefined): string | undefined {
-  if (scope?.kind === "backtest" && scope.reportId && ["success", "completed"].includes(scope.status)) {
+  if (scope?.kind === "backtest" && scope.reportId && scope.reportStatus === "completed") {
     return `/dashboard/backtests/${encodeURIComponent(scope.reportId)}?tab=trades`;
   }
 }

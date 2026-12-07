@@ -194,7 +194,7 @@ const InputPanel: React.FC<InputPanelProps> = ({
             <HistoryOmissionNotice omissions={selectedExecution?.historyOmissions} backtestTradesUrl={backtestTradesUrl} />
           )}
           {isNodeResult(outputData) && outputData.meta?.portfolioMtmOutput === "summary" && (
-            <p className="mb-2 text-xs text-muted-foreground">MTM summary. Use Get Trades for the full trade list.</p>
+            <p className="mb-2 text-xs text-muted-foreground">MTM summary. Use Get Portfolio for trade statistics or Get Trades for individual trades.</p>
           )}
           {nodeOptions.length > 0 && setSelectedPrevNodeId && (
             <div className="mb-3">

@@ -1412,9 +1412,7 @@ export class PortfolioExecutor implements INodeExecutor {
       state.peakEquity > 0
         ? ((state.peakEquity - totalEquity) / state.peakEquity) * 100
         : 0;
-    const tradeStats = simBroker.getTradeAnalytics();
-
-    return resultSuccess({
+    const portfolio = {
       cash: state.cash,
       initial_capital: initialCapital,
       positions: formattedPositions,
@@ -1428,6 +1426,15 @@ export class PortfolioExecutor implements INodeExecutor {
       peak_equity: state.peakEquity,
       drawdown_pct: drawdownPct,
       net_profit: state.cumulativeRealizedPnl,
+    };
+    const orders = { pending_orders: pendingOrders, pending_orders_count: pendingOrders.length };
+    if (summary) {
+      return resultSuccess({ ...portfolio, ...orders }, { meta: { portfolioMtmOutput: "summary" } });
+    }
+
+    const tradeStats = simBroker.getTradeAnalytics();
+    return resultSuccess({
+      ...portfolio,
       trades_count: tradeStats.totalTrades,
       total_trades: tradeStats.totalTrades,
       profitable_trades: tradeStats.profitableTrades,
@@ -1442,10 +1449,9 @@ export class PortfolioExecutor implements INodeExecutor {
       largest_loss: tradeStats.largestLoss,
       average_trade_return: tradeStats.averageTradeReturn,
       expectancy: tradeStats.expectancy,
-      pending_orders: pendingOrders,
-      pending_orders_count: pendingOrders.length,
-      ...(!summary ? { trades: state.trades } : {}),
-    }, summary ? { meta: { portfolioMtmOutput: "summary" } } : undefined);
+      ...orders,
+      trades: state.trades,
+    });
   }
 
   private backtestGetPosition(

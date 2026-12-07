@@ -250,7 +250,7 @@ const OutputPanel: React.FC<OutputPanelProps> = ({
       <div className={`p-3 flex-1 overflow-auto ${showStreamingFooter ? 'pb-20' : ''}`}>
         {readOnly && <HistoryOmissionNotice omissions={historyOmissions} backtestTradesUrl={backtestTradesUrl} />}
         {isNodeResult(internalData) && internalData.meta?.portfolioMtmOutput === "summary" && (
-          <p className="mb-2 text-xs text-muted-foreground">MTM summary. Use Get Trades for the full trade list.</p>
+          <p className="mb-2 text-xs text-muted-foreground">MTM summary. Use Get Portfolio for trade statistics or Get Trades for individual trades.</p>
         )}
         {isEditing ? (
           <div className="space-y-3">

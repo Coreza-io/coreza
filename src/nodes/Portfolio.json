@@ -143,7 +143,7 @@
       "label": "MTM output",
       "type": "select",
       "default": "full",
-      "description": "Summary keeps portfolio values and trades_count. Use Get Trades when a workflow needs the full trade list.",
+      "description": "Summary returns portfolio values. Use Get Portfolio for trade statistics or Get Trades for individual trades.",
       "options": [
         { "id": "full", "name": "Full (legacy)" },
         { "id": "summary", "name": "Summary" }

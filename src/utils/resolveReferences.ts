@@ -16,6 +16,12 @@ import { compileComputedSliceReference, evaluateComputedSliceReference } from ".
 type SliceObject = { type: "slice"; start: number | null; end: number | null };
 type PathKey = string | number | SliceObject;
 
+const mtmTradeFields = new Set([
+  "trades", "trades_count", "total_trades", "profitable_trades", "losing_trades",
+  "win_rate", "profit_factor", "avg_win", "avg_loss", "largest_win", "largest_loss",
+  "average_trade_return", "expectancy",
+]);
+
 /**
  * Turn a path like "0.candles[1].value" or "['foo'].bar" into an array of keys/indexes.
  * Now supports negative numbers (e.g. -1, -2) and slice syntax (e.g. [0:10], [-5:], [:10]).
@@ -61,7 +67,7 @@ export function resolveReferences(
   allNodeData?: Record<string, any>,
   nodes?: readonly ReferenceNode[],
   variables?: Readonly<Record<string, unknown>>,
-  onMissingPortfolioTrades?: () => void,
+  onMissingMtmTradeField?: (field: string) => void,
 ): unknown {
   if (typeof expr !== "string") {
     return expr;
@@ -185,9 +191,11 @@ export function resolveReferences(
       return targetData;
     }
 
-    if (onMissingPortfolioTrades && isNodeResult(targetData) && targetData.meta?.portfolioMtmOutput === "summary") {
+    if (onMissingMtmTradeField && isNodeResult(targetData) && targetData.meta?.portfolioMtmOutput === "summary") {
       const [root, property] = parsePath(cleanPath);
-      if (root === "data" && property === "trades") onMissingPortfolioTrades();
+      if (root === "data" && typeof property === "string" && mtmTradeFields.has(property)) {
+        onMissingMtmTradeField(property);
+      }
     }
     return getValueByPath(targetData, cleanPath);
   }

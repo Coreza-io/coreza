@@ -151,13 +151,15 @@ export function useNodeReferences({
           if (!readOnly && !workflowId) return "Save the workflow to preview variables";
           if (!readOnly && !variableQuery.data) return variableQuery.error ? variableQuery.error.message : "Loading variables…";
         }
-        let missingPortfolioTrades = false;
+        let missingMtmTradeField: string | undefined;
         const resolved = resolveReferences(
           expr, srcData, allNodeData, nodes, readOnly ? executionVariableInputs : variableQuery.data?.values,
-          () => { missingPortfolioTrades = true; },
+          field => { missingMtmTradeField ??= field; },
         );
-        if (missingPortfolioTrades) {
-          return "This MTM summary has no trades array. Use trades_count or reference a Get Trades node.";
+        if (missingMtmTradeField) {
+          return missingMtmTradeField === "trades"
+            ? "This MTM summary omits the trade list. Reference a Get Trades node."
+            : `This MTM summary omits ${missingMtmTradeField}. Reference Get Portfolio in Backtest mode.`;
         }
 
         // For very large arrays, use quick summarized preview to avoid performance issues

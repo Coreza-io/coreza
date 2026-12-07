@@ -974,11 +974,16 @@ export class BacktestExecutor implements INodeExecutor {
     }
   }
 
-  private portfolioFinalize(simBroker: SimBroker, backtestId: string, signal?: AbortSignal): Promise<void> {
+  private portfolioFinalize(
+    simBroker: SimBroker,
+    backtestId: string,
+    signal?: AbortSignal,
+    executionStartedAt?: Date,
+  ): Promise<void> {
     if (simBroker.editorOwnerId || simBroker.isWarmingUp) return Promise.resolve();
     let finalization = BacktestExecutor.finalizations.get(simBroker);
     if (!finalization) {
-      finalization = this.persistPortfolio(simBroker, backtestId, signal).catch(error => {
+      finalization = this.persistPortfolio(simBroker, backtestId, signal, executionStartedAt).catch(error => {
         BacktestExecutor.finalizations.delete(simBroker);
         throw error;
       });
@@ -991,6 +996,7 @@ export class BacktestExecutor implements INodeExecutor {
     simBroker: SimBroker,
     backtestId: string,
     signal?: AbortSignal,
+    executionStartedAt?: Date,
   ): Promise<void> {
     if (signal?.aborted) throw new Error("Workflow cancelled by user");
     simBroker.releaseAllReservations();
@@ -1051,6 +1057,7 @@ export class BacktestExecutor implements INodeExecutor {
       }), metrics_context: {
         ...existing.live_strategies?.metrics_context,
         backtest_statistics: metrics.statistics,
+        ...(executionStartedAt && { backtest_execution_started_at: executionStartedAt.toISOString() }),
       } }).eq("backtest_id", backtestId).eq("mode", "backtest").select("id").single();
     if (resultsError) {
       throw new Error(`Failed to persist backtest results: ${resultsError.message}`);
@@ -1133,19 +1140,23 @@ export class BacktestExecutor implements INodeExecutor {
     }
 
     if (signal?.aborted) throw new Error("Workflow cancelled by user");
+    const completedAt = new Date();
     const { data: completed, error: completionError } = await (supabaseClient as any)
       .from("backtests")
-      .update({ status: "completed", completed_at: new Date().toISOString() })
+      .update({ status: "completed", completed_at: completedAt.toISOString() })
       .eq("id", backtestId).in("status", ["pending", "running"])
       .select("id").maybeSingle();
     if (completionError) throw new Error(`Failed to complete backtest: ${completionError.message}`);
     if (!completed) throw new Error("Backtest was cancelled or already finalized");
 
     const startedAtMs = BacktestExecutor.backtestStartTimes.get(backtestId);
-    const elapsedTime =
+    const totalTime =
       typeof startedAtMs === "number"
         ? this.formatDuration(Date.now() - startedAtMs)
         : "00:00:00:00";
+    const executionTime = executionStartedAt
+      ? `, Execution Time: ${this.formatDuration(completedAt.getTime() - executionStartedAt.getTime())}`
+      : "";
 
     // Cleanup: remove SimBroker from executor cache (free memory)
     this.cleanupSimBroker(backtestId);
@@ -1153,15 +1164,19 @@ export class BacktestExecutor implements INodeExecutor {
     console.log(
       `[BacktestExecutor] Backtest completed: ${backtestId}, Total Return: ${metrics.totalReturnPct.toFixed(
         2,
-      )}%, Bars: ${metrics.totalBars} (in-memory mode), Time: ${elapsedTime}`,
+      )}%, Bars: ${metrics.totalBars} (in-memory mode), Total Time: ${totalTime}${executionTime}`,
     );
   }
 
-  async finalizeBacktestById(backtestId: string, signal?: AbortSignal): Promise<void> {
+  async finalizeBacktestById(
+    backtestId: string,
+    signal?: AbortSignal,
+    executionStartedAt?: Date,
+  ): Promise<void> {
     const simBroker = BacktestExecutor.getSimBrokerForBacktest(backtestId);
     if (!simBroker) throw new Error("Backtest broker no longer exists");
     if (simBroker.editorOwnerId) simBroker.releaseAllReservations();
-    await this.portfolioFinalize(simBroker, backtestId, signal);
+    await this.portfolioFinalize(simBroker, backtestId, signal, executionStartedAt);
   }
   // ============== BACKTEST PORTFOLIO ==============
   private executeBacktestPortfolio(

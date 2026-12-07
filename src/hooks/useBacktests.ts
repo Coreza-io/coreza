@@ -29,7 +29,7 @@ export interface Backtest {
   sharpe_ratio?: number;
   total_trades?: number;
   created_at?: string;
-  started_at?: string;
+  execution_started_at?: string;
   completed_at?: string;
   execution_id?: string;
 }
@@ -59,10 +59,14 @@ export const useBacktests = (enabled = true) => {
           workflow_id,
           status,
           created_at,
-          started_at,
           completed_at,
           workflows(name),
-          live_strategies!inner(total_return, sharpe_ratio, total_trades)
+          live_strategies!inner(
+            total_return,
+            sharpe_ratio,
+            total_trades,
+            execution_started_at:metrics_context->>backtest_execution_started_at
+          )
         `,
         )
         .eq("user_id", user.id)
@@ -78,7 +82,7 @@ export const useBacktests = (enabled = true) => {
         sharpe_ratio: item.live_strategies?.sharpe_ratio,
         total_trades: item.live_strategies?.total_trades,
         created_at: item.created_at,
-        started_at: item.started_at ?? undefined,
+        execution_started_at: item.live_strategies?.execution_started_at ?? undefined,
         completed_at: item.completed_at ?? undefined,
       }));
 

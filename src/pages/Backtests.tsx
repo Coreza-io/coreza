@@ -377,7 +377,9 @@ const Backtests = ({ mode = "backtest" }: BacktestsProps) => {
                       </TableCell>
                       {!isLive && (
                         <TableCell className="whitespace-nowrap text-right font-mono text-sm text-muted-foreground">
-                          {formatExecutionTime(backtest.started_at, backtest.completed_at)}
+                          {backtest.status === "completed"
+                            ? formatExecutionTime(backtest.execution_started_at, backtest.completed_at)
+                            : "—"}
                         </TableCell>
                       )}
                       <TableCell className="text-sm text-muted-foreground">

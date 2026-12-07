@@ -493,7 +493,9 @@ export class BacktestSession {
     this.perf.yieldCount += 1;
   }
 
-  private logRunAllBenchmark(elapsed: number, outcome: "success" | "failed" | "cancelled"): void {
+  private logRunAllBenchmark(
+    elapsed: number, completedStrategyTimestamps: number, outcome: "success" | "failed" | "cancelled",
+  ): void {
     const p = this.perf;
     const history = this.barHistory?.metrics.summary();
     const captureMs = history?.observeMs ?? 0;
@@ -514,6 +516,7 @@ export class BacktestSession {
       0,
       elapsed - p.compilationMs - hotPathTrackedMs - runnerControlMs - finalizeMs - historyMs,
     );
+    const percent = (ms: number) => `${(elapsed > 0 ? ms / elapsed * 100 : 0).toFixed(1)}%`;
     const timing = this.run.getNodeTiming();
     console.log(`[BacktestBenchmark] Mode: ${p.mode}`, {
       backtestId: this.backtestId,
@@ -523,9 +526,9 @@ export class BacktestSession {
       historyEnabled: !!history,
       ...(history && { history }),
       totalBars: this.totalBars,
-      barsPerSec: elapsed > 0 ? +(this.currentIndex / (elapsed / 1000)).toFixed(0) : 0,
+      barsPerSec: elapsed > 0 ? +(completedStrategyTimestamps / (elapsed / 1000)).toFixed(0) : 0,
       symbolsPerSec: elapsed > 0 ? +(p.symbolExecutions / (elapsed / 1000)).toFixed(0) : 0,
-      avgPerBarMs: this.currentIndex > 0 ? +(elapsed / this.currentIndex).toFixed(4) : null,
+      avgPerBarMs: completedStrategyTimestamps > 0 ? +(elapsed / completedStrategyTimestamps).toFixed(4) : null,
       breakdown: {
         compilationMs: +p.compilationMs.toFixed(1),
         hotPathTrackedMs: +hotPathTrackedMs.toFixed(1),
@@ -539,12 +542,10 @@ export class BacktestSession {
           contextBuildMs: +p.contextBuildMs.toFixed(1),
           executeLoopMs: +p.executeLoopMs.toFixed(1),
           strategyLoopMs: +Math.max(0, p.executeLoopMs - p.buildResultMs - captureMs).toFixed(1),
+          executeLoopResultBuildMs: +p.buildResultMs.toFixed(1),
+          executeLoopHistoryCaptureMs: +captureMs.toFixed(1),
           resetMs: +p.resetMs.toFixed(1),
-          insideExecuteLoop: {
-            buildResultMs: +p.buildResultMs.toFixed(1),
-            historyCaptureMs: +captureMs.toFixed(1),
-          },
-          insideReset: { storeClearMs: +p.storeClearMs.toFixed(1) },
+          resetStoreClearMs: +p.storeClearMs.toFixed(1),
           snapshotTimestampMs: +p.snapshotTimestampMs.toFixed(1),
           equitySnapshotMs: +p.equitySnapshotMs.toFixed(1),
         },
@@ -562,15 +563,15 @@ export class BacktestSession {
         },
       },
       pctBreakdown: {
-        compilation: `${((p.compilationMs / elapsed) * 100).toFixed(1)}%`,
-        hotPathTracked: `${((hotPathTrackedMs / elapsed) * 100).toFixed(1)}%`,
-        history: `${((historyMs / elapsed) * 100).toFixed(1)}%`,
-        runnerControl: `${((runnerControlMs / elapsed) * 100).toFixed(1)}%`,
-        finalize: `${((finalizeMs / elapsed) * 100).toFixed(1)}%`,
-        unknown: `${((unknownMs / elapsed) * 100).toFixed(1)}%`,
+        compilation: percent(p.compilationMs),
+        hotPathTracked: percent(hotPathTrackedMs),
+        history: percent(historyMs),
+        runnerControl: percent(runnerControlMs),
+        finalize: percent(finalizeMs),
+        unknown: percent(unknownMs),
       },
       symbolExecutions: p.symbolExecutions,
-      completedStrategyTimestamps: this.currentIndex,
+      completedStrategyTimestamps,
     });
     if (this.compiledPlan && this.compiledPlan.timingSampleRate > 0) {
       const sampled: Record<
@@ -834,12 +835,13 @@ export class BacktestSession {
   async runAll(): Promise<void> {
     const previousPerf = this.perf;
     const wasExecuting = this.isExecuting;
+    const startIndex = this.currentIndex;
     const startedAt = performance.now();
-    let outcome: "success" | "failed" | "cancelled" = "success";
+    let failed = false;
     try {
       await this.runBatch();
     } catch (error) {
-      outcome = this.cancelled ? "cancelled" : "failed";
+      failed = true;
       const historyFailure = this.barHistory?.failure;
       if (historyFailure) {
         const executionError = error instanceof Error ? error.message : String(error);
@@ -849,8 +851,13 @@ export class BacktestSession {
     } finally {
       const ranBatch = this.perf !== previousPerf;
       if (!wasExecuting && (ranBatch || (this.cancelled && previousPerf.totalStart === 0))) {
-        if (outcome === "success" && this.barHistory?.failure) outcome = "failed";
-        this.logRunAllBenchmark(performance.now() - (ranBatch ? this.perf.totalStart : startedAt), outcome);
+        const batchFailed = failed || !!this.barHistory?.failure;
+        const outcome = this.cancelled ? "cancelled" : batchFailed ? "failed" : "success";
+        this.logRunAllBenchmark(
+          performance.now() - (ranBatch ? this.perf.totalStart : startedAt),
+          this.currentIndex - startIndex,
+          outcome,
+        );
       }
     }
     if (this.barHistory?.failure) throw this.barHistory.failure;

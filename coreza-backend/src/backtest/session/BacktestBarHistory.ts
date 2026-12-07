@@ -30,6 +30,7 @@ class BacktestHistoryMetrics {
   writeAttemptMs = 0;
   retryDelayMs = 0;
   producedRows = 0;
+  submittedRows = 0;
   recordFailures = 0;
   acknowledgedRows = 0;
   encodedRowBytes = 0;
@@ -98,7 +99,8 @@ class BacktestHistoryMetrics {
     const { nodeSizes, latencyBuckets, ...totals } = this;
     return {
       ...totals,
-      failedOrUnconfirmedRows: this.producedRows - this.acknowledgedRows,
+      unconfirmedRows: this.submittedRows - this.acknowledgedRows,
+      producedButUnsubmittedRows: this.producedRows - this.submittedRows,
       invocationsWithoutProducedRows: this.eligibleSymbolInvocations.warmup + this.eligibleSymbolInvocations.strategy - this.producedRows,
       batchLatencyUpperBoundMs: {
         p50: this.batchLatencyUpperBound(0.50),
@@ -259,6 +261,7 @@ export class BacktestBarHistory {
   }
 
   private async writeWithRetry(rows: BarRow[]): Promise<void> {
+    this.metrics.submittedRows += rows.length;
     for (let attempt = 1; ; attempt++) {
       this.metrics.batchAttempts++;
       if (attempt > 1) this.metrics.retries++;

@@ -21,6 +21,7 @@ import {
   Edge,
   type NodeProps,
 } from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
 import { format } from "date-fns";
 import { decodeControlResult } from "@/utils/controlResult";
 import { readNodeResult } from "@/utils/nodeResult";

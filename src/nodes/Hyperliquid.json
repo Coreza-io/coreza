@@ -75,6 +75,7 @@
     },
     {
       "key": "assetType",
+      "label": "Asset Type",
       "type": "hidden",
       "default": "crypto"
     },

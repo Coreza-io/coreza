@@ -88,6 +88,16 @@ const statusConfig: Record<
 const fmt = (val: number | undefined, suffix = "", decimals = 2) =>
   val !== undefined && val !== null ? `${val.toFixed(decimals)}${suffix}` : "—";
 
+const formatExecutionTime = (startedAt?: string, completedAt?: string) => {
+  if (!startedAt || !completedAt) return "—";
+  const elapsedMs = Date.parse(completedAt) - Date.parse(startedAt);
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return "—";
+  if (elapsedMs < 1000) return `${elapsedMs}ms`;
+  if (elapsedMs < 60_000) return `${(elapsedMs / 1000).toFixed(1)}s`;
+  const seconds = Math.floor(elapsedMs / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+};
+
 const fmtReturn = (val: number | undefined) => {
   if (val === undefined || val === null)
     return <span className="text-muted-foreground">—</span>;
@@ -311,6 +321,7 @@ const Backtests = ({ mode = "backtest" }: BacktestsProps) => {
                     <TableHead className="text-right">Total Return</TableHead>
                     <TableHead className="text-right">Sharpe Ratio</TableHead>
                     <TableHead className="text-right">Trades</TableHead>
+                    {!isLive && <TableHead className="text-right">Execution Time</TableHead>}
                     <TableHead>{isLive ? "Started / Ended" : "Created"}</TableHead>
                     <TableHead className="w-10"></TableHead>
                   </TableRow>
@@ -364,6 +375,11 @@ const Backtests = ({ mode = "backtest" }: BacktestsProps) => {
                           <span className="text-muted-foreground">—</span>
                         )}
                       </TableCell>
+                      {!isLive && (
+                        <TableCell className="whitespace-nowrap text-right font-mono text-sm text-muted-foreground">
+                          {formatExecutionTime(backtest.started_at, backtest.completed_at)}
+                        </TableCell>
+                      )}
                       <TableCell className="text-sm text-muted-foreground">
                         {backtest.created_at
                           ? new Date(backtest.created_at).toLocaleString()

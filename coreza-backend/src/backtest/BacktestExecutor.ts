@@ -422,10 +422,11 @@ export class BacktestExecutor implements INodeExecutor {
       // Date-only End Date keeps the provider's inclusive candle date. An
       // explicit timestamp is an availability cutoff as well as a fetch bound.
       const latestAvailable = Math.min(DATE_ONLY.test(endDate) ? Infinity : endTime, Date.now());
-      const history = await Promise.all(symbols.map(async (currentSymbol) => {
+      const candleFetchStartedAt = performance.now();
+      const fetchedHistory = await Promise.all(symbols.map(async (symbol) => {
         const request = {
           provider: broker,
-          symbol: currentSymbol,
+          symbol,
           interval,
           assetType,
           feed,
@@ -440,7 +441,11 @@ export class BacktestExecutor implements INodeExecutor {
             : [],
           historicalDataService.fetchRange({ ...request, start: strategyStart, end: strategyEnd }, context),
         ]);
+        return { symbol, warmup, strategy };
+      }));
+      const dataPreparationStartedAt = performance.now();
 
+      const history = fetchedHistory.map(({ symbol, warmup, strategy }) => {
         // Resolve overlapping responses by source timestamp before filtering
         // by availability. A candle ending exactly at Start Date is strategy data.
         const unique = new Map<number, HistoricalBar>();
@@ -456,12 +461,12 @@ export class BacktestExecutor implements INodeExecutor {
         }
         const bars = [...unique].sort(([a], [b]) => a - b).map(([, bar]) => bar);
         return {
-          symbol: currentSymbol,
+          symbol,
           bars,
           warmup: bars.filter((bar) => candleEnd(bar) < startTime),
           strategy: bars.filter((bar) => candleEnd(bar) >= startTime),
         };
-      }));
+      });
 
       const primarySymbol = symbols[0];
       if (!context.runId && history.every(({ bars }) => bars.length === 0)) {
@@ -504,6 +509,10 @@ export class BacktestExecutor implements INodeExecutor {
       );
       const warmupEvents = barEvents.filter((event) => event.isWarmingUp);
       const strategyEvents = barEvents.length - warmupEvents.length;
+      console.log(`[BacktestExecutor] BacktestInit timing for ${backtestId}`, {
+        candleFetchMs: Math.round(dataPreparationStartedAt - candleFetchStartedAt),
+        dataPreparationMs: Math.round(performance.now() - dataPreparationStartedAt),
+      });
 
       // Build the BacktestInit result that downstream nodes need via templates
       const backtestInitData = {

@@ -139,8 +139,19 @@ export class WorkflowExecutionService {
     }
     await this.runRepo.requestCancellation(runId);
     const backtestCancellation = new BacktestLifecycleAdapter().cancelRun(runId);
+    if (run.scope_snapshot?.directBacktestLease) {
+      await backtestCancellation;
+      const durable = await this.runRepo.getOwnedRun(userId, workflowId, runId);
+      return { run_id: runId, status: durable.status, cancelled: durable.status === "cancelled" };
+    }
     if (backtestCancellation) {
       await backtestCancellation;
+      if (run.scope_snapshot?.barHistory) {
+        const durable = await this.runRepo.getOwnedRun(userId, workflowId, runId);
+        if (durable.scope_snapshot?.backtestStarted) {
+          return { run_id: runId, status: durable.status, cancelled: durable.status === "cancelled" };
+        }
+      }
       await this.runRepo.markRunCancelled(runId);
       return { run_id: runId, status: "cancelled", cancelled: true };
     }
@@ -151,7 +162,8 @@ export class WorkflowExecutionService {
     }
 
     const durable = await this.runRepo.getOwnedRun(userId, workflowId, runId);
-    if (!cancellation.found && durable.status === "cancelling") {
+    const startedHistory = durable.scope_snapshot?.barHistory && durable.scope_snapshot.backtestStarted;
+    if (!cancellation.found && durable.status === "cancelling" && !startedHistory) {
       await this.runRepo.finalizeQueuedCancellation(runId, scopeMemberNodeIds(run.scope_snapshot));
       return { run_id: runId, status: "cancelled", cancelled: true };
     }

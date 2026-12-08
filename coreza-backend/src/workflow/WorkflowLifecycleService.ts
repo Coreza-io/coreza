@@ -1,11 +1,14 @@
 import { PortfolioManager } from "../simulation/PortfolioManager";
 import { randomUUID } from "crypto";
+import { supabase } from "../config/supabase";
+import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import { serializeNodeResults } from "../contracts/nodeResult";
 import { createError } from "../middleware/errorHandler";
 import { BacktestLifecycleAdapter } from "../backtest";
+import { BacktestSessionManager } from "../backtest/session/BacktestSessionManager";
 import { SchedulerLifecycleAdapter } from "./SchedulerLifecycleAdapter";
 import { StreamingLifecycleAdapter } from "./StreamingLifecycleAdapter";
 import { WorkflowRepository } from "./WorkflowRepository";
@@ -143,69 +146,92 @@ export class WorkflowLifecycleService {
         break;
       }
       case "backtest": {
-        const run = await this.runRepo.createRun(
-          workflow.id,
-          userId,
-          workflow.nodes,
-          workflow.edges,
-          workflow.node_clusters,
-          workflow.revision,
-          {
-            scopeKind: "workflow",
-            scopeSnapshot: {
-              executionMode: "backtest",
-              workflowName: workflow.name,
-              barHistory: workflow.backtest_execution_history_enabled === true,
-            },
-          },
-        );
+        const sessions = BacktestSessionManager.getInstance();
+        if (sessions.isShuttingDown) throw createError("Backtests cannot start during server shutdown", 503);
 
-        const runId = (run as any).id;
-        let claimed = false;
-        let completed = false;
-        let updated: any;
+        const runId = randomUUID();
+        const token = randomUUID();
+        const controller = new AbortController();
+        const untrack = sessions.trackActivation(runId, () => controller.abort());
+        const owner = { p_run_id: runId, p_workflow_id: workflow.id, p_user_id: userId, p_owner_token: token };
+        let heartbeat: ReturnType<typeof setInterval> | undefined;
+        let renewal: PromiseLike<void> | undefined;
         let result: WorkflowExecutionResult | undefined;
+        let executionError: unknown;
 
         try {
-          await this.workflowRepo.claimBacktestActivation(userId, workflow.id, runId);
-          claimed = true;
-          const output = await this.backtest.startBacktest(
-            runId,
-            workflow.id,
-            userId,
-            workflow.nodes,
-            workflow.edges,
-            trigger.node,
+          const { data: scope, error } = await supabase.rpc("open_direct_backtest", {
+            ...owner,
+            p_revision: workflow.revision, p_name: workflow.name, p_nodes: workflow.nodes,
+            p_edges: workflow.edges, p_clusters: workflow.node_clusters,
+            p_bar_history: workflow.backtest_execution_history_enabled === true,
+          }).abortSignal(AbortSignal.timeout(10_000));
+          if (error?.code === "23505") throw createError(error.message, 409);
+          if (error || !scope) {
+            logger.error({ runId, code: error?.code }, "Direct backtest activation could not be confirmed");
+            throw createError("Failed to open backtest activation", 503);
+          }
+          logger.info({ runId }, "Acquired direct backtest lease");
+          heartbeat = setInterval(() => {
+            if (renewal) return;
+            renewal = Promise.resolve(supabase.rpc("renew_direct_backtest", {
+              p_run_id: runId, p_owner_token: token,
+            }).abortSignal(AbortSignal.timeout(5_000))).then(({ data, error }) => {
+              if (error) {
+                logger.warn({ runId, code: error.code }, "Could not renew direct backtest lease");
+              } else if (!data) {
+                logger.warn({ runId }, "Direct backtest lease is no longer active");
+                controller.abort();
+              }
+            }).catch(() => {
+              logger.warn({ runId }, "Direct backtest lease renewal request failed");
+            }).finally(() => { renewal = undefined; });
+          }, 10_000);
+          heartbeat.unref();
+
+          try {
+            const output = await this.backtest.startBacktest(
+              runId,
+              workflow.id,
+              userId,
+              workflow.nodes,
+              workflow.edges,
+              trigger.node,
+              { token, controller, barHistory: scope.barHistory === true },
+            );
+            const { control, ...initOutput } = output;
+            const nodeResults = serializeNodeResults({ [trigger.node.id]: initOutput, ...control?.ownedNodeResults });
+            result = {
+              success: output.status === "success",
+              resultFinalized: true,
+              nodeResults,
+              executionOrder: [trigger.node.id, ...(control?.ownedExecutionOrder ?? [])],
+              nodeOutcomes: createNodeOutcomes(workflow.nodes.map((node: { id: string }) => node.id),
+                nodeResults, output.status === "success" ? "skipped" : "not-executed"),
+              ...(output.status !== "success" ? { error: {
+                code: "BACKTEST_FAILED", message: output.error ?? "Backtest execution failed", phase: "execute" as const,
+              } } : {}),
+            };
+            if (output.status !== "success") throw new Error(result.error!.message);
+          } catch (error) {
+            executionError = error;
+          }
+          const outcome = await this.runRepo.finishDirectBacktest(owner,
+            result?.success && !executionError ? "success" : "failed",
+            executionError instanceof Error ? executionError.message : result?.error?.message ?? null,
+            result,
           );
-          const { control, ...initOutput } = output;
-          const nodeResults = serializeNodeResults({ [trigger.node.id]: initOutput, ...control?.ownedNodeResults });
-          result = {
-            success: output.status === "success",
-            resultFinalized: true,
-            nodeResults,
-            executionOrder: [trigger.node.id, ...(control?.ownedExecutionOrder ?? [])],
-            nodeOutcomes: createNodeOutcomes(workflow.nodes.map((node: { id: string }) => node.id),
-              nodeResults, output.status === "success" ? "skipped" : "not-executed"),
-            ...(output.status !== "success" ? { error: {
-              code: "BACKTEST_FAILED", message: output.error ?? "Backtest execution failed", phase: "execute" as const,
-            } } : {}),
+          if (outcome === "failed") {
+            throw executionError ?? createError("Backtest stopped before completion", 409);
+          }
+          return {
+            workflow: await this.workflowRepo.getOwnedWorkflow(userId, workflow.id),
+            next_run_at: null, message: outcome === "success" ? "Backtest completed" : "Backtest cancelled",
           };
-          if (output.status !== "success") throw new Error(result.error!.message);
-          completed = await this.runRepo.finishBacktestRun(userId, workflow.id, runId, "success", null, result);
-        } catch (error: unknown) {
-          await this.runRepo.finishBacktestRun(userId, workflow.id, runId, "failed",
-            error instanceof Error ? error.message : "Backtest initialization failed",
-            result ? { ...result, success: false, error: {
-              code: "BACKTEST_FAILED", message: error instanceof Error ? error.message : "Backtest failed", phase: "execute",
-            } } : undefined);
-          throw error;
         } finally {
-          if (claimed) updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);
+          clearInterval(heartbeat);
+          untrack();
         }
-        return {
-          workflow: updated,
-          next_run_at: null, message: completed ? "Backtest completed" : "Backtest cancelled",
-        };
       }
     }
 
@@ -234,6 +260,16 @@ export class WorkflowLifecycleService {
       if (runId) {
         await this.runRepo.requestCancellation(runId);
         await this.backtest.cancelRun(runId);
+        const run = await this.runRepo.getOwnedRun(userId, workflow.id, runId);
+        if (run.scope_snapshot?.directBacktestLease) {
+          const current = await this.workflowRepo.getOwnedWorkflow(userId, workflow.id);
+          return { workflow: current, next_run_at: null,
+            message: current.active_execution_id === runId ? "Backtest cancellation requested" : "Workflow deactivated" };
+        }
+        // The producer publishes the terminal status and result together after draining.
+        if (run.status === "cancelling" && run.scope_snapshot?.barHistory && run.scope_snapshot.backtestStarted) {
+          return { workflow, next_run_at: null, message: "Backtest cancellation requested" };
+        }
         await this.runRepo.markRunCancelled(runId);
       }
       const updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);
@@ -299,7 +335,10 @@ export class WorkflowLifecycleService {
       if (workflow.active_execution_id && await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
         throw createError("Activation is still starting; retry deletion after startup settles", 409);
       }
-      await this.deactivate(activation, trigger, userId);
+      const deactivation = await this.deactivate(activation, trigger, userId);
+      if (trigger.kind === "backtest" && deactivation.workflow.is_active) {
+        throw createError("Wait for the backtest history to finish draining before deleting the workflow", 409);
+      }
     }
 
     await this.streaming.fullCleanup(

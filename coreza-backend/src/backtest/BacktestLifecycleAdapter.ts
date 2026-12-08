@@ -1,5 +1,6 @@
 import { WorkflowEdge, WorkflowNode, type NodeResult } from "../nodes/types";
 import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
+import { BacktestSessionManager } from "./session/BacktestSessionManager";
 
 export class BacktestLifecycleAdapter {
   private static readonly active = new Map<string, { controller: AbortController; execution: Promise<NodeResult> }>();
@@ -18,9 +19,13 @@ export class BacktestLifecycleAdapter {
     nodes: WorkflowNode[],
     edges: WorkflowEdge[],
     triggerNode: WorkflowNode,
+    lease: { token: string; controller: AbortController; barHistory: boolean },
   ): Promise<NodeResult> {
-    const controller = new AbortController();
-    const execution = jobQueue.startBacktest(runId, workflowId, userId, nodes, edges, triggerNode, controller.signal);
+    if (BacktestSessionManager.getInstance().isShuttingDown) {
+      throw new Error("Backtests cannot start during server shutdown");
+    }
+    const { controller, token, barHistory } = lease;
+    const execution = jobQueue.startBacktest(runId, workflowId, userId, nodes, edges, triggerNode, controller.signal, { token, barHistory });
     BacktestLifecycleAdapter.active.set(runId, { controller, execution });
     try {
       return await execution;

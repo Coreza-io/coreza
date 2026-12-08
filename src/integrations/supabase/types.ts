@@ -342,6 +342,18 @@ export type Database = {
         }
         Relationships: []
       }
+      direct_backtest_leases: {
+        Row: { run_id: string; owner_token: string; expires_at: string }
+        Insert: { run_id: string; owner_token: string; expires_at: string }
+        Update: { run_id?: string; owner_token?: string; expires_at?: string }
+        Relationships: [{
+          foreignKeyName: "direct_backtest_leases_run_id_fkey"
+          columns: ["run_id"]
+          isOneToOne: true
+          referencedRelation: "workflow_runs"
+          referencedColumns: ["id"]
+        }]
+      }
       workflow_runs: {
         Row: {
           workflow_version_id: string | null
@@ -581,6 +593,38 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      open_direct_backtest: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_revision: number; p_name: string; p_nodes: Json; p_edges: Json; p_clusters: Json; p_bar_history: boolean }
+        Returns: Json
+      }
+      renew_direct_backtest: {
+        Args: { p_run_id: string; p_owner_token: string }
+        Returns: boolean
+      }
+      finish_direct_backtest: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_status: string; p_message: string | null; p_result: Json }
+        Returns: string | null
+      }
+      write_leased_backtest_history_batch: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_rows: Json }
+        Returns: undefined
+      }
+      complete_direct_backtest_report: {
+        Args: { p_report_id: string; p_owner_token: string; p_completed_at: string }
+        Returns: boolean
+      }
+      recover_direct_backtests: {
+        Args: Record<PropertyKey, never>
+        Returns: string[]
+      }
+      require_direct_backtest_owner: {
+        Args: { p_run_id: string; p_require_live: boolean }
+        Returns: undefined
+      }
+      write_backtest_history_batch: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_rows: Json }
+        Returns: undefined
+      }
       cluster_hierarchy_write_ready: { Args: never; Returns: boolean }
       save_workflow_document: {
         Args: {

@@ -9,6 +9,7 @@ import { serializeNodeResults } from "../contracts/nodeResult";
 import { createError } from "../middleware/errorHandler";
 import { BacktestLifecycleAdapter } from "../backtest";
 import { BacktestSessionManager } from "../backtest/session/BacktestSessionManager";
+import { historyFixtureExportPath } from "../backtest/session/history/HistoryFixtureExporter";
 import { SchedulerLifecycleAdapter } from "./SchedulerLifecycleAdapter";
 import { StreamingLifecycleAdapter } from "./StreamingLifecycleAdapter";
 import { WorkflowRepository } from "./WorkflowRepository";
@@ -149,6 +150,8 @@ export class WorkflowLifecycleService {
         const sessions = BacktestSessionManager.getInstance();
         if (sessions.isShuttingDown) throw createError("Backtests cannot start during server shutdown", 503);
 
+        const captureHistory = workflow.backtest_execution_history_enabled === true;
+        const exportHistory = captureHistory && !!historyFixtureExportPath();
         const runId = randomUUID();
         const token = randomUUID();
         const controller = new AbortController();
@@ -164,7 +167,7 @@ export class WorkflowLifecycleService {
             ...owner,
             p_revision: workflow.revision, p_name: workflow.name, p_nodes: workflow.nodes,
             p_edges: workflow.edges, p_clusters: workflow.node_clusters,
-            p_bar_history: workflow.backtest_execution_history_enabled === true,
+            p_bar_history: captureHistory && !exportHistory,
           }).abortSignal(AbortSignal.timeout(10_000));
           if (error?.code === "23505") throw createError(error.message, 409);
           if (error || !scope) {
@@ -197,7 +200,7 @@ export class WorkflowLifecycleService {
               workflow.nodes,
               workflow.edges,
               trigger.node,
-              { token, controller, barHistory: scope.barHistory === true },
+              { token, controller, barHistory: exportHistory || scope.barHistory === true },
             );
             const { control, ...initOutput } = output;
             const nodeResults = serializeNodeResults({ [trigger.node.id]: initOutput, ...control?.ownedNodeResults });

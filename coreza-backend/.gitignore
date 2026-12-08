@@ -23,3 +23,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local backtest history fixtures may contain private strategy data.
+*.ndjson
+*.ndjson.partial

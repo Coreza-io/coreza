@@ -856,6 +856,9 @@ export class BacktestSession {
     let failed = false;
     try {
       await this.runBatch();
+      if (!wasExecuting && !this.abortController.signal.aborted) {
+        await this.barHistory?.publishExport();
+      }
     } catch (error) {
       failed = true;
       const historyFailure = this.barHistory?.failure;

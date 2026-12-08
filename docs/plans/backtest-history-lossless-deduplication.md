@@ -162,3 +162,15 @@ npx tsx scripts/benchmark-backtest-history-codec.ts /path/to/history.ndjson 512 
 The last two arguments set the event and raw MiB limits per chunk. The report compares raw JSON, gzip, a dictionary of exact repeated public node results, and the dictionary with gzip. It includes actual selected payload sizes, encoding and decoding time, sampled RSS, and per-node logical output bytes. A candidate can fall back to raw JSON when it expands the chunk. Each chunk is decoded and compared against its full logical JSON when the command runs.
 
 The dictionary is shared only within a chunk and uses exact serialized equality across all node names and types. Gzip can also compress repeated substrings within different results. This first comparison keeps the dictionary at the whole-result boundary to limit encoder work. The current history writer remains the live path. Storage selection, persistence, age-based live flushing, and UI decoding follow measured codec and round-trip validation.
+
+
+### Local fixture generation (opt-in, non-production)
+
+Set in `coreza-backend/.env`:
+
+```env
+BACKTEST_HISTORY_EXPORT_ENABLED=true
+BACKTEST_HISTORY_EXPORT_PATH=./history.ndjson
+```
+
+Restart the backend and activate one workflow with execution history enabled. In this mode the direct leased backtest exports bar history locally rather than inserting child rows into Supabase. The financial report and parent lifecycle still use Supabase; the parent advertises no database bar history. The file contains complete public captured rows, including private workflow information; keep it local, restrict access and sanitize before sharing. Use a private writable directory on a local NTFS/POSIX filesystem supporting hard links. The file is written sequentially to `history.ndjson.partial`, synchronized/closed, then published without overwrite only after successful strategy completion and complete local capture. Failed/cancelled runs keep partial files for diagnosis; move/delete old files manually before retrying or choose a new path. Do not use a partial fixture for a complete benchmark. Verify 15018 events for the SNPS/CDNS fixture; the exporter does not independently verify financial parity. Disable export and restart to return to the normal database history path.

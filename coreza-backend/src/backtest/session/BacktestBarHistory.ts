@@ -5,6 +5,7 @@ import type { Database } from "../../types/supabase";
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
 import { BacktestHistoryWriter } from "./BacktestHistoryWriter";
+import { HistoryFixtureExporter, historyFixtureExportPath } from "./history/HistoryFixtureExporter";
 
 const MAX_NODE_METRICS = 64;
 const LATENCY_OVERFLOW_BUCKET = 17; // Buckets 0–16 have upper limits of 2^bucket ms.
@@ -28,6 +29,12 @@ export class BacktestHistoryMetrics {
   writeAttemptMs = 0;
   writerPermitWaitMs = 0;
   retryDelayMs = 0;
+  persistenceMode: "database" | "ndjson-export" = "database";
+  exportPath: string | null = null;
+  exportWrittenRows = 0;
+  exportWrittenBytes = 0;
+  exportWriteMs = 0;
+  exportComplete = false;
   producedRows = 0;
   submittedRows = 0;
   recordFailures = 0;
@@ -174,7 +181,7 @@ export class BacktestBarCapture {
 export class BacktestBarHistory {
   readonly metrics = new BacktestHistoryMetrics();
   private sequence = 0;
-  private readonly writer: BacktestHistoryWriter;
+  private readonly writer: BacktestHistoryWriter | HistoryFixtureExporter;
   private writeError?: Error;
 
   get failure(): Error | undefined {
@@ -187,7 +194,12 @@ export class BacktestBarHistory {
     private readonly userId: string,
     leaseToken?: string,
   ) {
-    this.writer = new BacktestHistoryWriter(
+    // Only direct leased activations may use the local fixture sink. The
+    // activation advertises no database bar history in this mode.
+    const exportPath = leaseToken ? historyFixtureExportPath() : undefined;
+    this.writer = exportPath
+      ? new HistoryFixtureExporter(exportPath, parentRunId, this.metrics, error => this.recordFailure(error))
+      : new BacktestHistoryWriter(
       { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
       this.metrics,
       error => this.recordFailure(error),
@@ -264,5 +276,12 @@ export class BacktestBarHistory {
 
   close(): Promise<void> {
     return this.writer.close();
+  }
+
+  async publishExport(): Promise<void> {
+    if (this.writer instanceof HistoryFixtureExporter && !this.failure) {
+      const { warmup, strategy } = this.metrics.eligibleSymbolInvocations;
+      await this.writer.publish(warmup + strategy);
+    }
   }
 }

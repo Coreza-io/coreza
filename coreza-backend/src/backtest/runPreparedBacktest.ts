@@ -41,6 +41,6 @@ export async function runPreparedBacktest(init: NodeResult, signal?: AbortSignal
     return result;
   } finally {
     signal?.removeEventListener("abort", cancel);
-    manager.deleteSession(backtestId);
+    await manager.stopBacktest(backtestId);
   }
 }

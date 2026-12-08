@@ -649,7 +649,7 @@ export class BacktestExecutor implements INodeExecutor {
       return createErrorOutput(error);
     } finally {
       if (context?.userId && createdBacktestId && !initialized) {
-        BacktestSessionManager.getInstance().deleteSession(createdBacktestId);
+        await BacktestSessionManager.getInstance().stopBacktest(createdBacktestId);
         BacktestExecutor.cleanupBacktestResources(createdBacktestId);
         if (persistBacktest) {
           await BacktestExecutor.recordBacktestFailure(createdBacktestId, context.userId, context.abortSignal);

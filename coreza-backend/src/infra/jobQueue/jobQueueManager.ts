@@ -339,22 +339,35 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
       abortSignal?.addEventListener("abort", relayCancellation, { once: true });
       if (abortSignal?.aborted) relayCancellation();
     }
-    let checking = false;
     let finished = false;
-    const cancellationPoll = remoteCancellation && setInterval(async () => {
-      if (checking || signal?.aborted) return;
-      checking = true;
+    const pollStats = { queries: 0, errors: 0, elapsedMs: 0 };
+    let pollRequest: Promise<void> | undefined;
+    let pollController: AbortController | undefined;
+    const checkCancellation = async (controller: AbortController) => {
+      const startedAt = performance.now();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      pollStats.queries++;
       try {
-        const { data } = await supabase.from("workflow_runs").select("status")
+        const { data, error } = await supabase.from("workflow_runs").select("status")
           .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
-          .abortSignal(AbortSignal.timeout(5000)).maybeSingle()
+          .abortSignal(controller.signal).maybeSingle()
           .overrideTypes<{ status: string }, { merge: false }>();
-        if (!finished && data?.status === "cancelling") remoteCancellation.abort();
+        if (error && !finished) pollStats.errors++;
+        if (!finished && data?.status === "cancelling") remoteCancellation?.abort();
       } catch {
-        // The durable cancellation request can be read again on the next poll.
+        if (!finished) pollStats.errors++;
       } finally {
-        checking = false;
+        clearTimeout(timeout);
+        pollStats.elapsedMs += performance.now() - startedAt;
       }
+    };
+    const cancellationPoll = remoteCancellation && setInterval(() => {
+      if (pollRequest || signal?.aborted) return;
+      pollController = new AbortController();
+      pollRequest = checkCancellation(pollController).finally(() => {
+        pollRequest = undefined;
+        pollController = undefined;
+      });
     }, 1000);
     cancellationPoll?.unref();
     try {
@@ -370,6 +383,11 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
       finished = true;
       clearInterval(cancellationPoll);
       abortSignal?.removeEventListener("abort", relayCancellation);
+      if (remoteCancellation) {
+        pollController?.abort();
+        await pollRequest;
+        console.log(`[BacktestCancellationPoll] Run ${runId}`, pollStats);
+      }
     }
   }
 

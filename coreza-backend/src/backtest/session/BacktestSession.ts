@@ -83,9 +83,9 @@ export class BacktestSession {
   private currentSymbolIndex = 0;
   private initializationTiming?: InitializationTiming;
   private stepping = false;
-  private initializing = false;
+  private initializationCompletion?: Promise<void>;
   get isExecuting(): boolean {
-    return this.stepping || this.initializing || !!this.batchCompletion;
+    return this.stepping || !!this.initializationCompletion || !!this.batchCompletion;
   }
   get isWarmingUp(): boolean {
     return this.phase === "warming_up";
@@ -367,12 +367,14 @@ export class BacktestSession {
   }
 
   async initialize(): Promise<void> {
+    if (this.initializationCompletion) return this.initializationCompletion;
     if (this.phase !== "initializing") return;
-    this.initializing = true;
+    const completion = this.initializeState();
+    this.initializationCompletion = completion;
     try {
-      await this.initializeState();
+      await completion;
     } finally {
-      this.initializing = false;
+      this.initializationCompletion = undefined;
     }
   }
 
@@ -383,6 +385,7 @@ export class BacktestSession {
   private async initializeState(): Promise<void> {
     await this.run.initialize();
     await this.initializeIndicatorStates();
+    this.abortController.signal.throwIfAborted();
     this.setPhase(this.bars[0]?.isWarmingUp ? "warming_up" : "ready");
     this.status = "ready";
   }
@@ -861,6 +864,7 @@ export class BacktestSession {
       }
       throw error;
     } finally {
+      if (!wasExecuting) await this.barHistory?.close();
       const ranBatch = this.perf !== previousPerf;
       if (!wasExecuting && (ranBatch || (this.cancelled && previousPerf.totalStart === 0))) {
         const batchFailed = failed || !!this.barHistory?.failure;
@@ -1043,6 +1047,7 @@ export class BacktestSession {
 
   async stop(): Promise<void> {
     this.cancel();
+    await this.initializationCompletion?.catch(() => {});
     await this.batchCompletion?.catch(() => {});
     await this.barHistory?.close();
   }

@@ -89,6 +89,10 @@ export class GracefulShutdownHandler {
 
     try {
       logger.info("🛑 Initiating graceful shutdown...");
+      const backtestDrain = BacktestSessionManager.getInstance().stopAll().then(() => true, error => {
+        logger.error({ err: error }, "Backtest shutdown drain failed");
+        return false;
+      });
 
       // 1. Pause all workers (stop taking new jobs)
       logger.info("⏸️ Pausing workers...");
@@ -127,7 +131,20 @@ export class GracefulShutdownHandler {
 
       // 5. Stop all long-lived strategy runners
       await WorkflowRunnerManager.getInstance().stopAll();
-      await BacktestSessionManager.getInstance().stopAll();
+      let backtestDeadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const remaining = Math.max(0, this.timeoutMs - (Date.now() - startTime));
+        const drained = await Promise.race([
+          backtestDrain,
+          new Promise<boolean>(resolve => { backtestDeadline = setTimeout(() => resolve(false), remaining); }),
+        ]);
+        if (!drained) {
+          stats.timeoutOccurred = true;
+          logger.warn("Shutdown is proceeding with unfinished backtest history. Outstanding writes or run outcomes may be unconfirmed.");
+        }
+      } finally {
+        clearTimeout(backtestDeadline);
+      }
       PortfolioManager.destroyAll();
 
       // 6. Close all workers

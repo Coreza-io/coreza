@@ -8,6 +8,7 @@ import type { Database } from "../types/supabase";
 
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
 const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
+const WITHOUT_STARTED_BAR_HISTORY = "scope_snapshot->>barHistory.is.null,scope_snapshot->>barHistory.neq.true,scope_snapshot->>backtestStarted.is.null,scope_snapshot->>backtestStarted.neq.true";
 const HISTORY_DELETE_BATCH_SIZE = 50;
 const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
 
@@ -39,10 +40,14 @@ export class WorkflowRunRepository {
         ...(cancelledResult ? { result: cancelledResult } : {}),
       })
       .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null)
-      .in("status", ["cancelling", "cancelled"]).select("id").maybeSingle();
+      .eq("status", "cancelling").select("id").maybeSingle();
     if (cancelError) throw createError("Failed to finalize backtest cancellation", 500);
-    if (!cancelled) throw createError("Backtest run is no longer executable", 409);
-    return false;
+    if (cancelled) return false;
+    // A terminal retry acknowledges the previous outcome without restoring a cleared result.
+    const terminal = await this.getOwnedRun(userId, workflowId, runId);
+    if (terminal.status === "cancelled") return false;
+    if (terminal.status === status) return true;
+    throw createError("Backtest run is no longer executable", 409);
   }
 
   async createRun(
@@ -121,7 +126,7 @@ export class WorkflowRunRepository {
     const now = new Date().toISOString();
     const { error } = await (supabase.from("workflow_runs") as any).update({
       status: "cancelled", cancel_acknowledged_at: now, completed_at: now, error_message: "Run cancelled by user",
-    }).eq("id", runId).is("scope_snapshot->>backtestParentRunId", null).eq("status", "cancelling");
+    }).eq("id", runId).is(BACKTEST_PARENT, null).eq("status", "cancelling").or(WITHOUT_STARTED_BAR_HISTORY);
     if (error) throw createError("Failed to cancel workflow run", 500);
   }
 
@@ -141,7 +146,7 @@ export class WorkflowRunRepository {
         nodeOutcomes,
         error: { code: "CANCELLED", message: "Run cancelled by user", phase: "queue", retryable: false },
       },
-    }).eq("id", runId).is("scope_snapshot->>backtestParentRunId", null).eq("status", "cancelling");
+    }).eq("id", runId).is(BACKTEST_PARENT, null).eq("status", "cancelling").or(WITHOUT_STARTED_BAR_HISTORY);
     if (error) throw createError("Failed to finalize workflow cancellation", 500);
   }
 
@@ -352,7 +357,7 @@ export class WorkflowRunRepository {
       .eq("workflow_id", workflowId)
       .is("scope_snapshot->>backtestParentRunId", null)
       // Started backtests with history must drain before their terminal transition.
-      .or("scope_snapshot->>barHistory.is.null,scope_snapshot->>barHistory.neq.true,scope_snapshot->>backtestStarted.is.null,scope_snapshot->>backtestStarted.neq.true")
+      .or(WITHOUT_STARTED_BAR_HISTORY)
       .in("status", ["running", "queued"])
       .select("id");
 

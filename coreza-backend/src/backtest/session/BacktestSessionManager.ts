@@ -7,6 +7,7 @@ import type { BranchOrderEntry } from "../../engine/graphRuntime";
 export class BacktestSessionManager {
   private static instance: BacktestSessionManager;
   private readonly sessions = new Map<string, BacktestSession>();
+  private readonly disposals = new Map<string, Promise<void>>();
   private readonly scopeIndex = new Map<string, string>();
   private readonly editorExpiry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingActivations = new Map<Promise<void>, () => void>();
@@ -68,7 +69,7 @@ export class BacktestSessionManager {
     const existingBacktestId = this.scopeIndex.get(scopeKey);
 
     if (existingBacktestId) {
-      if (persistResults && this.sessions.get(existingBacktestId)?.isExecuting) {
+      if (persistResults) {
         throw new Error("Wait for the previous backtest to finish");
       }
       this.deleteSession(existingBacktestId);
@@ -120,10 +121,12 @@ export class BacktestSessionManager {
 
   deleteSession(backtestId: string): void {
     const session = this.sessions.get(backtestId);
-    if (!session) {
-      return;
-    }
+    if (session && !session.persistResults) this.removeSession(session);
+  }
 
+  private removeSession(session: BacktestSession): void {
+    const { backtestId } = session;
+    if (this.sessions.get(backtestId) !== session) return;
     clearTimeout(this.editorExpiry.get(backtestId));
     this.editorExpiry.delete(backtestId);
     session.cleanup();
@@ -135,8 +138,13 @@ export class BacktestSessionManager {
   }
 
   async stopBacktest(backtestId: string): Promise<void> {
-    await this.sessions.get(backtestId)?.stop();
-    this.deleteSession(backtestId);
+    const stopping = this.disposals.get(backtestId);
+    if (stopping) return stopping;
+    const session = this.sessions.get(backtestId);
+    if (!session) return;
+    const disposal = session.stop().then(() => this.removeSession(session)).finally(() => this.disposals.delete(backtestId));
+    this.disposals.set(backtestId, disposal);
+    await disposal;
   }
 
   isRunning(backtestId: string): boolean {

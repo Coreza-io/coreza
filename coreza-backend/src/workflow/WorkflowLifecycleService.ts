@@ -312,7 +312,10 @@ export class WorkflowLifecycleService {
       if (workflow.active_execution_id && await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
         throw createError("Activation is still starting; retry deletion after startup settles", 409);
       }
-      await this.deactivate(activation, trigger, userId);
+      const deactivation = await this.deactivate(activation, trigger, userId);
+      if (trigger.kind === "backtest" && deactivation.workflow.is_active) {
+        throw createError("Wait for the backtest history to finish draining before deleting the workflow", 409);
+      }
     }
 
     await this.streaming.fullCleanup(

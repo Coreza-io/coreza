@@ -15,13 +15,15 @@ export function normalizeRedisRunResultUpdate(update: RedisRunResultUpdate): {
   return { result: update };
 }
 
+export function toPublicWorkflowRunError(error: WorkflowExecutionResult["error"]): WorkflowExecutionResult["error"] {
+  if (!error) return error;
+  const { cause, ...diagnostic } = error;
+  return diagnostic;
+}
+
 /** Project only known result slots at a persistence boundary, including edge-keyed cluster outputs. */
 export function serializeWorkflowRunResult(result: WorkflowExecutionResult): WorkflowExecutionResult {
-  let publicError = result.error;
-  if (publicError) {
-    const { cause, ...diagnostic } = publicError;
-    publicError = diagnostic;
-  }
+  const publicError = toPublicWorkflowRunError(result.error);
   return {
     ...result,
     nodeResults: serializeNodeResults(result.nodeResults),
@@ -36,8 +38,7 @@ export function serializeWorkflowRunResult(result: WorkflowExecutionResult): Wor
 /** Encode live history payloads once, with validation integrated into each node's JSON encoding. */
 export function stringifyWorkflowRunResult(result: WorkflowExecutionResult): string {
   const { nodeResults, boundaryOutputs, error, ...runFields } = result;
-  let publicError = error;
-  if (publicError) { const { cause, ...diagnostic } = publicError; publicError = diagnostic; }
+  const publicError = toPublicWorkflowRunError(error);
   // This cache lives only for this synchronous write, never across mutable bars/events.
   const encoded = new WeakMap<NodeResult, string>();
   const encodeNode = (value: NodeResult): string => {

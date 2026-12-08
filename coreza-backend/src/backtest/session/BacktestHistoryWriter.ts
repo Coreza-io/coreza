@@ -16,8 +16,9 @@ const historyDb = supabase as unknown as Pick<HistoryClient, "rpc">;
 type Batch = { rows: Row[]; bytes: number; release: Array<() => void> };
 class RejectedBatch extends Error {}
 const MIB = 1024 * 1024;
+const STANDALONE_ROW_THRESHOLD_BYTES = MIB;
 const batchProfiles = [
-  { name: "baseline", rows: 200, bytes: MIB, ageMs: 500 },
+  { name: "baseline", rows: 200, bytes: STANDALONE_ROW_THRESHOLD_BYTES, ageMs: 500 },
   { name: "a", rows: 500, bytes: 2 * MIB, ageMs: 500 },
   { name: "b", rows: 1000, bytes: 4 * MIB, ageMs: 500 },
   { name: "c", rows: 1000, bytes: 4 * MIB, ageMs: 1000 },
@@ -188,8 +189,11 @@ export class BacktestHistoryWriter {
   }
 
   private bufferRow(row: Row, bytes: number, weight: number): void {
-    if (bytes + 1 > batchProfile.bytes) this.metrics.oversizedRows++;
-    if (this.partial.rows.length && this.partial.bytes + bytes > batchProfile.bytes) {
+    // Preserve PostgreSQL's larger JSONB allowance for rows sent alone by the baseline.
+    const standaloneBytes = bytes + 1;
+    const standalone = standaloneBytes >= STANDALONE_ROW_THRESHOLD_BYTES;
+    if (standaloneBytes > STANDALONE_ROW_THRESHOLD_BYTES) this.metrics.oversizedRows++;
+    if (this.partial.rows.length && (standalone || this.partial.bytes + bytes > batchProfile.bytes)) {
       this.queuePartial("byteLimitFlushes");
     }
     const empty = this.partial.rows.length === 0;
@@ -204,7 +208,7 @@ export class BacktestHistoryWriter {
     this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.bufferedBytes);
     this.samplePayloadBytes();
     if (this.partial.rows.length >= batchProfile.rows) this.queuePartial("rowLimitFlushes");
-    else if (this.partial.bytes >= batchProfile.bytes) this.queuePartial("byteLimitFlushes");
+    else if (standalone || this.partial.bytes >= batchProfile.bytes) this.queuePartial("byteLimitFlushes");
     else this.timer ??= setTimeout(() => this.queuePartial("ageFlushes"), batchProfile.ageMs);
   }
 
@@ -264,11 +268,12 @@ export class BacktestHistoryWriter {
         this.metrics.sampleProcessMemory();
       }
       const startedAt = performance.now();
+      const oversized = rows.length === 1 && bytes > STANDALONE_ROW_THRESHOLD_BYTES;
       try {
         await processWriters.runExclusive(() => {
           this.metrics.writerPermitWaitMs += performance.now() - startedAt;
           return this.writeWithRetry(rows, bytes + this.rpcEnvelopeBytes);
-        }, bytes > batchProfile.bytes ? MAX_CONCURRENT_WRITES : 1);
+        }, oversized ? MAX_CONCURRENT_WRITES : 1);
         if (this.metrics.firstHistoryAcknowledgedMs === null && this.firstQueuedAt !== undefined) {
           this.metrics.firstHistoryAcknowledgedMs = performance.now() - this.firstQueuedAt;
         }

@@ -22,6 +22,7 @@ export type EncodedHistoryChunk = Omit<HistoryChunkInput, "raw"> & {
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const MAX_DICTIONARY_ENTRIES = 4096;
 const MAX_DICTIONARY_NODES = 64 * 1024;
 const MAX_DICTIONARY_BYTES = 2 * 1024 * 1024;
@@ -138,19 +139,26 @@ function decodeDictionary(value: unknown, logicalBytes: number): unknown[] {
     || value.values.length > MAX_DICTIONARY_ENTRIES || value.rows.length > MAX_HISTORY_CHUNK_EVENTS) {
     throw new Error("Invalid backtest history dictionary");
   }
+  let dictionaryBytes = 0;
   const dictionary = value.values.map(entry => {
     const json = JSON.stringify(entry);
-    return { json, bytes: Buffer.byteLength(json) };
+    const bytes = Buffer.byteLength(json);
+    dictionaryBytes += bytes;
+    if (bytes > MAX_CANDIDATE_BYTES || dictionaryBytes > MAX_DICTIONARY_BYTES) {
+      throw new Error("Backtest history dictionary exceeds its byte limit");
+    }
+    return { json, bytes };
   });
-  if (dictionary.reduce((total, entry) => total + entry.bytes, 0) > MAX_DICTIONARY_BYTES) {
-    throw new Error("Backtest history dictionary exceeds its byte limit");
-  }
 
-  let referenceBytes = 0;
-  return value.rows.map(row => {
+  let restoredBytes = 2;
+  let nodeCount = 0;
+  const rows = value.rows.map((row, index) => {
     if (!isHistoryObject(row) || !isHistoryObject(row.result) || !Array.isArray(row.result.nodeResults)) {
       throw new Error("Invalid backtest history dictionary row");
     }
+    nodeCount += row.result.nodeResults.length;
+    if (nodeCount > MAX_DICTIONARY_NODES) throw new Error("Backtest history node count exceeds its limit");
+    let referenceBytes = 0;
     const nodes: Record<string, unknown> = Object.create(null);
     for (const entry of row.result.nodeResults) {
       if (!Array.isArray(entry) || entry.length !== 3 || typeof entry[0] !== "string"
@@ -167,11 +175,18 @@ function decodeDictionary(value: unknown, logicalBytes: number): unknown[] {
       }
       const target = dictionary[data];
       referenceBytes += target.bytes;
-      if (referenceBytes > logicalBytes) throw new Error("Backtest history references exceed the logical size");
+      if (restoredBytes + referenceBytes > logicalBytes) {
+        throw new Error("Backtest history references exceed the logical size");
+      }
       nodes[name] = JSON.parse(target.json);
     }
-    return { ...row, result: { ...row.result, nodeResults: { ...nodes } } };
+    const restored = { ...row, result: { ...row.result, nodeResults: { ...nodes } } };
+    restoredBytes += Buffer.byteLength(JSON.stringify(restored)) + Number(index > 0);
+    if (restoredBytes > logicalBytes) throw new Error("Backtest history logical size mismatch");
+    return restored;
   });
+  if (restoredBytes !== logicalBytes) throw new Error("Backtest history logical size mismatch");
+  return rows;
 }
 
 export async function decodeHistoryChunk(chunk: EncodedHistoryChunk): Promise<HistoryEvent[]> {
@@ -188,11 +203,11 @@ export async function decodeHistoryChunk(chunk: EncodedHistoryChunk): Promise<Hi
   const encoded = format === "gzip" || format === "dictionary-gzip"
     ? await decompress(payload, { maxOutputLength: codecBytes }) : payload;
   if (encoded.length !== codecBytes) throw new Error("Backtest history chunk size mismatch");
-  const parsed: unknown = JSON.parse(encoded.toString("utf8"));
-  const rows = format === "dictionary" || format === "dictionary-gzip" ? decodeDictionary(parsed, logicalBytes) : parsed;
-  if (!Array.isArray(rows) || rows.length !== eventCount || Buffer.byteLength(JSON.stringify(rows)) !== logicalBytes) {
-    throw new Error("Backtest history logical size mismatch");
-  }
+  const hasDictionary = format === "dictionary" || format === "dictionary-gzip";
+  if (!hasDictionary && encoded.length !== logicalBytes) throw new Error("Backtest history logical size mismatch");
+  const parsed: unknown = JSON.parse(utf8.decode(encoded));
+  const rows = hasDictionary ? decodeDictionary(parsed, logicalBytes) : parsed;
+  if (!Array.isArray(rows) || rows.length !== eventCount) throw new Error("Backtest history event count mismatch");
   let lastSequence = -1;
   return rows.map((value, index) => {
     const row = readHistoryEvent(value);

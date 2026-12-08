@@ -153,7 +153,7 @@ Main decision: optimize **every node's persisted representation using one lossle
 
 ## 9. Codec experiment
 
-The offline comparison accepts a sanitized NDJSON fixture containing one persisted bar row per line, ordered by sequence for a single backtest. Each row includes its original ID, scope, result and metadata. Run from `coreza-backend`:
+The offline comparison accepts a sanitized NDJSON fixture containing one persisted bar row per line, ordered by sequence for a single backtest. Each row includes its original deterministic event ID, scope, result and metadata. The reader checks event IDs against the run and sequence and rejects malformed UTF-8. Run from `coreza-backend`:
 
 ```sh
 npx tsx scripts/benchmark-backtest-history-codec.ts /path/to/history.ndjson 512 2

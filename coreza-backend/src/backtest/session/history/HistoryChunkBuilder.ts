@@ -1,3 +1,5 @@
+import { validate as isUuid, v5 as uuidv5 } from "uuid";
+
 export const MAX_HISTORY_CHUNK_BYTES = 8 * 1024 * 1024;
 export const MAX_HISTORY_CHUNK_EVENTS = 1024;
 
@@ -25,12 +27,16 @@ export function isHistoryObject(value: unknown): value is Record<string, unknown
 export function readHistoryEvent(value: unknown): HistoryEvent {
   if (!isHistoryObject(value) || typeof value.id !== "string" || !value.id
     || !isHistoryObject(value.scope_snapshot)
-    || typeof value.scope_snapshot.backtestParentRunId !== "string" || !value.scope_snapshot.backtestParentRunId
+    || typeof value.scope_snapshot.backtestParentRunId !== "string" || !isUuid(value.scope_snapshot.backtestParentRunId)
     || typeof value.scope_snapshot.backtestBarSequence !== "number"
     || !Number.isSafeInteger(value.scope_snapshot.backtestBarSequence)
     || value.scope_snapshot.backtestBarSequence < 0
     || !isHistoryObject(value.result) || !isHistoryObject(value.result.nodeResults)) {
     throw new Error("Invalid backtest history event");
+  }
+  const { backtestParentRunId, backtestBarSequence } = value.scope_snapshot;
+  if (value.id !== uuidv5(`backtest-bar:${backtestBarSequence}`, backtestParentRunId)) {
+    throw new Error("Backtest history event ID does not match its run and sequence");
   }
   return value as HistoryEvent;
 }

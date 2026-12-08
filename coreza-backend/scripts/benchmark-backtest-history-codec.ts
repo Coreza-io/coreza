@@ -6,6 +6,8 @@ import {
   decodeHistoryChunk, encodeHistoryChunk, historyFormats,
 } from "../src/backtest/session/history/HistoryCodec";
 
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 async function* readLines(path: string): AsyncGenerator<string> {
   let parts: Buffer[] = [];
   let bytes = 0;
@@ -19,13 +21,13 @@ async function* readLines(path: string): AsyncGenerator<string> {
       if (bytes > MAX_HISTORY_CHUNK_BYTES) throw new Error("Fixture line exceeds 8 MiB");
       if (part.length) parts.push(part);
       if (newline < 0) break;
-      if (bytes) yield (parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes)).toString("utf8");
+      if (bytes) yield utf8.decode(parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes));
       parts = [];
       bytes = 0;
       start = newline + 1;
     }
   }
-  if (bytes) yield Buffer.concat(parts, bytes).toString("utf8");
+  if (bytes) yield utf8.decode(parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes));
 }
 
 async function main() {
@@ -57,7 +59,8 @@ async function main() {
       const decodeStart = performance.now();
       const decoded = await decodeHistoryChunk(encoded);
       total.decodeMs += performance.now() - decodeStart;
-      if (JSON.stringify(decoded) !== raw) throw new Error(`History round trip changed chunk ${chunk.firstSequence}`);
+      const restored = `[${decoded.map(row => JSON.stringify(row)).join(",")}]`;
+      if (restored !== raw) throw new Error(`History round trip changed chunk ${chunk.firstSequence}`);
       total.payloadBytes += encoded.payload.length;
       total.codecBytes += encoded.codecBytes;
       total.formatCounts[encoded.format] = (total.formatCounts[encoded.format] ?? 0) + 1;

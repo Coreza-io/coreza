@@ -151,7 +151,8 @@ export class WorkflowExecutionService {
     }
 
     const durable = await this.runRepo.getOwnedRun(userId, workflowId, runId);
-    if (!cancellation.found && durable.status === "cancelling") {
+    const startedHistory = durable.scope_snapshot?.barHistory && durable.scope_snapshot.backtestStarted;
+    if (!cancellation.found && durable.status === "cancelling" && !startedHistory) {
       await this.runRepo.finalizeQueuedCancellation(runId, scopeMemberNodeIds(run.scope_snapshot));
       return { run_id: runId, status: "cancelled", cancelled: true };
     }

@@ -331,17 +331,46 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
 
     const backtestExecutor = new BacktestExecutor();
     const barHistory = scopeSnapshot.barHistory;
-    const resolver = new ParameterResolver([backtestInitNode]);
-    const context = {
-      userId, workflowId, runId, nodes, edges, abortSignal, persistence: "database" as const,
-      logBacktestExecutionHistory: typeof barHistory === "boolean" ? barHistory : undefined,
-      resolveNodeParameters: (node: WorkflowNode, input: unknown) => resolver.resolve(node, input, () => ({})),
-    };
-    const input = backtestInitNode?.values || {};
-
-    const result = await backtestExecutor.execute(backtestInitNode, input, context);
-
-    return runPreparedBacktest(result, abortSignal);
+    // Activation can be cancelled from another process. The producer still owns the drain.
+    const remoteCancellation = barHistory === true ? new AbortController() : undefined;
+    const signal = remoteCancellation?.signal ?? abortSignal;
+    const relayCancellation = () => remoteCancellation?.abort(abortSignal?.reason);
+    if (remoteCancellation) {
+      abortSignal?.addEventListener("abort", relayCancellation, { once: true });
+      if (abortSignal?.aborted) relayCancellation();
+    }
+    let checking = false;
+    let finished = false;
+    const cancellationPoll = remoteCancellation && setInterval(async () => {
+      if (checking || signal?.aborted) return;
+      checking = true;
+      try {
+        const { data } = await supabase.from("workflow_runs").select("status")
+          .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
+          .abortSignal(AbortSignal.timeout(5000)).maybeSingle()
+          .overrideTypes<{ status: string }, { merge: false }>();
+        if (!finished && data?.status === "cancelling") remoteCancellation.abort();
+      } catch {
+        // The durable cancellation request can be read again on the next poll.
+      } finally {
+        checking = false;
+      }
+    }, 1000);
+    cancellationPoll?.unref();
+    try {
+      const resolver = new ParameterResolver([backtestInitNode]);
+      const context = {
+        userId, workflowId, runId, nodes, edges, abortSignal: signal, persistence: "database" as const,
+        logBacktestExecutionHistory: typeof barHistory === "boolean" ? barHistory : undefined,
+        resolveNodeParameters: (node: WorkflowNode, input: unknown) => resolver.resolve(node, input, () => ({})),
+      };
+      const result = await backtestExecutor.execute(backtestInitNode, backtestInitNode?.values || {}, context);
+      return await runPreparedBacktest(result, signal);
+    } finally {
+      finished = true;
+      clearInterval(cancellationPoll);
+      abortSignal?.removeEventListener("abort", relayCancellation);
+    }
   }
 
   async stopBacktest(backtestId: string): Promise<void> {

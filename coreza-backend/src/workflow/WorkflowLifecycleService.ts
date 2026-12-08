@@ -233,7 +233,14 @@ export class WorkflowLifecycleService {
       }
       if (runId) {
         await this.runRepo.requestCancellation(runId);
-        await this.backtest.cancelRun(runId);
+        const cancellation = this.backtest.cancelRun(runId);
+        if (cancellation) await cancellation;
+        else {
+          const run = await this.runRepo.getOwnedRun(userId, workflow.id, runId);
+          if (run.status === "cancelling" && run.scope_snapshot?.barHistory && run.scope_snapshot.backtestStarted) {
+            return { workflow, next_run_at: null, message: "Backtest cancellation requested" };
+          }
+        }
         await this.runRepo.markRunCancelled(runId);
       }
       const updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);

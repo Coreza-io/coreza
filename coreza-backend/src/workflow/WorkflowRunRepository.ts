@@ -107,7 +107,7 @@ export class WorkflowRunRepository {
     const { data, error } = await supabase.from("workflow_runs").select("id,status,scope_snapshot")
       .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null).single();
     if (error || !data) throw createError("Workflow run not found", 404);
-    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown } | null };
+    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean } | null };
   }
 
   async requestCancellation(runId: string): Promise<void> {
@@ -351,6 +351,8 @@ export class WorkflowRunRepository {
       })
       .eq("workflow_id", workflowId)
       .is("scope_snapshot->>backtestParentRunId", null)
+      // Started backtests with history must drain before their terminal transition.
+      .or("scope_snapshot->>barHistory.is.null,scope_snapshot->>barHistory.neq.true,scope_snapshot->>backtestStarted.is.null,scope_snapshot->>backtestStarted.neq.true")
       .in("status", ["running", "queued"])
       .select("id");
 

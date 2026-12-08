@@ -9,6 +9,7 @@ export class BacktestSessionManager {
   private readonly sessions = new Map<string, BacktestSession>();
   private readonly scopeIndex = new Map<string, string>();
   private readonly editorExpiry = new Map<string, ReturnType<typeof setTimeout>>();
+  private shuttingDown = false;
 
   private renewEditorSession(backtestId: string): void {
     clearTimeout(this.editorExpiry.get(backtestId));
@@ -47,10 +48,14 @@ export class BacktestSessionManager {
     logBacktestExecutionHistory?: boolean,
     entryFork?: BranchOrderEntry,
   ): BacktestSession {
+    if (this.shuttingDown) throw new Error("Backtests cannot start during server shutdown");
     const scopeKey = `${userId}:${workflowId}:${nodeId}:${persistResults ? "database" : runId}`;
     const existingBacktestId = this.scopeIndex.get(scopeKey);
 
     if (existingBacktestId) {
+      if (persistResults && this.sessions.get(existingBacktestId)?.isExecuting) {
+        throw new Error("Wait for the previous backtest to finish");
+      }
       this.deleteSession(existingBacktestId);
     }
 
@@ -115,6 +120,7 @@ export class BacktestSessionManager {
   }
 
   async stopBacktest(backtestId: string): Promise<void> {
+    await this.sessions.get(backtestId)?.stop();
     this.deleteSession(backtestId);
   }
 
@@ -124,8 +130,7 @@ export class BacktestSessionManager {
   }
 
   async stopAll(): Promise<void> {
-    for (const backtestId of this.sessions.keys()) {
-      this.deleteSession(backtestId);
-    }
+    this.shuttingDown = true;
+    await Promise.all([...this.sessions.keys()].map(id => this.stopBacktest(id)));
   }
 }

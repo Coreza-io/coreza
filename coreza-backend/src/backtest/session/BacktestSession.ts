@@ -85,7 +85,7 @@ export class BacktestSession {
   private stepping = false;
   private initializing = false;
   get isExecuting(): boolean {
-    return this.stepping || this.initializing;
+    return this.stepping || this.initializing || !!this.batchCompletion;
   }
   get isWarmingUp(): boolean {
     return this.phase === "warming_up";
@@ -95,6 +95,7 @@ export class BacktestSession {
       || (this.status === "finished" && !this.indicatorWarmupCompleted);
   }
   private finalization: Promise<void> | null = null;
+  private batchCompletion?: Promise<void>;
   private compiledPlan: CompiledPlan | null = null;
   private readonly reusableBarInput: { data: any } = { data: null };
   private readonly pendingConsolidatorCloses = new Map<string, PendingConsolidatorClose>();
@@ -499,7 +500,7 @@ export class BacktestSession {
     const p = this.perf;
     const history = this.barHistory?.metrics.summary();
     const captureMs = history?.observeMs ?? 0;
-    // The observer runs inside executeLoopMs and recordMs includes inline flush waits.
+    // The observer runs inside executeLoopMs. Writer service time can overlap the producer.
     const historyMs = history ? history.captureSetupMs + captureMs + history.recordMs + history.finalDrainMs : 0;
     const hotPathTrackedMs =
       p.simBrokerOnBarMs +
@@ -833,6 +834,17 @@ export class BacktestSession {
   }
 
   async runAll(): Promise<void> {
+    if (this.batchCompletion) throw new Error("Step already in progress");
+    const completion = this.runAllWithBenchmark();
+    this.batchCompletion = completion;
+    try {
+      await completion;
+    } finally {
+      this.batchCompletion = undefined;
+    }
+  }
+
+  private async runAllWithBenchmark(): Promise<void> {
     const previousPerf = this.perf;
     const wasExecuting = this.isExecuting;
     const startIndex = this.currentIndex;
@@ -865,12 +877,14 @@ export class BacktestSession {
 
   private async runBatch(): Promise<void> {
     if (this.abortController.signal.aborted) {
+      await this.barHistory?.close();
       throw this.abortController.signal.reason ?? new Error("Workflow cancelled by user");
     }
     if (this.isExecuting) throw new Error("Step already in progress");
     BacktestExecutor.getSimBrokerForBacktest(this.backtestId)?.completeManualEquitySnapshot();
     if (this.status === "finished") {
       this.setPhase("finished");
+      await this.barHistory?.close();
       await this.finalize();
       return;
     }
@@ -943,7 +957,7 @@ export class BacktestSession {
       this.status = "finished";
       this.setPhase("finished");
       try {
-        if (this.barHistory) await this.barHistory.flush(true);
+        await this.barHistory?.close();
       } finally {
         this.stepping = false;
       }
@@ -1025,6 +1039,12 @@ export class BacktestSession {
     this.setPhase("finished");
     BacktestExecutor.cleanupBacktestResources(this.backtestId);
     this.run.destroy();
+  }
+
+  async stop(): Promise<void> {
+    this.cancel();
+    await this.batchCompletion?.catch(() => {});
+    await this.barHistory?.close();
   }
 
   cancel(reason?: unknown): void {

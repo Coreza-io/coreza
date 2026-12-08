@@ -150,3 +150,15 @@ Existing hook lists summaries without results, then selects full details. Introd
 5. Full parity/failure/load tests, canary and measured rollout. Retain row writer until evidence supports switching.
 
 Main decision: optimize **every node's persisted representation using one lossless codec**, rather than modifying node execution or maintaining bespoke serializers per node. Rolling-window overlap is the largest observed candidate, but whole-chunk compression may be sufficient; measure before committing to complexity.
+
+## 9. Codec experiment
+
+The offline comparison accepts a sanitized NDJSON fixture containing one persisted bar row per line, ordered by sequence for a single backtest. Each row includes its original deterministic event ID, scope, result and metadata. The reader checks event IDs against the run and sequence and rejects malformed UTF-8. Run from `coreza-backend`:
+
+```sh
+npx tsx scripts/benchmark-backtest-history-codec.ts /path/to/history.ndjson 512 2
+```
+
+The last two arguments set the event and raw MiB limits per chunk. The report compares raw JSON, gzip, a dictionary of exact repeated public node results, and the dictionary with gzip. It includes actual selected payload sizes, encoding and decoding time, sampled RSS, and per-node logical output bytes. A candidate can fall back to raw JSON when it expands the chunk. Each chunk is decoded and compared against its full logical JSON when the command runs.
+
+The dictionary is shared only within a chunk and uses exact serialized equality across all node names and types. Gzip can also compress repeated substrings within different results. This first comparison keeps the dictionary at the whole-result boundary to limit encoder work. The current history writer remains the live path. Storage selection, persistence, age-based live flushing, and UI decoding follow measured codec and round-trip validation.

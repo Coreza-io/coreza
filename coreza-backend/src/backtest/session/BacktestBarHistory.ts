@@ -41,7 +41,7 @@ export class BacktestHistoryMetrics {
   peakInFlightRows = 0;
   peakInFlightBytes = 0;
   peakSessionReservedBytes = 0;
-  peakProcessReservedBytes = 0;
+  peakProcessLifetimeReservedBytes = 0;
   ageFlushes = 0;
   batchAttempts = 0;
   acknowledgedBatches = 0;
@@ -174,11 +174,13 @@ export class BacktestBarHistory {
     private readonly parentRunId: string,
     private readonly workflowId: string,
     private readonly userId: string,
+    leaseToken?: string,
   ) {
     this.writer = new BacktestHistoryWriter(
       { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
       this.metrics,
       error => this.recordFailure(error),
+      leaseToken,
     );
     this.metrics.sampleProcessMemory();
   }

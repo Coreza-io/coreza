@@ -139,6 +139,11 @@ export class WorkflowExecutionService {
     }
     await this.runRepo.requestCancellation(runId);
     const backtestCancellation = new BacktestLifecycleAdapter().cancelRun(runId);
+    if (run.scope_snapshot?.directBacktestLease) {
+      await backtestCancellation;
+      const durable = await this.runRepo.getOwnedRun(userId, workflowId, runId);
+      return { run_id: runId, status: durable.status, cancelled: durable.status === "cancelled" };
+    }
     if (backtestCancellation) {
       await backtestCancellation;
       if (run.scope_snapshot?.barHistory) {

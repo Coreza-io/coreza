@@ -1,6 +1,7 @@
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
 import { supabase } from "../config/supabase";
+import logger from "../utils/logger";
 import { createError } from "../middleware/errorHandler";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { WorkflowExecutionResult } from "../engine/types";
@@ -13,41 +14,27 @@ const HISTORY_DELETE_BATCH_SIZE = 50;
 const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export class WorkflowRunRepository {
-  async finishBacktestRun(
-    userId: string, workflowId: string, runId: string,
-    status: "success" | "failed", errorMessage: string | null = null,
+  async finishDirectBacktest(
+    owner: Omit<Database["public"]["Functions"]["finish_direct_backtest"]["Args"], "p_status" | "p_message" | "p_result">,
+    status: "success" | "failed",
+    message: string | null,
     result?: WorkflowExecutionResult,
-  ): Promise<boolean> {
-    const { data, error } = await (supabase.from("workflow_runs") as any)
-      .update({ status, completed_at: new Date().toISOString(), error_message: errorMessage,
-        ...(result ? { result: serializeWorkflowRunResult(result) } : {}),
-      })
-      .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null)
-      .in("status", ["queued", "running"]).select("id").maybeSingle();
-    if (error) throw createError("Failed to finalize backtest run", 500);
-    if (data) return true;
-    const now = new Date().toISOString();
-    const cancellationMessage = errorMessage ?? "Run cancelled by user";
-    const cancelledResult = result && serializeWorkflowRunResult({
-      ...result,
-      success: false,
-      error: result.error ?? { code: "CANCELLED", message: cancellationMessage, phase: "execute" },
-    });
-    const { data: cancelled, error: cancelError } = await supabase.schema("public").from("workflow_runs")
-      .update({
-        status: "cancelled", completed_at: now, cancel_acknowledged_at: now,
-        error_message: cancellationMessage,
-        ...(cancelledResult ? { result: cancelledResult } : {}),
-      })
-      .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null)
-      .eq("status", "cancelling").select("id").maybeSingle();
-    if (cancelError) throw createError("Failed to finalize backtest cancellation", 500);
-    if (cancelled) return false;
-    // A terminal retry acknowledges the previous outcome without restoring a cleared result.
-    const terminal = await this.getOwnedRun(userId, workflowId, runId);
-    if (terminal.status === "cancelled") return false;
-    if (terminal.status === status) return true;
-    throw createError("Backtest run is no longer executable", 409);
+  ): Promise<"success" | "failed" | "cancelled"> {
+    const args = {
+      ...owner, p_status: status, p_message: message,
+      p_result: result ? serializeWorkflowRunResult(result) : null,
+    };
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const { data, error } = await supabase.rpc("finish_direct_backtest", args)
+        .abortSignal(AbortSignal.timeout(5_000));
+      if (data === "success" || data === "failed" || data === "cancelled") return data;
+      if (!error) {
+        logger.warn({ runId: owner.p_run_id }, "Direct backtest no longer owns terminalization");
+        throw createError("Backtest activation ownership was lost", 409);
+      }
+      logger.warn({ runId: owner.p_run_id, attempt, code: error.code }, "Direct backtest terminalization is unconfirmed");
+    }
+    throw createError("Backtest terminal status could not be confirmed", 503);
   }
 
   async createRun(
@@ -112,7 +99,7 @@ export class WorkflowRunRepository {
     const { data, error } = await supabase.from("workflow_runs").select("id,status,scope_snapshot")
       .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null).single();
     if (error || !data) throw createError("Workflow run not found", 404);
-    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean } | null };
+    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean; directBacktestLease?: boolean } | null };
   }
 
   async requestCancellation(runId: string): Promise<void> {

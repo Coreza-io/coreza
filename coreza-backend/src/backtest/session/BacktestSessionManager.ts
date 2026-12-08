@@ -10,17 +10,21 @@ export class BacktestSessionManager {
   private readonly disposals = new Map<string, Promise<void>>();
   private readonly scopeIndex = new Map<string, string>();
   private readonly editorExpiry = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly pendingActivations = new Map<Promise<void>, () => void>();
+  private readonly pendingActivations = new Map<Promise<void>, { runId: string; cancel: () => void }>();
   private shuttingDown = false;
 
   get isShuttingDown(): boolean {
     return this.shuttingDown;
   }
 
-  trackActivation(cancel: () => void): () => void {
+  get activeRunIds(): string[] {
+    return Array.from(this.pendingActivations.values(), item => item.runId);
+  }
+
+  trackActivation(runId: string, cancel: () => void): () => void {
     let settle!: () => void;
     const completion = new Promise<void>(resolve => { settle = resolve; });
-    this.pendingActivations.set(completion, cancel);
+    this.pendingActivations.set(completion, { runId, cancel });
     return () => {
       this.pendingActivations.delete(completion);
       settle();
@@ -63,6 +67,7 @@ export class BacktestSessionManager {
     strategyStartTime?: number,
     logBacktestExecutionHistory?: boolean,
     entryFork?: BranchOrderEntry,
+    leaseToken?: string,
   ): BacktestSession {
     if (this.shuttingDown) throw new Error("Backtests cannot start during server shutdown");
     const scopeKey = `${userId}:${workflowId}:${nodeId}:${persistResults ? "database" : runId}`;
@@ -93,6 +98,7 @@ export class BacktestSessionManager {
       strategyStartTime,
       logBacktestExecutionHistory,
       entryFork,
+      leaseToken,
     );
 
     this.sessions.set(backtestId, session);
@@ -155,7 +161,7 @@ export class BacktestSessionManager {
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
     const activations = [...this.pendingActivations.entries()];
-    for (const [, cancel] of activations) cancel();
+    for (const [, { cancel }] of activations) cancel();
     const stopped = await Promise.allSettled([
       ...[...this.sessions.keys()].map(id => this.stopBacktest(id)),
       ...activations.map(([completion]) => completion),

@@ -65,6 +65,18 @@ export interface Database {
           updated_at?: string;
         };
       };
+      direct_backtest_leases: {
+        Row: { run_id: string; owner_token: string; expires_at: string }
+        Insert: { run_id: string; owner_token: string; expires_at: string }
+        Update: { run_id?: string; owner_token?: string; expires_at?: string }
+        Relationships: [{
+          foreignKeyName: "direct_backtest_leases_run_id_fkey"
+          columns: ["run_id"]
+          isOneToOne: true
+          referencedRelation: "workflow_runs"
+          referencedColumns: ["id"]
+        }]
+      }
       workflow_runs: {
         Row: {
           workflow_version_id: string | null;
@@ -244,6 +256,34 @@ export interface Database {
 
     };
     Functions: {
+      open_direct_backtest: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_revision: number; p_name: string; p_nodes: unknown; p_edges: unknown; p_clusters: unknown; p_bar_history: boolean }
+        Returns: { barHistory?: boolean } | null
+      }
+      renew_direct_backtest: {
+        Args: { p_run_id: string; p_owner_token: string }
+        Returns: boolean
+      }
+      finish_direct_backtest: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_status: string; p_message: string | null; p_result: unknown }
+        Returns: string | null
+      }
+      write_leased_backtest_history_batch: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_rows: Database["public"]["Tables"]["workflow_runs"]["Insert"][] }
+        Returns: undefined
+      }
+      complete_direct_backtest_report: {
+        Args: { p_report_id: string; p_owner_token: string; p_completed_at: string }
+        Returns: boolean
+      }
+      recover_direct_backtests: {
+        Args: Record<PropertyKey, never>
+        Returns: string[]
+      }
+      require_direct_backtest_owner: {
+        Args: { p_run_id: string; p_require_live: boolean }
+        Returns: undefined
+      }
       write_backtest_history_batch: {
         Args: {
           p_run_id: string;

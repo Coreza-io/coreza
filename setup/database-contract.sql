@@ -30,6 +30,13 @@ WITH required_tables(name) AS (
     ('clear_live_execution_history(uuid,uuid,uuid)'),
     ('clear_backtest_execution_history_batch(uuid,uuid,uuid)'),
     ('write_backtest_history_batch(uuid,uuid,uuid,jsonb)'),
+    ('write_leased_backtest_history_batch(uuid,uuid,uuid,uuid,jsonb)'),
+    ('require_direct_backtest_owner(uuid,boolean)'),
+    ('open_direct_backtest(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean)'),
+    ('renew_direct_backtest(uuid,uuid)'),
+    ('finish_direct_backtest(uuid,uuid,uuid,uuid,text,text,jsonb)'),
+    ('complete_direct_backtest_report(uuid,uuid,timestamptz)'),
+    ('recover_direct_backtests()'),
     ('clear_live_execution_history_batch(uuid,uuid,uuid)'),
     ('prune_unlinked_execution_history(timestamptz,integer,uuid)'),
     ('complete_reporting_activation(uuid,uuid,uuid,text)'),
@@ -46,6 +53,10 @@ WITH required_tables(name) AS (
     ('public','workflow_runs','workflow_runs_validate_contract'),
     ('public','workflow_runs','guard_backtest_history_insert'),
     ('public','workflow_runs','guard_terminal_backtest_history'),
+    ('public','workflow_runs','guard_direct_backtest_run_owner'),
+    ('public','workflows','guard_direct_backtest_activation_owner'),
+    ('public','backtests','guard_leased_backtest_report'),
+    ('public','backtests','guard_leased_backtest_report_completion'),
     ('public','backtests','backtest_reporting_lifecycle'),
     ('public','backtests','guard_backtest_workflow_run'),
     ('public','live_strategies','reporting_header_scope'),
@@ -91,6 +102,19 @@ WITH required_tables(name) AS (
       AND pg_catalog.has_table_privilege('service_role',c.oid,'INSERT')
       AND pg_catalog.has_table_privilege('service_role',c.oid,'UPDATE')
       AND pg_catalog.has_table_privilege('service_role',c.oid,'DELETE'))
+  UNION ALL
+  SELECT 'private table:public.direct_backtest_leases'
+    WHERE NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class c
+      WHERE c.oid=pg_catalog.to_regclass('public.direct_backtest_leases')
+        AND c.relrowsecurity
+        AND NOT pg_catalog.has_table_privilege('authenticated',c.oid,'SELECT,INSERT,UPDATE,DELETE')
+        AND NOT pg_catalog.has_table_privilege('anon',c.oid,'SELECT,INSERT,UPDATE,DELETE')
+        AND pg_catalog.has_table_privilege('service_role',c.oid,'SELECT')
+        AND pg_catalog.has_table_privilege('service_role',c.oid,'INSERT')
+        AND pg_catalog.has_table_privilege('service_role',c.oid,'UPDATE')
+        AND pg_catalog.has_table_privilege('service_role',c.oid,'DELETE')
+    )
   UNION ALL
   SELECT 'writer grants:public.' || c.relname FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace

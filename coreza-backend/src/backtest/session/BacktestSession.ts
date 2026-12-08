@@ -174,9 +174,10 @@ export class BacktestSession {
     private readonly strategyStartTime?: number,
     logBacktestExecutionHistory = false,
     entryFork?: BranchOrderEntry,
+    private readonly leaseToken?: string,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId);
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.leaseToken);
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
@@ -1092,7 +1093,7 @@ export class BacktestSession {
     let t0 = performance.now();
     try {
       const backtestExecutor = new BacktestExecutor();
-      await backtestExecutor.finalizeBacktestById(this.backtestId, this.abortController.signal);
+      await backtestExecutor.finalizeBacktestById(this.backtestId, this.abortController.signal, this.leaseToken);
     } finally {
       this.perf.finalizeMs += performance.now() - t0;
     }

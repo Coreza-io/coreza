@@ -45,6 +45,40 @@ export class WorkflowRecoveryService {
     this.staleThresholdMinutes = staleThresholdMinutes;
   }
 
+  startDirectBacktestRecovery(): () => void {
+    let pending = false;
+    let request: AbortController | undefined;
+    const recover = async () => {
+      if (pending) return;
+      pending = true;
+      const controller = new AbortController();
+      request = controller;
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+      try {
+        const { data, error } = await supabase.rpc("recover_direct_backtests")
+          .abortSignal(controller.signal);
+        if (error && !controller.signal.aborted) {
+          logger.warn({ code: error.code }, "Direct backtest recovery could not reconcile expired leases");
+        } else if (data?.length) {
+          logger.info({ runIds: data }, "Recovered expired direct backtest leases");
+        }
+      } catch {
+        logger.warn("Direct backtest recovery request failed");
+      } finally {
+        clearTimeout(timeout);
+        request = undefined;
+        pending = false;
+      }
+    };
+    void recover();
+    const timer = setInterval(() => { void recover(); }, 15_000);
+    timer.unref();
+    return () => {
+      clearInterval(timer);
+      request?.abort();
+    };
+  }
+
   /**
    * Recover stale workflow runs on startup.
    * Finds runs stuck in 'running' or 'queued' status older than threshold,

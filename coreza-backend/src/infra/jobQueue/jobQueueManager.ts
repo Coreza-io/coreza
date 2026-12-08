@@ -321,18 +321,22 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     edges: any[],
     backtestInitNode: any,
     abortSignal?: AbortSignal,
+    lease?: { token: string; barHistory: boolean },
   ): Promise<NodeResult> {
     if (abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
-    const { data: scopeSnapshot, error: startError } = await (supabase as any).rpc("start_backtest_history_run", {
-      p_user_id: userId, p_workflow_id: workflowId, p_run_id: runId,
-    });
-    if (startError) throw new Error(`Failed to start backtest run: ${startError.message}`);
-    if (!scopeSnapshot || abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
+    let barHistory = lease?.barHistory;
+    if (!lease) {
+      const { data: scope, error } = await (supabase as any).rpc("start_backtest_history_run", {
+        p_user_id: userId, p_workflow_id: workflowId, p_run_id: runId,
+      });
+      if (error) throw new Error(`Failed to start backtest run: ${error.message}`);
+      if (!scope || abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
+      barHistory = scope.barHistory;
+    }
 
     const backtestExecutor = new BacktestExecutor();
-    const barHistory = scopeSnapshot.barHistory;
     // Activation can be cancelled from another process. The producer still owns the drain.
-    const remoteCancellation = barHistory === true ? new AbortController() : undefined;
+    const remoteCancellation = lease || barHistory === true ? new AbortController() : undefined;
     const signal = remoteCancellation?.signal ?? abortSignal;
     const relayCancellation = () => remoteCancellation?.abort(abortSignal?.reason);
     if (remoteCancellation) {
@@ -353,7 +357,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
           .abortSignal(controller.signal).maybeSingle()
           .overrideTypes<{ status: string }, { merge: false }>();
         if (error && !finished) pollStats.errors++;
-        if (!finished && data?.status === "cancelling") remoteCancellation?.abort();
+        if (!finished && !error && data?.status !== "running") remoteCancellation?.abort();
       } catch {
         if (!finished) pollStats.errors++;
       } finally {
@@ -375,6 +379,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
       const context = {
         userId, workflowId, runId, nodes, edges, abortSignal: signal, persistence: "database" as const,
         logBacktestExecutionHistory: typeof barHistory === "boolean" ? barHistory : undefined,
+        leaseToken: lease?.token,
         resolveNodeParameters: (node: WorkflowNode, input: unknown) => resolver.resolve(node, input, () => ({})),
       };
       const result = await backtestExecutor.execute(backtestInitNode, backtestInitNode?.values || {}, context);

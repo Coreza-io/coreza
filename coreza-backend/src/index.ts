@@ -65,6 +65,7 @@ import {
 import { RedisBuffer } from "./infra/RedisBuffer";
 import { setupBufferFlush } from "./utils/flushRedisBuffer";
 import RunSyncService from "./workers/RunSyncService";
+import { BacktestSessionManager } from "./backtest";
 import { shutdownWorkflowQueue } from "./infra/jobQueue/jobQueueManager";
 import { closeActivationConnections } from "./variables/ActivationRegistry";
 import streamingCleanupService from "./workers/StreamingCleanupService";
@@ -72,6 +73,14 @@ import { workflowRecoveryService } from "./workers/WorkflowRecoveryService";
 import FillSyncWorker from "./workers/FillSyncWorker";
 
 const app = express();
+let shuttingDown = false;
+app.use((_request, response, next) => {
+  if (shuttingDown) {
+    response.status(503).json({ error: "Server is shutting down" });
+    return;
+  }
+  next();
+});
 const PORT = process.env.PORT || 8000;
 
 // Collect default Node.js metrics (CPU, memory, event loop, etc.)
@@ -173,6 +182,53 @@ app.use("*", (req, res) => {
 });
 
 async function startServer() {
+  let server: ReturnType<typeof app.listen> | undefined;
+  let stopRecovery: (() => void) | undefined;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const configured = Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 30_000);
+    const timeoutMs = Number.isSafeInteger(configured) && configured > 0 && configured <= 2_147_483_647
+      ? configured : 30_000;
+    const startedAt = performance.now();
+    const remainingMs = () => Math.max(0, timeoutMs - (performance.now() - startedAt));
+    const forceShutdown = () => {
+      logger.error({
+        signal, timeoutMs, elapsedMs: performance.now() - startedAt,
+        runIds: BacktestSessionManager.getInstance().activeRunIds,
+      }, "Shutdown deadline expired. Backtest history and run outcomes may be unconfirmed");
+      process.exit(1);
+    };
+    const watchdog = setTimeout(forceShutdown, timeoutMs);
+
+    try {
+      logger.info({ signal, timeoutMs }, "Shutting down");
+      const httpClosed = server ? new Promise<void>(resolve => { server?.close(() => resolve()); }) : undefined;
+      WorkflowCache.stopCleanupTimer();
+      streamingCleanupService.stop();
+      stopRecovery?.();
+      await shutdownWorkflowQueue();
+      if (!remainingMs()) forceShutdown();
+      logger.info({ remainingMs: Math.round(remainingMs()) }, "Flushing sync workers and closing transports");
+      closeActivationConnections();
+      RunSyncService.stop();
+      await RunSyncService.flushAll();
+      FillSyncWorker.stop();
+      await FillSyncWorker.flushAll();
+      await WebSocketManager.shutdown();
+      await httpClosed;
+      if (!remainingMs()) forceShutdown();
+      clearTimeout(watchdog);
+      process.exit(0);
+    } catch (error) {
+      clearTimeout(watchdog);
+      logger.error({ err: error }, "Error during server shutdown");
+      process.exit(1);
+    }
+  };
+  process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
+  process.on("SIGINT", () => { void shutdown("SIGINT"); });
+
   try {
     // Test Supabase connection
     const { data, error } = await supabase
@@ -184,6 +240,8 @@ async function startServer() {
     } else {
       logger.info("Supabase connected successfully");
     }
+
+    if (shuttingDown) return;
 
     // Initialize all services
     initializeStorageServices();
@@ -212,6 +270,9 @@ async function startServer() {
         "Orphaned loop data cleanup complete"
       );
     }
+
+    if (shuttingDown) return;
+    stopRecovery = workflowRecoveryService.startDirectBacktestRecovery();
 
     // Initialize BullMQ job queue workers
     logger.info("Starting BullMQ workers...");
@@ -245,49 +306,14 @@ async function startServer() {
     const wsPort = parseInt(process.env.WEBSOCKET_PORT || "8081", 10);
     await WebSocketManager.initialize(wsPort);
 
-    const server = app.listen(PORT, () => {
+    if (shuttingDown) return;
+    server = app.listen(PORT, () => {
       logger.info(
         { port: PORT, environment: process.env.NODE_ENV || "development" },
         "Coreza Node.js Backend started"
       );
     });
 
-    // Graceful shutdown handler
-    let shuttingDown = false;
-    const shutdown = async (signal: string) => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      logger.info({ signal }, "Shutting down gracefully...");
-
-      // Close HTTP server
-      server.close(() => {
-        logger.info("HTTP server closed");
-      });
-
-      // Stop WorkflowCache cleanup timer
-      WorkflowCache.stopCleanupTimer();
-
-      // Stop StreamingCleanupService
-      streamingCleanupService.stop();
-
-      try {
-        await shutdownWorkflowQueue();
-        closeActivationConnections();
-        RunSyncService.stop();
-        await RunSyncService.flushAll();
-
-        FillSyncWorker.stop();
-        await FillSyncWorker.flushAll();
-        await WebSocketManager.shutdown();
-        process.exit(0);
-      } catch (error) {
-        logger.error({ err: error }, "Error during server shutdown");
-        process.exit(1);
-      }
-    };
-
-    process.on("SIGTERM", () => shutdown("SIGTERM"));
-    process.on("SIGINT", () => shutdown("SIGINT"));
   } catch (error) {
     logger.fatal(
       { err: error, stack: error instanceof Error ? error.stack : undefined },

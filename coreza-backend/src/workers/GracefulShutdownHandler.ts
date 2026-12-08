@@ -17,10 +17,7 @@ import { PortfolioManager } from "../simulation/PortfolioManager";
 export class GracefulShutdownHandler {
   private shutdownPromise: Promise<void> | null = null;
 
-  constructor(
-    private readonly workers: Worker[],
-    private readonly timeoutMs = parseInt(process.env.SHUTDOWN_TIMEOUT_MS || "30000", 10),
-  ) {}
+  constructor(private readonly workers: Worker[]) {}
 
   initiateShutdown(): Promise<void> {
     this.shutdownPromise ??= this.performShutdown();
@@ -29,36 +26,16 @@ export class GracefulShutdownHandler {
 
   private async performShutdown(): Promise<void> {
     logger.info("Initiating graceful shutdown");
-    let deadline: ReturnType<typeof setTimeout> | undefined;
-
-    // BullMQ's active job list includes other replicas. Pause and drain only local workers.
-    const localDrain = Promise.allSettled([
+    // The process-wide deadline protects the drain and all later cleanup.
+    // Worker.pause only waits for jobs owned by the local worker.
+    const [backtests, ...workers] = await Promise.allSettled([
       BacktestSessionManager.getInstance().stopAll(),
       ...this.workers.map(worker => worker.pause()),
     ]);
-    const drained = await Promise.race([
-      localDrain,
-      new Promise<undefined>(resolve => {
-        deadline = setTimeout(() => resolve(undefined), this.timeoutMs);
-      }),
-    ]).finally(() => clearTimeout(deadline));
-
-    if (!drained) {
-      logger.warn("Shutdown drain timed out. Outstanding backtest history writes or run outcomes may be unconfirmed.");
-    } else {
-      const [backtests, ...workers] = drained;
-      if (backtests.status === "rejected") {
-        logger.error({ err: backtests.reason }, "Backtest shutdown drain failed");
-      }
-      for (const worker of workers) {
-        if (worker.status === "rejected") {
-          logger.error({ err: worker.reason }, "Queue worker shutdown drain failed");
-        }
-      }
+    if (backtests.status === "rejected") {
+      logger.error({ err: backtests.reason }, "Backtest shutdown drain failed");
     }
-
-    const forceClose = !drained || drained.slice(1).some(worker => worker.status === "rejected");
-    await Promise.all(this.workers.map(worker => worker.close(forceClose)));
+    await Promise.all(this.workers.map((worker, index) => worker.close(workers[index].status === "rejected")));
     await WorkflowRunnerManager.getInstance().stopAll();
     PortfolioManager.destroyAll();
     logger.info("Local workers and strategy runners closed");

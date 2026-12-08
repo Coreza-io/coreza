@@ -7,7 +7,10 @@ import type { BacktestHistoryMetrics } from "./BacktestBarHistory";
 type Row = Database["public"]["Tables"]["workflow_runs"]["Insert"];
 type HistoryRpc = Database["public"]["Functions"]["write_backtest_history_batch"];
 type HistoryClient = SupabaseClient<{
-  public: { Tables: {}; Views: {}; Functions: { write_backtest_history_batch: HistoryRpc } };
+  public: { Tables: {}; Views: {}; Functions: {
+    write_backtest_history_batch: HistoryRpc;
+    write_leased_backtest_history_batch: Database["public"]["Functions"]["write_leased_backtest_history_batch"];
+  } };
 }>;
 const historyDb = supabase as unknown as Pick<HistoryClient, "rpc">;
 type Batch = { rows: Row[]; bytes: number; release: Array<() => void> };
@@ -90,13 +93,18 @@ export class BacktestHistoryWriter {
     private readonly owner: Omit<HistoryRpc["Args"], "p_rows">,
     private readonly metrics: BacktestHistoryMetrics,
     private readonly onFailure: (error: unknown) => void,
+    private readonly leaseToken?: string,
   ) {
-    this.rpcEnvelopeBytes = Buffer.byteLength(JSON.stringify({ ...owner, p_rows: [] })) - 2;
+    this.rpcEnvelopeBytes = Buffer.byteLength(JSON.stringify(this.rpcPayload([]))) - 2;
+  }
+
+  private rpcPayload(rows: Row[]) {
+    return { ...this.owner, ...(this.leaseToken ? { p_owner_token: this.leaseToken } : {}), p_rows: rows };
   }
 
   measureRowBytes(row: Row): number {
     // Use the RPC's JSON nesting for the deep-output fallback. Count the row plus one separator.
-    return Buffer.byteLength(JSON.stringify({ ...this.owner, p_rows: [row] })) - this.rpcEnvelopeBytes - 1;
+    return Buffer.byteLength(JSON.stringify(this.rpcPayload([row]))) - this.rpcEnvelopeBytes - 1;
   }
 
   enqueue(buildRow: () => { row: Row; bytes: number }): Promise<void> {
@@ -168,7 +176,7 @@ export class BacktestHistoryWriter {
     while (this.active) await this.active;
     this.metrics.finalDrainMs += performance.now() - startedAt;
     this.metrics.peakSessionReservedBytes = this.capacity.peakBytes;
-    this.metrics.peakProcessReservedBytes = processCapacity.peakBytes;
+    this.metrics.peakProcessLifetimeReservedBytes = processCapacity.peakBytes;
   }
 
   private releaseCapacity(weight: number): void {
@@ -243,8 +251,10 @@ export class BacktestHistoryWriter {
       let failure: unknown;
       let rejectedByDatabase = false;
       try {
-        const { error, status } = await historyDb.rpc("write_backtest_history_batch", { ...this.owner, p_rows: rows })
-          .abortSignal(AbortSignal.timeout(15_000));
+        const request = this.leaseToken
+          ? historyDb.rpc("write_leased_backtest_history_batch", { ...this.owner, p_rows: rows, p_owner_token: this.leaseToken })
+          : historyDb.rpc("write_backtest_history_batch", { ...this.owner, p_rows: rows });
+        const { error, status } = await request.abortSignal(AbortSignal.timeout(15_000));
         if (!error) return;
         retryable = retryableWrite(status, error.code);
         failure = new Error(error.message);

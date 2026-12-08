@@ -1,9 +1,9 @@
 import { v5 as uuidv5 } from "uuid";
 import { supabase } from "../../config/supabase";
-import { stringifyNodeResult } from "../../contracts/nodeResult";
+import { readNodeResult, stringifyNodeResult, toPublicNodeResult } from "../../contracts/nodeResult";
 import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResult } from "../../engine/types";
 import type { Database } from "../../types/supabase";
-import { serializeWorkflowRunResult } from "../../utils/workflowRunResultContract";
+import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
 const MAX_BATCH_ROWS = 200;
 const MAX_BATCH_BYTES = 1024 * 1024;
@@ -139,15 +139,20 @@ export class BacktestBarCapture {
   };
 
   result(status: BarStatus, error?: WorkflowExecutionResult["error"]): WorkflowExecutionResult {
-    return serializeWorkflowRunResult({
+    // Each stored snapshot already passed through the public JSON encoder in observe.
+    // Recheck the envelope after parsing without walking the payload again.
+    const nodeResults = Object.fromEntries(Object.entries(this.nodeResults).map(([id, snapshot]) => [
+      id, toPublicNodeResult(readNodeResult(snapshot)),
+    ]));
+    return {
       success: status === "success",
       resultFinalized: true,
-      nodeResults: this.nodeResults,
+      nodeResults,
       executionOrder: this.executionOrder,
       nodeOutcomes: createNodeOutcomes(Object.keys(this.nodeResults), this.nodeResults, "skipped"),
       timing: this.timing,
-      error,
-    });
+      error: toPublicWorkflowRunError(error),
+    };
   }
 }
 
@@ -186,7 +191,7 @@ export class BacktestBarHistory {
     const startedAt = performance.now();
     try {
       const sequence = this.sequence++;
-      const row: BarRow = {
+      const row = {
         id: uuidv5(`backtest-bar:${sequence}`, this.parentRunId),
         workflow_id: this.workflowId,
         initiated_by: this.userId,
@@ -202,10 +207,20 @@ export class BacktestBarHistory {
         status,
         result: capture.result(status, error),
         error_message: error?.message ?? null,
-      };
+      } satisfies BarRow;
       this.metrics.resultBuildMs += performance.now() - startedAt;
       const encodeStartedAt = performance.now();
-      const rowBytes = Buffer.byteLength(JSON.stringify(row)) + 1; // separator
+      let encodedArrayBytes: number;
+      try {
+        // Include the same array nesting used by the SDK when sending a batch.
+        encodedArrayBytes = Buffer.byteLength(JSON.stringify([row]));
+      } catch (serializationError) {
+        if (!(serializationError instanceof RangeError)) throw serializationError;
+        // The previous serializer can replace an over-deep node payload with a diagnostic.
+        row.result = serializeWorkflowRunResult(row.result);
+        encodedArrayBytes = Buffer.byteLength(JSON.stringify([row]));
+      }
+      const rowBytes = encodedArrayBytes - 1; // remove two brackets, add one separator
       this.metrics.rowEncodingMs += performance.now() - encodeStartedAt;
       this.metrics.producedRows++;
       this.metrics.encodedRowBytes += rowBytes - 1;

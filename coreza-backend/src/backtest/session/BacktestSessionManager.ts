@@ -9,7 +9,22 @@ export class BacktestSessionManager {
   private readonly sessions = new Map<string, BacktestSession>();
   private readonly scopeIndex = new Map<string, string>();
   private readonly editorExpiry = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingActivations = new Map<Promise<void>, () => void>();
   private shuttingDown = false;
+
+  get isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  trackActivation(cancel: () => void): () => void {
+    let settle!: () => void;
+    const completion = new Promise<void>(resolve => { settle = resolve; });
+    this.pendingActivations.set(completion, cancel);
+    return () => {
+      this.pendingActivations.delete(completion);
+      settle();
+    };
+  }
 
   private renewEditorSession(backtestId: string): void {
     clearTimeout(this.editorExpiry.get(backtestId));
@@ -131,6 +146,11 @@ export class BacktestSessionManager {
 
   async stopAll(): Promise<void> {
     this.shuttingDown = true;
-    await Promise.all([...this.sessions.keys()].map(id => this.stopBacktest(id)));
+    const activations = [...this.pendingActivations.entries()];
+    for (const [, cancel] of activations) cancel();
+    await Promise.all([
+      ...[...this.sessions.keys()].map(id => this.stopBacktest(id)),
+      ...activations.map(([completion]) => completion),
+    ]);
   }
 }

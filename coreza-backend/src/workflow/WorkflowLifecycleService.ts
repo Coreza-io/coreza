@@ -6,6 +6,7 @@ import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import { serializeNodeResults } from "../contracts/nodeResult";
 import { createError } from "../middleware/errorHandler";
 import { BacktestLifecycleAdapter } from "../backtest";
+import { BacktestSessionManager } from "../backtest/session/BacktestSessionManager";
 import { SchedulerLifecycleAdapter } from "./SchedulerLifecycleAdapter";
 import { StreamingLifecycleAdapter } from "./StreamingLifecycleAdapter";
 import { WorkflowRepository } from "./WorkflowRepository";
@@ -161,6 +162,9 @@ export class WorkflowLifecycleService {
         );
 
         const runId = (run as any).id;
+        const finishTracking = workflow.backtest_execution_history_enabled === true
+          ? BacktestSessionManager.getInstance().trackActivation(() => { void this.backtest.cancelRun(runId); })
+          : undefined;
         let claimed = false;
         let completed = false;
         let updated: any;
@@ -200,7 +204,11 @@ export class WorkflowLifecycleService {
             } } : undefined);
           throw error;
         } finally {
-          if (claimed) updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);
+          try {
+            if (claimed) updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);
+          } finally {
+            finishTracking?.();
+          }
         }
         return {
           workflow: updated,
@@ -233,13 +241,11 @@ export class WorkflowLifecycleService {
       }
       if (runId) {
         await this.runRepo.requestCancellation(runId);
-        const cancellation = this.backtest.cancelRun(runId);
-        if (cancellation) await cancellation;
-        else {
-          const run = await this.runRepo.getOwnedRun(userId, workflow.id, runId);
-          if (run.status === "cancelling" && run.scope_snapshot?.barHistory && run.scope_snapshot.backtestStarted) {
-            return { workflow, next_run_at: null, message: "Backtest cancellation requested" };
-          }
+        await this.backtest.cancelRun(runId);
+        const run = await this.runRepo.getOwnedRun(userId, workflow.id, runId);
+        // The producer publishes the terminal status and result together after draining.
+        if (run.status === "cancelling" && run.scope_snapshot?.barHistory && run.scope_snapshot.backtestStarted) {
+          return { workflow, next_run_at: null, message: "Backtest cancellation requested" };
         }
         await this.runRepo.markRunCancelled(runId);
       }

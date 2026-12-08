@@ -200,11 +200,11 @@ export class BacktestBarHistory {
     this.writer = exportPath
       ? new HistoryFixtureExporter(exportPath, parentRunId, this.metrics, error => this.recordFailure(error))
       : new BacktestHistoryWriter(
-      { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
-      this.metrics,
-      error => this.recordFailure(error),
-      leaseToken,
-    );
+        { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
+        this.metrics,
+        error => this.recordFailure(error),
+        leaseToken,
+      );
     this.metrics.sampleProcessMemory();
   }
 

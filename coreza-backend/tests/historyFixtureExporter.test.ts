@@ -10,6 +10,7 @@ const event = (sequence: number) => ({
   id: uuidv5(`backtest-bar:${sequence}`, parent),
   workflow_id: parent,
   initiated_by: parent,
+  status: "success",
   scope_snapshot: { backtestParentRunId: parent, backtestBarSequence: sequence },
   result: { nodeResults: { Test: { status: "success", data: { text: "é\n雪" } } } },
 });

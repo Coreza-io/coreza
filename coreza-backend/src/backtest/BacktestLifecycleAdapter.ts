@@ -19,13 +19,13 @@ export class BacktestLifecycleAdapter {
     nodes: WorkflowNode[],
     edges: WorkflowEdge[],
     triggerNode: WorkflowNode,
-    lease: { token: string; controller: AbortController; barHistory: boolean },
+    lease: { token: string; controller: AbortController; barHistory: boolean; historyExportPath?: string },
   ): Promise<NodeResult> {
     if (BacktestSessionManager.getInstance().isShuttingDown) {
       throw new Error("Backtests cannot start during server shutdown");
     }
-    const { controller, token, barHistory } = lease;
-    const execution = jobQueue.startBacktest(runId, workflowId, userId, nodes, edges, triggerNode, controller.signal, { token, barHistory });
+    const { controller, token, barHistory, historyExportPath } = lease;
+    const execution = jobQueue.startBacktest(runId, workflowId, userId, nodes, edges, triggerNode, controller.signal, { token, barHistory, historyExportPath });
     BacktestLifecycleAdapter.active.set(runId, { controller, execution });
     try {
       return await execution;

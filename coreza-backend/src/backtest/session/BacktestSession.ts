@@ -175,9 +175,10 @@ export class BacktestSession {
     logBacktestExecutionHistory = false,
     entryFork?: BranchOrderEntry,
     private readonly leaseToken?: string,
+    private readonly historyExportPath?: string,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.leaseToken);
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.leaseToken, historyExportPath);
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
@@ -856,8 +857,17 @@ export class BacktestSession {
     let failed = false;
     try {
       await this.runBatch();
-      if (!wasExecuting && !this.abortController.signal.aborted) {
-        await this.barHistory?.publishExport();
+      if (this.historyExportPath && !wasExecuting && !this.abortController.signal.aborted) {
+        // Count the expected source events independently of the capture metrics.
+        // Preserve the existing scope: ordinary aligned symbol events, not
+        // separate scheduled warm-up consolidator callbacks.
+        if (this.eventIndex !== this.bars.length) {
+          throw new Error("Cannot publish a fixture before all backtest events complete");
+        }
+        const expectedRows = this.bars.reduce((total, event) =>
+          total + event.symbols.filter(symbol => !!event.bars[symbol]).length, 0);
+        await this.barHistory?.publishExport(expectedRows, this.abortController.signal);
+        this.abortController.signal.throwIfAborted();
       }
     } catch (error) {
       failed = true;

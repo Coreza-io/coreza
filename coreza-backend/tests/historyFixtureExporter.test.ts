@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { v5 as uuidv5 } from "uuid";
 import { HistoryFixtureExporter, historyFixtureExportPath } from "../src/backtest/session/history/HistoryFixtureExporter";
 import type { BacktestHistoryMetrics } from "../src/backtest/session/BacktestBarHistory";
+import { HistoryChunkBuilder, readHistoryEvent } from "../src/backtest/session/history/HistoryChunkBuilder";
+import { encodeHistoryChunk, decodeHistoryChunk, historyFormats } from "../src/backtest/session/history/HistoryCodec";
 
 const parent = "550e8400-e29b-41d4-a716-446655440000";
 const event = (sequence: number) => ({
@@ -48,6 +50,14 @@ describe("local history fixture export", () => {
     await writer.publish(2);
     const lines = (await readFile(path, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line));
     expect(lines).toEqual([event(0), event(1)]);
+    const builder = new HistoryChunkBuilder();
+    for (const line of lines) builder.append(readHistoryEvent(line));
+    const chunk = builder.flush()!;
+    for (const format of historyFormats) {
+      const restored = await decodeHistoryChunk(await encodeHistoryChunk(chunk, format));
+      expect(restored).toEqual(lines);
+    }
+    expect(metrics.exportWrittenBytes).toBe((await readFile(path)).length);
     expect(metrics.acknowledgedRows).toBe(2);
     expect(metrics.exportComplete).toBe(true);
     expect(onFailure).not.toHaveBeenCalled();
@@ -88,6 +98,44 @@ describe("local history fixture export", () => {
     await competing.writer.close();
     await owner.writer.publish(1);
     expect(JSON.parse(await readFile(next, "utf8"))).toEqual(event(0));
+  });
+
+  test("rejects an invalid deterministic event ID", async () => {
+    const { writer } = fixture(path);
+    const row = { ...event(0), id: parent };
+    await expect(writer.enqueue(() => ({ row, bytes: writer.measureRowBytes(row) }))).rejects.toThrow("ID");
+    await writer.close();
+    await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("rejects an incorrect measured byte count", async () => {
+    const { writer } = fixture(path);
+    const row = event(0);
+    await expect(writer.enqueue(() => ({ row, bytes: 1 }))).rejects.toThrow("byte count");
+    await writer.close();
+    await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("cancellation before publication retains only the partial fixture", async () => {
+    const { writer, append, metrics } = fixture(path);
+    await append(0);
+    const controller = new AbortController();
+    controller.abort();
+    await writer.publish(1, controller.signal);
+    await expect(readFile(path)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(path + ".partial", "utf8")).toContain(event(0).id);
+    expect(metrics.exportComplete).toBe(false);
+  });
+
+  test("does not overwrite a file created while exporting", async () => {
+    const { writer, append, metrics, onFailure } = fixture(path);
+    await append(0);
+    await writeFile(path, "existing");
+    await writer.publish(1);
+    expect(await readFile(path, "utf8")).toBe("existing");
+    expect(await readFile(path + ".partial", "utf8")).toContain(event(0).id);
+    expect(onFailure).toHaveBeenCalled();
+    expect(metrics.exportComplete).toBe(false);
   });
 
   test("configuration is opt-in and rejected in production", () => {

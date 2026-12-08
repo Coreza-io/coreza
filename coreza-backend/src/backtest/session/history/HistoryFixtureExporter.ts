@@ -2,9 +2,10 @@ import { open, lstat, link, unlink, type FileHandle } from "node:fs/promises";
 import { resolve, extname } from "node:path";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import type { Database } from "../../../types/supabase";
+import { readHistoryEvent, MAX_HISTORY_CHUNK_BYTES } from "./HistoryChunkBuilder";
 
 type Row = Database["public"]["Tables"]["workflow_runs"]["Insert"];
-const MAX_ROW_BYTES = 8 * 1024 * 1024;
+
 
 // Local operator configuration only. Never accept an export path from a workflow or HTTP request.
 export function historyFixtureExportPath(): string | undefined {
@@ -22,6 +23,7 @@ export function historyFixtureExportPath(): string | undefined {
 // The caller is the single ordered backtest producer. Each write is awaited, so
 // there is no growing file queue or whole-run buffer. Only publish after runAll
 // completes successfully. A partial file is intentionally retained on failure.
+// The file is a local fixture, not a claim that the parent DB transaction committed.
 export class HistoryFixtureExporter {
   private handle?: FileHandle;
   private opening?: Promise<FileHandle>;
@@ -76,14 +78,18 @@ export class HistoryFixtureExporter {
   private async append(buildRow: () => { row: Row; bytes: number }): Promise<void> {
     try {
       const { row, bytes } = buildRow();
-      if (bytes + 1 > MAX_ROW_BYTES) throw new Error("History fixture event exceeds the 8 MiB limit");
-      const scope = row.scope_snapshot;
-      if (!scope || typeof scope !== "object" || Array.isArray(scope)
-        || scope.backtestParentRunId !== this.parentRunId
+      const event = readHistoryEvent(row);
+      const scope = event.scope_snapshot;
+      if (scope.backtestParentRunId !== this.parentRunId
         || scope.backtestBarSequence !== this.lastSequence + 1) {
         throw new Error("History fixture event sequence or parent does not match");
       }
       const line = JSON.stringify(row) + "\n";
+      const lineBytes = Buffer.byteLength(line);
+      // The codec builder needs the row plus the two JSON array brackets.
+      // Check actual bytes as well as the measured size, before writing.
+      if (lineBytes !== bytes) throw new Error("History fixture event byte count does not match");
+      if (lineBytes + 1 > MAX_HISTORY_CHUNK_BYTES) throw new Error("History fixture event exceeds the 8 MiB limit");
       const handle = await (this.opening ??= this.openFile());
       this.metrics.submittedRows++;
       const startedAt = performance.now();
@@ -95,7 +101,7 @@ export class HistoryFixtureExporter {
       this.lastSequence++;
       this.written++;
       this.metrics.exportWrittenRows = this.written;
-      this.metrics.exportWrittenBytes += Buffer.byteLength(line);
+      this.metrics.exportWrittenBytes += lineBytes;
       if (this.written % 256 === 0) this.metrics.sampleProcessMemory();
     } catch (error) {
       this.failed = true;
@@ -128,15 +134,16 @@ export class HistoryFixtureExporter {
     }
   }
 
-  publish(expectedRows: number): Promise<void> {
-    return this.publishing ??= this.publishComplete(expectedRows);
+  publish(expectedRows: number, signal?: AbortSignal): Promise<void> {
+    return this.publishing ??= this.publishComplete(expectedRows, signal);
   }
 
-  private async publishComplete(expectedRows: number): Promise<void> {
+  private async publishComplete(expectedRows: number, signal?: AbortSignal): Promise<void> {
     await this.close();
-    if (this.failed) return;
+    if (this.failed || signal?.aborted) return;
+    const startedAt = performance.now();
     try {
-      if (expectedRows < 1 || this.written !== expectedRows) {
+      if (!Number.isSafeInteger(expectedRows) || expectedRows < 1 || this.written !== expectedRows) {
         throw new Error(`Incomplete history fixture: wrote ${this.written} of ${expectedRows} events`);
       }
       // Atomic no-overwrite publication on the same filesystem. A rename can
@@ -151,6 +158,8 @@ export class HistoryFixtureExporter {
     } catch (error) {
       this.failed = true;
       this.onFailure(error);
+    } finally {
+      this.metrics.finalDrainMs += performance.now() - startedAt;
     }
   }
 }

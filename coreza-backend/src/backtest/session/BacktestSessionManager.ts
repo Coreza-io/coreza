@@ -68,6 +68,7 @@ export class BacktestSessionManager {
     logBacktestExecutionHistory?: boolean,
     entryFork?: BranchOrderEntry,
     leaseToken?: string,
+    historyExportPath?: string,
   ): BacktestSession {
     if (this.shuttingDown) throw new Error("Backtests cannot start during server shutdown");
     const scopeKey = `${userId}:${workflowId}:${nodeId}:${persistResults ? "database" : runId}`;
@@ -99,6 +100,7 @@ export class BacktestSessionManager {
       logBacktestExecutionHistory,
       entryFork,
       leaseToken,
+      historyExportPath,
     );
 
     this.sessions.set(backtestId, session);

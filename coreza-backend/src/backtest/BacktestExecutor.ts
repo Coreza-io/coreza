@@ -80,6 +80,7 @@ interface BacktestInitContext {
   persistence?: "memory" | "database";
   logBacktestExecutionHistory?: boolean;
   leaseToken?: string;
+  historyExportPath?: string;
 }
 
 function extractStrategySubgraph(
@@ -600,6 +601,7 @@ export class BacktestExecutor implements INodeExecutor {
         context.logBacktestExecutionHistory,
         { node, edges: entryEdges },
         context.leaseToken,
+        context.historyExportPath,
       );
       await session.initialize();
       if (context.abortSignal?.aborted) throw new Error("Workflow cancelled by user");

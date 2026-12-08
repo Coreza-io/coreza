@@ -5,7 +5,7 @@ import type { Database } from "../../types/supabase";
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
 import { BacktestHistoryWriter } from "./BacktestHistoryWriter";
-import { HistoryFixtureExporter, historyFixtureExportPath } from "./history/HistoryFixtureExporter";
+import { HistoryFixtureExporter } from "./history/HistoryFixtureExporter";
 
 const MAX_NODE_METRICS = 64;
 const LATENCY_OVERFLOW_BUCKET = 17; // Buckets 0–16 have upper limits of 2^bucket ms.
@@ -193,10 +193,12 @@ export class BacktestBarHistory {
     private readonly workflowId: string,
     private readonly userId: string,
     leaseToken?: string,
+    exportPath?: string,
   ) {
-    // Only direct leased activations may use the local fixture sink. The
-    // activation advertises no database bar history in this mode.
-    const exportPath = leaseToken ? historyFixtureExportPath() : undefined;
+    // The activation chooses the sink once and passes the local-only path
+    // explicitly through the execution context. Never infer it from a later
+    // environment read or from a workflow node's configuration.
+    if (exportPath && !leaseToken) throw new Error("Fixture export requires a direct backtest lease");
     this.writer = exportPath
       ? new HistoryFixtureExporter(exportPath, parentRunId, this.metrics, error => this.recordFailure(error))
       : new BacktestHistoryWriter(
@@ -278,10 +280,9 @@ export class BacktestBarHistory {
     return this.writer.close();
   }
 
-  async publishExport(): Promise<void> {
+  async publishExport(expectedRows: number, signal: AbortSignal): Promise<void> {
     if (this.writer instanceof HistoryFixtureExporter && !this.failure) {
-      const { warmup, strategy } = this.metrics.eligibleSymbolInvocations;
-      await this.writer.publish(warmup + strategy);
+      await this.writer.publish(expectedRows, signal);
     }
   }
 }

@@ -1233,6 +1233,7 @@ CREATE OR REPLACE FUNCTION public.write_backtest_history_batch(
 ) RETURNS void LANGUAGE plpgsql SET search_path='' AS $$
 DECLARE
   row_count integer;
+  inserted_count integer;
   uuid_schema text;
   invalid_id boolean;
 BEGIN
@@ -1241,8 +1242,8 @@ BEGIN
   END IF;
   row_count := jsonb_array_length(p_rows);
   -- JSONB text includes formatting spaces absent from the client byte count.
-  IF row_count NOT BETWEEN 1 AND 200
-    OR octet_length(p_rows::text) > (CASE WHEN row_count = 1 THEN 16777216 ELSE 2097152 END) THEN
+  IF row_count NOT BETWEEN 1 AND 1000
+    OR octet_length(p_rows::text) > (CASE WHEN row_count = 1 THEN 16777216 ELSE 8388608 END) THEN
     RAISE EXCEPTION 'Backtest history batch exceeds its size limit' USING ERRCODE='22023';
   END IF;
 
@@ -1300,6 +1301,11 @@ BEGIN
     id uuid, scope_snapshot jsonb, started_at timestamptz, completed_at timestamptz, status text, result jsonb, error_message text
   )
   ON CONFLICT (id) DO NOTHING;
+
+  -- Rows inserted above already have the expected identity. Check stored
+  -- identities only if ON CONFLICT skipped at least one row.
+  GET DIAGNOSTICS inserted_count = ROW_COUNT;
+  IF inserted_count = row_count THEN RETURN; END IF;
 
   IF EXISTS (
     SELECT 1 FROM jsonb_to_recordset(p_rows) AS r(id uuid, scope_snapshot jsonb)

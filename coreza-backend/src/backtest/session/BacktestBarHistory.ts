@@ -37,6 +37,8 @@ export class BacktestHistoryMetrics {
   largestRowBytes = 0;
   oversizedRows = 0;
   batchProfile: { name: string; rows: number; bytes: number; ageMs: number } | null = null;
+  effectiveBatchProfile: string | null = null;
+  batchTimeoutFallbacks = 0;
   admissionMode: "actual" | "reserved" = "reserved";
   peakPendingRowBytes = 0;
   peakWriterPayloadBytes = 0;

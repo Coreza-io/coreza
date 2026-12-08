@@ -36,6 +36,10 @@ export class BacktestHistoryMetrics {
   encodedRowBytes = 0;
   largestRowBytes = 0;
   oversizedRows = 0;
+  batchProfile: { name: string; rows: number; bytes: number; ageMs: number } | null = null;
+  admissionMode: "actual" | "reserved" = "reserved";
+  peakPendingRowBytes = 0;
+  peakWriterPayloadBytes = 0;
   peakBufferedRows = 0;
   peakBufferedBytes = 0;
   peakInFlightRows = 0;
@@ -43,7 +47,14 @@ export class BacktestHistoryMetrics {
   peakSessionReservedBytes = 0;
   peakProcessLifetimeReservedBytes = 0;
   ageFlushes = 0;
+  rowLimitFlushes = 0;
+  byteLimitFlushes = 0;
+  drainFlushes = 0;
   batchAttempts = 0;
+  requestBytes = 0;
+  largestRequestBytes = 0;
+  largestBatchRows = 0;
+  firstHistoryAcknowledgedMs: number | null = null;
   acknowledgedBatches = 0;
   failedBatches = 0;
   retries = 0;

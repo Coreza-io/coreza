@@ -16,10 +16,17 @@ const historyDb = supabase as unknown as Pick<HistoryClient, "rpc">;
 type Batch = { rows: Row[]; bytes: number; release: Array<() => void> };
 class RejectedBatch extends Error {}
 const MIB = 1024 * 1024;
-const MAX_BATCH_BYTES = MIB;
-const MAX_BATCH_ROWS = 200;
+const batchProfiles = [
+  { name: "baseline", rows: 200, bytes: MIB, ageMs: 500 },
+  { name: "a", rows: 500, bytes: 2 * MIB, ageMs: 500 },
+  { name: "b", rows: 1000, bytes: 4 * MIB, ageMs: 500 },
+  { name: "c", rows: 1000, bytes: 4 * MIB, ageMs: 1000 },
+  { name: "d", rows: 1000, bytes: 4 * MIB, ageMs: 2000 },
+] as const;
+const configuredProfile = process.env.BACKTEST_HISTORY_BATCH_PROFILE?.trim().toLowerCase();
+const batchProfile = batchProfiles.find(profile => profile.name === configuredProfile) ?? batchProfiles[0];
+const actualSizeAdmission = process.env.BACKTEST_HISTORY_ADMISSION === "actual";
 const MAX_ROW_BYTES = 8 * MIB;
-const MAX_BATCH_AGE_MS = 500;
 const MAX_ATTEMPTS = 3;
 // Round up per row to bound the number of small objects as well as encoded bytes.
 const CAPACITY_UNIT_BYTES = 8 * 1024;
@@ -27,42 +34,52 @@ const ROW_RESERVATION = MAX_ROW_BYTES / CAPACITY_UNIT_BYTES;
 const MAX_CONCURRENT_WRITES = 2;
 
 class HistoryCapacity {
-  private readonly waiting: Array<() => void> = [];
+  private readonly waiting: Array<{ weight: number; grant: () => void }> = [];
   private available: number;
   peakBytes = 0;
 
   constructor(private readonly limit: number) { this.available = limit; }
 
-  private charge(): void {
-    this.available -= ROW_RESERVATION;
+  private charge(weight: number): void {
+    this.available -= weight;
     this.peakBytes = Math.max(this.peakBytes, (this.limit - this.available) * CAPACITY_UNIT_BYTES);
   }
 
-  reserve(signal: AbortSignal): boolean | Promise<boolean> {
+  reserve(signal: AbortSignal, weight: number): boolean | Promise<boolean> {
     if (signal.aborted) return false;
-    if (this.available >= ROW_RESERVATION && this.waiting.length === 0) {
-      this.charge();
+    if (this.available >= weight && this.waiting.length === 0) {
+      this.charge(weight);
       return true;
     }
     return new Promise(resolve => {
-      const grant = () => {
-        signal.removeEventListener("abort", cancel);
-        this.charge();
-        resolve(true);
+      const waiter = {
+        weight,
+        grant: () => {
+          signal.removeEventListener("abort", cancel);
+          this.charge(weight);
+          resolve(true);
+        },
       };
       const cancel = () => {
-        const index = this.waiting.indexOf(grant);
+        const index = this.waiting.indexOf(waiter);
         if (index >= 0) this.waiting.splice(index, 1);
         resolve(false);
+        this.grantWaiting();
       };
-      this.waiting.push(grant);
+      this.waiting.push(waiter);
       signal.addEventListener("abort", cancel, { once: true });
     });
   }
 
   release(weight: number): void {
     this.available += weight;
-    while (this.available >= ROW_RESERVATION && this.waiting.length) this.waiting.shift()!();
+    this.grantWaiting();
+  }
+
+  private grantWaiting(): void {
+    while (this.waiting.length && this.available >= this.waiting[0].weight) {
+      this.waiting.shift()!.grant();
+    }
   }
 }
 
@@ -85,9 +102,11 @@ export class BacktestHistoryWriter {
   private partial = emptyBatch();
   private bufferedRows = 0;
   private bufferedBytes = 0;
+  private inFlightBytes = 0;
   private active?: Promise<void>;
   private timer?: ReturnType<typeof setTimeout>;
   private drain?: Promise<void>;
+  private firstQueuedAt?: number;
 
   constructor(
     private readonly owner: Omit<HistoryRpc["Args"], "p_rows">,
@@ -96,6 +115,8 @@ export class BacktestHistoryWriter {
     private readonly leaseToken?: string,
   ) {
     this.rpcEnvelopeBytes = Buffer.byteLength(JSON.stringify(this.rpcPayload([]))) - 2;
+    this.metrics.batchProfile = batchProfile;
+    this.metrics.admissionMode = actualSizeAdmission ? "actual" : "reserved";
   }
 
   private rpcPayload(rows: Row[]) {
@@ -108,13 +129,16 @@ export class BacktestHistoryWriter {
   }
 
   enqueue(buildRow: () => { row: Row; bytes: number }): Promise<void> {
+    if (actualSizeAdmission && this.pendingAdmissions.size) {
+      throw new Error("Backtest history already has a pending row");
+    }
     const admission = this.admit(buildRow);
     this.pendingAdmissions.add(admission);
     return admission.finally(() => this.pendingAdmissions.delete(admission));
   }
 
-  private waitForCapacity(capacity: HistoryCapacity, signal: AbortSignal): boolean | Promise<boolean> {
-    const reservation = capacity.reserve(signal);
+  private waitForCapacity(capacity: HistoryCapacity, signal: AbortSignal, weight: number): boolean | Promise<boolean> {
+    const reservation = capacity.reserve(signal, weight);
     if (typeof reservation === "boolean") return reservation;
     const startedAt = performance.now();
     return reservation.then(granted => {
@@ -125,12 +149,16 @@ export class BacktestHistoryWriter {
 
   private async admit(buildRow: () => { row: Row; bytes: number }): Promise<void> {
     const signal = this.admission.signal;
-    if (!await this.waitForCapacity(this.capacity, signal)) return;
-    let processReserved = false;
-    let retained = 0;
+    let sessionWeight = 0;
+    let processWeight = 0;
     try {
-      processReserved = await this.waitForCapacity(processCapacity, signal);
-      if (!processReserved || signal.aborted) return;
+      if (!actualSizeAdmission) {
+        if (!await this.waitForCapacity(this.capacity, signal, ROW_RESERVATION)) return;
+        sessionWeight = ROW_RESERVATION;
+      }
+      if (!await this.waitForCapacity(processCapacity, signal, ROW_RESERVATION)) return;
+      processWeight = ROW_RESERVATION;
+      if (signal.aborted) return;
 
       const { row, bytes } = buildRow();
       // A standalone batch needs one more byte than the row plus its separator.
@@ -138,30 +166,52 @@ export class BacktestHistoryWriter {
         const scope = row.scope_snapshot;
         throw new Error(`History row for run ${this.owner.p_run_id}, bar ${scope.backtestBarIndex}, symbol ${scope.backtestBarSymbol} requires ${bytes + 1} bytes (8 MiB limit)`);
       }
-      if (bytes + 1 > MAX_BATCH_BYTES) this.metrics.oversizedRows++;
-
-      if (this.partial.rows.length && this.partial.bytes + bytes > MAX_BATCH_BYTES) this.queuePartial();
       const weight = Math.ceil((bytes + 1) / CAPACITY_UNIT_BYTES);
-      this.bufferedRows++;
-      this.bufferedBytes += bytes + Number(this.partial.rows.length === 0);
-      this.partial.rows.push(row);
-      this.partial.bytes += bytes;
-      this.partial.release.push(() => this.releaseCapacity(weight));
-      retained = weight;
-      this.metrics.peakBufferedRows = Math.max(this.metrics.peakBufferedRows, this.bufferedRows);
-      this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.bufferedBytes);
-      if (this.partial.rows.length >= MAX_BATCH_ROWS || this.partial.bytes >= MAX_BATCH_BYTES) this.queuePartial();
-      else this.timer ??= setTimeout(() => {
-        this.metrics.ageFlushes++;
-        this.queuePartial();
-      }, MAX_BATCH_AGE_MS);
-    } finally {
-      const unused = ROW_RESERVATION - retained;
-      if (unused > 0) {
-        this.capacity.release(unused);
-        if (processReserved) processCapacity.release(unused);
+      if (actualSizeAdmission) {
+        // One pending row per writer is charged to the process before it is built.
+        // All writers in this mode acquire process capacity before session capacity.
+        this.metrics.peakPendingRowBytes = Math.max(this.metrics.peakPendingRowBytes, bytes + 1);
+        this.samplePayloadBytes(bytes + 1);
+        processCapacity.release(processWeight - weight);
+        processWeight = weight;
+        if (!await this.waitForCapacity(this.capacity, signal, weight)) return;
+        sessionWeight = weight;
+        if (signal.aborted) return;
       }
+      this.bufferRow(row, bytes, weight);
+      sessionWeight -= weight;
+      processWeight -= weight;
+    } finally {
+      if (sessionWeight) this.capacity.release(sessionWeight);
+      if (processWeight) processCapacity.release(processWeight);
     }
+  }
+
+  private bufferRow(row: Row, bytes: number, weight: number): void {
+    if (bytes + 1 > batchProfile.bytes) this.metrics.oversizedRows++;
+    if (this.partial.rows.length && this.partial.bytes + bytes > batchProfile.bytes) {
+      this.queuePartial("byteLimitFlushes");
+    }
+    const empty = this.partial.rows.length === 0;
+    const addedBytes = bytes - Number(empty);
+    this.firstQueuedAt ??= performance.now();
+    this.bufferedRows++;
+    this.bufferedBytes += addedBytes + (empty ? 2 : 0);
+    this.partial.rows.push(row);
+    this.partial.bytes += addedBytes;
+    this.partial.release.push(() => this.releaseCapacity(weight));
+    this.metrics.peakBufferedRows = Math.max(this.metrics.peakBufferedRows, this.bufferedRows);
+    this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.bufferedBytes);
+    this.samplePayloadBytes();
+    if (this.partial.rows.length >= batchProfile.rows) this.queuePartial("rowLimitFlushes");
+    else if (this.partial.bytes >= batchProfile.bytes) this.queuePartial("byteLimitFlushes");
+    else this.timer ??= setTimeout(() => this.queuePartial("ageFlushes"), batchProfile.ageMs);
+  }
+
+  private samplePayloadBytes(pendingBytes = 0): void {
+    this.metrics.peakWriterPayloadBytes = Math.max(
+      this.metrics.peakWriterPayloadBytes, this.bufferedBytes + this.inFlightBytes + pendingBytes,
+    );
   }
 
   close(): Promise<void> {
@@ -171,7 +221,7 @@ export class BacktestHistoryWriter {
   private async finish(): Promise<void> {
     const startedAt = performance.now();
     this.admission.abort();
-    this.queuePartial();
+    this.queuePartial("drainFlushes");
     await Promise.allSettled(this.pendingAdmissions);
     while (this.active) await this.active;
     this.metrics.finalDrainMs += performance.now() - startedAt;
@@ -184,10 +234,11 @@ export class BacktestHistoryWriter {
     processCapacity.release(weight);
   }
 
-  private queuePartial(): void {
+  private queuePartial(reason: "rowLimitFlushes" | "byteLimitFlushes" | "ageFlushes" | "drainFlushes"): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (!this.partial.rows.length) return;
+    this.metrics[reason]++;
     this.queue.push(this.partial);
     this.partial = emptyBatch();
     this.startWriter();
@@ -203,10 +254,10 @@ export class BacktestHistoryWriter {
 
   private async writeBatches(): Promise<void> {
     for (let batch = this.queue.shift(); batch; batch = this.queue.shift()) {
-      const { rows } = batch;
-      const bytes = batch.bytes - 1;
+      const { rows, bytes } = batch;
       this.bufferedRows -= batch.rows.length;
       this.bufferedBytes -= bytes;
+      this.inFlightBytes = bytes;
       this.metrics.peakInFlightRows = Math.max(this.metrics.peakInFlightRows, batch.rows.length);
       this.metrics.peakInFlightBytes = Math.max(this.metrics.peakInFlightBytes, bytes);
       if ((this.metrics.acknowledgedBatches + this.metrics.failedBatches) % 16 === 0) {
@@ -216,8 +267,11 @@ export class BacktestHistoryWriter {
       try {
         await processWriters.runExclusive(() => {
           this.metrics.writerPermitWaitMs += performance.now() - startedAt;
-          return this.writeWithRetry(rows);
-        }, bytes > MAX_BATCH_BYTES ? MAX_CONCURRENT_WRITES : 1);
+          return this.writeWithRetry(rows, bytes + this.rpcEnvelopeBytes);
+        }, bytes > batchProfile.bytes ? MAX_CONCURRENT_WRITES : 1);
+        if (this.metrics.firstHistoryAcknowledgedMs === null && this.firstQueuedAt !== undefined) {
+          this.metrics.firstHistoryAcknowledgedMs = performance.now() - this.firstQueuedAt;
+        }
         this.metrics.acknowledgedRows += batch.rows.length;
         this.metrics.acknowledgedBatches++;
       } catch (error) {
@@ -234,17 +288,21 @@ export class BacktestHistoryWriter {
         this.bufferedRows = 0;
         this.bufferedBytes = 0;
       } finally {
+        this.inFlightBytes = 0;
         batch.release.forEach(release => release());
         this.metrics.observeBatchLatency(performance.now() - startedAt);
       }
     }
   }
 
-  private async writeWithRetry(rows: Row[]): Promise<void> {
+  private async writeWithRetry(rows: Row[], requestBytes: number): Promise<void> {
     this.metrics.submittedRows += rows.length;
     let ambiguousAttempt = false;
     for (let attempt = 1; ; attempt++) {
       this.metrics.batchAttempts++;
+      this.metrics.requestBytes += requestBytes;
+      this.metrics.largestRequestBytes = Math.max(this.metrics.largestRequestBytes, requestBytes);
+      this.metrics.largestBatchRows = Math.max(this.metrics.largestBatchRows, rows.length);
       if (attempt > 1) this.metrics.retries++;
       const startedAt = performance.now();
       let retryable: boolean;

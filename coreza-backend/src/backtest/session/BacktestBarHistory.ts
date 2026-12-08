@@ -26,11 +26,13 @@ export class BacktestHistoryMetrics {
   producerWaitMs = 0;
   finalDrainMs = 0;
   writeAttemptMs = 0;
+  writerPermitWaitMs = 0;
   retryDelayMs = 0;
   producedRows = 0;
   submittedRows = 0;
   recordFailures = 0;
   acknowledgedRows = 0;
+  confirmedRejectedRows = 0;
   encodedRowBytes = 0;
   largestRowBytes = 0;
   oversizedRows = 0;
@@ -38,6 +40,9 @@ export class BacktestHistoryMetrics {
   peakBufferedBytes = 0;
   peakInFlightRows = 0;
   peakInFlightBytes = 0;
+  peakSessionReservedBytes = 0;
+  peakProcessReservedBytes = 0;
+  ageFlushes = 0;
   batchAttempts = 0;
   acknowledgedBatches = 0;
   failedBatches = 0;
@@ -98,7 +103,7 @@ export class BacktestHistoryMetrics {
     return {
       ...totals,
       writerServiceMs: this.writeAttemptMs + this.retryDelayMs,
-      unconfirmedRows: this.submittedRows - this.acknowledgedRows,
+      unconfirmedRows: this.submittedRows - this.acknowledgedRows - this.confirmedRejectedRows,
       producedButUnsubmittedRows: this.producedRows - this.submittedRows,
       invocationsWithoutProducedRows: this.eligibleSymbolInvocations.warmup + this.eligibleSymbolInvocations.strategy - this.producedRows,
       batchLatencyUpperBoundMs: {
@@ -158,7 +163,7 @@ export class BacktestBarCapture {
 export class BacktestBarHistory {
   readonly metrics = new BacktestHistoryMetrics();
   private sequence = 0;
-  private readonly writer = new BacktestHistoryWriter(this.metrics, error => this.recordFailure(error));
+  private readonly writer: BacktestHistoryWriter;
   private writeError?: Error;
 
   get failure(): Error | undefined {
@@ -170,6 +175,11 @@ export class BacktestBarHistory {
     private readonly workflowId: string,
     private readonly userId: string,
   ) {
+    this.writer = new BacktestHistoryWriter(
+      { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
+      this.metrics,
+      error => this.recordFailure(error),
+    );
     this.metrics.sampleProcessMemory();
   }
 
@@ -211,17 +221,15 @@ export class BacktestBarHistory {
         } satisfies BarRow;
         this.metrics.resultBuildMs += performance.now() - buildStartedAt;
         const encodeStartedAt = performance.now();
-        let encodedArrayBytes: number;
+        let rowBytes: number;
         try {
-          // Include the same array nesting used by the SDK when sending a batch.
-          encodedArrayBytes = Buffer.byteLength(JSON.stringify([row]));
+          rowBytes = this.writer.measureRowBytes(row);
         } catch (serializationError) {
           if (!(serializationError instanceof RangeError)) throw serializationError;
           // The previous serializer can replace an over-deep node payload with a diagnostic.
           row.result = serializeWorkflowRunResult(row.result);
-          encodedArrayBytes = Buffer.byteLength(JSON.stringify([row]));
+          rowBytes = this.writer.measureRowBytes(row);
         }
-        const rowBytes = encodedArrayBytes - 1; // remove two brackets, add one separator
         this.metrics.rowEncodingMs += performance.now() - encodeStartedAt;
         this.metrics.producedRows++;
         this.metrics.encodedRowBytes += rowBytes - 1;

@@ -1,10 +1,17 @@
 import { Semaphore } from "async-mutex";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabase } from "../../config/supabase";
 import type { Database } from "../../types/supabase";
 import type { BacktestHistoryMetrics } from "./BacktestBarHistory";
 
 type Row = Database["public"]["Tables"]["workflow_runs"]["Insert"];
+type HistoryRpc = Database["public"]["Functions"]["write_backtest_history_batch"];
+type HistoryClient = SupabaseClient<{
+  public: { Tables: {}; Views: {}; Functions: { write_backtest_history_batch: HistoryRpc } };
+}>;
+const historyDb = supabase as unknown as Pick<HistoryClient, "rpc">;
 type Batch = { rows: Row[]; bytes: number; release: Array<() => void> };
+class RejectedBatch extends Error {}
 const MIB = 1024 * 1024;
 const MAX_BATCH_BYTES = MIB;
 const MAX_BATCH_ROWS = 200;
@@ -18,19 +25,26 @@ const MAX_CONCURRENT_WRITES = 2;
 
 class HistoryCapacity {
   private readonly waiting: Array<() => void> = [];
+  private available: number;
+  peakBytes = 0;
 
-  constructor(private available: number) {}
+  constructor(private readonly limit: number) { this.available = limit; }
 
-  reserve(signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return Promise.resolve(false);
+  private charge(): void {
+    this.available -= ROW_RESERVATION;
+    this.peakBytes = Math.max(this.peakBytes, (this.limit - this.available) * CAPACITY_UNIT_BYTES);
+  }
+
+  reserve(signal: AbortSignal): boolean | Promise<boolean> {
+    if (signal.aborted) return false;
     if (this.available >= ROW_RESERVATION && this.waiting.length === 0) {
-      this.available -= ROW_RESERVATION;
-      return Promise.resolve(true);
+      this.charge();
+      return true;
     }
     return new Promise(resolve => {
       const grant = () => {
         signal.removeEventListener("abort", cancel);
-        this.available -= ROW_RESERVATION;
+        this.charge();
         resolve(true);
       };
       const cancel = () => {
@@ -54,6 +68,7 @@ const processWriters = new Semaphore(MAX_CONCURRENT_WRITES);
 const emptyBatch = (): Batch => ({ rows: [], bytes: 2, release: [] });
 
 function retryableWrite(status: number, code?: string): boolean {
+  if (code === "P0002" || code === "22023" || code === "23505") return false;
   return status === 0 || status === 408 || status === 429 || status >= 500
     || code === "40001" || code === "40P01" || code === "55P03";
 }
@@ -61,6 +76,8 @@ function retryableWrite(status: number, code?: string): boolean {
 export class BacktestHistoryWriter {
   private readonly capacity = new HistoryCapacity(16 * MIB / CAPACITY_UNIT_BYTES);
   private readonly admission = new AbortController();
+  private readonly pendingAdmissions = new Set<Promise<void>>();
+  private readonly rpcEnvelopeBytes: number;
   private readonly queue: Batch[] = [];
   private partial = emptyBatch();
   private bufferedRows = 0;
@@ -69,25 +86,50 @@ export class BacktestHistoryWriter {
   private timer?: ReturnType<typeof setTimeout>;
   private drain?: Promise<void>;
 
-  constructor(private readonly metrics: BacktestHistoryMetrics, private readonly onFailure: (error: unknown) => void) {}
+  constructor(
+    private readonly owner: Omit<HistoryRpc["Args"], "p_rows">,
+    private readonly metrics: BacktestHistoryMetrics,
+    private readonly onFailure: (error: unknown) => void,
+  ) {
+    this.rpcEnvelopeBytes = Buffer.byteLength(JSON.stringify({ ...owner, p_rows: [] })) - 2;
+  }
 
-  async enqueue(buildRow: () => { row: Row; bytes: number }): Promise<void> {
+  measureRowBytes(row: Row): number {
+    // Use the RPC's JSON nesting for the deep-output fallback. Count the row plus one separator.
+    return Buffer.byteLength(JSON.stringify({ ...this.owner, p_rows: [row] })) - this.rpcEnvelopeBytes - 1;
+  }
+
+  enqueue(buildRow: () => { row: Row; bytes: number }): Promise<void> {
+    const admission = this.admit(buildRow);
+    this.pendingAdmissions.add(admission);
+    return admission.finally(() => this.pendingAdmissions.delete(admission));
+  }
+
+  private waitForCapacity(capacity: HistoryCapacity, signal: AbortSignal): boolean | Promise<boolean> {
+    const reservation = capacity.reserve(signal);
+    if (typeof reservation === "boolean") return reservation;
+    const startedAt = performance.now();
+    return reservation.then(granted => {
+      this.metrics.producerWaitMs += performance.now() - startedAt;
+      return granted;
+    });
+  }
+
+  private async admit(buildRow: () => { row: Row; bytes: number }): Promise<void> {
     const signal = this.admission.signal;
-    const waitStartedAt = performance.now();
-    if (!await this.capacity.reserve(signal)) {
-      this.metrics.producerWaitMs += performance.now() - waitStartedAt;
-      return;
-    }
+    if (!await this.waitForCapacity(this.capacity, signal)) return;
     let processReserved = false;
     let retained = 0;
     try {
-      processReserved = await processCapacity.reserve(signal);
-      this.metrics.producerWaitMs += performance.now() - waitStartedAt;
+      processReserved = await this.waitForCapacity(processCapacity, signal);
       if (!processReserved || signal.aborted) return;
 
       const { row, bytes } = buildRow();
       // A standalone batch needs one more byte than the row plus its separator.
-      if (bytes + 1 > MAX_ROW_BYTES) throw new Error("A backtest history row exceeds the 8 MiB write limit");
+      if (bytes + 1 > MAX_ROW_BYTES) {
+        const scope = row.scope_snapshot;
+        throw new Error(`History row for run ${this.owner.p_run_id}, bar ${scope.backtestBarIndex}, symbol ${scope.backtestBarSymbol} requires ${bytes + 1} bytes (8 MiB limit)`);
+      }
       if (bytes + 1 > MAX_BATCH_BYTES) this.metrics.oversizedRows++;
 
       if (this.partial.rows.length && this.partial.bytes + bytes > MAX_BATCH_BYTES) this.queuePartial();
@@ -101,7 +143,10 @@ export class BacktestHistoryWriter {
       this.metrics.peakBufferedRows = Math.max(this.metrics.peakBufferedRows, this.bufferedRows);
       this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.bufferedBytes);
       if (this.partial.rows.length >= MAX_BATCH_ROWS || this.partial.bytes >= MAX_BATCH_BYTES) this.queuePartial();
-      else this.timer ??= setTimeout(() => this.queuePartial(), MAX_BATCH_AGE_MS);
+      else this.timer ??= setTimeout(() => {
+        this.metrics.ageFlushes++;
+        this.queuePartial();
+      }, MAX_BATCH_AGE_MS);
     } finally {
       const unused = ROW_RESERVATION - retained;
       if (unused > 0) {
@@ -119,8 +164,11 @@ export class BacktestHistoryWriter {
     const startedAt = performance.now();
     this.admission.abort();
     this.queuePartial();
+    await Promise.allSettled(this.pendingAdmissions);
     while (this.active) await this.active;
     this.metrics.finalDrainMs += performance.now() - startedAt;
+    this.metrics.peakSessionReservedBytes = this.capacity.peakBytes;
+    this.metrics.peakProcessReservedBytes = processCapacity.peakBytes;
   }
 
   private releaseCapacity(weight: number): void {
@@ -158,10 +206,14 @@ export class BacktestHistoryWriter {
       }
       const startedAt = performance.now();
       try {
-        await processWriters.runExclusive(() => this.writeWithRetry(rows), bytes > MAX_BATCH_BYTES ? MAX_CONCURRENT_WRITES : 1);
+        await processWriters.runExclusive(() => {
+          this.metrics.writerPermitWaitMs += performance.now() - startedAt;
+          return this.writeWithRetry(rows);
+        }, bytes > MAX_BATCH_BYTES ? MAX_CONCURRENT_WRITES : 1);
         this.metrics.acknowledgedRows += batch.rows.length;
         this.metrics.acknowledgedBatches++;
       } catch (error) {
+        if (error instanceof RejectedBatch) this.metrics.confirmedRejectedRows += rows.length;
         this.metrics.failedBatches++;
         this.admission.abort();
         this.onFailure(error);
@@ -182,27 +234,34 @@ export class BacktestHistoryWriter {
 
   private async writeWithRetry(rows: Row[]): Promise<void> {
     this.metrics.submittedRows += rows.length;
+    let ambiguousAttempt = false;
     for (let attempt = 1; ; attempt++) {
       this.metrics.batchAttempts++;
       if (attempt > 1) this.metrics.retries++;
       const startedAt = performance.now();
       let retryable: boolean;
       let failure: unknown;
+      let rejectedByDatabase = false;
       try {
-        const { error, status } = await supabase.schema("public").from("workflow_runs")
-          .upsert(rows, { onConflict: "id", ignoreDuplicates: true })
+        const { error, status } = await historyDb.rpc("write_backtest_history_batch", { ...this.owner, p_rows: rows })
           .abortSignal(AbortSignal.timeout(15_000));
         if (!error) return;
         retryable = retryableWrite(status, error.code);
         failure = new Error(error.message);
+        rejectedByDatabase = /^[0-9A-Z]{5}$/.test(error.code);
+        if (!rejectedByDatabase) ambiguousAttempt = true;
       } catch (error) {
         // Fetch can reject without a response. Retry the same deterministic IDs.
         retryable = error instanceof TypeError || (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name));
         failure = error;
+        ambiguousAttempt = true;
       } finally {
         this.metrics.writeAttemptMs += performance.now() - startedAt;
       }
-      if (!retryable || attempt >= MAX_ATTEMPTS) throw failure;
+      if (!retryable || attempt >= MAX_ATTEMPTS) {
+        if (rejectedByDatabase && !ambiguousAttempt && failure instanceof Error) throw new RejectedBatch(failure.message);
+        throw failure;
+      }
       const delayStartedAt = performance.now();
       await new Promise(resolve => setTimeout(resolve, 200 * attempt));
       this.metrics.retryDelayMs += performance.now() - delayStartedAt;

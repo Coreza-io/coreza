@@ -243,5 +243,16 @@ export interface Database {
 
 
     };
+    Functions: {
+      write_backtest_history_batch: {
+        Args: {
+          p_run_id: string;
+          p_workflow_id: string;
+          p_user_id: string;
+          p_rows: Database["public"]["Tables"]["workflow_runs"]["Insert"][];
+        };
+        Returns: undefined;
+      };
+    };
   };
 }

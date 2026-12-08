@@ -581,6 +581,10 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      write_backtest_history_batch: {
+        Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_rows: Json }
+        Returns: undefined
+      }
       cluster_hierarchy_write_ready: { Args: never; Returns: boolean }
       save_workflow_document: {
         Args: {

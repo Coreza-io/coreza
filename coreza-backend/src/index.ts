@@ -65,7 +65,7 @@ import {
 import { RedisBuffer } from "./infra/RedisBuffer";
 import { setupBufferFlush } from "./utils/flushRedisBuffer";
 import RunSyncService from "./workers/RunSyncService";
-import { WorkflowRunnerManager } from "./services/workflowRunnerManager";
+import { shutdownWorkflowQueue } from "./infra/jobQueue/jobQueueManager";
 import { closeActivationConnections } from "./variables/ActivationRegistry";
 import streamingCleanupService from "./workers/StreamingCleanupService";
 import { workflowRecoveryService } from "./workers/WorkflowRecoveryService";
@@ -253,7 +253,10 @@ async function startServer() {
     });
 
     // Graceful shutdown handler
+    let shuttingDown = false;
     const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       logger.info({ signal }, "Shutting down gracefully...");
 
       // Close HTTP server
@@ -267,21 +270,20 @@ async function startServer() {
       // Stop StreamingCleanupService
       streamingCleanupService.stop();
 
-      // Stop RunSyncService and flush remaining runs
-      await WorkflowRunnerManager.getInstance().stopAll();
-      closeActivationConnections();
-      RunSyncService.stop();
-      await RunSyncService.flushAll();
+      try {
+        await shutdownWorkflowQueue();
+        closeActivationConnections();
+        RunSyncService.stop();
+        await RunSyncService.flushAll();
 
-      // Stop FillSyncWorker and flush remaining fills/snapshots
-      FillSyncWorker.stop();
-      await FillSyncWorker.flushAll();
-
-      // Close WebSocket server
-      await WebSocketManager.shutdown();
-
-      // Exit process
-      process.exit(0);
+        FillSyncWorker.stop();
+        await FillSyncWorker.flushAll();
+        await WebSocketManager.shutdown();
+        process.exit(0);
+      } catch (error) {
+        logger.error({ err: error }, "Error during server shutdown");
+        process.exit(1);
+      }
     };
 
     process.on("SIGTERM", () => shutdown("SIGTERM"));

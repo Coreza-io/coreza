@@ -667,11 +667,11 @@ const gracefulShutdown = new GracefulShutdownHandler(
   bullMqJobQueue.getWorkers(),
 );
 
-// Register signal handlers for graceful shutdown
-gracefulShutdown.registerSignalHandlers(async () => {
-  // Additional cleanup after workers are shut down
-  await WorkflowRunnerManager.getInstance().stopAll();
+// The HTTP process owns the signal handlers and waits for the queue and backtests.
+export async function shutdownWorkflowQueue(): Promise<void> {
+  await gracefulShutdown.initiateShutdown();
+  await Promise.all([workflowQueue.close(), scheduledQueue.close(), flowProducer.close()]);
   await redis.quit();
   console.log("✅ All queue resources cleaned up");
-});
+}
 

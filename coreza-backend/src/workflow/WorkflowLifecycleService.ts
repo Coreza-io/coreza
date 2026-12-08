@@ -144,26 +144,13 @@ export class WorkflowLifecycleService {
         break;
       }
       case "backtest": {
-        const run = await this.runRepo.createRun(
-          workflow.id,
-          userId,
-          workflow.nodes,
-          workflow.edges,
-          workflow.node_clusters,
-          workflow.revision,
-          {
-            scopeKind: "workflow",
-            scopeSnapshot: {
-              executionMode: "backtest",
-              workflowName: workflow.name,
-              barHistory: workflow.backtest_execution_history_enabled === true,
-            },
-          },
-        );
+        const sessions = BacktestSessionManager.getInstance();
+        if (sessions.isShuttingDown) throw createError("Backtests cannot start during server shutdown", 503);
 
-        const runId = (run as any).id;
-        const finishTracking = workflow.backtest_execution_history_enabled === true
-          ? BacktestSessionManager.getInstance().trackActivation(() => { void this.backtest.cancelRun(runId); })
+        const barHistory = workflow.backtest_execution_history_enabled === true;
+        let runId: string | undefined;
+        const finishTracking = barHistory
+          ? sessions.trackActivation(() => { if (runId) void this.backtest.cancelRun(runId); })
           : undefined;
         let claimed = false;
         let completed = false;
@@ -171,6 +158,19 @@ export class WorkflowLifecycleService {
         let result: WorkflowExecutionResult | undefined;
 
         try {
+          const run = await this.runRepo.createRun(
+            workflow.id,
+            userId,
+            workflow.nodes,
+            workflow.edges,
+            workflow.node_clusters,
+            workflow.revision,
+            {
+              scopeKind: "workflow",
+              scopeSnapshot: { executionMode: "backtest", workflowName: workflow.name, barHistory },
+            },
+          );
+          runId = (run as { id: string }).id;
           await this.workflowRepo.claimBacktestActivation(userId, workflow.id, runId);
           claimed = true;
           const output = await this.backtest.startBacktest(
@@ -197,15 +197,17 @@ export class WorkflowLifecycleService {
           if (output.status !== "success") throw new Error(result.error!.message);
           completed = await this.runRepo.finishBacktestRun(userId, workflow.id, runId, "success", null, result);
         } catch (error: unknown) {
-          await this.runRepo.finishBacktestRun(userId, workflow.id, runId, "failed",
-            error instanceof Error ? error.message : "Backtest initialization failed",
-            result ? { ...result, success: false, error: {
-              code: "BACKTEST_FAILED", message: error instanceof Error ? error.message : "Backtest failed", phase: "execute",
-            } } : undefined);
+          if (runId) {
+            await this.runRepo.finishBacktestRun(userId, workflow.id, runId, "failed",
+              error instanceof Error ? error.message : "Backtest initialization failed",
+              result ? { ...result, success: false, error: {
+                code: "BACKTEST_FAILED", message: error instanceof Error ? error.message : "Backtest failed", phase: "execute",
+              } } : undefined);
+          }
           throw error;
         } finally {
           try {
-            if (claimed) updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);
+            if (claimed && runId) updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);
           } finally {
             finishTracking?.();
           }

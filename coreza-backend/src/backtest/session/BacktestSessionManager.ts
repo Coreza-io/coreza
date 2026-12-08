@@ -156,9 +156,13 @@ export class BacktestSessionManager {
     this.shuttingDown = true;
     const activations = [...this.pendingActivations.entries()];
     for (const [, cancel] of activations) cancel();
-    await Promise.all([
+    const stopped = await Promise.allSettled([
       ...[...this.sessions.keys()].map(id => this.stopBacktest(id)),
       ...activations.map(([completion]) => completion),
     ]);
+    const failures = stopped.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length > 0) {
+      throw new AggregateError(failures, "Backtest shutdown incomplete");
+    }
   }
 }

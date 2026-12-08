@@ -75,6 +75,8 @@ export class WorkflowRecoveryService {
         .from("workflow_runs")
         .select("id, workflow_id, status, started_at")
         .in("status", ["running", "queued"])
+        // Backtest activations execute directly, outside the BullMQ job registry.
+        .or("scope_snapshot->>executionMode.is.null,scope_snapshot->>executionMode.neq.backtest")
         .lt("started_at", thresholdTime)
         .order("started_at", { ascending: true });
 

@@ -79,6 +79,7 @@ interface BacktestInitContext {
   abortSignal?: AbortSignal;
   persistence?: "memory" | "database";
   logBacktestExecutionHistory?: boolean;
+  leaseToken?: string;
 }
 
 function extractStrategySubgraph(
@@ -598,6 +599,7 @@ export class BacktestExecutor implements INodeExecutor {
         startTime,
         context.logBacktestExecutionHistory,
         { node, edges: entryEdges },
+        context.leaseToken,
       );
       await session.initialize();
       if (context.abortSignal?.aborted) throw new Error("Workflow cancelled by user");
@@ -649,7 +651,7 @@ export class BacktestExecutor implements INodeExecutor {
       return createErrorOutput(error);
     } finally {
       if (context?.userId && createdBacktestId && !initialized) {
-        BacktestSessionManager.getInstance().deleteSession(createdBacktestId);
+        await BacktestSessionManager.getInstance().stopBacktest(createdBacktestId);
         BacktestExecutor.cleanupBacktestResources(createdBacktestId);
         if (persistBacktest) {
           await BacktestExecutor.recordBacktestFailure(createdBacktestId, context.userId, context.abortSignal);
@@ -977,11 +979,11 @@ export class BacktestExecutor implements INodeExecutor {
     }
   }
 
-  private portfolioFinalize(simBroker: SimBroker, backtestId: string, signal?: AbortSignal): Promise<void> {
+  private portfolioFinalize(simBroker: SimBroker, backtestId: string, signal?: AbortSignal, leaseToken?: string): Promise<void> {
     if (simBroker.editorOwnerId || simBroker.isWarmingUp) return Promise.resolve();
     let finalization = BacktestExecutor.finalizations.get(simBroker);
     if (!finalization) {
-      finalization = this.persistPortfolio(simBroker, backtestId, signal).catch(error => {
+      finalization = this.persistPortfolio(simBroker, backtestId, signal, leaseToken).catch(error => {
         BacktestExecutor.finalizations.delete(simBroker);
         throw error;
       });
@@ -994,6 +996,7 @@ export class BacktestExecutor implements INodeExecutor {
     simBroker: SimBroker,
     backtestId: string,
     signal?: AbortSignal,
+    leaseToken?: string,
   ): Promise<void> {
     if (signal?.aborted) throw new Error("Workflow cancelled by user");
     simBroker.releaseAllReservations();
@@ -1141,11 +1144,12 @@ export class BacktestExecutor implements INodeExecutor {
 
     if (signal?.aborted) throw new Error("Workflow cancelled by user");
     const completedAt = new Date();
-    const { data: completed, error: completionError } = await (supabaseClient as any)
-      .from("backtests")
-      .update({ status: "completed", completed_at: completedAt.toISOString() })
-      .eq("id", backtestId).in("status", ["pending", "running"])
-      .select("id").maybeSingle();
+    const { data: completed, error: completionError } = leaseToken
+      ? await this.completeLeasedReport(backtestId, leaseToken, completedAt)
+      : await (supabaseClient as any).from("backtests")
+        .update({ status: "completed", completed_at: completedAt.toISOString() })
+        .eq("id", backtestId).in("status", ["pending", "running"])
+        .select("id").maybeSingle();
     if (completionError) throw new Error(`Failed to complete backtest: ${completionError.message}`);
     if (!completed) throw new Error("Backtest was cancelled or already finalized");
 
@@ -1164,11 +1168,18 @@ export class BacktestExecutor implements INodeExecutor {
     );
   }
 
-  async finalizeBacktestById(backtestId: string, signal?: AbortSignal): Promise<void> {
+  private async completeLeasedReport(backtestId: string, leaseToken: string, completedAt: Date) {
+    const args = { p_report_id: backtestId, p_owner_token: leaseToken, p_completed_at: completedAt.toISOString() };
+    const response = await supabase.rpc("complete_direct_backtest_report", args).abortSignal(AbortSignal.timeout(5_000));
+    if (!response.error) return response;
+    return supabase.rpc("complete_direct_backtest_report", args).abortSignal(AbortSignal.timeout(5_000));
+  }
+
+  async finalizeBacktestById(backtestId: string, signal?: AbortSignal, leaseToken?: string): Promise<void> {
     const simBroker = BacktestExecutor.getSimBrokerForBacktest(backtestId);
     if (!simBroker) throw new Error("Backtest broker no longer exists");
     if (simBroker.editorOwnerId) simBroker.releaseAllReservations();
-    await this.portfolioFinalize(simBroker, backtestId, signal);
+    await this.portfolioFinalize(simBroker, backtestId, signal, leaseToken);
   }
   // ============== BACKTEST PORTFOLIO ==============
   private executeBacktestPortfolio(

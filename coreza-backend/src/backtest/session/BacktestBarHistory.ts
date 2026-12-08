@@ -1,20 +1,18 @@
 import { v5 as uuidv5 } from "uuid";
-import { supabase } from "../../config/supabase";
 import { readNodeResult, stringifyNodeResult, toPublicNodeResult } from "../../contracts/nodeResult";
 import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResult } from "../../engine/types";
 import type { Database } from "../../types/supabase";
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
-const MAX_BATCH_ROWS = 200;
-const MAX_BATCH_BYTES = 1024 * 1024;
-const MAX_ATTEMPTS = 3;
+import { BacktestHistoryWriter } from "./BacktestHistoryWriter";
+
 const MAX_NODE_METRICS = 64;
 const LATENCY_OVERFLOW_BUCKET = 17; // Buckets 0–16 have upper limits of 2^bucket ms.
 
 type BarRow = Database["public"]["Tables"]["workflow_runs"]["Insert"];
 type BarStatus = "success" | "failed" | "cancelled";
 
-class BacktestHistoryMetrics {
+export class BacktestHistoryMetrics {
   readonly alignedTimestamps = { warmup: 0, strategy: 0 };
   readonly eligibleSymbolInvocations = { warmup: 0, strategy: 0 };
   readonly capturedSymbolInvocations = { warmup: 0, strategy: 0 };
@@ -23,16 +21,18 @@ class BacktestHistoryMetrics {
   observeMs = 0;
   resultBuildMs = 0;
   rowEncodingMs = 0;
-  // Record time includes inline flush waits. Request and retry time are nested in flush time.
+  // Record time includes admission waits. The writer runs concurrently with the producer.
   recordMs = 0;
   producerWaitMs = 0;
   finalDrainMs = 0;
   writeAttemptMs = 0;
+  writerPermitWaitMs = 0;
   retryDelayMs = 0;
   producedRows = 0;
   submittedRows = 0;
   recordFailures = 0;
   acknowledgedRows = 0;
+  confirmedRejectedRows = 0;
   encodedRowBytes = 0;
   largestRowBytes = 0;
   oversizedRows = 0;
@@ -40,6 +40,9 @@ class BacktestHistoryMetrics {
   peakBufferedBytes = 0;
   peakInFlightRows = 0;
   peakInFlightBytes = 0;
+  peakSessionReservedBytes = 0;
+  peakProcessLifetimeReservedBytes = 0;
+  ageFlushes = 0;
   batchAttempts = 0;
   acknowledgedBatches = 0;
   failedBatches = 0;
@@ -99,7 +102,8 @@ class BacktestHistoryMetrics {
     const { nodeSizes, latencyBuckets, ...totals } = this;
     return {
       ...totals,
-      unconfirmedRows: this.submittedRows - this.acknowledgedRows,
+      writerServiceMs: this.writeAttemptMs + this.retryDelayMs,
+      unconfirmedRows: this.submittedRows - this.acknowledgedRows - this.confirmedRejectedRows,
       producedButUnsubmittedRows: this.producedRows - this.submittedRows,
       invocationsWithoutProducedRows: this.eligibleSymbolInvocations.warmup + this.eligibleSymbolInvocations.strategy - this.producedRows,
       batchLatencyUpperBoundMs: {
@@ -159,8 +163,7 @@ export class BacktestBarCapture {
 export class BacktestBarHistory {
   readonly metrics = new BacktestHistoryMetrics();
   private sequence = 0;
-  private rows: BarRow[] = [];
-  private batchBytes = 2; // JSON array brackets
+  private readonly writer: BacktestHistoryWriter;
   private writeError?: Error;
 
   get failure(): Error | undefined {
@@ -171,7 +174,14 @@ export class BacktestBarHistory {
     private readonly parentRunId: string,
     private readonly workflowId: string,
     private readonly userId: string,
+    leaseToken?: string,
   ) {
+    this.writer = new BacktestHistoryWriter(
+      { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
+      this.metrics,
+      error => this.recordFailure(error),
+      leaseToken,
+    );
     this.metrics.sampleProcessMemory();
   }
 
@@ -190,51 +200,44 @@ export class BacktestBarHistory {
     if (this.failure) return;
     const startedAt = performance.now();
     try {
-      const sequence = this.sequence++;
-      const row = {
-        id: uuidv5(`backtest-bar:${sequence}`, this.parentRunId),
-        workflow_id: this.workflowId,
-        initiated_by: this.userId,
-        scope_snapshot: {
-          backtestParentRunId: this.parentRunId,
-          backtestBarSequence: sequence,
-          backtestBarIndex: barIndex,
-          backtestBarSymbol: symbol.toUpperCase(),
-          backtestBarTime: barTime,
-        },
-        started_at: capture.startedAt,
-        completed_at: new Date().toISOString(),
-        status,
-        result: capture.result(status, error),
-        error_message: error?.message ?? null,
-      } satisfies BarRow;
-      this.metrics.resultBuildMs += performance.now() - startedAt;
-      const encodeStartedAt = performance.now();
-      let encodedArrayBytes: number;
-      try {
-        // Include the same array nesting used by the SDK when sending a batch.
-        encodedArrayBytes = Buffer.byteLength(JSON.stringify([row]));
-      } catch (serializationError) {
-        if (!(serializationError instanceof RangeError)) throw serializationError;
-        // The previous serializer can replace an over-deep node payload with a diagnostic.
-        row.result = serializeWorkflowRunResult(row.result);
-        encodedArrayBytes = Buffer.byteLength(JSON.stringify([row]));
-      }
-      const rowBytes = encodedArrayBytes - 1; // remove two brackets, add one separator
-      this.metrics.rowEncodingMs += performance.now() - encodeStartedAt;
-      this.metrics.producedRows++;
-      this.metrics.encodedRowBytes += rowBytes - 1;
-      this.metrics.largestRowBytes = Math.max(this.metrics.largestRowBytes, rowBytes - 1);
-      if (1 + rowBytes > MAX_BATCH_BYTES) this.metrics.oversizedRows++;
-
-      if (this.batchBytes + rowBytes > MAX_BATCH_BYTES) await this.flush();
-      if (this.failure) return;
-      this.rows.push(row);
-      this.batchBytes += rowBytes;
-      this.metrics.peakBufferedRows = Math.max(this.metrics.peakBufferedRows, this.rows.length);
-      this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.batchBytes - 1);
-      // Send an oversized result by itself through the regular execution-history write path.
-      if (this.rows.length >= MAX_BATCH_ROWS || this.batchBytes >= MAX_BATCH_BYTES) await this.flush();
+      const completedAt = new Date().toISOString();
+      await this.writer.enqueue(() => {
+        const buildStartedAt = performance.now();
+        const sequence = this.sequence++;
+        const row = {
+          id: uuidv5(`backtest-bar:${sequence}`, this.parentRunId),
+          workflow_id: this.workflowId,
+          initiated_by: this.userId,
+          scope_snapshot: {
+            backtestParentRunId: this.parentRunId,
+            backtestBarSequence: sequence,
+            backtestBarIndex: barIndex,
+            backtestBarSymbol: symbol.toUpperCase(),
+            backtestBarTime: barTime,
+          },
+          started_at: capture.startedAt,
+          completed_at: completedAt,
+          status,
+          result: capture.result(status, error),
+          error_message: error?.message ?? null,
+        } satisfies BarRow;
+        this.metrics.resultBuildMs += performance.now() - buildStartedAt;
+        const encodeStartedAt = performance.now();
+        let rowBytes: number;
+        try {
+          rowBytes = this.writer.measureRowBytes(row);
+        } catch (serializationError) {
+          if (!(serializationError instanceof RangeError)) throw serializationError;
+          // The previous serializer can replace an over-deep node payload with a diagnostic.
+          row.result = serializeWorkflowRunResult(row.result);
+          rowBytes = this.writer.measureRowBytes(row);
+        }
+        this.metrics.rowEncodingMs += performance.now() - encodeStartedAt;
+        this.metrics.producedRows++;
+        this.metrics.encodedRowBytes += rowBytes - 1;
+        this.metrics.largestRowBytes = Math.max(this.metrics.largestRowBytes, rowBytes - 1);
+        return { row, bytes: rowBytes };
+      });
     } catch (error) {
       this.metrics.recordFailures++;
       this.recordFailure(error);
@@ -248,53 +251,7 @@ export class BacktestBarHistory {
     this.writeError ??= new Error(`Backtest bar history persistence failed: ${message}`, { cause: error });
   }
 
-  async flush(finalDrain = false): Promise<void> {
-    if (!this.rows.length) return;
-    const startedAt = performance.now();
-    const rows = this.rows;
-    this.metrics.peakInFlightRows = Math.max(this.metrics.peakInFlightRows, rows.length);
-    this.metrics.peakInFlightBytes = Math.max(this.metrics.peakInFlightBytes, this.batchBytes - 1);
-    if ((this.metrics.acknowledgedBatches + this.metrics.failedBatches) % 16 === 0) {
-      this.metrics.sampleProcessMemory();
-    }
-    this.rows = [];
-    this.batchBytes = 2;
-
-    try {
-      await this.writeWithRetry(rows);
-      this.metrics.acknowledgedRows += rows.length;
-      this.metrics.acknowledgedBatches++;
-    } catch (error) {
-      this.metrics.failedBatches++;
-      this.recordFailure(error);
-    } finally {
-      const elapsedMs = performance.now() - startedAt;
-      this.metrics.observeBatchLatency(elapsedMs);
-      if (finalDrain) this.metrics.finalDrainMs += elapsedMs;
-      else this.metrics.producerWaitMs += elapsedMs;
-    }
-  }
-
-  private async writeWithRetry(rows: BarRow[]): Promise<void> {
-    this.metrics.submittedRows += rows.length;
-    for (let attempt = 1; ; attempt++) {
-      this.metrics.batchAttempts++;
-      if (attempt > 1) this.metrics.retries++;
-      const startedAt = performance.now();
-      try {
-        const { error, status } = await supabase.schema("public").from("workflow_runs")
-          .upsert(rows, { onConflict: "id", ignoreDuplicates: true })
-          .abortSignal(AbortSignal.timeout(15_000));
-        if (!error) return;
-        const retryable = status === 0 || status === 408 || status === 429 || status >= 500
-          || ["40001", "40P01", "55P03"].includes(error.code);
-        if (!retryable || attempt >= MAX_ATTEMPTS) throw new Error(error.message);
-      } finally {
-        this.metrics.writeAttemptMs += performance.now() - startedAt;
-      }
-      const delayStartedAt = performance.now();
-      await new Promise(resolve => setTimeout(resolve, 200 * attempt));
-      this.metrics.retryDelayMs += performance.now() - delayStartedAt;
-    }
+  close(): Promise<void> {
+    return this.writer.close();
   }
 }

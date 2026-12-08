@@ -7,8 +7,29 @@ import type { BranchOrderEntry } from "../../engine/graphRuntime";
 export class BacktestSessionManager {
   private static instance: BacktestSessionManager;
   private readonly sessions = new Map<string, BacktestSession>();
+  private readonly disposals = new Map<string, Promise<void>>();
   private readonly scopeIndex = new Map<string, string>();
   private readonly editorExpiry = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingActivations = new Map<Promise<void>, { runId: string; cancel: () => void }>();
+  private shuttingDown = false;
+
+  get isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  get activeRunIds(): string[] {
+    return Array.from(this.pendingActivations.values(), item => item.runId);
+  }
+
+  trackActivation(runId: string, cancel: () => void): () => void {
+    let settle!: () => void;
+    const completion = new Promise<void>(resolve => { settle = resolve; });
+    this.pendingActivations.set(completion, { runId, cancel });
+    return () => {
+      this.pendingActivations.delete(completion);
+      settle();
+    };
+  }
 
   private renewEditorSession(backtestId: string): void {
     clearTimeout(this.editorExpiry.get(backtestId));
@@ -46,11 +67,16 @@ export class BacktestSessionManager {
     strategyStartTime?: number,
     logBacktestExecutionHistory?: boolean,
     entryFork?: BranchOrderEntry,
+    leaseToken?: string,
   ): BacktestSession {
+    if (this.shuttingDown) throw new Error("Backtests cannot start during server shutdown");
     const scopeKey = `${userId}:${workflowId}:${nodeId}:${persistResults ? "database" : runId}`;
     const existingBacktestId = this.scopeIndex.get(scopeKey);
 
     if (existingBacktestId) {
+      if (persistResults) {
+        throw new Error("Wait for the previous backtest to finish");
+      }
       this.deleteSession(existingBacktestId);
     }
 
@@ -72,6 +98,7 @@ export class BacktestSessionManager {
       strategyStartTime,
       logBacktestExecutionHistory,
       entryFork,
+      leaseToken,
     );
 
     this.sessions.set(backtestId, session);
@@ -100,10 +127,12 @@ export class BacktestSessionManager {
 
   deleteSession(backtestId: string): void {
     const session = this.sessions.get(backtestId);
-    if (!session) {
-      return;
-    }
+    if (session && !session.persistResults) this.removeSession(session);
+  }
 
+  private removeSession(session: BacktestSession): void {
+    const { backtestId } = session;
+    if (this.sessions.get(backtestId) !== session) return;
     clearTimeout(this.editorExpiry.get(backtestId));
     this.editorExpiry.delete(backtestId);
     session.cleanup();
@@ -115,7 +144,13 @@ export class BacktestSessionManager {
   }
 
   async stopBacktest(backtestId: string): Promise<void> {
-    this.deleteSession(backtestId);
+    const stopping = this.disposals.get(backtestId);
+    if (stopping) return stopping;
+    const session = this.sessions.get(backtestId);
+    if (!session) return;
+    const disposal = session.stop().then(() => this.removeSession(session)).finally(() => this.disposals.delete(backtestId));
+    this.disposals.set(backtestId, disposal);
+    await disposal;
   }
 
   isRunning(backtestId: string): boolean {
@@ -124,8 +159,16 @@ export class BacktestSessionManager {
   }
 
   async stopAll(): Promise<void> {
-    for (const backtestId of this.sessions.keys()) {
-      this.deleteSession(backtestId);
+    this.shuttingDown = true;
+    const activations = [...this.pendingActivations.entries()];
+    for (const [, { cancel }] of activations) cancel();
+    const stopped = await Promise.allSettled([
+      ...[...this.sessions.keys()].map(id => this.stopBacktest(id)),
+      ...activations.map(([completion]) => completion),
+    ]);
+    const failures = stopped.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length > 0) {
+      throw new AggregateError(failures, "Backtest shutdown incomplete");
     }
   }
 }

@@ -10,11 +10,12 @@ type PackHeader = {
   segment_index: number; first_sequence: number; event_count: number; object_bytes: number; object_key: string;
   directory: ArchiveDirectory; bound: string;
 };
-export type PackCursor = { time: string; index: number; through: number };
+export type PackCursor = { time: string; index: number; through: number; nextBound: string };
 export type RowOrder = { id: string; started_at: string; bar_time: string | null };
 
 const cache = new Map<string, { bytes: Buffer; expires: number; owner: string }>();
-const inflight = new Map<string, Promise<Buffer>>();
+type RangeFlight = { controller: AbortController; request: Promise<Buffer>; waiters: number };
+const inflight = new Map<string, RangeFlight>();
 let cachedBytes = 0;
 let activePages = 0;
 
@@ -26,9 +27,26 @@ function evict(key: string) {
 
 export function invalidatePackedHistory(runId: string) {
   for (const key of cache.keys()) if (key.split("/")[1] === runId) evict(key);
+  for (const [key, flight] of inflight) if (key.split("/")[1] === runId) flight.controller.abort();
 }
 
-function readRange(pack: PackHeader, range: ArchiveRange, maxRaw: number, signal: AbortSignal): Promise<Buffer> {
+async function awaitRange(flight: RangeFlight, signal: AbortSignal): Promise<Buffer> {
+  signal.throwIfAborted();
+  flight.waiters++;
+  let cancel!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+  try {
+    return await Promise.race([flight.request, aborted]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    if (--flight.waiters === 0) flight.controller.abort();
+  }
+}
+
+async function readRange(pack: PackHeader, range: ArchiveRange, maxRaw: number, signal: AbortSignal): Promise<Buffer> {
   signal.throwIfAborted();
   const owner = pack.object_key.split("/")[0];
   const key = `${pack.object_key}:${range.offset}:${range.hash}`;
@@ -36,14 +54,20 @@ function readRange(pack: PackHeader, range: ArchiveRange, maxRaw: number, signal
   if (entry && entry.expires > Date.now()) {
     cache.delete(key);
     cache.set(key, entry);
-    return Promise.resolve(entry.bytes);
+    return entry.bytes;
   }
   evict(key);
   const pending = inflight.get(key);
-  if (pending) return pending;
+  if (pending) {
+    if (!pending.controller.signal.aborted) return awaitRange(pending, signal);
+    await pending.request.catch(() => {});
+    return readRange(pack, range, maxRaw, signal);
+  }
   if (inflight.size >= 4) throw createError("Backtest archive is busy", 503);
-  const request = downloadArchiveRange(pack.object_key, range.offset, range.bytes, pack.object_bytes, range.hash, signal)
+  const controller = new AbortController();
+  const request = downloadArchiveRange(pack.object_key, range.offset, range.bytes, pack.object_bytes, range.hash, controller.signal)
     .then(stored => decodeArchiveRange(stored, range, maxRaw)).then(bytes => {
+      controller.signal.throwIfAborted();
       // Keep at most two decoded ranges per tenant and a bounded shared cache.
       const tenantEntries = [...cache].filter(([, entry]) => entry.owner === owner);
       for (const [old] of tenantEntries.slice(0, Math.max(0, tenantEntries.length - 1))) evict(old);
@@ -54,19 +78,21 @@ function readRange(pack: PackHeader, range: ArchiveRange, maxRaw: number, signal
     }).catch(() => {
       throw createError("Backtest archive range is unavailable or failed verification", 503);
     }).finally(() => { inflight.delete(key); });
-  inflight.set(key, request);
-  return request;
+  const flight = { controller, request, waiters: 0 };
+  inflight.set(key, flight);
+  return awaitRange(flight, signal);
 }
 
 function scopeArgs(owner: RunBinding) {
   return { p_run_id: owner.runId, p_workflow_id: owner.workflowId, p_user_id: owner.userId };
 }
 
-async function requireReadable(owner: RunBinding, generation: string, signal: AbortSignal) {
-  if (!await journalRpc<boolean>("backtest_journal_is_readable", { ...scopeArgs(owner), p_generation: generation }, signal)) {
-    invalidatePackedHistory(owner.runId);
-    throw createError("Backtest history was not found", 404);
-  }
+async function archiveReadable(owner: RunBinding, generation: string, signal: AbortSignal) {
+  const readable = await journalRpc<boolean>("backtest_journal_is_readable", {
+    ...scopeArgs(owner), p_generation: generation,
+  }, signal);
+  if (!readable) invalidatePackedHistory(owner.runId);
+  return readable;
 }
 
 function summary(row: ArchiveSummary, sequence: number, owner: RunBinding) {
@@ -103,19 +129,14 @@ export async function listPackedHistory(
     }, signal);
     if (!packs) throw createError("Backtest history was not found", 404);
     const key = (row: RowOrder) => canonicalTime((bar ? row.bar_time : row.started_at) ?? row.started_at);
-    const compare = (a: RowOrder, b: RowOrder) => {
-      const left = key(a);
-      const right = key(b);
-      const order = left === right ? a.id.localeCompare(b.id) : left < right ? -1 : 1;
-      return options.ascending ? order : -order;
-    };
-    let rows = parentRows.map(row => ({ ...row, started_at: canonicalTime(row.started_at) })).slice(0, 20);
+    const rows = parentRows.map(row => ({ ...row, started_at: canonicalTime(row.started_at) })).slice(0, 20);
+    const ordered = rows.map(row => ({ row, time: key(row) }));
     let more: PackCursor | undefined;
     for (let i = 0; i < Math.min(8, packs.length); i++) {
       const pack = packs[i];
-      if (rows.length === 20) {
+      if (ordered.length === 20) {
         const bound = canonicalTime(pack.bound);
-        const last = key(rows[19]);
+        const last = ordered[19].time;
         if (options.ascending ? bound > last : bound < last) break;
       }
       const directory = locateArchiveRanges(pack.directory, pack.object_bytes, pack.first_sequence, pack.event_count);
@@ -137,13 +158,25 @@ export async function listPackedHistory(
           const order = time === after ? id.localeCompare(options.afterId) : time < after ? -1 : 1;
           if (options.ascending ? order <= 0 : order >= 0) continue;
         }
-        rows.push(summary(row, pack.first_sequence + offset, owner));
+        const position = ordered.findIndex(entry => {
+          const order = time === entry.time ? id.localeCompare(entry.row.id) : time < entry.time ? -1 : 1;
+          return options.ascending ? order < 0 : order > 0;
+        });
+        if (position === -1 && ordered.length === 20) continue;
+        const candidate = { row: summary(row, pack.first_sequence + offset, owner), time };
+        if (position === -1) ordered.push(candidate);
+        else ordered.splice(position, 0, candidate);
+        if (ordered.length > 20) ordered.pop();
       }
-      rows = rows.sort(compare).slice(0, 20);
-      if (i === 7 && packs.length > 8) more = { time: pack.bound, index: pack.segment_index, through };
+      if (i === 7 && packs.length > 8) {
+        more = { time: pack.bound, index: pack.segment_index, through, nextBound: packs[8].bound };
+      }
     }
-    await requireReadable(owner, generation, signal);
-    return { rows, more };
+    if (!await archiveReadable(owner, generation, signal)) return { rows: [], unavailable: true };
+    return { rows: ordered.map(candidate => candidate.row), more };
+  } catch (error) {
+    if (!signal.aborted && !await archiveReadable(owner, generation, signal)) return { rows: [], unavailable: true };
+    throw error;
   } finally {
     activePages--;
   }
@@ -173,7 +206,7 @@ export async function readPackedEvent(owner: RunBinding, generation: string, id:
   checkRow(row, owner, sequence);
   if (!journalObject(row) || !journalObject(row.scope_snapshot)) throw new Error("Invalid backtest history event");
   const fields = row.scope_snapshot;
-  await requireReadable(owner, generation, signal);
+  if (!await archiveReadable(owner, generation, signal)) throw createError("Backtest history was not found", 404);
   return {
     ...summary([id, row.status, row.started_at, row.completed_at, fields.backtestBarTime,
       fields.backtestBarIndex, fields.backtestBarSymbol] as ArchiveSummary, sequence, owner),

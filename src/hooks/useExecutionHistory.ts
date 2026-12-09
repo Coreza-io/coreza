@@ -327,8 +327,8 @@ export function useExecutionHistory(
     ascending ? compareSummaries(b, a, timeColumn) : compareSummaries(a, b, timeColumn), [ascending, timeColumn]);
   const isCurrent = useCallback(() => currentScope.current === scope, [scope]);
 
-  const fetchJournalPage = useCallback(async (after?: ExecutionSummary): Promise<ExecutionSummary[]> => {
-    if (!journalPath) return [];
+  const fetchJournalPage = useCallback(async (after?: ExecutionSummary): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean }> => {
+    if (!journalPath) return { rows: [] };
     const query = new URLSearchParams();
     if (status && status !== "all") query.set("status", status);
     if (ascending) query.set("ascending", "1");
@@ -349,10 +349,19 @@ export function useExecutionHistory(
       let rows: ExecutionSummary[] = [];
       for (;;) {
         const response = await apiClient.request(`${journalPath}?${query}`, { token: session?.access_token, signal: controller.signal });
+        if (response.status === 404) return { rows: [], unavailable: true };
         const body = await response.json();
+        if (body.unavailable) return { rows: [], unavailable: true };
         if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
         rows = rows.concat(body.rows).sort(compare).slice(0, PAGE_SIZE);
-        if (!body.more) return rows;
+        if (!body.more) return { rows };
+        const boundary = rows[PAGE_SIZE - 1]?.[timeColumn];
+        if (boundary && body.more.nextBound) {
+          const nextBound = Date.parse(body.more.nextBound);
+          const last = Date.parse(boundary);
+          // Strict comparison keeps UUID ties and sub-millisecond ordering on the server path.
+          if (ascending ? nextBound > last : nextBound < last) return { rows };
+        }
         query.set("scanTime", body.more.time);
         query.set("scanIndex", String(body.more.index));
         query.set("scanThrough", String(body.more.through));
@@ -468,6 +477,18 @@ export function useExecutionHistory(
     return loadDetail(run.id, true);
   }, [loadDetail, isCurrent, runKind, scopeId]);
 
+  const resetHistoryRows = useCallback(() => {
+    firstFlight.current = pageFlight.current = null;
+    for (const request of journalPageRequests.current) request.abort();
+    cursor.current = firstRow.current = null;
+    void setSelectedExecution(null);
+    details.current.clear();
+    setExecutions([]);
+    setHasMore(false);
+    setLoading(false);
+    setLoadingMore(false);
+  }, [setSelectedExecution]);
+
   const fetchExecutions = useCallback(async (manual = false) => {
     if (!isCurrent() || !canRead || !workflowId || !scope.owner || firstFlight.current) return;
     if (manual) { pageFlight.current = null; setLoadingMore(false); }
@@ -475,8 +496,12 @@ export function useExecutionHistory(
     setLoading(true); setError(null);
     try {
       let rows: ExecutionSummary[];
-      if (journalPath) rows = await fetchJournalPage();
-      else {
+      if (journalPath) {
+        const page = await fetchJournalPage();
+        if (!isCurrent() || firstFlight.current !== flight) return;
+        if (page.unavailable) { resetHistoryRows(); return; }
+        rows = page.rows;
+      } else {
         const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
           .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
         if (queryError) throw queryError;
@@ -511,19 +536,14 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && firstFlight.current === flight) { firstFlight.current = null; setLoading(false); }
     }
-  }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail, journalPath, fetchJournalPage]);
+  }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail, journalPath, fetchJournalPage, resetHistoryRows]);
 
   const refreshClearedHistory = useRef<(owner: string, workflowId: string) => Promise<void>>();
   refreshClearedHistory.current = async (owner, clearedWorkflowId) => {
     if (!isCurrent() || scope.owner !== owner || workflowId !== clearedWorkflowId) return;
 
     // Invalidate requests and cached pages that may contain deleted runs.
-    firstFlight.current = pageFlight.current = null;
-    cursor.current = firstRow.current = null;
-    void setSelectedExecution(null);
-    details.current.clear();
-    setExecutions([]);
-    setHasMore(false);
+    resetHistoryRows();
     await fetchExecutions(true);
   };
 
@@ -563,8 +583,12 @@ export function useExecutionHistory(
       const afterTime = after[timeColumn];
       const operator = ascending ? "gt" : "lt";
       let rows: ExecutionSummary[];
-      if (journalPath) rows = await fetchJournalPage(after);
-      else {
+      if (journalPath) {
+        const page = await fetchJournalPage(after);
+        if (!isCurrent() || pageFlight.current !== flight) return;
+        if (page.unavailable) { resetHistoryRows(); return; }
+        rows = page.rows;
+      } else {
         const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
           .or(`${timeQueryColumn}.${operator}.${afterTime},and(${timeQueryColumn}.eq.${afterTime},id.${operator}.${after.id})`)
           .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
@@ -581,7 +605,7 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && pageFlight.current === flight) { pageFlight.current = null; setLoadingMore(false); }
     }
-  }, [canRead, workflowId, scope.owner, hasMore, normalizedFilters, runKind, scopeId, ascending, compare, timeColumn, timeQueryColumn, isCurrent, journalPath, fetchJournalPage]);
+  }, [canRead, workflowId, scope.owner, hasMore, normalizedFilters, runKind, scopeId, ascending, compare, timeColumn, timeQueryColumn, isCurrent, journalPath, fetchJournalPage, resetHistoryRows]);
 
   useEffect(() => {
     currentScope.current = scope;

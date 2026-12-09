@@ -178,6 +178,7 @@ class HistoryArchiveWorker {
       await this.progress(run, true, false, signal);
       return;
     }
+    if (run.expires_at && Date.parse(run.expires_at) <= Date.now()) return;
 
     await privateDirectory(directory);
     const binding = await exists(join(directory, "run.json"))

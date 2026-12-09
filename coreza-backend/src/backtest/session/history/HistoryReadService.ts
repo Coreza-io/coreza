@@ -31,9 +31,15 @@ async function journalRun({ userId, workflowId, runId }: HistoryOwner, signal?: 
   return data;
 }
 
+function historyExpired(run: ArchiveRun): boolean {
+  return Boolean(run.expired_at || (run.expires_at && Date.parse(run.expires_at) <= Date.now()));
+}
+
 export async function journalHistoryStatus(owner: HistoryOwner, executionTerminal: boolean) {
   const run = await journalRun(owner);
-  const state = run.expired_at ? "expired"
+  const expired = historyExpired(run);
+  const unavailable = expired || Boolean(run.discarded_at);
+  const state = expired ? "expired"
     : run.discarded_at && run.local_removed ? "cleared"
     : run.discarded_at ? "clearing"
     : run.capture_state === "capturing" ? (executionTerminal ? "incomplete" : "capturing")
@@ -55,14 +61,14 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
     };
   }
   return {
-    state, captureState: run.capture_state, archivedEvents: run.discarded_at ? 0 : run.archived_events,
-    expectedEvents: run.discarded_at ? null : run.expected_events,
-    storageVerifiedAt: run.discarded_at ? null : run.storage_verified_at,
-    archivedAt: run.discarded_at ? null : run.archived_at,
-    expiresAt: run.discarded_at ? null : run.expires_at,
-    archivedObjects: run.discarded_at ? 0 : run.archived_objects,
-    storedBytes: run.discarded_at ? 0 : run.stored_archived_bytes,
-    rawBytes: run.discarded_at ? 0 : run.raw_archived_bytes,
+    state, captureState: run.capture_state, archivedEvents: unavailable ? 0 : run.archived_events,
+    expectedEvents: unavailable ? null : run.expected_events,
+    storageVerifiedAt: unavailable ? null : run.storage_verified_at,
+    archivedAt: unavailable ? null : run.archived_at,
+    expiresAt: unavailable ? null : run.expires_at,
+    archivedObjects: unavailable ? 0 : run.archived_objects,
+    storedBytes: unavailable ? 0 : run.stored_archived_bytes,
+    rawBytes: unavailable ? 0 : run.raw_archived_bytes,
   };
 }
 
@@ -82,7 +88,7 @@ function summary(event: ArchiveEvent, owner: HistoryOwner) {
 
 export async function listJournalHistory(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
   const run = await journalRun(owner, signal);
-  if (run.discarded_at) return { rows: [] };
+  if (run.discarded_at || historyExpired(run)) return { rows: [], unavailable: true };
   if (run.format_version === 2) {
     const parent = options.scanTime || options.barSymbol || options.barFrom || options.barTo
       ? [] : await listLegacyHistory(owner, options, signal);
@@ -153,7 +159,7 @@ export async function readJournalEvent(owner: HistoryOwner, eventId: string, sig
   try {
     if (sequence !== undefined) {
       const run = await journalRun(owner, signal);
-      if (run.discarded_at) throw createError("Backtest history event was not found", 404);
+      if (run.discarded_at || historyExpired(run)) throw createError("Backtest history event was not found", 404);
       if (run.format_version === 2) return await readPackedEvent(owner, run.generation, eventId, sequence, signal);
     }
     return await loadJournalEvent(owner, eventId, signal);

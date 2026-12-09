@@ -214,7 +214,7 @@ DECLARE h public.backtest_history_archives; s public.backtest_history_archive_se
 BEGIN
   SELECT * INTO h FROM public.backtest_history_archives WHERE run_id=p_run_id AND generation=p_generation
     AND spool_id=p_spool_id FOR UPDATE;
-  IF NOT FOUND OR h.format_version<>1 OR h.discarded_at IS NOT NULL OR h.capture_state='capturing' OR h.expected_events IS NULL THEN RETURN NULL; END IF;
+  IF NOT FOUND OR h.format_version<>1 OR h.discarded_at IS NOT NULL OR h.expires_at<=clock_timestamp() OR h.capture_state='capturing' OR h.expected_events IS NULL THEN RETURN NULL; END IF;
   SELECT * INTO s FROM public.backtest_history_archive_segments b WHERE b.run_id=p_run_id AND b.generation=p_generation
     AND b.segment_index=(p_segment->>'index')::integer;
   IF FOUND THEN
@@ -250,7 +250,7 @@ DECLARE h public.backtest_history_archives; s public.backtest_history_archive_se
 BEGIN
   SELECT * INTO h FROM public.backtest_history_archives WHERE run_id=p_run_id AND generation=p_generation
     AND spool_id=p_spool_id FOR UPDATE;
-  IF NOT FOUND OR h.format_version<>1 OR h.discarded_at IS NOT NULL THEN RETURN false; END IF;
+  IF NOT FOUND OR h.format_version<>1 OR h.discarded_at IS NOT NULL OR h.expires_at<=clock_timestamp() THEN RETURN false; END IF;
   SELECT * INTO s FROM public.backtest_history_archive_segments WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
   IF NOT FOUND OR s.claim_token<>p_claim THEN RETURN false; END IF;
   IF s.published THEN RETURN true; END IF;
@@ -366,7 +366,7 @@ DECLARE
 BEGIN
   EXECUTE format($query$
     WITH owned AS MATERIALIZED (
-      SELECT h.generation,h.discarded_at,r.id,r.workflow_id,r.initiated_by,r.status,r.execution_id,
+      SELECT h.generation,(h.discarded_at IS NULL AND coalesce(h.expires_at>statement_timestamp(),true)) AS readable,r.id,r.workflow_id,r.initiated_by,r.status,r.execution_id,
         r.started_at,r.completed_at,r.error_message,r.node_count,r.edge_count
       FROM public.backtest_history_archives h
       JOIN public.workflow_runs r ON (r.id,r.workflow_id,r.initiated_by)=(h.run_id,h.workflow_id,h.user_id)
@@ -379,7 +379,7 @@ BEGIN
       FROM owned o
       CROSS JOIN LATERAL (
         SELECT e.* FROM public.backtest_history_archive_events e
-        WHERE e.run_id=$1 AND e.generation=o.generation AND o.discarded_at IS NULL
+        WHERE e.run_id=$1 AND e.generation=o.generation AND o.readable
           AND ($4 IS NULL OR e.status=$4) AND ($5 IS NULL OR e.started_at>=$5)
           AND ($6 IS NULL OR e.started_at<$6) AND ($7 IS NULL OR e.bar_symbol=$7)
           AND ($8 IS NULL OR e.bar_time>=$8) AND ($9 IS NULL OR e.bar_time<=$9)
@@ -387,11 +387,11 @@ BEGIN
         ORDER BY e.%1$I %3$s,e.id %3$s LIMIT 20
       ) e
       UNION ALL
-      SELECT o.id,o.started_at,to_jsonb(o)-'generation'-'discarded_at' ||
+      SELECT o.id,o.started_at,to_jsonb(o)-'generation'-'readable' ||
         jsonb_build_object('parent_run_id',NULL,'bar_symbol',NULL,'bar_time',NULL,
           'bar_index',NULL,'execution_mode','backtest','bar_history',true)
       FROM owned o
-      WHERE NOT $13 AND o.discarded_at IS NULL AND o.started_at IS NOT NULL
+      WHERE NOT $13 AND o.readable AND o.started_at IS NOT NULL
         AND ($4 IS NULL OR o.status=$4) AND ($5 IS NULL OR o.started_at>=$5)
         AND ($6 IS NULL OR o.started_at<$6) AND ($11 IS NULL OR (o.started_at,o.id) %2$s ($11,$12))
     )
@@ -414,7 +414,7 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path='' AS $$
   JOIN public.backtest_history_archive_events e ON (e.run_id,e.generation)=(h.run_id,h.generation)
   JOIN public.backtest_history_archive_segments s ON (s.run_id,s.generation,s.segment_index)=(e.run_id,e.generation,e.segment_index)
   WHERE h.run_id=p_run_id AND h.workflow_id=p_workflow_id AND h.user_id=p_user_id
-    AND h.discarded_at IS NULL AND e.id=p_event_id AND s.published;
+    AND h.discarded_at IS NULL AND (h.expires_at IS NULL OR h.expires_at>statement_timestamp()) AND e.id=p_event_id AND s.published;
 $$;
 
 CREATE FUNCTION public.backtest_journal_is_readable(p_run_id uuid,p_workflow_id uuid,p_user_id uuid,p_generation uuid)
@@ -425,6 +425,7 @@ RETURNS boolean LANGUAGE sql STABLE SET search_path='' AS $$
     JOIN public.workflows w ON w.id=h.workflow_id AND w.user_id=h.user_id
     WHERE h.run_id=p_run_id AND h.workflow_id=p_workflow_id AND h.user_id=p_user_id
       AND h.generation=p_generation AND h.discarded_at IS NULL
+      AND (h.expires_at IS NULL OR h.expires_at>statement_timestamp())
   );
 $$;
 
@@ -488,7 +489,7 @@ DECLARE h public.backtest_history_archives; s public.backtest_history_archive_se
 BEGIN
   SELECT * INTO h FROM public.backtest_history_archives WHERE run_id=p_run_id AND generation=p_generation
     AND spool_id=p_spool_id FOR UPDATE;
-  IF NOT FOUND OR h.format_version<>2 OR h.discarded_at IS NOT NULL THEN RETURN NULL; END IF;
+  IF NOT FOUND OR h.format_version<>2 OR h.discarded_at IS NOT NULL OR h.expires_at<=clock_timestamp() THEN RETURN NULL; END IF;
   IF h.transport='direct' THEN
     IF h.capture_state<>'capturing' OR NOT EXISTS (
       SELECT 1 FROM public.direct_backtest_leases WHERE run_id=p_run_id AND expires_at>clock_timestamp()
@@ -537,7 +538,7 @@ DECLARE h public.backtest_history_archives; s public.backtest_history_archive_se
 BEGIN
   SELECT * INTO h FROM public.backtest_history_archives WHERE run_id=p_run_id AND generation=p_generation
     AND spool_id=p_spool_id FOR UPDATE;
-  IF NOT FOUND OR h.format_version<>2 OR h.discarded_at IS NOT NULL THEN RETURN false; END IF;
+  IF NOT FOUND OR h.format_version<>2 OR h.discarded_at IS NOT NULL OR h.expires_at<=clock_timestamp() THEN RETURN false; END IF;
   SELECT * INTO s FROM public.backtest_history_archive_segments WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
   IF NOT FOUND OR s.claim_token<>p_claim THEN RETURN false; END IF;
   IF s.published THEN RETURN true; END IF;
@@ -573,7 +574,8 @@ DECLARE
 BEGIN
   EXECUTE format($query$
     WITH allowed AS MATERIALIZED (
-      SELECT h.generation,h.discarded_at FROM public.backtest_history_archives h
+      SELECT h.generation,(h.discarded_at IS NULL AND coalesce(h.expires_at>statement_timestamp(),true)) AS readable
+      FROM public.backtest_history_archives h
       JOIN public.workflow_runs r ON (r.id,r.workflow_id,r.initiated_by)=(h.run_id,h.workflow_id,h.user_id)
       JOIN public.workflows w ON w.id=h.workflow_id AND w.user_id=h.user_id
       WHERE h.run_id=$1 AND h.workflow_id=$2 AND h.user_id=$3 AND h.format_version=2
@@ -583,7 +585,7 @@ BEGIN
       FROM (
         SELECT s.segment_index,s.first_sequence,s.event_count,s.object_bytes,s.object_key,s.directory,s.%3$I AS bound
         FROM allowed a JOIN public.backtest_history_archive_segments s ON s.run_id=$1 AND s.generation=a.generation
-        WHERE a.discarded_at IS NULL AND s.published AND s.directory IS NOT NULL
+        WHERE a.readable AND s.published AND s.directory IS NOT NULL
           AND ($4 IS NULL OR s.%2$I >= $4) AND ($5 IS NULL OR s.%1$I <= $5)
           AND ($6 IS NULL OR (CASE WHEN $7 THEN s.%2$I >= $6 ELSE s.%1$I <= $6 END))
           AND s.segment_index<$10 AND ($8 IS NULL OR (s.%3$I,s.segment_index) %5$s ($8,$9))
@@ -604,7 +606,8 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path='' AS $$
   JOIN public.workflows w ON w.id=h.workflow_id AND w.user_id=h.user_id
   JOIN public.backtest_history_archive_segments s ON (s.run_id,s.generation)=(h.run_id,h.generation)
   WHERE h.run_id=p_run_id AND h.workflow_id=p_workflow_id AND h.user_id=p_user_id AND h.format_version=2
-    AND h.discarded_at IS NULL AND s.published AND s.directory IS NOT NULL
+    AND h.discarded_at IS NULL AND (h.expires_at IS NULL OR h.expires_at>statement_timestamp())
+    AND s.published AND s.directory IS NOT NULL
     AND s.first_sequence<=p_sequence AND s.first_sequence+s.event_count>p_sequence
   ORDER BY s.first_sequence DESC LIMIT 1;
 $$;

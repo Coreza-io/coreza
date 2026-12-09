@@ -1,16 +1,61 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
-import { lstat, mkdir, open, opendir, realpath, rename, rm, statfs, unlink, type FileHandle } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, opendir, realpath, rename, rm, statfs, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { MAX_HISTORY_ROW_BYTES, type BarRow, type EncodedHistoryRow, type HistorySink } from "./HistorySink";
 import {
-  checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, replaceMetadata,
+  checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, readJournalFile, replaceMetadata,
   segmentFooter, syncDirectory, writeFrames, type JournalBinding, type RunBinding,
 } from "./JournalFormat";
 import { journalManifest, privateDirectory, recoverJournalRun, type RecoveredJournal } from "./JournalRecovery";
 
 const MIB = 1024 * 1024;
 const OWNER = ".owner";
+// Linux ext2/3/4, XFS and Btrfs on a local persistent volume.
+const LOCAL_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e]);
+
+async function lockSpool(directory: string, spoolId: string) {
+  const fsType = (await statfs(directory)).type >>> 0;
+  if (process.platform !== "linux" || !LOCAL_FILESYSTEMS.has(fsType)) {
+    throw new Error("Backtest journal requires a supported local Linux filesystem");
+  }
+  const owner = join(directory, OWNER);
+  await mkdir(owner, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
+  // A regular .owner file belongs to the previous protocol and requires exclusive maintenance.
+  if (!(await lstat(owner)).isDirectory()) throw new Error("Backtest journal has a legacy owner marker");
+  await privateDirectory(owner);
+  const lock = await open(join(owner, "lock"), constants.O_RDWR | constants.O_CREAT
+    | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const stat = await lock.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
+      throw new Error("Invalid backtest journal spool lock");
+    }
+    // File descriptor 3 shares Node's open file description. Closing the helper's
+    // copy leaves the lock held until Node closes its copy or the process exits.
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("/usr/bin/flock", ["--nonblock", "--exclusive", "3"], {
+        stdio: ["ignore", "ignore", "ignore", lock.fd],
+      });
+      child.once("error", reject);
+      child.once("close", code => code === 0 ? resolve() : reject(new Error("Backtest journal spool lock is unavailable")));
+    });
+    const volumeIdPath = join(owner, "spool-id");
+    const volumeId = await readJournalFile(volumeIdPath, MAX_METADATA_BYTES).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (volumeId && volumeId.toString() !== spoolId) throw new Error("Backtest journal spool ID does not match its volume");
+    // Commit an ID for an existing volume only after all run bindings have been checked.
+    await syncDirectory(directory);
+    return { lock, identified: Boolean(volumeId) };
+  } catch (error) {
+    await lock.close();
+    throw error;
+  }
+}
 
 export interface SpoolOptions {
   directory: string;
@@ -34,7 +79,7 @@ export class HistoryJournalSpool {
   private closing?: Promise<void>;
   private corrupt = false;
 
-  private constructor(private readonly options: Readonly<Required<SpoolOptions>>) {}
+  private constructor(private readonly options: Readonly<Required<SpoolOptions>>, private readonly lock: FileHandle) {}
 
   static async open(
     options: SpoolOptions, onRecovered?: (run: RecoveredJournal) => void, onCorrupt?: (runId: string) => void,
@@ -53,14 +98,9 @@ export class HistoryJournalSpool {
     }
     if (await realpath(config.directory) !== config.directory) throw new Error("Backtest spool path contains a symlink");
     await privateDirectory(config.directory);
-    const spool = new HistoryJournalSpool(config);
-    const lock = await open(join(config.directory, OWNER), CREATE_FILE, 0o600).catch(error => {
-      if (error.code === "EEXIST") throw new Error("Backtest journal spool already has an owner");
-      throw error;
-    });
+    const { lock, identified } = await lockSpool(config.directory, config.spoolId);
+    const spool = new HistoryJournalSpool(config, lock);
     try {
-      await lock.close();
-      await syncDirectory(config.directory);
       for await (const entry of await opendir(config.directory)) {
         if (entry.name === OWNER) continue;
         if (entry.isDirectory() && entry.name.endsWith(".acked") && journalUuid(entry.name.slice(0, -6))) {
@@ -69,7 +109,8 @@ export class HistoryJournalSpool {
         }
         if (!entry.isDirectory() || !journalUuid(entry.name)) throw new Error("Unexpected entry in backtest journal spool");
         try {
-          const run = await recoverJournalRun(join(config.directory, entry.name), entry.name, config.spoolId);
+          const run = await recoverJournalRun(join(config.directory, entry.name), entry.name, config.spoolId,
+            (bytes, write) => spool.writeWithFreeSpace(bytes, write));
           spool.usedBytes += run.diskBytes;
           onRecovered?.(run);
         } catch (error) {
@@ -77,6 +118,11 @@ export class HistoryJournalSpool {
           spool.corrupt = true;
           onCorrupt(entry.name);
         }
+      }
+      if (!spool.corrupt && !identified) {
+        const owner = join(config.directory, OWNER);
+        await rm(join(owner, "spool-id.tmp"), { force: true });
+        await replaceMetadata(owner, "spool-id", Buffer.from(config.spoolId));
       }
       return spool;
     } catch (error) {
@@ -103,6 +149,7 @@ export class HistoryJournalSpool {
     });
     this.active.add(runId);
     let journal: DurableHistoryJournal | undefined;
+    let sourceEvents: number | null = null;
     let released = false;
     const release = async (failedReservation = 0) => {
       if (released) return;
@@ -123,6 +170,7 @@ export class HistoryJournalSpool {
       binding: identity,
       createSink: (metrics: BacktestHistoryMetrics, onFailure: (error: unknown) => void) => {
         if (released || journal) throw new Error("Backtest history activation has already used its journal");
+        sourceEvents = metrics.expectedSourceEvents;
         return journal = new DurableHistoryJournal(
           identity, this.options, metrics, onFailure,
           bytes => {
@@ -132,6 +180,7 @@ export class HistoryJournalSpool {
           (bytes, write) => this.writeWithFreeSpace(bytes, write), release,
         );
       },
+      get sourceEvents() { return sourceEvents; },
       get seal() { return journal?.sealMetadata; },
       close: async () => {
         if (journal) await journal.close(false);
@@ -142,6 +191,24 @@ export class HistoryJournalSpool {
 
   get directory(): string { return this.options.directory; }
   get spoolId(): string { return this.options.spoolId; }
+
+  async recoverInactiveRun(runId: string): Promise<RecoveredJournal> {
+    if (!journalUuid(runId) || this.active.has(runId)) throw new Error("Cannot recover an active backtest journal");
+    const directory = join(this.directory, runId);
+    const before = await journalDiskBytes(directory);
+    let reserved = 0;
+    try {
+      return await recoverJournalRun(directory, runId, this.spoolId, (bytes, write) => {
+        if (bytes > this.options.maxSpoolBytes - this.usedBytes) throw new Error("Backtest history recovery requires spool capacity");
+        // Charge during the write, including while another producer is admitting rows.
+        reserved = bytes;
+        this.usedBytes += bytes;
+        return this.writeWithFreeSpace(bytes, write);
+      });
+    } finally {
+      this.usedBytes += await journalDiskBytes(directory) - before - reserved;
+    }
+  }
 
   async *inactiveRuns(onCleanupFailure: (runId: string) => void): AsyncGenerator<string> {
     const retryRemoval = (name: string) => this.removeAcknowledged(name).catch(() => onCleanupFailure(name.slice(0, -6)));
@@ -196,12 +263,7 @@ export class HistoryJournalSpool {
 
   close(): Promise<void> {
     if (this.active.size) throw new Error("Close active backtest journals before releasing their spool");
-    return this.closing ??= this.releaseOwner();
-  }
-
-  private async releaseOwner(): Promise<void> {
-    await unlink(join(this.options.directory, OWNER));
-    await syncDirectory(this.options.directory);
+    return this.closing ??= this.lock.close();
   }
 
   private async writeWithFreeSpace(bytes: number, write: () => Promise<void>): Promise<void> {
@@ -277,6 +339,7 @@ class DurableHistoryJournal implements HistorySink {
     private readonly releaseRun: (failedReservation: number) => Promise<void>,
   ) {
     this.directory = join(options.directory, binding.runId);
+    metrics.sinkMode = "journal";
     metrics.batchProfile = { name: "journal", rows: options.batchRows, bytes: options.batchBytes, ageMs: options.syncMs };
     metrics.effectiveBatchProfile = "journal";
     metrics.admissionMode = "actual";
@@ -311,7 +374,7 @@ class DurableHistoryJournal implements HistorySink {
         await this.initialize();
         if (this.segment) await this.seal(this.segment);
         const manifest = journalManifest(this.binding, this.measurements.segments, this.sealedEvents,
-          complete && !this.failed && !this.incomplete);
+          complete && !this.failed && !this.incomplete, this.metrics.expectedSourceEvents);
         await this.writeMetadata("manifest.json", manifest);
         this.sealMetadata = manifest;
       } finally {
@@ -345,7 +408,7 @@ class DurableHistoryJournal implements HistorySink {
 
   private async initialize(): Promise<void> {
     if (this.initialized) return;
-    const bytes = Buffer.from(JSON.stringify(this.binding));
+    const bytes = Buffer.from(JSON.stringify({ ...this.binding, sourceEvents: this.metrics.expectedSourceEvents }));
     // Keep space for the terminal manifest even after row admission reaches its quota.
     this.charge(bytes.length + MAX_METADATA_BYTES);
     await this.store(bytes.length + MAX_METADATA_BYTES, async () => {
@@ -366,6 +429,7 @@ class DurableHistoryJournal implements HistorySink {
       this.charge(frame.length + (this.segment ? 0 : MAX_METADATA_BYTES));
       const segment = this.segment ??= { firstSequence: this.nextSequence, events: 0, bytes: 0, hash: createHash("sha256") };
       this.nextSequence++;
+      this.metrics.acceptedArchiveRows++;
       this.incomplete ||= !success;
       segment.events++;
       segment.bytes += frame.length;
@@ -408,7 +472,9 @@ class DurableHistoryJournal implements HistorySink {
     for (const frame of this.frames) segment.hash.update(frame);
     this.metrics.submittedRows += this.frames.length;
     this.measurements.appends++;
-    this.measurements.appendMs += performance.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
+    this.measurements.appendMs += elapsed;
+    this.metrics.journalAppendMs += elapsed;
     this.frames = [];
     this.bufferedBytes = 0;
     this.dirty = true;
@@ -436,7 +502,9 @@ class DurableHistoryJournal implements HistorySink {
     // Release only the unused part of the reservation. Retained bytes stay charged.
     this.charge(footer.length - MAX_METADATA_BYTES);
     this.sealedEvents += segment.events;
+    this.metrics.archiveRawBytes += segment.bytes + footer.length;
     this.metrics.acknowledgedRows = this.sealedEvents;
+    this.metrics.locallyDurableRows = this.sealedEvents;
   }
 
   private segmentPath(state: "open" | "sealed"): string {
@@ -453,7 +521,9 @@ class DurableHistoryJournal implements HistorySink {
     }
     this.dirty = false;
     this.measurements.segmentSyncs++;
-    this.measurements.segmentSyncMs += performance.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
+    this.measurements.segmentSyncMs += elapsed;
+    this.metrics.journalSyncMs += elapsed;
   }
 
   private async store(bytes: number, write: () => Promise<void>): Promise<void> {

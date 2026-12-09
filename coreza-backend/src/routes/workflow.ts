@@ -148,12 +148,8 @@ const historyQuery = z.object({
   barFrom: z.string().datetime({ offset: true }).optional(), barTo: z.string().datetime({ offset: true }).optional(),
   hideWarmup: z.literal("1").optional(),
   afterTime: z.string().datetime({ offset: true }).optional(), afterId: z.string().uuid().optional(),
-  scanTime: z.string().datetime({ offset: true }).optional(),
-  scanIndex: z.coerce.number().int().min(0).max(2147483647).optional(),
-  scanThrough: z.coerce.number().int().min(0).max(2147483647).optional(),
-}).strict().refine(value => Boolean(value.afterTime) === Boolean(value.afterId)
-  && Boolean(value.scanTime) === (value.scanIndex !== undefined)
-  && Boolean(value.scanTime) === (value.scanThrough !== undefined));
+  continuation: z.string().max(512).optional(),
+}).strict().refine(value => Boolean(value.afterTime) === Boolean(value.afterId));
 
 router.get("/:workflowId/backtest-history/:runId", async (req, res, next) => {
   const disconnected = new AbortController();

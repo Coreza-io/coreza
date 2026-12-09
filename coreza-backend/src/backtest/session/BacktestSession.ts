@@ -180,11 +180,20 @@ export class BacktestSession {
     private readonly historySink?: HistorySinkFactory,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
+      // Archive activations start at the beginning of their aligned input. Count the
+      // source once, independently of either engine and of the producer's cursor.
+      let expectedSourceEvents: number | null = null;
+      if (historySink) {
+        expectedSourceEvents = 0;
+        for (const { symbols, bars: symbolBars } of bars) {
+          for (const symbol of symbols) if (symbolBars[symbol]) expectedSourceEvents++;
+        }
+      }
       this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, historySink ?? ((metrics, onFailure) =>
         new BacktestHistoryWriter(
           { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
           metrics, onFailure, this.leaseToken,
-        )));
+        )), this.abortController.signal, expectedSourceEvents);
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;

@@ -18,12 +18,16 @@ CREATE TABLE public.backtest_history_archives (
   raw_archived_bytes bigint NOT NULL DEFAULT 0,
   stored_archived_bytes bigint NOT NULL DEFAULT 0,
   capture_state text NOT NULL DEFAULT 'capturing' CHECK (capture_state IN ('capturing','complete','incomplete','failed')),
+  source_events integer CHECK (source_events >= 0),
+  -- Expected archive coverage is the durable prefix, including for incomplete runs.
   expected_events integer CHECK (expected_events >= 0),
   expected_segments integer CHECK (expected_segments >= 0),
   archived_events integer NOT NULL DEFAULT 0,
   archived_segments integer NOT NULL DEFAULT 0,
   archived_objects integer NOT NULL DEFAULT 0,
   archive_error boolean NOT NULL DEFAULT false,
+  quota_blocked boolean NOT NULL DEFAULT false,
+  admission_held_bytes bigint NOT NULL DEFAULT 0 CHECK (admission_held_bytes >= 0),
   archive_attempts integer NOT NULL DEFAULT 0,
   archive_retry_at timestamptz,
   local_missing boolean NOT NULL DEFAULT false,
@@ -100,10 +104,11 @@ CREATE INDEX backtest_history_packs_started_max ON public.backtest_history_archi
 CREATE INDEX backtest_history_packs_bar_min ON public.backtest_history_archive_segments (run_id,generation,bar_min,segment_index) WHERE published AND directory IS NOT NULL;
 CREATE INDEX backtest_history_packs_bar_max ON public.backtest_history_archive_segments (run_id,generation,bar_max DESC,segment_index) WHERE published AND directory IS NOT NULL;
 
--- Reserved when an object is first claimed and released after verified physical deletion.
+-- Object charges survive until verified removal. Admission holds cover unused capacity.
 CREATE TABLE public.backtest_history_archive_usage (
   user_id uuid PRIMARY KEY,
-  reserved_bytes bigint NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0)
+  reserved_bytes bigint NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0),
+  admission_bytes bigint NOT NULL DEFAULT 0 CHECK (admission_bytes >= 0)
 );
 ALTER TABLE public.backtest_history_archive_usage ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.backtest_history_archive_usage FROM PUBLIC, anon, authenticated, service_role;
@@ -115,6 +120,21 @@ REVOKE ALL ON public.backtest_history_archives, public.backtest_history_archive_
   public.backtest_history_archive_events FROM PUBLIC, anon, authenticated, service_role;
 GRANT SELECT ON public.backtest_history_archives, public.backtest_history_archive_segments,
   public.backtest_history_archive_events TO service_role;
+
+-- Lifecycle updates already hold the run row before taking the tenant usage row.
+CREATE FUNCTION public.release_backtest_history_admission() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+BEGIN
+  IF NEW.admission_held_bytes>0 AND (NEW.discarded_at IS NOT NULL OR NEW.archived_at IS NOT NULL OR NEW.local_missing) THEN
+    UPDATE public.backtest_history_archive_usage SET admission_bytes=admission_bytes-NEW.admission_held_bytes
+      WHERE user_id=NEW.user_id;
+    NEW.admission_held_bytes := 0;
+  END IF;
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION public.release_backtest_history_admission() FROM PUBLIC, anon, authenticated;
+CREATE TRIGGER release_backtest_history_admission BEFORE UPDATE OF archived_at,discarded_at,local_missing
+  ON public.backtest_history_archives FOR EACH ROW EXECUTE FUNCTION public.release_backtest_history_admission();
 
 CREATE FUNCTION public.open_direct_backtest_journal(
   p_run_id uuid, p_workflow_id uuid, p_user_id uuid, p_owner_token uuid,
@@ -134,9 +154,10 @@ END $$;
 
 CREATE FUNCTION public.finish_direct_backtest_journal(
   p_run_id uuid, p_workflow_id uuid, p_user_id uuid, p_owner_token uuid,
-  p_status text, p_message text, p_result jsonb, p_generation uuid, p_seal jsonb
+  p_status text, p_message text, p_result jsonb, p_generation uuid, p_seal jsonb, p_source_events integer DEFAULT NULL
 ) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE outcome text; h public.backtest_history_archives;
+  source_count integer := coalesce(p_source_events,(p_seal->>'sourceEvents')::integer);
 BEGIN
   -- The existing RPC acquires user, workflow, parent and lease locks and preserves cancellation.
   outcome := public.finish_direct_backtest(p_run_id,p_workflow_id,p_user_id,p_owner_token,p_status,p_message,p_result);
@@ -151,13 +172,18 @@ BEGIN
     OR p_seal->>'generation' IS DISTINCT FROM h.generation::text OR p_seal->>'spoolId' IS DISTINCT FROM h.spool_id::text
     OR p_seal->>'state' IS NULL OR p_seal->>'state' NOT IN ('complete','incomplete')
     OR (p_seal->>'events')::integer IS NULL OR (p_seal->>'segments')::integer IS NULL
+    OR (p_seal->>'events')::integer<0 OR (p_seal->>'segments')::integer<0
     OR (p_seal->>'lastSequence')::bigint IS DISTINCT FROM (p_seal->>'events')::bigint-1
     OR ((p_seal->>'events')::integer=0) IS DISTINCT FROM ((p_seal->>'segments')::integer=0)
+    OR (p_source_events IS NOT NULL AND (p_seal->>'sourceEvents')::integer IS DISTINCT FROM p_source_events)
+    OR (source_count IS NOT NULL AND source_count<(p_seal->>'events')::integer)
+    OR (h.source_events IS NOT NULL AND source_count IS DISTINCT FROM h.source_events)
+    OR (h.format_version=2 AND p_seal->>'state'='complete' AND source_count IS DISTINCT FROM (p_seal->>'events')::integer)
   ) THEN
     RAISE EXCEPTION 'Backtest journal seal does not match its generation' USING ERRCODE='22023';
   END IF;
   IF outcome = 'success' AND p_seal->>'state' IS DISTINCT FROM 'complete' THEN
-    RAISE EXCEPTION 'Successful journal capture requires a durable local seal' USING ERRCODE='22023';
+    RAISE EXCEPTION 'Successful history capture requires a complete seal' USING ERRCODE='22023';
   END IF;
   IF h.transport='direct' AND p_seal->>'state'='complete' AND (
     (p_seal->>'events')::integer IS DISTINCT FROM h.archived_events
@@ -166,7 +192,8 @@ BEGIN
     RAISE EXCEPTION 'Direct capture has unacknowledged archive data' USING ERRCODE='22023';
   END IF;
   UPDATE public.backtest_history_archives
-    SET expected_events=CASE WHEN h.transport='direct' THEN archived_events ELSE (p_seal->>'events')::integer END,
+    SET source_events=coalesce(source_count,source_events),
+      expected_events=CASE WHEN h.transport='direct' THEN archived_events ELSE (p_seal->>'events')::integer END,
       expected_segments=CASE WHEN h.transport='direct' THEN archived_segments ELSE (p_seal->>'segments')::integer END,
       capture_state=CASE WHEN p_seal IS NULL THEN 'failed'
         WHEN p_seal->>'state'='complete' THEN 'complete' ELSE 'incomplete' END,
@@ -184,21 +211,27 @@ END $$;
 
 -- The spool uses this after lease recovery or an unconfirmed finalization. It cannot change execution status.
 CREATE FUNCTION public.reconcile_backtest_journal(
-  p_run_id uuid, p_generation uuid, p_spool_id uuid, p_events integer, p_segments integer, p_complete boolean
+  p_run_id uuid, p_generation uuid, p_spool_id uuid, p_events integer, p_segments integer, p_complete boolean,
+  p_source_events integer DEFAULT NULL
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE outcome text;
 BEGIN
+  IF p_source_events IS NOT NULL AND p_source_events<p_events THEN
+    RAISE EXCEPTION 'Recovered journal exceeds its expected source coverage' USING ERRCODE='22023';
+  END IF;
   SELECT p.status INTO outcome FROM public.workflow_runs p JOIN public.backtest_history_archives h
     ON (p.id,p.workflow_id,p.initiated_by)=(h.run_id,h.workflow_id,h.user_id)
     WHERE h.run_id=p_run_id AND h.generation=p_generation AND h.spool_id=p_spool_id
       AND p.status IN ('success','failed','cancelled') FOR KEY SHARE OF p;
   IF NOT FOUND THEN RETURN false; END IF;
   UPDATE public.backtest_history_archives SET
-    capture_state=CASE WHEN p_complete THEN 'complete' WHEN capture_state='failed' AND p_events=0 THEN 'failed' ELSE 'incomplete' END,
-    expected_events=p_events, expected_segments=p_segments,
+    capture_state=CASE WHEN p_complete AND (format_version=1 OR p_source_events=p_events) THEN 'complete'
+      WHEN p_events=0 THEN 'failed' ELSE 'incomplete' END,
+    source_events=coalesce(p_source_events,source_events), expected_events=p_events, expected_segments=p_segments,
     archived_at=CASE WHEN p_segments=0 AND p_events=0 THEN clock_timestamp() END,
     expires_at=coalesce(expires_at,clock_timestamp()+make_interval(days => retention_days))
     WHERE run_id=p_run_id AND generation=p_generation AND spool_id=p_spool_id AND discarded_at IS NULL
+      AND (source_events IS NULL OR p_source_events IS NULL OR source_events=p_source_events)
       AND expected_events IS NULL AND archived_events=0;
   RETURN FOUND;
 END $$;
@@ -276,12 +309,15 @@ BEGIN
 END $$;
 
 CREATE FUNCTION public.backtest_journal_archive_progress(
-  p_run_id uuid, p_generation uuid, p_spool_id uuid, p_local_removed boolean, p_failed boolean, p_missing boolean
+  p_run_id uuid, p_generation uuid, p_spool_id uuid, p_local_removed boolean, p_failed boolean, p_missing boolean,
+  p_quota_blocked boolean DEFAULT false
 ) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path='' AS $$
   UPDATE public.backtest_history_archives SET local_removed=local_removed OR p_local_removed,
     archive_error=discarded_at IS NULL AND archived_at IS NULL AND p_failed,
+    quota_blocked=discarded_at IS NULL AND archived_at IS NULL AND p_quota_blocked,
     archive_attempts=CASE WHEN discarded_at IS NULL AND p_failed THEN least(archive_attempts+1,7) ELSE 0 END,
-    archive_retry_at=CASE WHEN discarded_at IS NULL AND p_failed THEN
+    archive_retry_at=CASE WHEN discarded_at IS NULL AND p_quota_blocked THEN clock_timestamp()+interval '15 minutes'
+      WHEN discarded_at IS NULL AND p_failed THEN
       clock_timestamp()+(least(300,5*(2^archive_attempts))+random()*5)*interval '1 second' END,
     local_missing=discarded_at IS NULL AND p_missing AND archived_at IS NULL
   WHERE run_id=p_run_id AND generation=p_generation AND spool_id=p_spool_id;
@@ -431,11 +467,11 @@ $$;
 
 REVOKE ALL ON FUNCTION
   public.open_direct_backtest_journal(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid),
-  public.finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb),
-  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer,boolean),
+  public.finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb,integer),
+  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer,boolean,integer),
   public.claim_backtest_history_segment(uuid,uuid,uuid,jsonb,uuid),
   public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz),
-  public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean),
+  public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean,boolean),
   public.clear_backtest_journal(uuid,uuid,uuid),
   public.confirm_backtest_journal_cleanup(uuid,uuid,integer,boolean),
   public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid),
@@ -444,11 +480,11 @@ REVOKE ALL ON FUNCTION
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION
   public.open_direct_backtest_journal(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid),
-  public.finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb),
-  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer,boolean),
+  public.finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb,integer),
+  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer,boolean,integer),
   public.claim_backtest_history_segment(uuid,uuid,uuid,jsonb,uuid),
   public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz),
-  public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean),
+  public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean,boolean),
   public.clear_backtest_journal(uuid,uuid,uuid),
   public.confirm_backtest_journal_cleanup(uuid,uuid,integer,boolean),
   public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid),
@@ -458,23 +494,31 @@ GRANT EXECUTE ON FUNCTION
 CREATE FUNCTION public.open_direct_backtest_archive_v2(
   p_run_id uuid, p_workflow_id uuid, p_user_id uuid, p_owner_token uuid,
   p_revision bigint, p_name text, p_nodes jsonb, p_edges jsonb, p_clusters jsonb, p_bar_history boolean,
-  p_generation uuid, p_spool_id uuid, p_direct boolean, p_retention_days integer
+  p_generation uuid, p_spool_id uuid, p_direct boolean, p_retention_days integer,
+  p_quota bigint, p_admission_bytes bigint
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE scope jsonb;
 BEGIN
   IF p_retention_days IS NOT NULL AND p_retention_days NOT BETWEEN 1 AND 3650 THEN
     RAISE EXCEPTION 'Invalid archive retention window' USING ERRCODE='22023';
   END IF;
+  IF p_quota IS NULL OR p_admission_bytes IS NULL OR p_admission_bytes<1 OR p_admission_bytes>p_quota THEN
+    RAISE EXCEPTION 'Invalid backtest archive admission limit' USING ERRCODE='22023';
+  END IF;
   scope := public.open_direct_backtest_journal(p_run_id,p_workflow_id,p_user_id,p_owner_token,
     p_revision,p_name,p_nodes,p_edges,p_clusters,p_bar_history,p_generation,p_spool_id);
   UPDATE public.backtest_history_archives SET format_version=2,
     transport=CASE WHEN p_direct THEN 'direct' ELSE 'journal' END,local_removed=p_direct,
-    retention_days=p_retention_days WHERE run_id=p_run_id;
+    retention_days=p_retention_days,admission_held_bytes=p_admission_bytes WHERE run_id=p_run_id;
+  INSERT INTO public.backtest_history_archive_usage (user_id) VALUES (p_user_id) ON CONFLICT DO NOTHING;
+  UPDATE public.backtest_history_archive_usage SET admission_bytes=admission_bytes+p_admission_bytes
+    WHERE user_id=p_user_id AND reserved_bytes<=p_quota-admission_bytes-p_admission_bytes;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Backtest archive user byte quota exceeded' USING ERRCODE='P1025'; END IF;
   RETURN scope;
 END $$;
 
 CREATE FUNCTION public.claim_backtest_history_pack(
-  p_run_id uuid,p_generation uuid,p_spool_id uuid,p_segment jsonb,p_claim uuid,p_quota bigint
+  p_run_id uuid,p_generation uuid,p_spool_id uuid,p_segment jsonb,p_claim uuid,p_quota bigint,p_owner_token uuid DEFAULT NULL
 ) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE h public.backtest_history_archives; s public.backtest_history_archive_segments;
   idx integer := (p_segment->>'index')::integer;
@@ -485,15 +529,27 @@ DECLARE h public.backtest_history_archives; s public.backtest_history_archive_se
   raw integer := (p_segment->>'rawBytes')::integer;
   dir jsonb := p_segment->'directory';
   blocks integer := jsonb_array_length(dir->'blocks');
+  source_count integer := (p_segment->>'sourceEvents')::integer;
+  covered bigint;
   key text;
 BEGIN
+  -- Direct operations lock the parent before the archive, in finish/clear order.
+  IF p_owner_token IS NOT NULL THEN
+    PERFORM 1 FROM public.workflow_runs WHERE id=p_run_id AND status='running' FOR SHARE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+  END IF;
   SELECT * INTO h FROM public.backtest_history_archives WHERE run_id=p_run_id AND generation=p_generation
     AND spool_id=p_spool_id FOR UPDATE;
   IF NOT FOUND OR h.format_version<>2 OR h.discarded_at IS NOT NULL OR h.expires_at<=clock_timestamp() THEN RETURN NULL; END IF;
   IF h.transport='direct' THEN
     IF h.capture_state<>'capturing' OR NOT EXISTS (
-      SELECT 1 FROM public.direct_backtest_leases WHERE run_id=p_run_id AND expires_at>clock_timestamp()
+      SELECT 1 FROM public.direct_backtest_leases WHERE run_id=p_run_id
+        AND owner_token=p_owner_token AND expires_at>clock_timestamp()
     ) THEN RETURN NULL; END IF;
+    IF source_count IS NULL OR source_count<first_seq::bigint+n
+      OR (h.source_events IS NOT NULL AND source_count IS DISTINCT FROM h.source_events) THEN
+      RAISE EXCEPTION 'Backtest archive pack exceeds its expected source coverage' USING ERRCODE='22023';
+    END IF;
   ELSIF h.capture_state='capturing' OR h.expected_events IS NULL THEN RETURN NULL;
   END IF;
   SELECT * INTO s FROM public.backtest_history_archive_segments WHERE run_id=p_run_id
@@ -517,10 +573,13 @@ BEGIN
        OR (idx+blocks=h.expected_segments) IS DISTINCT FROM (first_seq::bigint+n=h.expected_events)))
   THEN RAISE EXCEPTION 'Backtest archive pack is outside its limits' USING ERRCODE='22023'; END IF;
 
+  covered := least(h.admission_held_bytes,b);
   INSERT INTO public.backtest_history_archive_usage (user_id) VALUES (h.user_id) ON CONFLICT DO NOTHING;
-  UPDATE public.backtest_history_archive_usage SET reserved_bytes=reserved_bytes+b
-    WHERE user_id=h.user_id AND reserved_bytes<=p_quota-b;
-  IF NOT FOUND THEN RAISE EXCEPTION 'Backtest archive user byte quota exceeded' USING ERRCODE='P0001'; END IF;
+  UPDATE public.backtest_history_archive_usage SET reserved_bytes=reserved_bytes+b,admission_bytes=admission_bytes-covered
+    WHERE user_id=h.user_id AND reserved_bytes<=p_quota-admission_bytes-(b-covered);
+  IF NOT FOUND THEN RAISE EXCEPTION 'Backtest archive user byte quota exceeded' USING ERRCODE='P1025'; END IF;
+  UPDATE public.backtest_history_archives SET admission_held_bytes=admission_held_bytes-covered,
+    source_events=coalesce(source_events,source_count) WHERE run_id=p_run_id;
   key := h.user_id::text||'/'||p_run_id::text||'/'||p_generation::text||'/'||sid::text||'.pack';
   INSERT INTO public.backtest_history_archive_segments (run_id,generation,segment_index,segment_id,
     first_sequence,event_count,object_bytes,object_hash,payload_hash,directory,raw_bytes,
@@ -532,26 +591,35 @@ BEGIN
 END $$;
 
 CREATE FUNCTION public.publish_backtest_history_pack(
-  p_run_id uuid,p_generation uuid,p_spool_id uuid,p_index integer,p_claim uuid,p_verified_at timestamptz
+  p_run_id uuid,p_generation uuid,p_spool_id uuid,p_index integer,p_claim uuid,p_verified_at timestamptz,
+  p_owner_token uuid DEFAULT NULL
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE h public.backtest_history_archives; s public.backtest_history_archive_segments; blocks integer;
 BEGIN
+  IF p_owner_token IS NOT NULL THEN
+    PERFORM 1 FROM public.workflow_runs WHERE id=p_run_id AND status='running' FOR SHARE;
+    IF NOT FOUND THEN RETURN false; END IF;
+  END IF;
   SELECT * INTO h FROM public.backtest_history_archives WHERE run_id=p_run_id AND generation=p_generation
     AND spool_id=p_spool_id FOR UPDATE;
   IF NOT FOUND OR h.format_version<>2 OR h.discarded_at IS NOT NULL OR h.expires_at<=clock_timestamp() THEN RETURN false; END IF;
   SELECT * INTO s FROM public.backtest_history_archive_segments WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
   IF NOT FOUND OR s.claim_token<>p_claim THEN RETURN false; END IF;
+  IF h.transport='direct' AND (h.capture_state<>'capturing' OR NOT EXISTS (
+    SELECT 1 FROM public.direct_backtest_leases WHERE run_id=p_run_id
+      AND owner_token=p_owner_token AND expires_at>clock_timestamp()
+  )) THEN RETURN false; END IF;
   IF s.published THEN RETURN true; END IF;
-  IF s.claim_until<=clock_timestamp() OR s.segment_index<>h.archived_segments OR s.first_sequence<>h.archived_events
-    OR (h.transport='direct' AND (h.capture_state<>'capturing' OR NOT EXISTS (
-      SELECT 1 FROM public.direct_backtest_leases WHERE run_id=p_run_id AND expires_at>clock_timestamp()
-    ))) THEN RETURN false; END IF;
+  IF s.claim_until<=clock_timestamp() OR s.segment_index<>h.archived_segments OR s.first_sequence<>h.archived_events THEN
+    RETURN false;
+  END IF;
   blocks := jsonb_array_length(s.directory->'blocks');
   UPDATE public.backtest_history_archive_segments SET published=true
     WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
   UPDATE public.backtest_history_archives SET archived_events=archived_events+s.event_count,
     archived_segments=archived_segments+blocks, archived_objects=archived_objects+1, raw_archived_bytes=raw_archived_bytes+s.raw_bytes,
-    stored_archived_bytes=stored_archived_bytes+s.object_bytes,archive_error=false,archive_attempts=0,archive_retry_at=NULL,local_missing=false,
+    stored_archived_bytes=stored_archived_bytes+s.object_bytes,archive_error=false,quota_blocked=false,
+    archive_attempts=0,archive_retry_at=NULL,local_missing=false,
     storage_verified_at=least(p_verified_at,clock_timestamp()),
     archived_at=CASE WHEN archived_segments+blocks=expected_segments AND archived_events+s.event_count=expected_events
       THEN clock_timestamp() END
@@ -615,14 +683,14 @@ $$;
 CREATE INDEX backtest_history_packs_sequence ON public.backtest_history_archive_segments (run_id,generation,first_sequence)
   WHERE published AND directory IS NOT NULL;
 
-REVOKE ALL ON FUNCTION public.open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer),
-  public.claim_backtest_history_pack(uuid,uuid,uuid,jsonb,uuid,bigint),
-  public.publish_backtest_history_pack(uuid,uuid,uuid,integer,uuid,timestamptz),
+REVOKE ALL ON FUNCTION public.open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer,bigint,bigint),
+  public.claim_backtest_history_pack(uuid,uuid,uuid,jsonb,uuid,bigint,uuid),
+  public.publish_backtest_history_pack(uuid,uuid,uuid,integer,uuid,timestamptz,uuid),
   public.page_backtest_history_packs(uuid,uuid,uuid,boolean,boolean,timestamptz,timestamptz,timestamptz,timestamptz,integer,integer),
   public.locate_backtest_history_pack(uuid,uuid,uuid,integer) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer),
-  public.claim_backtest_history_pack(uuid,uuid,uuid,jsonb,uuid,bigint),
-  public.publish_backtest_history_pack(uuid,uuid,uuid,integer,uuid,timestamptz),
+GRANT EXECUTE ON FUNCTION public.open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer,bigint,bigint),
+  public.claim_backtest_history_pack(uuid,uuid,uuid,jsonb,uuid,bigint,uuid),
+  public.publish_backtest_history_pack(uuid,uuid,uuid,integer,uuid,timestamptz,uuid),
   public.page_backtest_history_packs(uuid,uuid,uuid,boolean,boolean,timestamptz,timestamptz,timestamptz,timestamptz,integer,integer),
   public.locate_backtest_history_pack(uuid,uuid,uuid,integer) TO service_role;
 

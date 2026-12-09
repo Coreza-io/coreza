@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { ArchivePackBuilder } from "./ArchivePack";
-import { historyByteLimit, publishArchivePack } from "./ArchivePublisher";
+import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
 import { reserveDirectHistoryArchive } from "./DirectHistoryArchive";
 import logger from "../../../utils/logger";
 import { HistoryJournalSpool, type JournalActivation } from "./DurableHistoryJournal";
@@ -17,25 +17,27 @@ type ArchiveIdentity = Pick<ArchiveRun, "run_id" | "generation" | "spool_id">;
 let worker: HistoryArchiveWorker | undefined;
 
 export type ArchiveActivation = (JournalActivation & { transport: "journal" } | ReturnType<typeof reserveDirectHistoryArchive>)
-  & { retentionDays: number | null };
+  & { retentionDays: number | null; quota: number; admissionBytes: number };
 
-export function reserveBacktestJournal(binding: RunBinding, enabled: boolean, signal: AbortSignal): ArchiveActivation | undefined {
+export function reserveBacktestJournal(binding: RunBinding, enabled: boolean, ownerToken: string): ArchiveActivation | undefined {
   const mode = process.env.BACKTEST_HISTORY_SINK ?? "database";
   if (!enabled || mode === "database") return;
   if (!worker) throw new Error("Backtest history archive is unavailable");
   const quota = historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
+  const maxRunBytes = historyByteLimit("BACKTEST_HISTORY_MAX_RUN_BYTES");
+  const admission = { quota, admissionBytes: Math.min(quota, maxRunBytes) };
   const configuredRetention = process.env.BACKTEST_HISTORY_RETENTION_DAYS;
   const retentionDays = configuredRetention ? Number(configuredRetention) : null;
   if (retentionDays !== null && (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650)) {
     throw new Error("Invalid BACKTEST_HISTORY_RETENTION_DAYS");
   }
   if (mode === "direct_archive") {
-    const activation = reserveDirectHistoryArchive(binding, quota, historyByteLimit("BACKTEST_HISTORY_MAX_RUN_BYTES"), signal);
-    return Object.assign(activation, { retentionDays });
+    const activation = reserveDirectHistoryArchive(binding, quota, maxRunBytes, ownerToken);
+    return Object.assign(activation, { ...admission, retentionDays });
   }
   if (!worker.spool) throw new Error("Backtest history journal spool is unavailable");
   // Preserve the spool's live seal getter.
-  return Object.assign(worker.spool.reserveJournal(binding), { transport: "journal" as const, retentionDays });
+  return Object.assign(worker.spool.reserveJournal(binding), { ...admission, transport: "journal" as const, retentionDays });
 }
 
 export async function startBacktestHistoryArchive(): Promise<void> {
@@ -47,7 +49,7 @@ export async function startBacktestHistoryArchive(): Promise<void> {
     throw new Error("BACKTEST_HISTORY_SPOOL_DIR is required for journal history");
   }
   if (mode !== "database") historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
-  const { error } = await journalDb.from("backtest_history_archives").select("format_version").limit(0)
+  const { error } = await journalDb.from("backtest_history_archives").select("source_events,quota_blocked").limit(0)
     .abortSignal(AbortSignal.timeout(10_000));
   if (error) throw new Error("Backtest history archive migration is required");
   const spool = directory ? await HistoryJournalSpool.open({
@@ -162,10 +164,11 @@ class HistoryArchiveWorker {
       if (!run.discarded_at && run.archive_retry_at && Date.parse(run.archive_retry_at) > Date.now()) continue;
       try {
         await this.archive(spool, run, signal);
-      } catch {
+      } catch (error) {
         if (signal.aborted) return;
-        logger.warn({ runId, archivedSegments: run.archived_segments }, "Backtest history archival will retry");
-        await this.progress(run, false, true, signal).catch(() => {});
+        const quotaBlocked = error instanceof ArchiveQuotaError;
+        logger.warn({ runId, archivedSegments: run.archived_segments, quotaBlocked }, "Backtest history archival will retry");
+        await this.progress(run, false, true, signal, false, quotaBlocked).catch(() => {});
       }
     }
   }
@@ -194,9 +197,10 @@ class HistoryArchiveWorker {
         .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)])).maybeSingle();
       if (error) throw new Error("Backtest parent status is unavailable");
       if (!parent || !terminal.includes(parent.status)) return;
-      const recovered = await recoverJournalRun(directory, run.run_id, run.spool_id);
+      const recovered = await spool.recoverInactiveRun(run.run_id);
       if (!await journalRpc<boolean>("reconcile_backtest_journal", {
         ...scope, p_events: recovered.sealedEvents, p_segments: recovered.segments, p_complete: recovered.state === "complete",
+        p_source_events: recovered.sourceEvents,
       }, signal)) return;
       run.expected_events = recovered.sealedEvents;
       run.expected_segments = recovered.segments;
@@ -217,8 +221,8 @@ class HistoryArchiveWorker {
       if (await exists(join(directory, `${expectedSegments}.sealed`))) {
         throw new Error("Local backtest history extends beyond the confirmed archive range");
       }
-      if (await exists(join(directory, `${expectedSegments}.open`))) {
-        // A partial segment may hold the only surviving copy of its events.
+      if (await exists(join(directory, `${expectedSegments}.open`)) || await exists(join(directory, "recovery.quarantine"))) {
+        // Keep the private recovery evidence until this history is cleared or expires.
         if (run.archive_error) await this.progress(run, false, false, signal);
         return;
       }
@@ -284,22 +288,29 @@ class HistoryArchiveWorker {
     }
   }
 
-  private progress(run: ArchiveIdentity, removed: boolean, failed: boolean, signal: AbortSignal, missing = false) {
+  private progress(run: ArchiveIdentity, removed: boolean, failed: boolean, signal: AbortSignal, missing = false, quotaBlocked = false) {
     return journalRpc<void>("backtest_journal_archive_progress", {
       p_run_id: run.run_id, p_generation: run.generation, p_spool_id: run.spool_id,
-      p_local_removed: removed, p_failed: failed, p_missing: missing,
+      p_local_removed: removed, p_failed: failed, p_missing: missing, p_quota_blocked: quotaBlocked,
     }, signal);
   }
 
   private async detectMissingJournals(spool: HistoryJournalSpool, signal: AbortSignal): Promise<void> {
-    let query = journalDb.from("backtest_history_archives").select("run_id,generation,spool_id").eq("spool_id", spool.spoolId)
-      .is("archived_at", null).is("discarded_at", null).gt("expected_events", 0).eq("local_missing", false);
+    let query = journalDb.from("backtest_history_archives").select("run_id,generation,spool_id,expected_events").eq("spool_id", spool.spoolId)
+      .is("archived_at", null).is("discarded_at", null).eq("local_missing", false);
     if (this.checkedUntil) query = query.gt("run_id", this.checkedUntil);
     const { data, error } = await query.order("run_id").limit(16)
       .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (error) throw new Error("Backtest archive backlog is unavailable");
     for (const run of data ?? []) {
-      if (!await exists(join(spool.directory, run.run_id))) {
+      if (!await spool.isRemovalComplete(run.run_id)) continue;
+      if (run.expected_events === null) {
+        // Reconciliation is allowed only after the execution parent is terminal.
+        if (await journalRpc<boolean>("reconcile_backtest_journal", {
+          p_run_id: run.run_id, p_generation: run.generation, p_spool_id: run.spool_id,
+          p_events: 0, p_segments: 0, p_complete: false,
+        }, signal)) await this.progress(run, true, false, signal);
+      } else if (run.expected_events > 0) {
         logger.error({ runId: run.run_id }, "Backtest history journal is missing from its configured spool");
         await this.progress(run, false, false, signal, true);
       }

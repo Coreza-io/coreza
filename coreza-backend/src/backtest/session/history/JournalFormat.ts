@@ -131,8 +131,8 @@ export async function readJournalFile(path: string, maxBytes: number): Promise<B
 
 export function readSegment(
   raw: Buffer, binding: JournalBinding, segment: number, firstSequence: number, sealed: boolean,
-  onRow?: (row: Record<string, unknown>, sequence: number) => void,
-  onSeal?: (hash: string) => void,
+  onRow?: (row: Record<string, unknown>, sequence: number, endOffset: number) => void,
+  onSeal?: (hash: string, recovered: boolean) => void,
 ): number {
   let offset = 0;
   let events = 0;
@@ -149,11 +149,11 @@ export function readSegment(
         || !matchesMetadata(value, segmentFooter(binding, segment, firstSequence, events, offset, hash))) {
         throw new Error("Invalid backtest history segment footer or checksum");
       }
-      onSeal?.(hash);
+      onSeal?.(hash, value.recovered === true);
       return events;
     }
     checkRow(value, binding, firstSequence + events);
-    onRow?.(value as Record<string, unknown>, firstSequence + events);
+    onRow?.(value as Record<string, unknown>, firstSequence + events, end + 1);
     events++;
     offset = end + 1;
   }

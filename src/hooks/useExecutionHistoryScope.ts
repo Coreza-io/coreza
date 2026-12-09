@@ -11,7 +11,7 @@ export interface ExecutionHistoryScope {
   status: string;
   historyCleared?: boolean;
   journal?: {
-    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "missing" | "clearing" | "cleared" | "expired";
+    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "quota_blocked" | "missing" | "clearing" | "cleared" | "expired";
     captureState: "capturing" | "complete" | "incomplete" | "failed";
     archivedEvents: number;
     expectedEvents: number | null;

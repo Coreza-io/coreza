@@ -377,11 +377,14 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     cancellationPoll?.unref();
     try {
       const resolver = new ParameterResolver([backtestInitNode]);
+      const createHistorySink = lease?.historySink;
+      const historySink: HistorySinkFactory | undefined = createHistorySink && ((metrics, onFailure, sessionSignal) =>
+        createHistorySink(metrics, onFailure, signal ? AbortSignal.any([signal, sessionSignal]) : sessionSignal));
       const context = {
         userId, workflowId, runId, nodes, edges, abortSignal: signal, persistence: "database" as const,
         logBacktestExecutionHistory: typeof barHistory === "boolean" ? barHistory : undefined,
         leaseToken: lease?.token,
-        historySink: lease?.historySink,
+        historySink,
         resolveNodeParameters: (node: WorkflowNode, input: unknown) => resolver.resolve(node, input, () => ({})),
       };
       const result = await backtestExecutor.execute(backtestInitNode, backtestInitNode?.values || {}, context);

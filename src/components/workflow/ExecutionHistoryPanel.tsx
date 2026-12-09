@@ -111,6 +111,7 @@ interface ExecutionHistoryPanelProps {
   loading: boolean;
   getDuration: (execution: ExecutionSummary) => string;
   hasMore: boolean;
+  continuingSearch: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
   filters: ExecutionHistoryFilterValues;
@@ -134,6 +135,7 @@ export function ExecutionHistoryPanel({
   loading,
   getDuration,
   hasMore,
+  continuingSearch,
   loadingMore,
   onLoadMore,
   filters,
@@ -162,6 +164,7 @@ export function ExecutionHistoryPanel({
     incomplete: "History is incomplete",
     failed: "History capture failed",
     retrying: "History upload will retry",
+    quota_blocked: "History upload is waiting for archive quota",
     missing: "Local history is unavailable",
     clearing: "Clearing history",
     cleared: "History cleared",
@@ -282,9 +285,9 @@ export function ExecutionHistoryPanel({
               {runScope ? `${runScope.kind === "live" ? "Live" : "Backtest"} · ${getStatusLabel(runScope.status)}` : "No active executions"}
             </div>
             {journal && (
-              <p className={cn("mt-1 text-xs", ["incomplete", "failed", "retrying", "missing"].includes(journal.state) || journal.captureState === "incomplete" ? "text-destructive" : "text-muted-foreground")} role="status">
+              <p className={cn("mt-1 text-xs", ["incomplete", "failed", "retrying", "quota_blocked", "missing"].includes(journal.state) || journal.captureState === "incomplete" ? "text-destructive" : "text-muted-foreground")} role="status">
                 {journalLabel}
-                {["uploading", "retrying"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
+                {["uploading", "retrying", "quota_blocked"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
                 {journal.expectedEvents !== null && ` · ${journal.archivedEvents.toLocaleString()} of ${journal.expectedEvents.toLocaleString()} events`}
               </p>
             )}
@@ -598,7 +601,7 @@ export function ExecutionHistoryPanel({
             </Alert>
           ) : executions.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground text-sm">
-              {journal ? "No archived executions to show" : "No executions yet"}
+              {continuingSearch ? "More archives remain to search" : journal ? "No archived executions to show" : "No executions yet"}
             </div>
           ) : (
             <>
@@ -625,26 +628,24 @@ export function ExecutionHistoryPanel({
               ) : (
                 executions.map((execution) => renderExecutionRow(execution))
               )}
-              {hasMore && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="w-full mt-2"
-                  onClick={onLoadMore}
-                  disabled={loadingMore}
-                  aria-label="Load more executions"
-                >
-                  {loadingMore ? (
-                    <>
-                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      Loading...
-                    </>
-                  ) : (
-                    "Load more"
-                  )}
-                </Button>
-              )}
             </>
+          )}
+          {hasMore && !error && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="w-full mt-2"
+              onClick={onLoadMore}
+              disabled={loading || loadingMore}
+              aria-label={continuingSearch ? "Continue searching archived executions" : "Load more executions"}
+            >
+              {loadingMore ? (
+                <>
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  Loading...
+                </>
+              ) : continuingSearch ? "Continue search" : "Load more"}
+            </Button>
           )}
         </div>
       </div>

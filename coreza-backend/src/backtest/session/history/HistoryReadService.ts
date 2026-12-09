@@ -1,7 +1,8 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { createError } from "../../../middleware/errorHandler";
 import { checkRow, decodeJournalJson, journalObject } from "./JournalFormat";
 import { journalDb, journalRpc, type ArchiveEvent, type ArchiveRun, type ArchiveSegment } from "./JournalDatabase";
-import { invalidatePackedHistory, listPackedHistory, readPackedEvent, type RowOrder } from "./PackedHistoryRead";
+import { invalidatePackedHistory, listPackedHistory, readPackedEvent, type PackCursor, type RowOrder } from "./PackedHistoryRead";
 import { downloadArchiveObject } from "./JournalStorage";
 
 type HistoryOwner = { userId: string; workflowId: string; runId: string };
@@ -44,6 +45,7 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
     : run.discarded_at ? "clearing"
     : run.capture_state === "capturing" ? (executionTerminal ? "incomplete" : "capturing")
     : run.local_missing ? "missing"
+    : run.quota_blocked ? "quota_blocked"
     : run.archive_error ? "retrying"
     : run.expected_segments !== null && run.expected_segments > run.archived_segments ? "uploading"
     : run.capture_state === "complete" && run.expected_events === run.archived_events
@@ -62,7 +64,7 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
   }
   return {
     state, captureState: run.capture_state, archivedEvents: unavailable ? 0 : run.archived_events,
-    expectedEvents: unavailable ? null : run.expected_events,
+    expectedEvents: unavailable ? null : run.source_events ?? run.expected_events,
     storageVerifiedAt: unavailable ? null : run.storage_verified_at,
     archivedAt: unavailable ? null : run.archived_at,
     expiresAt: unavailable ? null : run.expires_at,
@@ -76,6 +78,28 @@ function scopeArgs(owner: HistoryOwner) {
   return { p_run_id: owner.runId, p_workflow_id: owner.workflowId, p_user_id: owner.userId };
 }
 
+function signHistoryCursor(payload: string, owner: HistoryOwner, generation: string, options: HistoryPage): Buffer {
+  const key = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) throw createError("Backtest history continuation is unavailable", 503);
+  const { userId, workflowId, runId } = owner;
+  const { status, ascending, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmup, afterTime, afterId } = options;
+  return createHmac("sha256", key).update(JSON.stringify([
+    "backtest-history-continuation-v1", userId, workflowId, runId, generation,
+    status, ascending, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmup, afterTime, afterId, payload,
+  ])).digest();
+}
+
+function readHistoryCursor(token: string, owner: HistoryOwner, generation: string, options: HistoryPage): PackCursor {
+  const [payload, encodedSignature] = token.split(".");
+  if (!/^[\w-]+\.[\w-]{43}$/.test(token)) throw createError("Invalid backtest history continuation", 400);
+  const signature = Buffer.from(encodedSignature, "base64url");
+  const expected = signHistoryCursor(payload, owner, generation, options);
+  if (signature.length !== expected.length || !timingSafeEqual(signature, expected)) {
+    throw createError("Invalid or stale backtest history continuation", 400);
+  }
+  return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as PackCursor;
+}
+
 function summary(event: ArchiveEvent, owner: HistoryOwner) {
   return {
     id: event.id, workflow_id: owner.workflowId, initiated_by: owner.userId, status: event.status,
@@ -86,14 +110,21 @@ function summary(event: ArchiveEvent, owner: HistoryOwner) {
   };
 }
 
-export async function listJournalHistory(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
+export async function listJournalHistory(owner: HistoryOwner, options: HistoryPage & { continuation?: string }, signal: AbortSignal) {
   const run = await journalRun(owner, signal);
   if (run.discarded_at || historyExpired(run)) return { rows: [], unavailable: true };
   if (run.format_version === 2) {
-    const parent = options.scanTime || options.barSymbol || options.barFrom || options.barTo
+    const scan = options.continuation && readHistoryCursor(options.continuation, owner, run.generation, options);
+    const parent = scan || options.barSymbol || options.barFrom || options.barTo
       ? [] : await listLegacyHistory(owner, options, signal);
-    return listPackedHistory(owner, run.generation, run.archived_segments, options, signal, parent);
+    const { more, ...page } = await listPackedHistory(owner, run.generation, run.archived_segments,
+      scan ? { ...options, scanTime: scan.time, scanIndex: scan.index, scanThrough: scan.through } : options, signal, parent);
+    if (!more) return page;
+    const payload = Buffer.from(JSON.stringify(more)).toString("base64url");
+    return { ...page, more: { token: `${payload}.${signHistoryCursor(payload, owner, run.generation, options).toString("base64url")}`,
+      nextBound: more.nextBound } };
   }
+  if (options.continuation) throw createError("Invalid backtest history continuation", 400);
   return { rows: await listLegacyHistory(owner, options, signal) };
 }
 
@@ -157,10 +188,11 @@ export async function readJournalEvent(owner: HistoryOwner, eventId: string, sig
   if (activeDetails >= 4) throw createError("Backtest history is busy. Try again shortly", 503);
   activeDetails++;
   try {
-    if (sequence !== undefined) {
-      const run = await journalRun(owner, signal);
-      if (run.discarded_at || historyExpired(run)) throw createError("Backtest history event was not found", 404);
-      if (run.format_version === 2) return await readPackedEvent(owner, run.generation, eventId, sequence, signal);
+    const run = await journalRun(owner, signal);
+    if (run.discarded_at || historyExpired(run)) throw createError("Backtest history event was not found", 404);
+    if (run.format_version === 2) {
+      if (sequence === undefined) throw createError("Archived backtest event details require its sequence", 400);
+      return await readPackedEvent(owner, run.generation, eventId, sequence, signal);
     }
     return await loadJournalEvent(owner, eventId, signal);
   } finally {

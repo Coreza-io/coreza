@@ -10,6 +10,20 @@ const LATENCY_OVERFLOW_BUCKET = 17; // Buckets 0–16 have upper limits of 2^buc
 type BarStatus = "success" | "failed" | "cancelled";
 
 export class BacktestHistoryMetrics {
+  sinkMode: "database" | "journal" | "direct_archive" = "database";
+  expectedSourceEvents: number | null = null;
+  acceptedArchiveRows = 0;
+  locallyDurableRows = 0;
+  remotelyPublishedRows = 0;
+  archiveRawBytes = 0;
+  archiveStoredBytes = 0;
+  archiveIndexBytes = 0;
+  archiveUploadBytes = 0;
+  archiveVerificationBytes = 0;
+  archiveRpcAttempts = 0;
+  archiveEncodeMs = 0;
+  journalAppendMs = 0;
+  journalSyncMs = 0;
   readonly alignedTimestamps = { warmup: 0, strategy: 0 };
   readonly eligibleSymbolInvocations = { warmup: 0, strategy: 0 };
   readonly capturedSymbolInvocations = { warmup: 0, strategy: 0 };
@@ -60,6 +74,7 @@ export class BacktestHistoryMetrics {
   maxBatchLatencyMs = 0;
   peakSampledHeapBytes = 0;
   peakSampledRssBytes = 0;
+  peakSampledExternalBytes = 0;
   observedNodeBytes = 0;
   untrackedNodeInvocations = 0;
   largestNodeSnapshot: { nodeId: string; bytes: number } | null = null;
@@ -102,9 +117,10 @@ export class BacktestHistoryMetrics {
   }
 
   sampleProcessMemory(): void {
-    const { heapUsed, rss } = process.memoryUsage();
+    const { heapUsed, rss, external } = process.memoryUsage();
     this.peakSampledHeapBytes = Math.max(this.peakSampledHeapBytes, heapUsed);
     this.peakSampledRssBytes = Math.max(this.peakSampledRssBytes, rss);
+    this.peakSampledExternalBytes = Math.max(this.peakSampledExternalBytes, external);
   }
 
   summary() {
@@ -112,6 +128,8 @@ export class BacktestHistoryMetrics {
     const { nodeSizes, latencyBuckets, ...totals } = this;
     return {
       ...totals,
+      missingDurableRows: this.expectedSourceEvents === null ? null : Math.max(0,
+        this.expectedSourceEvents - (this.sinkMode === "journal" ? this.locallyDurableRows : this.remotelyPublishedRows)),
       writerServiceMs: this.writeAttemptMs + this.retryDelayMs,
       unconfirmedRows: this.submittedRows - this.acknowledgedRows - this.confirmedRejectedRows,
       producedButUnsubmittedRows: this.producedRows - this.submittedRows,
@@ -185,8 +203,11 @@ export class BacktestBarHistory {
     private readonly workflowId: string,
     private readonly userId: string,
     createSink: HistorySinkFactory,
+    signal: AbortSignal,
+    expectedSourceEvents: number | null,
   ) {
-    this.writer = createSink(this.metrics, error => this.recordFailure(error));
+    this.metrics.expectedSourceEvents = expectedSourceEvents;
+    this.writer = createSink(this.metrics, error => this.recordFailure(error), signal);
     this.metrics.sampleProcessMemory();
   }
 
@@ -257,9 +278,8 @@ export class BacktestBarHistory {
   }
 
   close(complete = false): Promise<void> {
-    const { warmup, strategy } = this.metrics.eligibleSymbolInvocations;
-    if (complete && this.sequence !== warmup + strategy) {
-      this.recordFailure(new Error("Captured history count does not match eligible symbol events"));
+    if (complete && this.metrics.producedRows !== this.metrics.expectedSourceEvents) {
+      this.recordFailure(new Error("Captured history count does not match the aligned source events"));
     }
     return this.writer.close(complete && !this.failure);
   }

@@ -52,10 +52,16 @@ async function main() {
         first, MAX_ARCHIVE_BYTES);
       detailDecodeMs += performance.now() - started;
       if (!decoded.equals(firstBlock)) throw new Error("Archive codec changed serialized capture bytes");
-      started = performance.now();
-      for (const range of [...packed.directory.blocks.slice(1), packed.directory.index]) {
-        await decodeArchiveRange(packed.bytes.subarray(range.offset, range.offset + range.bytes), range, MAX_ARCHIVE_BYTES);
+      for (const [offset, range] of packed.directory.blocks.slice(1).entries()) {
+        const original = await readJournalFile(join(directory, `${pack.index + offset + 1}.sealed`), MAX_ARCHIVE_BYTES);
+        started = performance.now();
+        const decoded = await decodeArchiveRange(packed.bytes.subarray(range.offset, range.offset + range.bytes), range, MAX_ARCHIVE_BYTES);
+        verifyMs += performance.now() - started;
+        if (!decoded.equals(original)) throw new Error("Archive codec changed serialized capture bytes");
       }
+      started = performance.now();
+      const range = packed.directory.index;
+      await decodeArchiveRange(packed.bytes.subarray(range.offset, range.offset + range.bytes), range, MAX_ARCHIVE_BYTES);
       verifyMs += performance.now() - started;
       rawBytes += packed.rawBytes;
       storedBytes += packed.bytes.length;

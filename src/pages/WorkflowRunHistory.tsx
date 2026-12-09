@@ -54,6 +54,7 @@ export default function WorkflowRunHistory() {
           }}
           executions={history.executions} loading={run.loading || history.loading}
           getDuration={history.getDuration} hasMore={history.hasMore} loadingMore={history.loadingMore}
+          continuingSearch={history.continuingSearch}
           onLoadMore={history.loadMore} filters={filters} onApplyFilters={setFilters}
           timezone={timezone} error={run.error ?? history.error}
         />

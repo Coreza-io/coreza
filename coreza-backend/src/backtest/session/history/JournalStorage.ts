@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { journalUuid, MAX_METADATA_BYTES } from "./JournalFormat";
 import { MAX_HISTORY_ROW_BYTES } from "./HistorySink";
 
@@ -33,7 +34,7 @@ function storageRequest(path: string, options: RequestInit, signal?: AbortSignal
 }
 
 async function readVerifiedObject(path: string, bytes: number, hash: string, signal?: AbortSignal, payload?: Buffer,
-  range?: { offset: number; total: number }): Promise<void> {
+  range?: { offset: number; total: number }, metrics?: BacktestHistoryMetrics): Promise<void> {
   const bounds = range && `${range.offset}-${range.offset + bytes - 1}`;
   const response = await storageRequest(path, {
     method: "GET", headers: bounds ? { Range: `bytes=${bounds}` } : undefined,
@@ -50,6 +51,7 @@ async function readVerifiedObject(path: string, bytes: number, hash: string, sig
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (metrics) metrics.archiveVerificationBytes += value.length;
       if (received + value.length > bytes) throw new Error("Backtest archive object exceeds its manifest size");
       digest.update(value);
       payload?.set(value, received);
@@ -80,9 +82,13 @@ export async function downloadArchiveRange(
   return payload;
 }
 
-export async function uploadArchiveObject(key: string, bytes: Buffer, hash: string, signal: AbortSignal): Promise<void> {
+export async function uploadArchiveObject(
+  key: string, bytes: Buffer, hash: string, signal: AbortSignal, metrics?: BacktestHistoryMetrics,
+): Promise<void> {
   if (!bytes.length || bytes.length > MAX_PACK_BYTES) throw new Error("Backtest archive exceeds its object limit");
   const path = `${BUCKET}/${objectPath(key)}`;
+  signal.throwIfAborted();
+  if (metrics) metrics.archiveUploadBytes += bytes.length;
   const response = await storageRequest(path, {
     method: "POST", headers: { "Content-Type": "application/octet-stream", "x-upsert": "false" },
     body: bytes as unknown as RequestInit["body"],
@@ -97,7 +103,7 @@ export async function uploadArchiveObject(key: string, bytes: Buffer, hash: stri
   }
   // Packed history needs ranged reads. Verify Storage's range response before publishing its index.
   const range = key.endsWith(".pack") ? { offset: 0, total: bytes.length } : undefined;
-  await readVerifiedObject(path, bytes.length, hash, signal, undefined, range);
+  await readVerifiedObject(path, bytes.length, hash, signal, undefined, range, metrics);
 }
 
 async function isMissingObject(path: string, signal: AbortSignal): Promise<boolean> {

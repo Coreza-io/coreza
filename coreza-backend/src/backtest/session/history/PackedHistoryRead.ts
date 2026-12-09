@@ -131,15 +131,24 @@ export async function listPackedHistory(
     const key = (row: RowOrder) => canonicalTime((bar ? row.bar_time : row.started_at) ?? row.started_at);
     const rows = parentRows.map(row => ({ ...row, started_at: canonicalTime(row.started_at) })).slice(0, 20);
     const ordered = rows.map(row => ({ row, time: key(row) }));
-    let more: PackCursor | undefined;
-    for (let i = 0; i < Math.min(8, packs.length); i++) {
-      const pack = packs[i];
+    let scanned = 0;
+    let decodedBytes = 0;
+    let settled = false;
+    const scanStartedAt = performance.now();
+    for (; scanned < Math.min(8, packs.length); scanned++) {
+      const pack = packs[scanned];
       if (ordered.length === 20) {
         const bound = canonicalTime(pack.bound);
         const last = ordered[19].time;
-        if (options.ascending ? bound > last : bound < last) break;
+        if (options.ascending ? bound > last : bound < last) {
+          settled = true;
+          break;
+        }
       }
       const directory = locateArchiveRanges(pack.directory, pack.object_bytes, pack.first_sequence, pack.event_count);
+      if (scanned && (decodedBytes + directory.index.rawBytes > 2 * PACK_INDEX_BYTES
+        || performance.now() - scanStartedAt >= 2500)) break;
+      decodedBytes += directory.index.rawBytes;
       const index = decodeJournalJson(await readRange(pack, directory.index, PACK_INDEX_BYTES, signal));
       if (!Array.isArray(index) || index.length !== pack.event_count) throw new Error("Invalid backtest archive index");
       for (let offset = 0; offset < index.length; offset++) {
@@ -168,10 +177,12 @@ export async function listPackedHistory(
         else ordered.splice(position, 0, candidate);
         if (ordered.length > 20) ordered.pop();
       }
-      if (i === 7 && packs.length > 8) {
-        more = { time: pack.bound, index: pack.segment_index, through, nextBound: packs[8].bound };
-      }
     }
+    const lastPack = packs[scanned - 1];
+    const nextPack = packs[scanned];
+    const more: PackCursor | undefined = !settled && lastPack && nextPack
+      ? { time: lastPack.bound, index: lastPack.segment_index, through, nextBound: nextPack.bound }
+      : undefined;
     if (!await archiveReadable(owner, generation, signal)) return { rows: [], unavailable: true };
     return { rows: ordered.map(candidate => candidate.row), more };
   } catch (error) {

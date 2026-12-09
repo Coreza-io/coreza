@@ -30,7 +30,7 @@ async function main() {
     const journal = spool.createJournal(binding, metrics, onFailure);
     journalMetrics = journal.measurements;
     return journal;
-  });
+  }, new AbortController().signal, expectedEvents);
   const windows = new Map(SYMBOLS.map(symbol => [symbol, [] as Array<Record<string, number | string>>]));
   let finished = false;
   try {

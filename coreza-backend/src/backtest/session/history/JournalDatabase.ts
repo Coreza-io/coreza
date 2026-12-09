@@ -14,12 +14,14 @@ export type ArchiveRun = {
   raw_archived_bytes: number;
   stored_archived_bytes: number;
   capture_state: "capturing" | "complete" | "incomplete" | "failed";
+  source_events: number | null;
   expected_events: number | null;
   expected_segments: number | null;
   archived_events: number;
   archived_segments: number;
   archived_objects: number;
   archive_error: boolean;
+  quota_blocked: boolean;
   archive_retry_at: string | null;
   local_missing: boolean;
   storage_verified_at: string | null;

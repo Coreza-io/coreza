@@ -31,7 +31,7 @@ export class WorkflowRunRepository {
     for (let attempt = 1; attempt <= 3; attempt++) {
       const request = journal
         ? journalDb.rpc("finish_direct_backtest_journal", {
-          ...args, p_generation: journal.binding.generation, p_seal: journal.seal ?? null,
+          ...args, p_generation: journal.binding.generation, p_seal: journal.seal ?? null, p_source_events: journal.sourceEvents,
         })
         : journalDb.rpc("finish_direct_backtest", args);
       const { data, error } = await request.abortSignal(AbortSignal.timeout(5_000));

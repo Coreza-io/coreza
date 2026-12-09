@@ -157,7 +157,7 @@ export class WorkflowLifecycleService {
         const logHistory = workflow.backtest_execution_history_enabled === true;
         let journal;
         try {
-          journal = reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, logHistory, controller.signal);
+          journal = reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, logHistory, token);
         } catch {
           throw createError("Backtest history journal cannot admit this run", 503);
         }
@@ -178,10 +178,12 @@ export class WorkflowLifecycleService {
             ? journalDb.rpc("open_direct_backtest_archive_v2", {
               ...args, p_generation: journal.binding.generation, p_spool_id: journal.binding.spoolId,
               p_direct: journal.transport === "direct", p_retention_days: journal.retentionDays,
+              p_quota: journal.quota, p_admission_bytes: journal.admissionBytes,
             })
             : journalDb.rpc("open_direct_backtest", args);
           const { data, error } = await activation.abortSignal(AbortSignal.timeout(10_000));
           const scope = data as { barHistory?: boolean } | null;
+          if (error?.code === "P1025") throw createError("Backtest history byte quota cannot admit this run", 429);
           if (error?.code === "23505") throw createError(error.message, 409);
           if (error || !scope) {
             logger.error({ runId, code: error?.code }, "Direct backtest activation could not be confirmed");
@@ -233,6 +235,11 @@ export class WorkflowLifecycleService {
             executionError = error;
           }
           await journal?.close();
+          if (journal && result?.success && !executionError && journal.seal?.state !== "complete") {
+            const message = "Backtest history capture could not be confirmed complete";
+            executionError = new Error(message);
+            result = { ...result, success: false, error: { code: "BACKTEST_HISTORY_INCOMPLETE", message, phase: "execute" } };
+          }
           const outcome = await this.runRepo.finishDirectBacktest(owner,
             result?.success && !executionError ? "success" : "failed",
             executionError instanceof Error ? executionError.message : result?.error?.message ?? null,

@@ -1,5 +1,7 @@
 // Run without Jest or a database: npx tsx --test scripts/test-backtest-history-config.ts
 import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { historyDurabilityMode, resolveHistoryAdmission } from "../src/backtest/session/history/HistoryArchiveConfig";
 import { HistoryAdmissionError } from "../src/backtest/session/history/HistoryAdmissionError";
@@ -68,4 +70,14 @@ test("durability labels identify actual sink rather than process readiness", () 
   assert.equal(historyDurabilityMode("database"), "database");
   assert.equal(historyDurabilityMode("journal_archive"), "local_seal");
   assert.equal(historyDurabilityMode("direct_archive"), "remote_publication");
+});
+
+// Microsoft documents the TrustedInstaller SID at:
+// https://learn.microsoft.com/en-us/archive/msdn-magazine/2008/november/access-control-understanding-windows-file-and-registry-permissions
+test("Windows journal probe trusts the actual TrustedInstaller service SID", () => {
+  const source = readFileSync(join(__dirname, "../src/backtest/session/history/WindowsHistoryDirectory.ts"), "utf8");
+  const trusted = source.match(/\$trusted = @\([\s\S]*?\)\r?\n\$sid =/);
+  assert.ok(trusted, "Windows probe trusted principal list must exist");
+  const serviceSids = trusted[0].match(/S-1-5-80-(?:\d+-){4}\d+/g);
+  assert.deepEqual(serviceSids, ["S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"]);
 });

@@ -3,6 +3,7 @@ import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResu
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
 import { historyBarId, type BarRow, type EncodedHistoryRow, type HistorySink, type HistorySinkFactory } from "./history/HistorySink";
+import { historyDurabilityMode } from "./history/HistoryArchiveConfig";
 import type { LocalHistorySpool } from "./history/LocalHistorySpool";
 
 const MAX_NODE_METRICS = 64;
@@ -26,6 +27,7 @@ export class BacktestHistoryMetrics {
   archiveEncodeMs = 0;
   journalAppendMs = 0;
   journalSyncMs = 0;
+  journalSealMs = 0;
   readonly alignedTimestamps = { warmup: 0, strategy: 0 };
   readonly eligibleSymbolInvocations = { warmup: 0, strategy: 0 };
   readonly capturedSymbolInvocations = { warmup: 0, strategy: 0 };
@@ -130,6 +132,7 @@ export class BacktestHistoryMetrics {
     const { nodeSizes, latencyBuckets, ...totals } = this;
     return {
       ...totals,
+      durabilityMode: historyDurabilityMode(this.sinkMode === "journal" ? "journal_archive" : this.sinkMode),
       missingDurableRows: this.expectedSourceEvents === null ? null : Math.max(0,
         this.expectedSourceEvents - (this.sinkMode === "journal" ? this.locallyDurableRows : this.remotelyPublishedRows)),
       writerServiceMs: this.writeAttemptMs + this.retryDelayMs,

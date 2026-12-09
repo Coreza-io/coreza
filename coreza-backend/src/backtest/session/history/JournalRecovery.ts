@@ -18,7 +18,9 @@ export interface RecoveredJournal {
   recoveryReason?: "unsealed" | "invalid_frame_or_footer";
   segments: number;
   diskBytes: number;
-  allocatedBytes: number;
+  allocatedBytes: number | null;
+  spoolAllocatedBytes?: number;
+  spoolReusableBytes?: number;
 }
 
 export function journalManifest(binding: JournalBinding, segments: number, events: number, complete: boolean,
@@ -45,7 +47,7 @@ export async function privateDirectory(path: string) {
 export async function recoverJournalRun(directory: string, runId: string, spoolId: string,
   storeRecovery: (bytes: number, write: () => Promise<void>) => Promise<void> = (_bytes, write) => write(),
 ): Promise<RecoveredJournal> {
-  const recovered: RecoveredJournal = {
+  const recovered: RecoveredJournal & { allocatedBytes: number } = {
     runId, state: "incomplete", sealedEvents: 0, unsealedEvents: 0, segments: 0, sourceEvents: null,
     diskBytes: 0, allocatedBytes: (await privateDirectory(directory)).blocks * 512,
   };

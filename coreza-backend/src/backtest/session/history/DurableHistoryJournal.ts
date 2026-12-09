@@ -506,7 +506,9 @@ class DurableHistoryJournal implements HistorySink {
         if (this.segment) await this.seal(this.segment);
         const manifest = journalManifest(this.binding, this.measurements.segments, this.sealedEvents,
           complete && !this.failed && !this.incomplete, this.metrics.expectedSourceEvents);
+        const sealing = performance.now();
         await this.writeMetadata("manifest.json", manifest);
+        this.metrics.journalSealMs = performance.now() - sealing;
         this.sealMetadata = manifest;
       } finally {
         this.frames = [];

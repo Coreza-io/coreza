@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
 import { ArchivePackBuilder } from "./ArchivePack";
 import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
 import { historyDurabilityMode, resolveHistoryAdmission, type Admission, type ConfiguredMode } from "./HistoryArchiveConfig";
@@ -10,6 +12,8 @@ import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
 import { journalSegmentId, readSegment, type JournalBinding, type RunBinding } from "./JournalFormat";
 import { archiveHash, removeArchiveObject, uploadArchiveObject } from "./JournalStorage";
 import { matchesArchiveIdentity, type ArchiveRunIdentity, type JournalActivation, type LocalHistorySpool } from "./LocalHistorySpool";
+import { SqliteHistorySpool } from "./SqliteHistorySpool";
+import { WINDOWS_HISTORY_DATABASE } from "./WindowsHistoryDirectory";
 
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
@@ -46,7 +50,7 @@ export function backtestHistoryReadiness() {
   const readiness = stopping ? "stopping" : fault ? "unavailable" : ready ? "ready" : "starting";
   const effectiveHistorySink = readiness === "ready" ? admission?.mode ?? null : null;
   const cleanupFault = maintenanceError ?? worker?.cleanupFault;
-  const recoveryFault = worker?.spool?.corruption ?? worker?.packedUploadFault;
+  const recoveryFault = worker?.spool?.corruption ?? worker?.packedUploadFault ?? worker?.localSweepFault;
   return {
     configuredHistorySink: configuredMode,
     effectiveHistorySink,
@@ -88,22 +92,38 @@ export async function reserveBacktestJournal(
 export async function startBacktestHistoryArchive(): Promise<void> {
   const configured = process.env.BACKTEST_HISTORY_SINK ?? "database";
   const directory = process.env.BACKTEST_HISTORY_SPOOL_DIR;
-  const localDirectory = process.platform === "linux" ? directory : undefined;
+  const windows = process.platform === "win32";
+  let localDirectory = process.platform === "linux" ? directory : undefined;
   try {
     if (configured !== "database" && configured !== "journal" && configured !== "journal_archive" && configured !== "direct_archive") {
       throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SINK to database, direct_archive, or journal_archive.");
     }
     configuredMode = configured;
     admission = resolveHistoryAdmission(configured, process.platform, process.env);
-    if (admission.mode === "journal_archive" && !localDirectory) {
-      throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SPOOL_DIR to a private persistent Linux directory.");
+    if (admission.mode === "journal_archive") {
+      if (!directory) {
+        throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SPOOL_DIR to a private persistent directory.");
+      }
+      localDirectory = directory;
     }
   } catch (error) {
     admissionError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
   }
 
   if (directory && !localDirectory) {
-    spoolError = new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED", "Recover this local journal volume from a Linux backend.");
+    if (windows && /^[a-z]:[\\/]/i.test(directory)) {
+      // Recovery remains enabled for an existing native spool after disabling new Windows captures.
+      try {
+        await lstat(join(directory, WINDOWS_HISTORY_DATABASE));
+        localDirectory = directory;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") spoolError = backendUnavailable();
+      }
+    }
+    if (!localDirectory) {
+      spoolError ??= new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
+        "No compatible local journal could be opened for recovery. Use the spool's original backend and directory.");
+    }
   }
   const needsArchive = !admissionError && admission && admission.mode !== "database";
   if (needsArchive || localDirectory || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
@@ -114,16 +134,20 @@ export async function startBacktestHistoryArchive(): Promise<void> {
         logger.warn({ code: error.code }, "Backtest archive schema probe failed");
         throw new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE", "Confirm that the archive migration is applied and the database is reachable.");
       }
-      let spool: HistoryJournalSpool | undefined;
+      let spool: LocalHistorySpool | undefined;
       if (localDirectory && !stopping) {
         try {
-          spool = await HistoryJournalSpool.open({
+          const options = {
             directory: localDirectory,
             spoolId: process.env.BACKTEST_HISTORY_SPOOL_ID ?? "",
             maxSpoolBytes: Number(process.env.BACKTEST_HISTORY_MAX_SPOOL_BYTES),
             maxRunBytes: Number(process.env.BACKTEST_HISTORY_MAX_RUN_BYTES),
             minFreeBytes: Number(process.env.BACKTEST_HISTORY_MIN_FREE_BYTES),
-          }, runId => logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused"));
+          };
+          spool = windows ? await SqliteHistorySpool.open(options)
+            : await HistoryJournalSpool.open(options, runId => {
+              logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused");
+            });
         } catch (error) {
           spoolError = error instanceof HistoryAdmissionError ? error
             : new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The local journal spool could not open. Check directory permissions and volume availability.");
@@ -172,6 +196,7 @@ class HistoryArchiveWorker {
 
   cleanupReadiness: "starting" | "ready" | "degraded" = "starting";
   cleanupFault?: HistoryAdmissionError;
+  localSweepFault?: HistoryAdmissionError;
   readonly packedUploadFault?: HistoryAdmissionError;
 
   constructor(readonly spool?: LocalHistorySpool) {
@@ -212,9 +237,13 @@ class HistoryArchiveWorker {
     sweep.timer = setTimeout(() => {
       sweep.pending = sweep.run(signal).then(() => {
         sweep.failures = 0;
+        if (sweep.name === "upload") this.localSweepFault = undefined;
       }).catch(() => {
         if (!signal.aborted) logger.warn({ sweep: sweep.name }, "Backtest history archive sweep failed");
         sweep.failures = Math.min(4, sweep.failures + 1);
+        if (sweep.name === "upload" && sweep.failures >= 2) {
+          this.localSweepFault = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Local journal recovery will retry after repeated upload sweep errors.");
+        }
       }).finally(() => {
         const delay = Math.min(60_000, SCAN_INTERVAL_MS * 2 ** sweep.failures);
         this.schedule(sweep, delay + Math.random() * 1000);

@@ -23,10 +23,17 @@ export function resolveHistoryAdmission(
     throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_UNSUPPORTED_FALLBACK to none or database.");
   }
   if (mode === "database") return { mode, fallbackReason: null };
-  if (mode !== "direct_archive" && platform !== "linux") {
+  const windowsJournal = env.BACKTEST_HISTORY_WINDOWS_JOURNAL;
+  if (mode !== "direct_archive" && platform === "win32" && windowsJournal && windowsJournal !== "experimental") {
+    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_WINDOWS_JOURNAL to experimental or leave it unset.");
+  }
+  const nativeWindows = platform === "win32" && windowsJournal === "experimental";
+  if (mode !== "direct_archive" && platform !== "linux" && !nativeWindows) {
     if (fallback !== "database") {
       throw new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
-        "Journal history requires a Linux backend. Set BACKTEST_HISTORY_SINK to direct_archive or database on this platform.");
+        platform === "win32"
+          ? "Set BACKTEST_HISTORY_WINDOWS_JOURNAL=experimental to opt into Windows journal capture, or select direct_archive or database."
+          : "Journal history is unavailable on this platform. Select direct_archive or database.");
     }
     return { mode: "database", fallbackReason: "HISTORY_PLATFORM_UNSUPPORTED" };
   }

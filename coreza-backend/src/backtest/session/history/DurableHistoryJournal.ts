@@ -4,6 +4,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, opendir, realpath, rename, rm, statfs, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
+import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import { MAX_HISTORY_ROW_BYTES, type BarRow, type EncodedHistoryRow, type HistorySink } from "./HistorySink";
 import {
   checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, readJournalFile, replaceMetadata,
@@ -19,35 +20,44 @@ const LOCAL_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e]);
 async function lockSpool(directory: string, spoolId: string) {
   const fsType = (await statfs(directory)).type >>> 0;
   if (process.platform !== "linux" || !LOCAL_FILESYSTEMS.has(fsType)) {
-    throw new Error("Backtest journal requires a supported local Linux filesystem");
+    throw new HistoryAdmissionError("HISTORY_FILESYSTEM_UNSUPPORTED", "Use a local Linux journal volume formatted as ext2/3/4, XFS, or Btrfs.");
   }
   const owner = join(directory, OWNER);
   await mkdir(owner, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
   // A regular .owner file belongs to the previous protocol and requires exclusive maintenance.
-  if (!(await lstat(owner)).isDirectory()) throw new Error("Backtest journal has a legacy owner marker");
+  if (!(await lstat(owner)).isDirectory()) {
+    throw new HistoryAdmissionError("HISTORY_SPOOL_LOCKED", "The journal uses a legacy owner marker. Follow the exclusive spool maintenance procedure.", 409);
+  }
   await privateDirectory(owner);
   const lock = await open(join(owner, "lock"), constants.O_RDWR | constants.O_CREAT
     | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
     const stat = await lock.stat();
     if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
-      throw new Error("Invalid backtest journal spool lock");
+      throw new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH", "The journal lock must be a private file owned by the backend user.");
     }
     // File descriptor 3 shares Node's open file description. Closing the helper's
     // copy leaves the lock held until Node closes its copy or the process exits.
     await new Promise<void>((resolve, reject) => {
-      const child = spawn("/usr/bin/flock", ["--nonblock", "--exclusive", "3"], {
+      const child = spawn("/usr/bin/flock", ["--nonblock", "--conflict-exit-code", "75", "--exclusive", "3"], {
         stdio: ["ignore", "ignore", "ignore", lock.fd],
       });
-      child.once("error", reject);
-      child.once("close", code => code === 0 ? resolve() : reject(new Error("Backtest journal spool lock is unavailable")));
+      const unavailable = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The journal lock could not start. Check that util-linux flock is installed.");
+      child.once("error", () => reject(unavailable));
+      child.once("close", code => {
+        if (code === 0) resolve();
+        else if (code === 75) reject(new HistoryAdmissionError("HISTORY_SPOOL_LOCKED", "Another backend holds the journal spool lock.", 409));
+        else reject(unavailable);
+      });
     });
     const volumeIdPath = join(owner, "spool-id");
     const volumeId = await readJournalFile(volumeIdPath, MAX_METADATA_BYTES).catch(error => {
       if (error.code !== "ENOENT") throw error;
       return undefined;
     });
-    if (volumeId && volumeId.toString() !== spoolId) throw new Error("Backtest journal spool ID does not match its volume");
+    if (volumeId && volumeId.toString() !== spoolId) {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "Use the BACKTEST_HISTORY_SPOOL_ID already assigned to this volume.");
+    }
     // Commit an ID for an existing volume only after all run bindings have been checked.
     await syncDirectory(directory);
     return { lock, identified: Boolean(volumeId) };
@@ -94,9 +104,14 @@ export class HistoryJournalSpool {
       || !limit(config.maxActiveJournals, 4) || !limit(config.batchRows, 256)
       || !limit(config.batchBytes, 2 * MIB) || !limit(config.segmentBytes, MAX_HISTORY_ROW_BYTES)
       || !limit(config.segmentRows, 512) || config.batchBytes > config.segmentBytes || !limit(config.syncMs, 1000)) {
-      throw new Error("Invalid backtest history journal spool configuration");
+      throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set an absolute spool directory, a stable UUID, and valid journal byte limits.");
     }
-    if (await realpath(config.directory) !== config.directory) throw new Error("Backtest spool path contains a symlink");
+    const canonical = await realpath(config.directory).catch(() => {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH", "Configure an existing private journal directory accessible to the backend.");
+    });
+    if (canonical !== config.directory) {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH", "Use a canonical journal directory without symbolic links.");
+    }
     await privateDirectory(config.directory);
     const { lock, identified } = await lockSpool(config.directory, config.spoolId);
     const spool = new HistoryJournalSpool(config, lock);
@@ -107,7 +122,9 @@ export class HistoryJournalSpool {
           await spool.removeAcknowledged(entry.name);
           continue;
         }
-        if (!entry.isDirectory() || !journalUuid(entry.name)) throw new Error("Unexpected entry in backtest journal spool");
+        if (!entry.isDirectory() || !journalUuid(entry.name)) {
+          throw new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The journal root contains unexpected entries. Use the assigned journal directory.");
+        }
         try {
           const directory = join(config.directory, entry.name);
           // Establish the spool budget before the worker can stage recovery copies.
@@ -145,9 +162,16 @@ export class HistoryJournalSpool {
     if (!journalUuid(runId) || !journalUuid(workflowId) || !journalUuid(userId)) {
       throw new Error("Invalid backtest history run binding");
     }
-    if (this.corrupt || this.closing || this.active.has(runId) || this.active.size >= this.options.maxActiveJournals
-      || this.usedBytes >= this.options.maxSpoolBytes) {
-      throw new Error("Backtest journal spool cannot admit another run");
+    if (this.corrupt) throw journalCorruption();
+    if (this.closing) throw new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The journal spool is closing.");
+    if (this.active.has(runId)) {
+      throw new HistoryAdmissionError("HISTORY_CONCURRENCY_LIMIT", "This run already owns a journal.", 409);
+    }
+    if (this.active.size >= this.options.maxActiveJournals) {
+      throw new HistoryAdmissionError("HISTORY_CONCURRENCY_LIMIT", "Journal capacity is busy. Retry after an active capture finishes.", 429);
+    }
+    if (this.usedBytes >= this.options.maxSpoolBytes) {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_FULL", "The journal spool has reached its byte limit. Wait for archival or clear old history.", 429);
     }
     const identity: JournalBinding = Object.freeze({
       version: JOURNAL_VERSION, spoolId: this.options.spoolId, generation: randomUUID(), runId, userId, workflowId,
@@ -196,6 +220,11 @@ export class HistoryJournalSpool {
 
   get directory(): string { return this.options.directory; }
   get spoolId(): string { return this.options.spoolId; }
+  get corruption(): HistoryAdmissionError | undefined { return this.corrupt ? journalCorruption() : undefined; }
+
+  async checkAdmissionSpace(): Promise<void> {
+    await this.checkFreeSpace(2 * MAX_METADATA_BYTES);
+  }
 
   async recoverInactiveRun(runId: string): Promise<RecoveredJournal> {
     if (!journalUuid(runId) || this.active.has(runId)) throw new Error("Cannot recover an active backtest journal");
@@ -275,16 +304,27 @@ export class HistoryJournalSpool {
   private async writeWithFreeSpace(bytes: number, write: () => Promise<void>): Promise<void> {
     this.writingBytes += bytes;
     try {
-      const { bsize, bavail } = await statfs(this.options.directory, { bigint: true });
-      // Cover block rounding for each in-flight write as well as the bytes awaiting write completion.
-      if (bsize * bavail < BigInt(this.options.minFreeBytes) + BigInt(this.writingBytes) + bsize * BigInt(this.active.size)) {
-        throw new Error("Backtest journal free-space minimum reached");
-      }
+      await this.checkFreeSpace();
       await write();
     } finally {
       this.writingBytes -= bytes;
     }
   }
+
+  private async checkFreeSpace(extraBytes = 0): Promise<void> {
+    const { bsize, bavail } = await statfs(this.options.directory, { bigint: true }).catch(() => {
+      throw new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The journal volume's free space could not be checked.");
+    });
+    // Cover block rounding for each in-flight write and the prospective admission.
+    const writers = this.active.size + Number(extraBytes > 0);
+    if (bsize * bavail < BigInt(this.options.minFreeBytes) + BigInt(this.writingBytes) + BigInt(extraBytes) + bsize * BigInt(writers)) {
+      throw new HistoryAdmissionError("HISTORY_DISK_LOW", "The journal volume is below its free-space minimum.", 429);
+    }
+  }
+}
+
+function journalCorruption() {
+  return new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The journal spool needs recovery before admitting more runs.");
 }
 
 async function journalDiskBytes(directory: string): Promise<number> {

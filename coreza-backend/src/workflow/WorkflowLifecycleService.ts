@@ -1,4 +1,5 @@
-import { reserveBacktestJournal } from "../backtest/session/history/HistoryArchiveWorker";
+import { reserveBacktestJournal, type ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
+import { HistoryAdmissionError } from "../backtest/session/history/HistoryAdmissionError";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { PortfolioManager } from "../simulation/PortfolioManager";
 import { randomUUID } from "crypto";
@@ -155,20 +156,19 @@ export class WorkflowLifecycleService {
         const token = randomUUID();
         const controller = new AbortController();
         const logHistory = workflow.backtest_execution_history_enabled === true;
-        let journal;
-        try {
-          journal = reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, logHistory, token);
-        } catch {
-          throw createError("Backtest history journal cannot admit this run", 503);
-        }
         const untrack = sessions.trackActivation(runId, () => controller.abort());
         const owner = { p_run_id: runId, p_workflow_id: workflow.id, p_user_id: userId, p_owner_token: token };
         let heartbeat: ReturnType<typeof setInterval> | undefined;
         let renewal: PromiseLike<void> | undefined;
         let result: WorkflowExecutionResult | undefined;
         let executionError: unknown;
+        let journal: ArchiveActivation | undefined;
 
         try {
+          if (logHistory) {
+            journal = await reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, token);
+            if (controller.signal.aborted) throw createError("Backtests cannot start during server shutdown", 503);
+          }
           const args = {
             ...owner,
             p_revision: workflow.revision, p_name: workflow.name, p_nodes: workflow.nodes,
@@ -183,7 +183,12 @@ export class WorkflowLifecycleService {
             : journalDb.rpc("open_direct_backtest", args);
           const { data, error } = await activation.abortSignal(AbortSignal.timeout(10_000));
           const scope = data as { barHistory?: boolean } | null;
-          if (error?.code === "P1025") throw createError("Backtest history byte quota cannot admit this run", 429);
+          if (error?.code === "P1025") {
+            throw new HistoryAdmissionError("HISTORY_USER_QUOTA", "The account's archive byte quota cannot admit this run.", 429);
+          }
+          if (journal && (error?.code === "PGRST202" || error?.code === "42883")) {
+            throw new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE", "Apply the backtest history archive migration and refresh the database API schema.");
+          }
           if (error?.code === "23505") throw createError(error.message, 409);
           if (error || !scope) {
             logger.error({ runId, code: error?.code }, "Direct backtest activation could not be confirmed");

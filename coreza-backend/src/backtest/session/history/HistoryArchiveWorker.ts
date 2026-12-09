@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { ArchivePackBuilder } from "./ArchivePack";
-import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
+import { ArchiveQuotaError, publishArchivePack } from "./ArchivePublisher";
+import { historyDurabilityMode, resolveHistoryAdmission, type Admission, type ConfiguredMode } from "./HistoryArchiveConfig";
 import { reserveDirectHistoryArchive } from "./DirectHistoryArchive";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import logger from "../../../utils/logger";
@@ -27,46 +28,15 @@ let worker: HistoryArchiveWorker | undefined;
 export type ArchiveActivation = (JournalActivation & { transport: "journal" } | ReturnType<typeof reserveDirectHistoryArchive>)
   & { retentionDays: number | null; quota: number; admissionBytes: number };
 
-type ArchiveMode = "journal_archive" | "direct_archive";
-type ConfiguredMode = ArchiveMode | "database" | "journal";
-type Admission = { mode: "database" } | {
-  mode: ArchiveMode; quota: number; maxRunBytes: number; admissionBytes: number; retentionDays: number | null;
-};
-
 let configuredMode: ConfiguredMode | null = null;
 let admission: Admission | undefined;
 let admissionError: HistoryAdmissionError | undefined;
 let maintenanceError: HistoryAdmissionError | undefined;
 let spoolError: HistoryAdmissionError | undefined;
-let fallbackReason: "HISTORY_PLATFORM_UNSUPPORTED" | null = null;
 let stopping = false;
 
 const backendUnavailable = () => new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Backtest history is unavailable. Check archive readiness in /health.");
-const platformUnsupported = () => new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
-  "Journal history requires a Linux backend. Set BACKTEST_HISTORY_SINK to direct_archive or database on this platform.");
 const reason = (error: HistoryAdmissionError | undefined) => error ? { code: error.code, message: error.message } : null;
-
-function resolveAdmission(mode: ConfiguredMode): Admission {
-  const fallback = process.env.BACKTEST_HISTORY_UNSUPPORTED_FALLBACK ?? "none";
-  if (fallback !== "none" && fallback !== "database") {
-    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_UNSUPPORTED_FALLBACK to none or database.");
-  }
-  if (mode === "database") return { mode };
-  if (mode !== "direct_archive" && process.platform !== "linux") {
-    if (fallback !== "database") throw platformUnsupported();
-    fallbackReason = "HISTORY_PLATFORM_UNSUPPORTED";
-    return { mode: "database" };
-  }
-
-  const quota = historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
-  const maxRunBytes = historyByteLimit("BACKTEST_HISTORY_MAX_RUN_BYTES");
-  const configuredRetention = process.env.BACKTEST_HISTORY_RETENTION_DAYS;
-  const retentionDays = configuredRetention ? Number(configuredRetention) : null;
-  if (retentionDays !== null && (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650)) {
-    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_RETENTION_DAYS to a whole number from 1 to 3650.");
-  }
-  return { mode: mode === "journal" ? "journal_archive" : mode, quota, maxRunBytes, admissionBytes: Math.min(quota, maxRunBytes), retentionDays };
-}
 
 function historyFault(): HistoryAdmissionError | undefined {
   return admissionError ?? (admission?.mode === "journal_archive" ? worker?.spool?.corruption : undefined);
@@ -82,15 +52,15 @@ export function backtestHistoryReadiness() {
     effectiveHistorySink,
     platform: process.platform,
     journalBackend: effectiveHistorySink === "journal_archive" ? "linux_file" : null,
-    durabilityMode: effectiveHistorySink === "journal_archive" ? "local_seal"
-      : effectiveHistorySink === "direct_archive" ? "remote_publication" : effectiveHistorySink,
-    fallbackReason,
+    durabilityMode: effectiveHistorySink ? historyDurabilityMode(effectiveHistorySink) : null,
+    fallbackReason: admission?.fallbackReason ?? null,
     readiness,
     reason: reason(fault),
     remoteCleanup: stopping || !worker ? (maintenanceError ? "unavailable" : "inactive") : "ready",
     remoteCleanupReason: reason(maintenanceError),
-    spoolRecovery: spoolError ? "unavailable" : worker?.spool && !stopping ? "ready" : "inactive",
-    spoolRecoveryReason: reason(spoolError),
+    spoolRecovery: stopping ? "inactive" : spoolError ? "unavailable"
+      : worker?.spool?.corruption ? "degraded" : worker?.spool ? "ready" : "inactive",
+    spoolRecoveryReason: reason(spoolError ?? worker?.spool?.corruption),
   };
 }
 
@@ -124,7 +94,7 @@ export async function startBacktestHistoryArchive(): Promise<void> {
       throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SINK to database, direct_archive, or journal_archive.");
     }
     configuredMode = configured;
-    admission = resolveAdmission(configured);
+    admission = resolveHistoryAdmission(configured, process.platform, process.env);
     if (admission.mode === "journal_archive" && !localDirectory) {
       throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SPOOL_DIR to a private persistent Linux directory.");
     }

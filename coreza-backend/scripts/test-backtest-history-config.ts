@@ -1,0 +1,60 @@
+// Run without Jest or a database: npx tsx --test scripts/test-backtest-history-config.ts
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import { historyDurabilityMode, resolveHistoryAdmission } from "../src/backtest/session/history/HistoryArchiveConfig";
+import { HistoryAdmissionError } from "../src/backtest/session/history/HistoryAdmissionError";
+
+const env = {
+  BACKTEST_HISTORY_MAX_RUN_BYTES: "536870912",
+  BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES: "4294967296",
+  BACKTEST_HISTORY_RETENTION_DAYS: "7",
+  BACKTEST_HISTORY_SPOOL_DIR: "/app/backtest-history",
+};
+const expectCode = (fn: () => unknown, code: string) =>
+  assert.throws(fn, (error: unknown) => error instanceof HistoryAdmissionError && error.code === code);
+
+test("native Windows and macOS never silently fall back for journal", () => {
+  for (const platform of ["win32", "darwin"] as const) {
+    for (const mode of ["journal", "journal_archive"]) {
+      expectCode(() => resolveHistoryAdmission(mode, platform, env), "HISTORY_PLATFORM_UNSUPPORTED");
+      assert.deepEqual(resolveHistoryAdmission(mode, platform, { ...env, BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "database" }),
+        { mode: "database", fallbackReason: "HISTORY_PLATFORM_UNSUPPORTED" });
+    }
+  }
+});
+
+test("direct archive selection is independent of old spool variables", () => {
+  for (const platform of ["win32", "darwin", "linux"] as const) {
+    const admission = resolveHistoryAdmission("direct_archive", platform, env);
+    assert.equal(admission.mode, "direct_archive");
+    assert.equal(admission.fallbackReason, null);
+    assert.ok("admissionBytes" in admission);
+    assert.equal(admission.admissionBytes, 536870912);
+    assert.equal(admission.retentionDays, 7);
+  }
+});
+
+test("Linux journal alias resolves to journal without fallback", () => {
+  for (const mode of ["journal", "journal_archive"]) {
+    const admission = resolveHistoryAdmission(mode, "linux", env);
+    assert.equal(admission.mode, "journal_archive");
+    assert.equal(admission.fallbackReason, null);
+  }
+});
+
+test("database mode does not require archive limits", () => {
+  assert.deepEqual(resolveHistoryAdmission("database", "win32", {}), { mode: "database", fallbackReason: null });
+});
+
+test("invalid archive config is rejected rather than falling back", () => {
+  expectCode(() => resolveHistoryAdmission("unknown", "win32", env), "HISTORY_SPOOL_INVALID_CONFIG");
+  expectCode(() => resolveHistoryAdmission("direct_archive", "win32", { ...env, BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "yes" }), "HISTORY_SPOOL_INVALID_CONFIG");
+  expectCode(() => resolveHistoryAdmission("direct_archive", "win32", { ...env, BACKTEST_HISTORY_MAX_RUN_BYTES: "0" }), "HISTORY_SPOOL_INVALID_CONFIG");
+  expectCode(() => resolveHistoryAdmission("journal_archive", "linux", { ...env, BACKTEST_HISTORY_RETENTION_DAYS: "7.5", BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "database" }), "HISTORY_SPOOL_INVALID_CONFIG");
+});
+
+test("durability labels identify actual sink rather than process readiness", () => {
+  assert.equal(historyDurabilityMode("database"), "database");
+  assert.equal(historyDurabilityMode("journal_archive"), "local_seal");
+  assert.equal(historyDurabilityMode("direct_archive"), "remote_publication");
+});

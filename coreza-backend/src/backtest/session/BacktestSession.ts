@@ -1,5 +1,6 @@
 import type { HistorySinkFactory } from "./history/HistorySink";
 import { backtestHistoryReadiness } from "./history/HistoryArchiveWorker";
+import { historyDurabilityMode } from "./history/HistoryArchiveConfig";
 import { randomUUID } from "crypto";
 import { NodeResultError, stringifyNodeResult } from "../../contracts/nodeResult";
 import { getRedisCache } from "../../config/redis";
@@ -540,6 +541,7 @@ export class BacktestSession {
     );
     const percent = (ms: number) => `${(elapsed > 0 ? ms / elapsed * 100 : 0).toFixed(1)}%`;
     const timing = this.run.getNodeTiming();
+    const actualHistorySink = history?.sinkMode === "journal" ? "journal_archive" : history?.sinkMode;
     console.log(`[BacktestBenchmark] Mode: ${p.mode}`, {
       backtestId: this.backtestId,
       outcome,
@@ -548,7 +550,9 @@ export class BacktestSession {
       historyEnabled: !!history,
       ...(history && { history, historyArchive: {
         ...backtestHistoryReadiness(),
-        effectiveHistorySink: history.sinkMode === "journal" ? "journal_archive" : history.sinkMode,
+        effectiveHistorySink: actualHistorySink,
+        durabilityMode: actualHistorySink ? historyDurabilityMode(actualHistorySink) : null,
+        journalBackend: actualHistorySink === "journal_archive" ? "linux_file" : null,
       } }),
       totalBars: this.totalBars,
       barsPerSec: elapsed > 0 ? +(completedStrategyTimestamps / (elapsed / 1000)).toFixed(0) : 0,

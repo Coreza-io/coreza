@@ -1,8 +1,9 @@
-import { lstat, opendir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, opendir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import {
   decodeJournalJson, journalObject, journalUuid, JOURNAL_VERSION, matchesMetadata,
-  MAX_METADATA_BYTES, readJournalFile, readSegment, SEGMENT_NAME, type JournalBinding,
+  MAX_METADATA_BYTES, readJournalFile, readSegment, SEGMENT_NAME, syncDirectory, type JournalBinding,
 } from "./JournalFormat";
 import { MAX_HISTORY_ROW_BYTES } from "./HistorySink";
 
@@ -80,8 +81,27 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
   }
   if (openSegment !== undefined) {
     if (openSegment !== recovered.segments || hasManifest) throw new Error("Invalid unsealed backtest history segment position");
-    const raw = await readJournalFile(join(directory, `${openSegment}.open`), maxSegmentBytes);
-    recovered.unsealedEvents = readSegment(raw, binding, openSegment, recovered.sealedEvents, false);
+    const openPath = join(directory, `${openSegment}.open`);
+    const raw = await readJournalFile(openPath, maxSegmentBytes);
+    let verifiedFooter = false;
+    const events = readSegment(raw, binding, openSegment, recovered.sealedEvents, false, undefined, () => {
+      verifiedFooter = true;
+    });
+    if (verifiedFooter) {
+      // The crash may have preceded the writer's fsync or rename. Complete both before publishing.
+      const file = await open(openPath, constants.O_RDWR | constants.O_NOFOLLOW);
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(openPath, join(directory, `${openSegment}.sealed`));
+      await syncDirectory(directory);
+      recovered.sealedEvents += events;
+      recovered.segments++;
+    } else {
+      recovered.unsealedEvents = events;
+    }
   }
   if (hasManifest) {
     const manifest = decodeJournalJson(await readJournalFile(join(directory, "manifest.json"), MAX_METADATA_BYTES));

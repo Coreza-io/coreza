@@ -143,16 +143,32 @@ export class HistoryJournalSpool {
   get directory(): string { return this.options.directory; }
   get spoolId(): string { return this.options.spoolId; }
 
-  async *inactiveRuns(): AsyncGenerator<string> {
-    for (const name of this.pendingRemovals.keys()) await this.removeAcknowledged(name);
+  async *inactiveRuns(onCleanupFailure: (runId: string) => void): AsyncGenerator<string> {
+    const retryRemoval = (name: string) => this.removeAcknowledged(name).catch(() => onCleanupFailure(name.slice(0, -6)));
+    for (const name of this.pendingRemovals.keys()) await retryRemoval(name);
     for await (const entry of await opendir(this.directory)) {
       if (!entry.isDirectory()) continue;
       if (entry.name.endsWith(".acked") && journalUuid(entry.name.slice(0, -6))) {
-        await this.removeAcknowledged(entry.name);
+        if (!this.pendingRemovals.has(entry.name)) await retryRemoval(entry.name);
       } else if (journalUuid(entry.name) && !this.active.has(entry.name)) {
         yield entry.name;
       }
     }
+  }
+
+  async isRemovalComplete(runId: string): Promise<boolean> {
+    if (!journalUuid(runId) || this.active.has(runId) || this.pendingRemovals.has(`${runId}.acked`)) {
+      return false;
+    }
+    for (const name of [runId, `${runId}.acked`]) {
+      try {
+        await lstat(join(this.directory, name));
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    return true;
   }
 
   async acknowledge(runId: string): Promise<void> {

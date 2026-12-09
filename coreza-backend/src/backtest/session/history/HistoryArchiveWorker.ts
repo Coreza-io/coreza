@@ -10,6 +10,7 @@ import { archiveHash, MAX_ARCHIVE_BYTES, removeArchiveObject, uploadArchiveObjec
 
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
+type ArchiveIdentity = Pick<ArchiveRun, "run_id" | "generation" | "spool_id">;
 let worker: HistoryArchiveWorker | undefined;
 
 export function reserveBacktestJournal(binding: RunBinding, enabled: boolean): JournalActivation | undefined {
@@ -62,6 +63,7 @@ class HistoryArchiveWorker {
   private runs?: AsyncGenerator<string>;
   private failures = 0;
   private checkedUntil?: string;
+  private removalCheckedUntil?: string;
 
   constructor(readonly spool: HistoryJournalSpool) {}
 
@@ -98,7 +100,9 @@ class HistoryArchiveWorker {
   }
 
   private async sweep(signal: AbortSignal): Promise<void> {
-    const runs = this.runs ??= this.spool.inactiveRuns();
+    const runs = this.runs ??= this.spool.inactiveRuns(runId => {
+      if (!signal.aborted) logger.warn({ runId }, "Acknowledged backtest journal cleanup will retry");
+    });
     const runIds: string[] = [];
     while (runIds.length < 16 && !signal.aborted) {
       const next = await runs.next();
@@ -117,6 +121,7 @@ class HistoryArchiveWorker {
       await this.archiveBatch(runIds, data ?? [], signal);
     }
     if (!signal.aborted) await this.cleanup(signal);
+    if (!signal.aborted) await this.reconcileLocalRemovals(signal);
     if (!signal.aborted) await this.detectMissingJournals(signal);
   }
 
@@ -222,7 +227,7 @@ class HistoryArchiveWorker {
     }
   }
 
-  private progress(run: ArchiveRun, removed: boolean, failed: boolean, signal: AbortSignal, missing = false) {
+  private progress(run: ArchiveIdentity, removed: boolean, failed: boolean, signal: AbortSignal, missing = false) {
     return journalRpc<void>("backtest_journal_archive_progress", {
       p_run_id: run.run_id, p_generation: run.generation, p_spool_id: run.spool_id,
       p_local_removed: removed, p_failed: failed, p_missing: missing,
@@ -230,7 +235,7 @@ class HistoryArchiveWorker {
   }
 
   private async detectMissingJournals(signal: AbortSignal): Promise<void> {
-    let query = journalDb.from("backtest_history_archives").select("*").eq("spool_id", this.spool.spoolId)
+    let query = journalDb.from("backtest_history_archives").select("run_id,generation,spool_id").eq("spool_id", this.spool.spoolId)
       .is("archived_at", null).is("discarded_at", null).gt("expected_events", 0).eq("local_missing", false);
     if (this.checkedUntil) query = query.gt("run_id", this.checkedUntil);
     const { data, error } = await query.order("run_id").limit(16)
@@ -264,16 +269,20 @@ class HistoryArchiveWorker {
         p_run_id: segment.run_id, p_generation: segment.generation, p_index: segment.segment_index, p_removed: removed,
       }, signal);
     }
+  }
 
-    const { data: cleared, error: clearedError } = await journalDb.from("backtest_history_archives").select("*")
-      .eq("spool_id", this.spool.spoolId).eq("local_removed", false).not("discarded_at", "is", null)
-      .order("discarded_at").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-    if (clearedError) throw new Error("Cleared backtest journal metadata is unavailable");
-    for (const run of cleared ?? []) {
-      if (!await exists(join(this.spool.directory, run.run_id))
-        && !await exists(join(this.spool.directory, `${run.run_id}.acked`))) {
-        await this.progress(run, true, false, signal);
-      }
+  private async reconcileLocalRemovals(signal: AbortSignal): Promise<void> {
+    let query = journalDb.from("backtest_history_archives").select("run_id,generation,spool_id")
+      .eq("spool_id", this.spool.spoolId).eq("local_removed", false)
+      .or("discarded_at.not.is.null,archived_at.not.is.null");
+    if (this.removalCheckedUntil) query = query.gt("run_id", this.removalCheckedUntil);
+    const { data, error } = await query.order("run_id").limit(16)
+      .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+    if (error) throw new Error("Removed backtest journal metadata is unavailable");
+    for (const run of data ?? []) {
+      if (await this.spool.isRemovalComplete(run.run_id)) await this.progress(run, true, false, signal);
     }
+    // Retained partial journals cannot stall acknowledgement of later runs.
+    this.removalCheckedUntil = data?.length === 16 ? data[15].run_id : undefined;
   }
 }

@@ -29,8 +29,8 @@ CREATE TABLE public.backtest_history_archives (
   UNIQUE (run_id, generation)
 );
 
-CREATE INDEX backtest_history_pending_local_cleanup ON public.backtest_history_archives (spool_id, discarded_at)
-  WHERE discarded_at IS NOT NULL AND NOT local_removed;
+CREATE INDEX backtest_history_pending_local_cleanup ON public.backtest_history_archives (spool_id, run_id)
+  WHERE NOT local_removed AND (discarded_at IS NOT NULL OR archived_at IS NOT NULL);
 CREATE INDEX backtest_history_pending_archive ON public.backtest_history_archives (spool_id, run_id)
   WHERE discarded_at IS NULL AND archived_at IS NULL AND expected_events > 0 AND NOT local_missing;
 
@@ -236,7 +236,7 @@ CREATE FUNCTION public.backtest_journal_archive_progress(
   p_run_id uuid, p_generation uuid, p_spool_id uuid, p_local_removed boolean, p_failed boolean, p_missing boolean
 ) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path='' AS $$
   UPDATE public.backtest_history_archives SET local_removed=local_removed OR p_local_removed,
-    archive_error=discarded_at IS NULL AND p_failed,
+    archive_error=discarded_at IS NULL AND archived_at IS NULL AND p_failed,
     archive_attempts=CASE WHEN discarded_at IS NULL AND p_failed THEN least(archive_attempts+1,7) ELSE 0 END,
     archive_retry_at=CASE WHEN discarded_at IS NULL AND p_failed THEN
       clock_timestamp()+(least(300,5*(2^archive_attempts))+random()*5)*interval '1 second' END,
@@ -290,8 +290,12 @@ BEGIN
   END IF;
   DELETE FROM public.backtest_history_archive_events WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
   -- Resweep once after a grace period in case Storage committed a timed-out upload late.
-  UPDATE public.backtest_history_archive_segments SET cleanup_after=CASE WHEN cleaned_at IS NULL
-    THEN clock_timestamp()+interval '1 day' ELSE NULL END,cleaned_at=clock_timestamp(),cleanup_attempts=0
+  -- After the second verified absence, only the run tombstone is needed to fence publication.
+  DELETE FROM public.backtest_history_archive_segments
+    WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index
+      AND cleaned_at IS NOT NULL AND cleanup_after<=clock_timestamp();
+  UPDATE public.backtest_history_archive_segments
+    SET cleanup_after=clock_timestamp()+interval '1 day',cleaned_at=clock_timestamp(),cleanup_attempts=0
     WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index AND cleanup_after<=clock_timestamp();
 END $$;
 

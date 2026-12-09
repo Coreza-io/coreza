@@ -1,15 +1,12 @@
-import { v5 as uuidv5 } from "uuid";
 import { readNodeResult, stringifyNodeResult, toPublicNodeResult } from "../../contracts/nodeResult";
 import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResult } from "../../engine/types";
-import type { Database } from "../../types/supabase";
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
-import { BacktestHistoryWriter } from "./BacktestHistoryWriter";
+import { historyBarId, type BarRow, type EncodedHistoryRow, type HistorySink, type HistorySinkFactory } from "./history/HistorySink";
 
 const MAX_NODE_METRICS = 64;
 const LATENCY_OVERFLOW_BUCKET = 17; // Buckets 0–16 have upper limits of 2^bucket ms.
 
-type BarRow = Database["public"]["Tables"]["workflow_runs"]["Insert"];
 type BarStatus = "success" | "failed" | "cancelled";
 
 export class BacktestHistoryMetrics {
@@ -176,7 +173,7 @@ export class BacktestBarCapture {
 export class BacktestBarHistory {
   readonly metrics = new BacktestHistoryMetrics();
   private sequence = 0;
-  private readonly writer: BacktestHistoryWriter;
+  private readonly writer: HistorySink;
   private writeError?: Error;
 
   get failure(): Error | undefined {
@@ -187,14 +184,9 @@ export class BacktestBarHistory {
     private readonly parentRunId: string,
     private readonly workflowId: string,
     private readonly userId: string,
-    leaseToken?: string,
+    createSink: HistorySinkFactory,
   ) {
-    this.writer = new BacktestHistoryWriter(
-      { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
-      this.metrics,
-      error => this.recordFailure(error),
-      leaseToken,
-    );
+    this.writer = createSink(this.metrics, error => this.recordFailure(error));
     this.metrics.sampleProcessMemory();
   }
 
@@ -218,7 +210,7 @@ export class BacktestBarHistory {
         const buildStartedAt = performance.now();
         const sequence = this.sequence++;
         const row = {
-          id: uuidv5(`backtest-bar:${sequence}`, this.parentRunId),
+          id: historyBarId(this.parentRunId, sequence),
           workflow_id: this.workflowId,
           initiated_by: this.userId,
           scope_snapshot: {
@@ -236,20 +228,20 @@ export class BacktestBarHistory {
         } satisfies BarRow;
         this.metrics.resultBuildMs += performance.now() - buildStartedAt;
         const encodeStartedAt = performance.now();
-        let rowBytes: number;
+        let encoded: EncodedHistoryRow;
         try {
-          rowBytes = this.writer.measureRowBytes(row);
+          encoded = this.writer.encodeRow(row);
         } catch (serializationError) {
           if (!(serializationError instanceof RangeError)) throw serializationError;
           // The previous serializer can replace an over-deep node payload with a diagnostic.
           row.result = serializeWorkflowRunResult(row.result);
-          rowBytes = this.writer.measureRowBytes(row);
+          encoded = this.writer.encodeRow(row);
         }
         this.metrics.rowEncodingMs += performance.now() - encodeStartedAt;
         this.metrics.producedRows++;
-        this.metrics.encodedRowBytes += rowBytes - 1;
-        this.metrics.largestRowBytes = Math.max(this.metrics.largestRowBytes, rowBytes - 1);
-        return { row, bytes: rowBytes };
+        this.metrics.encodedRowBytes += encoded.bytes - 1;
+        this.metrics.largestRowBytes = Math.max(this.metrics.largestRowBytes, encoded.bytes - 1);
+        return { row, ...encoded };
       });
     } catch (error) {
       this.metrics.recordFailures++;
@@ -264,7 +256,11 @@ export class BacktestBarHistory {
     this.writeError ??= new Error(`Backtest bar history persistence failed: ${message}`, { cause: error });
   }
 
-  close(): Promise<void> {
-    return this.writer.close();
+  close(complete = false): Promise<void> {
+    const { warmup, strategy } = this.metrics.eligibleSymbolInvocations;
+    if (complete && this.sequence !== warmup + strategy) {
+      this.recordFailure(new Error("Captured history count does not match eligible symbol events"));
+    }
+    return this.writer.close(complete && !this.failure);
   }
 }

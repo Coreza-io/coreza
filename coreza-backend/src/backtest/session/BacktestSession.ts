@@ -11,6 +11,7 @@ import { WorkflowRun } from "../../engine/workflowRun";
 import { toExecutionError, type ExecutionError } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
 import { BacktestBarHistory } from "./BacktestBarHistory";
+import { BacktestHistoryWriter } from "./BacktestHistoryWriter";
 import { compilePlan, runBar, CompiledPlan } from "../compiled";
 import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
@@ -177,7 +178,11 @@ export class BacktestSession {
     private readonly leaseToken?: string,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.leaseToken);
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, (metrics, onFailure) =>
+        new BacktestHistoryWriter(
+          { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
+          metrics, onFailure, this.leaseToken,
+        ));
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;

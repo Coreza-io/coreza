@@ -1,6 +1,6 @@
 # Backtest execution history — durable local journal and independent remote archival
 
-**Target branch:** dev. **Status:** proposed, not implemented. **Reviewed source baseline:** `dd07844024f598f02a82b9427d2698de8676e508` (merge #1022, batch timeout fallback).
+**Target branch:** dev. **Status:** Phase 1 implementation. The rollout gates and later phases are pending. **Reviewed source baseline:** `dd07844024f598f02a82b9427d2698de8676e508` (merge #1022, batch timeout fallback).
 
 ## 1. Decision and scope
 
@@ -84,6 +84,18 @@ Suggested modules under backtest/session/history: HistorySink contract, DurableH
 - Reserve global/per-run disk budgets before writing, free-space minimum and maximum active journal count; include pending segments, temporary compression copies, cleanup backlog. Use actual bytes and bounded reservations; release only after verified deletion. Tune quotas to actual volume; no universal disk-size assumption. At high-water reject new history-enabled journal runs or bounded backpressure with explicit error/timeout; no silent fallback to memory/DB mid-run and no infinite waiting on uploader. Metrics and alerts. Disk-full, permission denied, fsync failure and corrupt metadata are explicit capture failures; retain diagnostic safe partial data.
 - Local close is awaitable, idempotent, drains accepted writes and seals final segment; no close/write race. Shutdown deadline existing; bounded flush/close, leave recoverable partial state on forced exit. Startup recovery scans safely, checks manifests and locks, never restarts strategy automatically.
 - First PR: implementation with isolated tests + local harness using same real journal sink. Run identical SNPS/CDNS data/strategy through actual journal in controlled environment or injected test harness using real capture path; no temporary exporter dependency and no production UI/DB writer switch. If an end-to-end local-only test mode is needed, use explicit controlled test sink selection and disclose no remote bar history; do not advertise production available history. Test both VM and dynamic paths, logging OFF unchanged, large/unusual node results and concurrent runs. No DB migration/production flag until local proof.
+
+### Run the local measurement harness
+
+From `coreza-backend`, point the harness at the mounted filesystem you want to measure. Use Node 20 and a directory outside the repository.
+
+```sh
+npx tsx scripts/benchmark-backtest-history-journal.ts /path/to/volume
+```
+
+The harness uses synthetic two-symbol data with 21 warm-up timestamps and 7,488 strategy timestamps by default. It exercises the shared capture and journal sink and reports capture time, append and sync time, retained and allocated bytes, memory, and recovery counts. The optional arguments after the volume path set the strategy timestamp count and run quota in MiB. The harness retains its private spool for inspection and prints its path.
+
+A spool requires a private directory owned by the process user and a stable spool UUID. Keep its ownership on one process with access to the volume. The exclusive `.owner` marker deliberately survives a crash. Remove a stale marker only after confirming the previous process has stopped and no other process can use that volume. Recovery checks sealed segments and their manifest, retains unsealed files, and reports interrupted captures as incomplete. It never resumes the strategy or removes retained data. The existing database writer still handles application backtests.
 
 Phase 1 acceptance: exact decoded event equality (node outputs, ordering/outcomes/timing/errors, original warm-up and event scope); independently compute expected symbol count from eligible source events (15,018 on fixture, including 42 warm-up), validate deterministic IDs and gaps, no missing/duplicate events; record runtime, local append/sync/drain latency, capture/serialization time, RSS/heap, bytes allocated vs encoded, disk I/O and queue wait; benchmark actual filesystem with fsync, not just OS cache speed. Fault injection including kill between sync/rename/manifest, torn records, disk full, cancellation, shutdown, concurrent writer and corrupted bytes. This is a go/no-go before storage implementation.
 

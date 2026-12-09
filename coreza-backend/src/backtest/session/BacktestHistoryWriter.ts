@@ -15,6 +15,11 @@ type HistoryClient = SupabaseClient<{
 const historyDb = supabase as unknown as Pick<HistoryClient, "rpc">;
 type Batch = { rows: Row[]; bytes: number; release: Array<() => void> };
 class RejectedBatch extends Error {}
+class BatchTimeout extends Error {
+  constructor(readonly ambiguous: boolean, cause: unknown) {
+    super("Backtest history batch timed out", { cause });
+  }
+}
 const MIB = 1024 * 1024;
 const STANDALONE_ROW_THRESHOLD_BYTES = MIB;
 const batchProfiles = [
@@ -108,6 +113,7 @@ export class BacktestHistoryWriter {
   private timer?: ReturnType<typeof setTimeout>;
   private drain?: Promise<void>;
   private firstQueuedAt?: number;
+  private profile = batchProfile;
 
   constructor(
     private readonly owner: Omit<HistoryRpc["Args"], "p_rows">,
@@ -117,6 +123,7 @@ export class BacktestHistoryWriter {
   ) {
     this.rpcEnvelopeBytes = Buffer.byteLength(JSON.stringify(this.rpcPayload([]))) - 2;
     this.metrics.batchProfile = batchProfile;
+    this.metrics.effectiveBatchProfile = batchProfile.name;
     this.metrics.admissionMode = actualSizeAdmission ? "actual" : "reserved";
   }
 
@@ -193,7 +200,7 @@ export class BacktestHistoryWriter {
     const standaloneBytes = bytes + 1;
     const standalone = standaloneBytes >= STANDALONE_ROW_THRESHOLD_BYTES;
     if (standaloneBytes > STANDALONE_ROW_THRESHOLD_BYTES) this.metrics.oversizedRows++;
-    if (this.partial.rows.length && (standalone || this.partial.bytes + bytes > batchProfile.bytes)) {
+    if (this.partial.rows.length && (standalone || this.partial.bytes + bytes > this.profile.bytes)) {
       this.queuePartial("byteLimitFlushes");
     }
     const empty = this.partial.rows.length === 0;
@@ -207,9 +214,9 @@ export class BacktestHistoryWriter {
     this.metrics.peakBufferedRows = Math.max(this.metrics.peakBufferedRows, this.bufferedRows);
     this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.bufferedBytes);
     this.samplePayloadBytes();
-    if (this.partial.rows.length >= batchProfile.rows) this.queuePartial("rowLimitFlushes");
-    else if (standalone || this.partial.bytes >= batchProfile.bytes) this.queuePartial("byteLimitFlushes");
-    else this.timer ??= setTimeout(() => this.queuePartial("ageFlushes"), batchProfile.ageMs);
+    if (this.partial.rows.length >= this.profile.rows) this.queuePartial("rowLimitFlushes");
+    else if (standalone || this.partial.bytes >= this.profile.bytes) this.queuePartial("byteLimitFlushes");
+    else this.timer ??= setTimeout(() => this.queuePartial("ageFlushes"), this.profile.ageMs);
   }
 
   private samplePayloadBytes(pendingBytes = 0): void {
@@ -272,15 +279,10 @@ export class BacktestHistoryWriter {
       try {
         await processWriters.runExclusive(() => {
           this.metrics.writerPermitWaitMs += performance.now() - startedAt;
-          return this.writeWithRetry(rows, bytes + this.rpcEnvelopeBytes);
+          return this.writeBatch(rows, bytes);
         }, oversized ? MAX_CONCURRENT_WRITES : 1);
-        if (this.metrics.firstHistoryAcknowledgedMs === null && this.firstQueuedAt !== undefined) {
-          this.metrics.firstHistoryAcknowledgedMs = performance.now() - this.firstQueuedAt;
-        }
-        this.metrics.acknowledgedRows += batch.rows.length;
         this.metrics.acknowledgedBatches++;
       } catch (error) {
-        if (error instanceof RejectedBatch) this.metrics.confirmedRejectedRows += rows.length;
         this.metrics.failedBatches++;
         this.admission.abort();
         this.onFailure(error);
@@ -300,9 +302,53 @@ export class BacktestHistoryWriter {
     }
   }
 
-  private async writeWithRetry(rows: Row[], requestBytes: number): Promise<void> {
-    this.metrics.submittedRows += rows.length;
-    let ambiguousAttempt = false;
+  private async writeBatch(rows: Row[], bytes: number, previouslySubmitted = false): Promise<void> {
+    const baseline = batchProfiles[0];
+    const canSplit = rows.length > 1 && (rows.length > baseline.rows || bytes > baseline.bytes);
+    if (canSplit && this.profile === baseline) {
+      let chunk: Row[] = [];
+      let chunkBytes = 2;
+      for (const row of rows) {
+        const rowBytes = this.measureRowBytes(row);
+        if (chunk.length >= baseline.rows || (chunk.length && chunkBytes + rowBytes > baseline.bytes)) {
+          await this.writeBatch(chunk, chunkBytes, previouslySubmitted);
+          chunk = [];
+          chunkBytes = 2;
+        }
+        chunkBytes += rowBytes - Number(chunk.length === 0);
+        chunk.push(row);
+      }
+      await this.writeBatch(chunk, chunkBytes, previouslySubmitted);
+      return;
+    }
+
+    if (!previouslySubmitted) this.metrics.submittedRows += rows.length;
+    try {
+      await this.writeWithRetry(rows, bytes + this.rpcEnvelopeBytes, canSplit, previouslySubmitted);
+    } catch (error) {
+      if (error instanceof BatchTimeout) {
+        this.metrics.batchTimeoutFallbacks++;
+        this.profile = baseline;
+        this.metrics.effectiveBatchProfile = baseline.name;
+        // A timed-out request may have committed. Keep its IDs and reconcile
+        // each smaller batch before moving on to later queued rows.
+        if (!error.ambiguous) this.metrics.submittedRows -= rows.length;
+        await this.writeBatch(rows, bytes, error.ambiguous);
+        return;
+      }
+      if (error instanceof RejectedBatch) this.metrics.confirmedRejectedRows += rows.length;
+      throw error;
+    }
+
+    this.metrics.acknowledgedRows += rows.length;
+    if (this.metrics.firstHistoryAcknowledgedMs === null && this.firstQueuedAt !== undefined) {
+      this.metrics.firstHistoryAcknowledgedMs = performance.now() - this.firstQueuedAt;
+    }
+  }
+
+  private async writeWithRetry(
+    rows: Row[], requestBytes: number, canSplit: boolean, ambiguousAttempt: boolean,
+  ): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       this.metrics.batchAttempts++;
       this.metrics.requestBytes += requestBytes;
@@ -313,6 +359,7 @@ export class BacktestHistoryWriter {
       let retryable: boolean;
       let failure: unknown;
       let rejectedByDatabase = false;
+      let timedOut = false;
       try {
         const request = this.leaseToken
           ? historyDb.rpc("write_leased_backtest_history_batch", { ...this.owner, p_rows: rows, p_owner_token: this.leaseToken })
@@ -321,16 +368,20 @@ export class BacktestHistoryWriter {
         if (!error) return;
         retryable = retryableWrite(status, error.code);
         failure = new Error(error.message);
-        rejectedByDatabase = /^[0-9A-Z]{5}$/.test(error.code);
+        timedOut = status === 408 || status === 504 || error.code === "57014"
+          || (status === 0 && /timeout|timed out/i.test(error.message));
+        rejectedByDatabase = status !== 0 && status !== 408 && status !== 504 && /^[0-9A-Z]{5}$/.test(error.code);
         if (!rejectedByDatabase) ambiguousAttempt = true;
       } catch (error) {
         // Fetch can reject without a response. Retry the same deterministic IDs.
         retryable = error instanceof TypeError || (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name));
         failure = error;
+        timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
         ambiguousAttempt = true;
       } finally {
         this.metrics.writeAttemptMs += performance.now() - startedAt;
       }
+      if (canSplit && timedOut) throw new BatchTimeout(ambiguousAttempt, failure);
       if (!retryable || attempt >= MAX_ATTEMPTS) {
         if (rejectedByDatabase && !ambiguousAttempt && failure instanceof Error) throw new RejectedBatch(failure.message);
         throw failure;

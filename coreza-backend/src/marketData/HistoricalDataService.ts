@@ -33,6 +33,7 @@ export function createHistoricalFetchMetrics() {
     ranges: 0, rangeFailures: 0, brokerCalls: 0, completedPages: 0, returnedBars: 0, normalizationMs: 0,
     credentialMs: 0, authenticationMs: 0, httpRequests: 0, httpFailures: 0, httpMs: 0, rateLimits: 0,
     reportedResponseBytes: 0, responsesWithReportedSize: 0, paginationWaitMs: 0, transformationMs: 0,
+    brokerPostprocessMs: 0,
   };
 }
 
@@ -160,9 +161,6 @@ export class HistoricalDataService {
       throw new NodeResultError({ ...result,
         error: `Historical data request failed (provider=${request.provider}, symbol=${request.symbol}, interval=${request.interval}, range=${input.start}..${input.end}): ${result.error}`,
       });
-    }
-    if (metrics && Number.isSafeInteger(result.data?.pages_fetched) && result.data.pages_fetched > 0) {
-      metrics.completedPages += result.data.pages_fetched;
     }
     if (result.data?.pagination_complete === false || result.data?.has_more === true) {
       throw new NodeResultError({ ...result, status: "error", data: null,

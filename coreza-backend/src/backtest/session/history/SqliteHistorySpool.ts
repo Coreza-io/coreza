@@ -397,10 +397,9 @@ class SqliteHistorySink implements HistorySink {
     }
     this.frames = [];
     this.bytes = 0;
-    this.metrics.submittedRows += count;
     this.metrics.batchAttempts++;
     this.metrics.largestBatchRows = Math.max(this.metrics.largestBatchRows, count);
-    this.sqliteMetrics.transferredBytes += payload.buffer.byteLength;
+    const payloadBytes = payload.buffer.byteLength;
     const started = performance.now();
     try {
       const result = await this.append(first, count, payload);
@@ -422,6 +421,11 @@ class SqliteHistorySink implements HistorySink {
       throw error;
     } finally {
       const elapsed = performance.now() - started;
+      // Posting with the transfer list detaches the buffer. Queue refusals leave it intact.
+      if (payload.buffer.byteLength === 0) {
+        this.metrics.submittedRows += count;
+        this.sqliteMetrics.transferredBytes += payloadBytes;
+      }
       this.metrics.journalAppendMs += elapsed;
       this.metrics.observeBatchLatency(elapsed);
     }

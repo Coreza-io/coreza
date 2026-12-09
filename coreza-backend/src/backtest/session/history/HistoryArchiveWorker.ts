@@ -17,7 +17,7 @@ import { WINDOWS_HISTORY_FILES } from "./WindowsHistoryDirectory";
 
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
-const archiveRetryFault = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Some backtest history uploads are waiting to retry.");
+const archiveRetryFault = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Some backtest history archive work is waiting to retry.");
 
 function archiveBacklogAge(run: ArchiveRun): number | null {
   if (!run.expires_at || run.retention_days === null) return null;
@@ -205,9 +205,14 @@ class HistoryArchiveWorker {
   private runs?: AsyncGenerator<string>;
   private checkedUntil?: string;
   private removalCheckedUntil?: string;
-  private archiveRetryUntil = 0;
+  private retrySeenInScan = false;
 
-  get runArchiveFault() { return Date.now() < this.archiveRetryUntil ? archiveRetryFault : undefined; }
+  runArchiveFault?: HistoryAdmissionError;
+
+  private noteArchiveRetry(): void {
+    this.retrySeenInScan = true;
+    this.runArchiveFault = archiveRetryFault;
+  }
 
   cleanupReadiness: "starting" | "ready" | "degraded" = "starting";
   cleanupFault?: HistoryAdmissionError;
@@ -300,6 +305,11 @@ class HistoryArchiveWorker {
       if (error) throw new Error("Backtest archive metadata is unavailable");
       await this.archiveBatch(spool, runIds, data ?? [], signal);
     }
+    if (!this.runs && !signal.aborted) {
+      // A successful page can coexist with retrying runs elsewhere in the spool.
+      if (!this.retrySeenInScan) this.runArchiveFault = undefined;
+      this.retrySeenInScan = false;
+    }
   }
 
   private async archiveBatch(spool: LocalHistorySpool, runIds: string[], metadata: ArchiveRun[], signal: AbortSignal): Promise<void> {
@@ -314,7 +324,7 @@ class HistoryArchiveWorker {
       const now = Date.now();
       const retryAt = run.archive_retry_at ? Date.parse(run.archive_retry_at) : 0;
       if (!run.discarded_at && retryAt > now) {
-        if (run.archive_error && !run.quota_blocked) this.archiveRetryUntil = Math.max(this.archiveRetryUntil, retryAt);
+        if (!run.quota_blocked) this.noteArchiveRetry();
         continue;
       }
       try {
@@ -322,7 +332,7 @@ class HistoryArchiveWorker {
       } catch (error) {
         if (signal.aborted) return;
         const quotaBlocked = error instanceof ArchiveQuotaError;
-        if (!quotaBlocked) this.archiveRetryUntil = Math.max(this.archiveRetryUntil, Date.now() + 2 * SCAN_INTERVAL_MS);
+        if (!quotaBlocked) this.noteArchiveRetry();
         logger.warn({ runId, archivedSegments: run.archived_segments, quotaBlocked,
           estimatedBacklogAgeMs: archiveBacklogAge(run) }, "Backtest history archival will retry");
         await this.progress(run, false, true, signal, false, quotaBlocked).catch(() => {});
@@ -387,12 +397,14 @@ class HistoryArchiveWorker {
       const removed = await spool.acknowledge({
         ...identity, kind: "archived", segments: expectedSegments, events: expectedEvents,
       }, signal);
+      const reclaimMs = performance.now() - reclaimStarted;
+      const confirmationStarted = performance.now();
       if (removed || run.archive_error) {
         await this.progress(run, removed, false, signal);
       }
       if (removed) logger.info({ runId: run.run_id, journalBackend: spool.backend,
-        estimatedBacklogAgeMs: archiveBacklogAge(run), reclaimMs: performance.now() - reclaimStarted },
-        "Reclaimed archived backtest history");
+        estimatedBacklogAgeMs: archiveBacklogAge(run), reclaimMs,
+        reclaimConfirmationMs: performance.now() - confirmationStarted }, "Reclaimed archived backtest history");
     }
   }
 

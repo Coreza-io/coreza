@@ -484,7 +484,12 @@ export class BrokerExecutor implements INodeExecutor {
       }
 
       if (op.finalizeResult) {
-        data = await op.finalizeResult(data, { input: resolvedParams, creds: workingCreds, baseUrl, headers, request });
+        const started = historical ? performance.now() : 0;
+        try {
+          data = await op.finalizeResult(data, { input: resolvedParams, creds: workingCreds, baseUrl, headers, request });
+        } finally {
+          if (historical) historical.brokerPostprocessMs += performance.now() - started;
+        }
       }
 
       timing.mark("responseProcessing");
@@ -830,6 +835,7 @@ export class BrokerExecutor implements INodeExecutor {
       // Get next page token
       pageToken = responseData[pagination.tokenField] || null;
       requestCount++;
+      if (historical) historical.completedPages++;
 
       trace?.('broker_page', () => ({ page: requestCount, durationMs: performance.now() - pageStart,
         rawRowCount: operation === 'get_candle' ? historicalRowCount(responseData, resolvedParams.symbol) : null,

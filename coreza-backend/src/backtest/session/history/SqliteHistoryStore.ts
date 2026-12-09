@@ -158,11 +158,14 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
     throw error;
   }
 
+  const pageCount = db.prepare<[], number>("PRAGMA page_count").pluck();
+  const freePageCount = db.prepare<[], number>("PRAGMA freelist_count").pluck();
+
   function footprint() {
     const { unit, free } = disk();
     const [databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes] = WINDOWS_HISTORY_FILES.map(name => fileBytes(name, unit));
     // WAL may contain newly allocated pages that still need space in the main file during checkpoint.
-    const logicalBytes = Number(pragma("page_count")) * PAGE_BYTES;
+    const logicalBytes = Number(pageCount.get()) * PAGE_BYTES;
     const checkpointBytes = Math.max(0, Math.ceil(logicalBytes / unit) * unit - databaseBytes);
     return { unit, free, databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, checkpointBytes,
       allocatedBytes: databaseBytes + walBytes + sharedMemoryBytes + rollbackBytes + unit };
@@ -180,7 +183,7 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
     const volumeSpace = space.free - BigInt(minFreeBytes) - BigInt(reserved);
     const pages = Math.min(MAX_VACUUM_PAGES, Math.floor(spoolSpace / VACUUM_BYTES_PER_PAGE),
       Number(volumeSpace / BigInt(VACUUM_BYTES_PER_PAGE)));
-    if (pages <= 0 || Number(pragma("freelist_count")) === 0) return;
+    if (pages <= 0 || Number(freePageCount.get()) === 0) return;
     db.pragma(`incremental_vacuum(${pages})`);
     checkpoint();
   }
@@ -210,7 +213,7 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
   function sampleSpace(space: ReturnType<typeof footprint>) {
     const { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes } = space;
     return { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes,
-      reusableBytes: Number(pragma("freelist_count")) * PAGE_BYTES };
+      reusableBytes: Number(freePageCount.get()) * PAGE_BYTES };
   }
 
   const runQuery = db.prepare<[string], Run>("SELECT * FROM runs WHERE runId = ?");

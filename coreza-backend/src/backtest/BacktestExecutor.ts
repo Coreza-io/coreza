@@ -446,7 +446,15 @@ export class BacktestExecutor implements INodeExecutor {
           historicalDataService.fetchRange({ ...request, start: strategyStart, end: strategyEnd }, fetchContext),
         ]);
         return { symbol, warmup, strategy };
-      }));
+      })).catch((error: unknown) => {
+        console.warn(`[BacktestExecutor] Candle fetch ended before initialization for ${backtestId}`, {
+          runId: context.runId, provider: broker, symbols: symbols.length,
+          outcome: context.abortSignal?.aborted ? "cancelled" : "failed",
+          candleFetchMs: Math.round(performance.now() - candleFetchStartedAt),
+          historicalFetch: { ...historicalFetch },
+        });
+        throw error;
+      });
       const dataPreparationStartedAt = performance.now();
 
       const history = fetchedHistory.map(({ symbol, warmup, strategy }) => {

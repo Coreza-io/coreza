@@ -21,7 +21,7 @@ type Sweep = {
   timer?: ReturnType<typeof setTimeout>;
   pending?: Promise<void>;
 };
-let worker: HistoryArchiveWorker<HistoryJournalSpool> | undefined;
+let worker: HistoryArchiveWorker | undefined;
 
 export type ArchiveActivation = (JournalActivation & { transport: "journal" } | ReturnType<typeof reserveDirectHistoryArchive>)
   & { retentionDays: number | null; quota: number; admissionBytes: number };
@@ -45,20 +45,22 @@ export function backtestHistoryReadiness() {
   const ready = admission && (admission.mode === "database" || worker);
   const readiness = stopping ? "stopping" : fault ? "unavailable" : ready ? "ready" : "starting";
   const effectiveHistorySink = readiness === "ready" ? admission?.mode ?? null : null;
+  const cleanupFault = maintenanceError ?? worker?.cleanupFault;
+  const recoveryFault = worker?.spool?.corruption ?? worker?.packedUploadFault;
   return {
     configuredHistorySink: configuredMode,
     effectiveHistorySink,
     platform: process.platform,
-    journalBackend: effectiveHistorySink === "journal_archive" ? "linux_file" : null,
+    journalBackend: effectiveHistorySink === "journal_archive" ? worker?.spool?.backend ?? null : null,
     durabilityMode: effectiveHistorySink ? historyDurabilityMode(effectiveHistorySink) : null,
     fallbackReason: admission?.fallbackReason ?? null,
     readiness,
     reason: reason(fault),
-    remoteCleanup: stopping || !worker ? (maintenanceError ? "unavailable" : "inactive") : "ready",
-    remoteCleanupReason: reason(maintenanceError),
+    remoteCleanup: stopping ? "inactive" : maintenanceError ? "unavailable" : worker?.cleanupReadiness ?? "inactive",
+    remoteCleanupReason: reason(cleanupFault),
     spoolRecovery: stopping ? "inactive" : spoolError ? "unavailable"
-      : worker?.spool?.corruption ? "degraded" : worker?.spool ? "ready" : "inactive",
-    spoolRecoveryReason: reason(spoolError ?? worker?.spool?.corruption),
+      : recoveryFault ? "degraded" : worker?.spool ? "ready" : "inactive",
+    spoolRecoveryReason: reason(spoolError ?? recoveryFault),
   };
 }
 
@@ -159,16 +161,28 @@ export async function stopBacktestHistoryArchive(): Promise<void> {
   worker = undefined;
 }
 
-class HistoryArchiveWorker<Spool extends LocalHistorySpool> {
+class HistoryArchiveWorker {
   private readonly stopping = new AbortController();
   private readonly claim = randomUUID();
   private readonly sweeps: Sweep[] = [];
-  private readonly packedQuota = Number(process.env.BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES);
+  private readonly packedQuota?: number;
   private runs?: AsyncGenerator<string>;
   private checkedUntil?: string;
   private removalCheckedUntil?: string;
 
-  constructor(readonly spool?: Spool) {}
+  cleanupReadiness: "starting" | "ready" | "degraded" = "starting";
+  cleanupFault?: HistoryAdmissionError;
+  readonly packedUploadFault?: HistoryAdmissionError;
+
+  constructor(readonly spool?: LocalHistorySpool) {
+    if (spool) {
+      try {
+        this.packedQuota = historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
+      } catch (error) {
+        this.packedUploadFault = error instanceof HistoryAdmissionError ? error : backendUnavailable();
+      }
+    }
+  }
 
   start(): void {
     const spool = this.spool;
@@ -176,7 +190,16 @@ class HistoryArchiveWorker<Spool extends LocalHistorySpool> {
       this.sweeps.push({ name: "upload", failures: 0, run: signal => this.sweepLocal(spool, signal) });
     }
     this.sweeps.push({ name: "cleanup", failures: 0, run: async signal => {
-      await this.cleanup(signal);
+      try {
+        this.cleanupReadiness = await this.cleanup(signal) ? "ready" : "degraded";
+        this.cleanupFault = this.cleanupReadiness === "degraded"
+          ? new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Object cleanup will retry after a storage error.")
+          : undefined;
+      } catch (error) {
+        this.cleanupReadiness = "degraded";
+        this.cleanupFault = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Remote archive cleanup could not finish its sweep.");
+        throw error;
+      }
       if (spool && !signal.aborted) await this.reconcileLocalRemovals(spool, signal);
       if (spool && !signal.aborted) await this.detectMissingJournals(spool, signal);
     } });
@@ -320,7 +343,7 @@ class HistoryArchiveWorker<Spool extends LocalHistorySpool> {
 
   private async archivePacked(spool: LocalHistorySpool, run: ArchiveRun, binding: JournalBinding, expected: number, signal: AbortSignal) {
     const quota = this.packedQuota;
-    if (!Number.isSafeInteger(quota) || quota < 1) throw new Error("Backtest archive user byte quota is not configured");
+    if (quota === undefined) throw this.packedUploadFault ?? backendUnavailable();
     for (let pass = 0; pass < 2 && run.archived_segments < expected; pass++) {
       const pack = new ArchivePackBuilder(run.archived_segments, run.archived_events);
       for (let index = pack.index; index < expected; index++) {
@@ -403,13 +426,14 @@ class HistoryArchiveWorker<Spool extends LocalHistorySpool> {
     this.checkedUntil = data?.length === 16 ? data[15].run_id : undefined;
   }
 
-  private async cleanup(signal: AbortSignal): Promise<void> {
+  private async cleanup(signal: AbortSignal): Promise<boolean> {
     await journalRpc<void>("recover_abandoned_direct_history", {}, signal);
     await journalRpc<void>("expire_backtest_history_archives", {}, signal);
     const { data: segments, error } = await journalDb.from("backtest_history_archive_segments")
       .select("run_id,generation,segment_index,object_key,cleanup_after").lte("cleanup_after", new Date().toISOString())
       .order("cleanup_after").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (error) throw new Error("Backtest archive cleanup queue is unavailable");
+    let healthy = true;
     for (const segment of segments ?? []) {
       signal.throwIfAborted();
       let removed = false;
@@ -418,6 +442,7 @@ class HistoryArchiveWorker<Spool extends LocalHistorySpool> {
         removed = true;
       } catch {
         signal.throwIfAborted();
+        healthy = false;
         logger.warn({ runId: segment.run_id, segment: segment.segment_index }, "Backtest archive cleanup will retry");
       }
       await journalRpc<void>("confirm_backtest_journal_cleanup", {
@@ -425,6 +450,7 @@ class HistoryArchiveWorker<Spool extends LocalHistorySpool> {
         p_cleanup_after: segment.cleanup_after, p_removed: removed,
       }, signal);
     }
+    return healthy;
   }
 
   private async reconcileLocalRemovals(spool: LocalHistorySpool, signal: AbortSignal): Promise<void> {

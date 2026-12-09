@@ -1,3 +1,4 @@
+import type { HistoryAdmissionError } from "./HistoryAdmissionError";
 import type { HistorySinkFactory } from "./HistorySink";
 import type { JournalBinding, RunBinding } from "./JournalFormat";
 import type { journalManifest, RecoveredJournal } from "./JournalRecovery";
@@ -32,6 +33,8 @@ export type ReclaimAuthorization = ArchiveRunIdentity & (
 export interface LocalHistorySpool {
   readonly spoolId: string;
   readonly backend: "linux_file" | "windows_file" | "sqlite_wal";
+  readonly corruption: HistoryAdmissionError | undefined;
+  checkAdmissionSpace(): Promise<void>;
   reserveJournal(binding: RunBinding): JournalActivation;
   inactiveRuns(onCleanupFailure: (runId: string) => void): AsyncGenerator<string>;
   inspectRun(runId: string): Promise<LocalRunInspection>;

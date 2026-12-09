@@ -3,6 +3,7 @@ import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResu
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
 import { historyBarId, type BarRow, type EncodedHistoryRow, type HistorySink, type HistorySinkFactory } from "./history/HistorySink";
+import type { LocalHistorySpool } from "./history/LocalHistorySpool";
 
 const MAX_NODE_METRICS = 64;
 const LATENCY_OVERFLOW_BUCKET = 17; // Buckets 0–16 have upper limits of 2^bucket ms.
@@ -11,6 +12,7 @@ type BarStatus = "success" | "failed" | "cancelled";
 
 export class BacktestHistoryMetrics {
   sinkMode: "database" | "journal" | "direct_archive" = "database";
+  journalBackend: LocalHistorySpool["backend"] | null = null;
   expectedSourceEvents: number | null = null;
   acceptedArchiveRows = 0;
   locallyDurableRows = 0;

@@ -208,6 +208,7 @@ export class HistoryJournalSpool implements LocalHistorySpool {
       createSink: (metrics: BacktestHistoryMetrics, onFailure: (error: unknown) => void) => {
         if (released || journal) throw new Error("Backtest history activation has already used its journal");
         sourceEvents = metrics.expectedSourceEvents;
+        metrics.journalBackend = this.backend;
         return journal = new DurableHistoryJournal(
           identity, this.options, metrics, onFailure,
           bytes => {

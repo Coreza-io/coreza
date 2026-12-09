@@ -14,6 +14,7 @@ export type ArchiveRun = {
   archived_events: number;
   archived_segments: number;
   archive_error: boolean;
+  archive_retry_at: string | null;
   local_missing: boolean;
   storage_verified_at: string | null;
   archived_at: string | null;
@@ -53,7 +54,8 @@ type ReadTable<T> = { Row: T; Insert: never; Update: never; Relationships: [] };
 type JournalFunction =
   | "open_direct_backtest_journal" | "finish_direct_backtest_journal" | "reconcile_backtest_journal"
   | "claim_backtest_history_segment" | "publish_backtest_history_segment" | "backtest_journal_archive_progress"
-  | "clear_backtest_journal" | "confirm_backtest_journal_cleanup";
+  | "clear_backtest_journal" | "confirm_backtest_journal_cleanup"
+  | "list_backtest_journal_history" | "locate_backtest_journal_event" | "backtest_journal_is_readable";
 
 type SourceSchema = Database["public"];
 type WorkflowRun = SourceSchema["Tables"]["workflow_runs"]["Row"];

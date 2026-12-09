@@ -31,14 +31,13 @@ function storageRequest(path: string, options: RequestInit, signal?: AbortSignal
   });
 }
 
-export async function downloadArchiveObject(key: string, bytes: number, hash: string, signal?: AbortSignal): Promise<Buffer> {
-  if (!Number.isInteger(bytes) || bytes < 1 || bytes > MAX_ARCHIVE_BYTES) throw new Error("Invalid archive object size");
-  const response = await storageRequest(`${BUCKET}/${objectPath(key)}`, { method: "GET" }, signal);
+async function readVerifiedObject(path: string, bytes: number, hash: string, signal?: AbortSignal, payload?: Buffer): Promise<void> {
+  const response = await storageRequest(path, { method: "GET" }, signal);
   if (!response.ok || !response.body) {
     await response.body?.cancel();
     throw new Error(`Backtest archive download failed (HTTP ${response.status})`);
   }
-  const payload = Buffer.allocUnsafe(bytes);
+  const digest = createHash("sha256");
   const reader = response.body.getReader();
   let received = 0;
   try {
@@ -46,31 +45,68 @@ export async function downloadArchiveObject(key: string, bytes: number, hash: st
       const { value, done } = await reader.read();
       if (done) break;
       if (received + value.length > bytes) throw new Error("Backtest archive object exceeds its manifest size");
-      payload.set(value, received);
+      digest.update(value);
+      payload?.set(value, received);
       received += value.length;
     }
   } finally {
-    await reader.cancel();
+    await reader.cancel().catch(() => {});
   }
-  if (received !== bytes || archiveHash(payload) !== hash) throw new Error("Backtest archive object failed integrity verification");
+  if (received !== bytes || digest.digest("hex") !== hash) throw new Error("Backtest archive object failed integrity verification");
+}
+
+export async function downloadArchiveObject(key: string, bytes: number, hash: string, signal?: AbortSignal): Promise<Buffer> {
+  if (!Number.isInteger(bytes) || bytes < 1 || bytes > MAX_ARCHIVE_BYTES) throw new Error("Invalid archive object size");
+  const payload = Buffer.allocUnsafe(bytes);
+  await readVerifiedObject(`${BUCKET}/${objectPath(key)}`, bytes, hash, signal, payload);
   return payload;
 }
 
 export async function uploadArchiveObject(key: string, bytes: Buffer, hash: string, signal: AbortSignal): Promise<void> {
-  try {
-    const response = await storageRequest(`${BUCKET}/${objectPath(key)}`, {
-      method: "POST", headers: { "Content-Type": "application/octet-stream", "x-upsert": "false" },
-      body: bytes as unknown as RequestInit["body"],
-    }, signal);
-    await response.body?.cancel();
-    if (!response.ok && ![400, 409, 500, 502, 503, 504].includes(response.status)) {
-      throw new Error(`Backtest archive upload failed (HTTP ${response.status})`);
-    }
-  } catch (error) {
+  const path = `${BUCKET}/${objectPath(key)}`;
+  const response = await storageRequest(path, {
+    method: "POST", headers: { "Content-Type": "application/octet-stream", "x-upsert": "false" },
+    body: bytes as unknown as RequestInit["body"],
+  }, signal).catch(error => {
     if (signal.aborted) throw error;
-    // A transport failure can follow a committed upload. Verify the immutable key below.
+    // An interrupted request may have committed. Verify the immutable key below.
+    return undefined;
+  });
+  await response?.body?.cancel().catch(() => {});
+  if (response && !response.ok && response.status < 500 && ![400, 408, 409].includes(response.status)) {
+    throw new Error(`Backtest archive upload failed (HTTP ${response.status})`);
   }
-  await downloadArchiveObject(key, bytes.length, hash, signal);
+  await readVerifiedObject(path, bytes.length, hash, signal);
+}
+
+async function isMissingObject(path: string, signal: AbortSignal): Promise<boolean> {
+  const head = await storageRequest(path, { method: "HEAD" }, signal);
+  if (head.status !== 400) return head.status === 404;
+  // Some Storage versions return 400 with an object-not-found error for this route.
+  const response = await storageRequest(path, { method: "GET" }, signal);
+  if (response.status !== 400 || !response.body) {
+    await response.body?.cancel();
+    return response.status === 404;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  try {
+    let bytes = 0;
+    let json = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (bytes > 2048) return false;
+      json += decoder.decode(value, { stream: true });
+    }
+    const error = JSON.parse(json + decoder.decode());
+    return String(error?.statusCode) === "404" || ["not_found", "NoSuchKey"].includes(error?.error);
+  } catch {
+    return false;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
 }
 
 export async function removeArchiveObject(key: string, signal: AbortSignal): Promise<void> {
@@ -80,8 +116,7 @@ export async function removeArchiveObject(key: string, signal: AbortSignal): Pro
   }, signal);
   await response.body?.cancel();
   if (!response.ok) throw new Error(`Backtest archive cleanup failed (HTTP ${response.status})`);
-  const verify = await storageRequest(`${BUCKET}/${objectPath(key)}`, { method: "HEAD" }, signal);
-  if (verify.status !== 404 && verify.status !== 400) {
+  if (!await isMissingObject(`${BUCKET}/${objectPath(key)}`, signal)) {
     throw new Error("Backtest archive object removal could not be confirmed");
   }
 }

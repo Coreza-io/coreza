@@ -28,6 +28,7 @@ export interface SpoolOptions {
 
 export class HistoryJournalSpool {
   private readonly active = new Set<string>();
+  private readonly pendingRemovals = new Map<string, number>();
   private usedBytes = 0;
   private writingBytes = 0;
   private closing?: Promise<void>;
@@ -103,10 +104,20 @@ export class HistoryJournalSpool {
     this.active.add(runId);
     let journal: DurableHistoryJournal | undefined;
     let released = false;
-    const release = () => {
+    const release = async (failedReservation = 0) => {
       if (released) return;
       released = true;
-      this.active.delete(runId);
+      try {
+        if (failedReservation) {
+          const remaining = await journalDiskBytes(join(this.directory, runId));
+          // Unwritten reservations can be refunded once the failed writer closes its files.
+          this.usedBytes -= Math.max(0, failedReservation - remaining);
+        }
+      } catch {
+        // Keep the reservation if disk usage could not be measured. Startup will reconcile it.
+      } finally {
+        this.active.delete(runId);
+      }
     };
     return {
       binding: identity,
@@ -124,7 +135,7 @@ export class HistoryJournalSpool {
       get seal() { return journal?.sealMetadata; },
       close: async () => {
         if (journal) await journal.close(false);
-        else release();
+        else await release();
       },
     };
   }
@@ -133,10 +144,11 @@ export class HistoryJournalSpool {
   get spoolId(): string { return this.options.spoolId; }
 
   async *inactiveRuns(): AsyncGenerator<string> {
+    for (const name of this.pendingRemovals.keys()) await this.removeAcknowledged(name);
     for await (const entry of await opendir(this.directory)) {
       if (!entry.isDirectory()) continue;
       if (entry.name.endsWith(".acked") && journalUuid(entry.name.slice(0, -6))) {
-        this.usedBytes = Math.max(0, this.usedBytes - await this.removeAcknowledged(entry.name));
+        await this.removeAcknowledged(entry.name);
       } else if (journalUuid(entry.name) && !this.active.has(entry.name)) {
         yield entry.name;
       }
@@ -146,25 +158,24 @@ export class HistoryJournalSpool {
   async acknowledge(runId: string): Promise<void> {
     if (!journalUuid(runId) || this.active.has(runId)) throw new Error("Cannot remove an active journal");
     const directory = join(this.directory, runId);
-    await privateDirectory(directory);
+    const bytes = await journalDiskBytes(directory);
     const name = `${runId}.acked`;
-    // Commit the local acknowledgement before unlinking any part of the journal.
     await rename(directory, join(this.directory, name));
-    await syncDirectory(this.directory);
-    this.usedBytes = Math.max(0, this.usedBytes - await this.removeAcknowledged(name));
+    this.pendingRemovals.set(name, bytes);
+    await this.removeAcknowledged(name);
   }
 
-  private async removeAcknowledged(name: string): Promise<number> {
+  private async removeAcknowledged(name: string): Promise<void> {
     const directory = join(this.directory, name);
-    await privateDirectory(directory);
-    let bytes = 0;
-    for await (const entry of await opendir(directory)) {
-      if (!entry.isFile()) throw new Error("Unexpected entry in acknowledged backtest journal");
-      bytes += (await lstat(join(directory, entry.name))).size;
-    }
-    await rm(directory, { recursive: true });
+    // Persist the acknowledgement before unlinking, including when a previous sync failed.
     await syncDirectory(this.directory);
-    return bytes;
+    await privateDirectory(directory).then(
+      () => rm(directory, { recursive: true }),
+      error => { if (error.code !== "ENOENT") throw error; },
+    );
+    await syncDirectory(this.directory);
+    this.usedBytes = Math.max(0, this.usedBytes - (this.pendingRemovals.get(name) ?? 0));
+    this.pendingRemovals.delete(name);
   }
 
   close(): Promise<void> {
@@ -190,6 +201,21 @@ export class HistoryJournalSpool {
       this.writingBytes -= bytes;
     }
   }
+}
+
+async function journalDiskBytes(directory: string): Promise<number> {
+  try {
+    await privateDirectory(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+  let bytes = 0;
+  for await (const entry of await opendir(directory)) {
+    if (!entry.isFile()) throw new Error("Unexpected entry in backtest journal");
+    bytes += (await lstat(join(directory, entry.name))).size;
+  }
+  return bytes;
 }
 
 interface Segment {
@@ -232,7 +258,7 @@ class DurableHistoryJournal implements HistorySink {
     private readonly onFailure: (error: unknown) => void,
     private readonly chargeSpool: (bytes: number) => void,
     private readonly writeWithFreeSpace: (bytes: number, write: () => Promise<void>) => Promise<void>,
-    private readonly releaseRun: () => void,
+    private readonly releaseRun: (failedReservation: number) => Promise<void>,
   ) {
     this.directory = join(options.directory, binding.runId);
     metrics.batchProfile = { name: "journal", rows: options.batchRows, bytes: options.batchBytes, ageMs: options.syncMs };
@@ -288,7 +314,7 @@ class DurableHistoryJournal implements HistorySink {
       // The shared capture path reports sink failures through onFailure.
     }).finally(() => {
       this.metrics.finalDrainMs += performance.now() - startedAt;
-      this.releaseRun();
+      return this.releaseRun(this.sealMetadata ? 0 : this.runBytes);
     });
     return this.drain;
   }

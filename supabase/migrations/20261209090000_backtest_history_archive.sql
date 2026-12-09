@@ -19,6 +19,8 @@ CREATE TABLE public.backtest_history_archives (
   archived_events integer NOT NULL DEFAULT 0,
   archived_segments integer NOT NULL DEFAULT 0,
   archive_error boolean NOT NULL DEFAULT false,
+  archive_attempts integer NOT NULL DEFAULT 0,
+  archive_retry_at timestamptz,
   local_missing boolean NOT NULL DEFAULT false,
   storage_verified_at timestamptz,
   archived_at timestamptz,
@@ -131,7 +133,7 @@ BEGIN
   UPDATE public.backtest_history_archives
     SET expected_events=(p_seal->>'events')::integer, expected_segments=(p_seal->>'segments')::integer,
       capture_state=CASE WHEN p_seal IS NULL THEN 'failed'
-        WHEN outcome='success' AND p_seal->>'state'='complete' THEN 'complete' ELSE 'incomplete' END,
+        WHEN p_seal->>'state'='complete' THEN 'complete' ELSE 'incomplete' END,
       archived_at=CASE WHEN (p_seal->>'segments')::integer=0 AND (p_seal->>'events')::integer=0
         THEN clock_timestamp() END
     WHERE run_id=p_run_id;
@@ -140,7 +142,7 @@ END $$;
 
 -- The spool uses this after lease recovery or an unconfirmed finalization. It cannot change execution status.
 CREATE FUNCTION public.reconcile_backtest_journal(
-  p_run_id uuid, p_generation uuid, p_spool_id uuid, p_events integer, p_segments integer
+  p_run_id uuid, p_generation uuid, p_spool_id uuid, p_events integer, p_segments integer, p_complete boolean
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE outcome text;
 BEGIN
@@ -149,7 +151,9 @@ BEGIN
     WHERE h.run_id=p_run_id AND h.generation=p_generation AND h.spool_id=p_spool_id
       AND p.status IN ('success','failed','cancelled') FOR KEY SHARE OF p;
   IF NOT FOUND THEN RETURN false; END IF;
-  UPDATE public.backtest_history_archives SET capture_state='incomplete', expected_events=p_events, expected_segments=p_segments,
+  UPDATE public.backtest_history_archives SET
+    capture_state=CASE WHEN p_complete THEN 'complete' WHEN capture_state='failed' AND p_events=0 THEN 'failed' ELSE 'incomplete' END,
+    expected_events=p_events, expected_segments=p_segments,
     archived_at=CASE WHEN p_segments=0 AND p_events=0 THEN clock_timestamp() END
     WHERE run_id=p_run_id AND generation=p_generation AND spool_id=p_spool_id AND discarded_at IS NULL
       AND expected_events IS NULL AND archived_events=0;
@@ -220,7 +224,7 @@ BEGIN
   UPDATE public.backtest_history_archive_segments SET published=true
     WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
   UPDATE public.backtest_history_archives SET archived_events=archived_events+s.event_count,
-    archived_segments=archived_segments+1, archive_error=false, local_missing=false,
+    archived_segments=archived_segments+1, archive_error=false, archive_attempts=0, archive_retry_at=NULL, local_missing=false,
     storage_verified_at=least(p_verified_at, clock_timestamp()),
     archived_at=CASE WHEN archived_segments+1=expected_segments AND archived_events+s.event_count=expected_events
       THEN clock_timestamp() END
@@ -233,6 +237,9 @@ CREATE FUNCTION public.backtest_journal_archive_progress(
 ) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path='' AS $$
   UPDATE public.backtest_history_archives SET local_removed=local_removed OR p_local_removed,
     archive_error=discarded_at IS NULL AND p_failed,
+    archive_attempts=CASE WHEN discarded_at IS NULL AND p_failed THEN least(archive_attempts+1,7) ELSE 0 END,
+    archive_retry_at=CASE WHEN discarded_at IS NULL AND p_failed THEN
+      clock_timestamp()+(least(300,5*(2^archive_attempts))+random()*5)*interval '1 second' END,
     local_missing=discarded_at IS NULL AND p_missing AND archived_at IS NULL
   WHERE run_id=p_run_id AND generation=p_generation AND spool_id=p_spool_id;
 $$;
@@ -288,26 +295,107 @@ BEGIN
     WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index AND cleanup_after<=clock_timestamp();
 END $$;
 
+-- Use one database snapshot for authorization, the clear marker, and each page.
+CREATE FUNCTION public.list_backtest_journal_history(
+  p_run_id uuid, p_workflow_id uuid, p_user_id uuid, p_status text, p_ascending boolean,
+  p_date_from timestamptz, p_date_to timestamptz, p_bar_symbol text, p_bar_from timestamptz, p_bar_to timestamptz,
+  p_hide_warmup boolean, p_after_time timestamptz, p_after_id uuid
+) RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path='' AS $$
+DECLARE
+  bar_filter boolean := p_bar_symbol IS NOT NULL OR p_bar_from IS NOT NULL OR p_bar_to IS NOT NULL;
+  time_column text := CASE WHEN bar_filter THEN 'bar_time' ELSE 'started_at' END;
+  sort_order text := CASE WHEN p_ascending THEN 'ASC' ELSE 'DESC' END;
+  cursor_op text := CASE WHEN p_ascending THEN '>' ELSE '<' END;
+  rows jsonb;
+BEGIN
+  EXECUTE format($query$
+    WITH owned AS MATERIALIZED (
+      SELECT h.generation,h.discarded_at,r.id,r.workflow_id,r.initiated_by,r.status,r.execution_id,
+        r.started_at,r.completed_at,r.error_message,r.node_count,r.edge_count
+      FROM public.backtest_history_archives h
+      JOIN public.workflow_runs r ON (r.id,r.workflow_id,r.initiated_by)=(h.run_id,h.workflow_id,h.user_id)
+      JOIN public.workflows w ON w.id=h.workflow_id AND w.user_id=h.user_id
+      WHERE h.run_id=$1 AND h.workflow_id=$2 AND h.user_id=$3
+    ), candidates AS (
+      SELECT e.id,e.%1$I AS sort_time,to_jsonb(e)-'run_id'-'generation'-'sequence'-'segment_index' ||
+        jsonb_build_object('workflow_id',o.workflow_id,'initiated_by',o.initiated_by,'parent_run_id',o.id,
+          'execution_id',NULL,'error_message',NULL,'node_count',NULL,'edge_count',NULL,'execution_mode',NULL,'bar_history',NULL) AS item
+      FROM owned o
+      CROSS JOIN LATERAL (
+        SELECT e.* FROM public.backtest_history_archive_events e
+        WHERE e.run_id=$1 AND e.generation=o.generation AND o.discarded_at IS NULL
+          AND ($4 IS NULL OR e.status=$4) AND ($5 IS NULL OR e.started_at>=$5)
+          AND ($6 IS NULL OR e.started_at<$6) AND ($7 IS NULL OR e.bar_symbol=$7)
+          AND ($8 IS NULL OR e.bar_time>=$8) AND ($9 IS NULL OR e.bar_time<=$9)
+          AND (NOT $10 OR e.bar_index>=0) AND ($11 IS NULL OR (e.%1$I,e.id) %2$s ($11,$12))
+        ORDER BY e.%1$I %3$s,e.id %3$s LIMIT 20
+      ) e
+      UNION ALL
+      SELECT o.id,o.started_at,to_jsonb(o)-'generation'-'discarded_at' ||
+        jsonb_build_object('parent_run_id',NULL,'bar_symbol',NULL,'bar_time',NULL,
+          'bar_index',NULL,'execution_mode','backtest','bar_history',true)
+      FROM owned o
+      WHERE NOT $13 AND o.discarded_at IS NULL AND o.started_at IS NOT NULL
+        AND ($4 IS NULL OR o.status=$4) AND ($5 IS NULL OR o.started_at>=$5)
+        AND ($6 IS NULL OR o.started_at<$6) AND ($11 IS NULL OR (o.started_at,o.id) %2$s ($11,$12))
+    )
+    SELECT CASE WHEN EXISTS (SELECT 1 FROM owned) THEN COALESCE((
+      SELECT jsonb_agg(item ORDER BY sort_time %3$s,id %3$s)
+      FROM (SELECT * FROM candidates ORDER BY sort_time %3$s,id %3$s LIMIT 20) page
+    ), '[]'::jsonb) END
+  $query$, time_column, cursor_op, sort_order)
+  INTO rows USING p_run_id,p_workflow_id,p_user_id,nullif(p_status,'all'),p_date_from,p_date_to,p_bar_symbol,
+    p_bar_from,p_bar_to,p_hide_warmup,p_after_time,p_after_id,bar_filter;
+  RETURN rows;
+END $$;
+
+CREATE FUNCTION public.locate_backtest_journal_event(p_run_id uuid,p_workflow_id uuid,p_user_id uuid,p_event_id uuid)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path='' AS $$
+  SELECT jsonb_build_object('event',to_jsonb(e),'segment',to_jsonb(s)-'claim_token')
+  FROM public.backtest_history_archives h
+  JOIN public.workflow_runs r ON (r.id,r.workflow_id,r.initiated_by)=(h.run_id,h.workflow_id,h.user_id)
+  JOIN public.workflows w ON w.id=h.workflow_id AND w.user_id=h.user_id
+  JOIN public.backtest_history_archive_events e ON (e.run_id,e.generation)=(h.run_id,h.generation)
+  JOIN public.backtest_history_archive_segments s ON (s.run_id,s.generation,s.segment_index)=(e.run_id,e.generation,e.segment_index)
+  WHERE h.run_id=p_run_id AND h.workflow_id=p_workflow_id AND h.user_id=p_user_id
+    AND h.discarded_at IS NULL AND e.id=p_event_id AND s.published;
+$$;
+
+CREATE FUNCTION public.backtest_journal_is_readable(p_run_id uuid,p_workflow_id uuid,p_user_id uuid,p_generation uuid)
+RETURNS boolean LANGUAGE sql STABLE SET search_path='' AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.backtest_history_archives h
+    JOIN public.workflow_runs r ON (r.id,r.workflow_id,r.initiated_by)=(h.run_id,h.workflow_id,h.user_id)
+    JOIN public.workflows w ON w.id=h.workflow_id AND w.user_id=h.user_id
+    WHERE h.run_id=p_run_id AND h.workflow_id=p_workflow_id AND h.user_id=p_user_id
+      AND h.generation=p_generation AND h.discarded_at IS NULL
+  );
+$$;
+
 REVOKE ALL ON FUNCTION
   public.open_direct_backtest_journal(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid),
   public.finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb),
-  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer),
+  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer,boolean),
   public.claim_backtest_history_segment(uuid,uuid,uuid,jsonb,uuid),
   public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz),
   public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean),
   public.clear_backtest_journal(uuid,uuid,uuid),
   public.confirm_backtest_journal_cleanup(uuid,uuid,integer,boolean),
+  public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid),
+  public.locate_backtest_journal_event(uuid,uuid,uuid,uuid), public.backtest_journal_is_readable(uuid,uuid,uuid,uuid),
   public.discard_backtest_journal(uuid), public.discard_deleted_backtest_journal()
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION
   public.open_direct_backtest_journal(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid),
   public.finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb),
-  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer),
+  public.reconcile_backtest_journal(uuid,uuid,uuid,integer,integer,boolean),
   public.claim_backtest_history_segment(uuid,uuid,uuid,jsonb,uuid),
   public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz),
   public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean),
   public.clear_backtest_journal(uuid,uuid,uuid),
-  public.confirm_backtest_journal_cleanup(uuid,uuid,integer,boolean)
+  public.confirm_backtest_journal_cleanup(uuid,uuid,integer,boolean),
+  public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid),
+  public.locate_backtest_journal_event(uuid,uuid,uuid,uuid), public.backtest_journal_is_readable(uuid,uuid,uuid,uuid)
   TO service_role;
 
 NOTIFY pgrst, 'reload schema';

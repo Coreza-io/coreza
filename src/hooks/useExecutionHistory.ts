@@ -595,17 +595,23 @@ export function useExecutionHistory(
     };
   }, [scope, dataScope, ascending, fetchExecutions, enabled, loadDetail]);
 
-  const archivedEvents = runScope?.journal?.archivedEvents;
+  const archivedEvents = runScope?.journal?.archivedEvents ?? 0;
+  const archiveRefresh = useRef(fetchExecutions);
+  archiveRefresh.current = fetchExecutions;
+  const previousArchive = useRef<{ path: string | null; events: number }>();
   useEffect(() => {
-    if (!journalMode || !archivedEvents) return;
+    const previous = previousArchive.current;
+    previousArchive.current = { path: journalPath, events: archivedEvents };
+    // The scope effect already loads the first page on initial open.
+    if (!journalPath || previous?.path !== journalPath || archivedEvents <= previous.events) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
       if (firstFlight.current) timer = setTimeout(refresh, 250);
-      else void fetchExecutions();
+      else void archiveRefresh.current();
     };
     refresh();
     return () => clearTimeout(timer);
-  }, [journalMode, archivedEvents, fetchExecutions]);
+  }, [journalPath, archivedEvents]);
 
   useEffect(() => {
     if (!canRead || !workflowId || !scope.owner) return;

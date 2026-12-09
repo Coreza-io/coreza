@@ -1,6 +1,6 @@
 import { createError } from "../../../middleware/errorHandler";
 import { checkRow, decodeJournalJson, journalObject } from "./JournalFormat";
-import { journalDb, type ArchiveEvent, type ArchiveRun, type ArchiveSegment } from "./JournalDatabase";
+import { journalDb, journalRpc, type ArchiveEvent, type ArchiveRun, type ArchiveSegment } from "./JournalDatabase";
 import { downloadArchiveObject } from "./JournalStorage";
 
 type HistoryOwner = { userId: string; workflowId: string; runId: string };
@@ -57,74 +57,28 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
   };
 }
 
-async function verifyWorkflow({ userId, workflowId }: HistoryOwner, signal: AbortSignal): Promise<void> {
-  const { data, error } = await journalDb.from("workflows").select("id")
-    .eq("id", workflowId).eq("user_id", userId).abortSignal(signal).maybeSingle();
-  if (error) throw createError("Backtest workflow is unavailable", 503);
-  if (!data) throw createError("Backtest history was not found", 404);
+function scopeArgs(owner: HistoryOwner) {
+  return { p_run_id: owner.runId, p_workflow_id: owner.workflowId, p_user_id: owner.userId };
 }
 
-function summary(event: ArchiveEvent, run: ArchiveRun) {
+function summary(event: ArchiveEvent, owner: HistoryOwner) {
   return {
-    id: event.id, workflow_id: run.workflow_id, initiated_by: run.user_id, status: event.status,
+    id: event.id, workflow_id: owner.workflowId, initiated_by: owner.userId, status: event.status,
     execution_id: null, started_at: event.started_at, completed_at: event.completed_at,
-    error_message: null, node_count: null, edge_count: null, parent_run_id: run.run_id,
+    error_message: null, node_count: null, edge_count: null, parent_run_id: owner.runId,
     bar_symbol: event.bar_symbol, bar_time: event.bar_time, bar_index: event.bar_index,
     execution_mode: null, bar_history: null,
   };
 }
 
 export async function listJournalHistory(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
-  await verifyWorkflow(owner, signal);
-  const run = await journalRun(owner, signal);
-  if (run.discarded_at) return [];
-  const barFilter = Boolean(options.barSymbol || options.barFrom || options.barTo);
-  const time = barFilter ? "bar_time" : "started_at";
-  const matchesCursor = (id: string, date: string) => {
-    if (!options.afterTime || !options.afterId) return true;
-    const order = Date.parse(date) - Date.parse(options.afterTime) || id.localeCompare(options.afterId);
-    return options.ascending ? order > 0 : order < 0;
-  };
-  let query = journalDb.from("backtest_history_archive_events").select("*")
-    .eq("run_id", run.run_id).eq("generation", run.generation);
-  if (options.status && options.status !== "all") query = query.eq("status", options.status);
-  if (options.dateFrom) query = query.gte("started_at", options.dateFrom);
-  if (options.dateTo) query = query.lt("started_at", options.dateTo);
-  if (options.barSymbol) query = query.eq("bar_symbol", options.barSymbol);
-  if (options.barFrom) query = query.gte("bar_time", options.barFrom);
-  if (options.barTo) query = query.lte("bar_time", options.barTo);
-  if (options.hideWarmup) query = query.gte("bar_index", 0);
-  if (options.afterTime && options.afterId) {
-    const op = options.ascending ? "gt" : "lt";
-    query = query.or(`${time}.${op}.${options.afterTime},and(${time}.eq.${options.afterTime},id.${op}.${options.afterId})`);
-  }
-  const { data, error } = await query.order(time, { ascending: options.ascending })
-    .order("id", { ascending: options.ascending }).limit(20).abortSignal(signal);
-  if (error) throw createError("Backtest history list is unavailable", 503);
-  const rows = (data ?? []).map(event => summary(event, run));
-  if (!barFilter) {
-    const { data: parent, error: parentError } = await journalDb.from("workflow_runs")
-      .select("id,workflow_id,initiated_by,status,execution_id,started_at,completed_at,error_message,node_count,edge_count")
-      .eq("id", owner.runId).eq("workflow_id", owner.workflowId).eq("initiated_by", owner.userId)
-      .abortSignal(signal).maybeSingle();
-    if (parentError) throw createError("Backtest history parent is unavailable", 503);
-    if (parent?.started_at && (!options.status || options.status === "all" || parent.status === options.status)
-      && (!options.dateFrom || Date.parse(parent.started_at) >= Date.parse(options.dateFrom))
-      && (!options.dateTo || Date.parse(parent.started_at) < Date.parse(options.dateTo))
-      && matchesCursor(parent.id, parent.started_at)) {
-      const merged = [...rows, {
-        ...parent, parent_run_id: null, bar_symbol: null, bar_time: null, bar_index: null,
-        execution_mode: "backtest", bar_history: true,
-      }];
-      merged.sort((a, b) => {
-        const order = Date.parse(a.started_at) - Date.parse(b.started_at) || a.id.localeCompare(b.id);
-        return options.ascending ? order : -order;
-      });
-      if ((await journalRun(owner, signal)).discarded_at) return [];
-      return merged.slice(0, 20);
-    }
-  }
-  if ((await journalRun(owner, signal)).discarded_at) return [];
+  const rows = await journalRpc<object[] | null>("list_backtest_journal_history", {
+    ...scopeArgs(owner), p_status: options.status ?? null, p_ascending: options.ascending ?? false,
+    p_date_from: options.dateFrom ?? null, p_date_to: options.dateTo ?? null,
+    p_bar_symbol: options.barSymbol || null, p_bar_from: options.barFrom ?? null, p_bar_to: options.barTo ?? null,
+    p_hide_warmup: options.hideWarmup ?? false, p_after_time: options.afterTime ?? null, p_after_id: options.afterId ?? null,
+  }, signal).catch(() => { throw createError("Backtest history list is unavailable", 503); });
+  if (rows === null) throw createError("Backtest history was not found", 404);
   return rows;
 }
 
@@ -183,17 +137,12 @@ export async function readJournalEvent(owner: HistoryOwner, eventId: string, sig
 }
 
 async function loadJournalEvent(owner: HistoryOwner, eventId: string, signal: AbortSignal) {
-  await verifyWorkflow(owner, signal);
-  const run = await journalRun(owner, signal);
-  if (run.discarded_at) throw createError("Backtest history was cleared", 404);
-  const { data: event, error: eventError } = await journalDb.from("backtest_history_archive_events").select("*")
-    .eq("run_id", run.run_id).eq("generation", run.generation).eq("id", eventId).abortSignal(signal).maybeSingle();
-  if (eventError) throw createError("Backtest history index is unavailable", 503);
-  if (!event) throw createError("Backtest history event was not found", 404);
-  const { data: segment, error: segmentError } = await journalDb.from("backtest_history_archive_segments").select("*")
-    .eq("run_id", run.run_id).eq("generation", run.generation).eq("segment_index", event.segment_index)
-    .eq("published", true).abortSignal(signal).maybeSingle();
-  if (segmentError || !segment || event.sequence < segment.first_sequence || event.sequence >= segment.first_sequence + segment.event_count) {
+  const location = await journalRpc<{ event: ArchiveEvent; segment: ArchiveSegment } | null>("locate_backtest_journal_event", {
+    ...scopeArgs(owner), p_event_id: eventId,
+  }, signal).catch(() => { throw createError("Backtest history index is unavailable", 503); });
+  if (!location) throw createError("Backtest history event was not found", 404);
+  const { event, segment } = location;
+  if (event.sequence < segment.first_sequence || event.sequence >= segment.first_sequence + segment.event_count) {
     throw createError("Backtest history segment metadata is unavailable", 503);
   }
   signal.throwIfAborted();
@@ -210,11 +159,12 @@ async function loadJournalEvent(owner: HistoryOwner, eventId: string, signal: Ab
   const row = decodeJournalJson(raw.subarray(start, end));
   checkRow(row, owner, event.sequence);
   if (!journalObject(row) || row.id !== eventId) throw createError("Backtest history event identity does not match its index", 503);
-  await verifyWorkflow(owner, signal);
-  const current = await journalRun(owner, signal);
-  if (current.discarded_at || current.generation !== run.generation) {
-    invalidateJournalReadCache(run.run_id);
-    throw createError("Backtest history was cleared", 404);
+  const readable = await journalRpc<boolean>("backtest_journal_is_readable", {
+    ...scopeArgs(owner), p_generation: event.generation,
+  }, signal).catch(() => { throw createError("Backtest history metadata is unavailable", 503); });
+  if (!readable) {
+    invalidateJournalReadCache(owner.runId);
+    throw createError("Backtest history event was not found", 404);
   }
-  return { ...summary(event, run), result: row.result, error_message: row.error_message, nodes: null, edges: null, node_clusters: null };
+  return { ...summary(event, owner), result: row.result, error_message: row.error_message, nodes: null, edges: null, node_clusters: null };
 }

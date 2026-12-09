@@ -69,8 +69,8 @@ class HistoryArchiveWorker {
     const tick = () => {
       const signal = this.stopping.signal;
       if (signal.aborted) return;
-      this.scan = this.sweep(signal).then(ok => {
-        this.failures = ok ? 0 : Math.min(4, this.failures + 1);
+      this.scan = this.sweep(signal).then(() => {
+        this.failures = 0;
       }).catch(() => {
         if (!signal.aborted) logger.warn("Backtest history archive sweep failed");
         this.failures = Math.min(4, this.failures + 1);
@@ -97,37 +97,47 @@ class HistoryArchiveWorker {
     await this.spool.close();
   }
 
-  private async sweep(signal: AbortSignal): Promise<boolean> {
-    let ok = true;
+  private async sweep(signal: AbortSignal): Promise<void> {
     const runs = this.runs ??= this.spool.inactiveRuns();
-    for (let scanned = 0; scanned < 16; scanned++) {
-      if (signal.aborted) return true;
+    const runIds: string[] = [];
+    while (runIds.length < 16 && !signal.aborted) {
       const next = await runs.next();
       if (next.done) {
         this.runs = undefined;
         break;
       }
-      const runId = next.value;
-      const { data: run, error } = await journalDb.from("backtest_history_archives").select("*")
-        .eq("run_id", runId).eq("spool_id", this.spool.spoolId)
-        .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)])).maybeSingle();
+      runIds.push(next.value);
+    }
+    if (signal.aborted) return;
+    if (runIds.length) {
+      const { data, error } = await journalDb.from("backtest_history_archives").select("*")
+        .in("run_id", runIds).eq("spool_id", this.spool.spoolId)
+        .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
       if (error) throw new Error("Backtest archive metadata is unavailable");
+      await this.archiveBatch(runIds, data ?? [], signal);
+    }
+    if (!signal.aborted) await this.cleanup(signal);
+    if (!signal.aborted) await this.detectMissingJournals(signal);
+  }
+
+  private async archiveBatch(runIds: string[], metadata: ArchiveRun[], signal: AbortSignal): Promise<void> {
+    const byId = new Map(metadata.map(run => [run.run_id, run]));
+    for (const runId of runIds) {
+      if (signal.aborted) break;
+      const run = byId.get(runId);
       if (!run) {
         logger.warn({ runId }, "Backtest history has no registered archive and was retained");
         continue;
       }
+      if (!run.discarded_at && run.archive_retry_at && Date.parse(run.archive_retry_at) > Date.now()) continue;
       try {
         await this.archive(run, signal);
       } catch {
-        if (signal.aborted) return true;
-        ok = false;
+        if (signal.aborted) return;
         logger.warn({ runId, archivedSegments: run.archived_segments }, "Backtest history archival will retry");
         await this.progress(run, false, true, signal).catch(() => {});
       }
     }
-    if (!signal.aborted) await this.cleanup(signal);
-    if (!signal.aborted) await this.detectMissingJournals(signal);
-    return ok;
   }
 
   private async archive(run: ArchiveRun, signal: AbortSignal): Promise<void> {
@@ -155,7 +165,7 @@ class HistoryArchiveWorker {
       if (!parent || !terminal.includes(parent.status)) return;
       const recovered = await recoverJournalRun(directory, run.run_id, run.spool_id);
       if (!await journalRpc<boolean>("reconcile_backtest_journal", {
-        ...scope, p_events: recovered.sealedEvents, p_segments: recovered.segments,
+        ...scope, p_events: recovered.sealedEvents, p_segments: recovered.segments, p_complete: recovered.state === "complete",
       }, signal)) return;
       run.expected_events = recovered.sealedEvents;
       run.expected_segments = recovered.segments;
@@ -164,24 +174,11 @@ class HistoryArchiveWorker {
     const expectedEvents = run.expected_events;
     if (expectedSegments === null || expectedEvents === null) return;
 
-    if (run.archived_segments === expectedSegments && run.archived_events === expectedEvents) {
-      if (await exists(join(directory, `${expectedSegments}.sealed`))) {
-        throw new Error("Local backtest history extends beyond the confirmed archive range");
-      }
-      if (await exists(join(directory, `${expectedSegments}.open`))) {
-        // A partial segment may hold the only surviving copy of its events.
-        if (run.archive_error) await this.progress(run, false, false, signal);
-        return;
-      }
-      if (!binding) await recoverJournalRun(directory, run.run_id, run.spool_id);
-      await this.spool.acknowledge(run.run_id);
-      await this.progress(run, true, false, signal);
-      return;
-    }
-    if (!binding) throw new Error("Missing backtest journal identity");
     // Cap one run's work per sweep so concurrent captures and cleanup get a turn.
-    for (let index = run.archived_segments; index < Math.min(expectedSegments, run.archived_segments + 8); index++) {
+    const endIndex = Math.min(expectedSegments, run.archived_segments + 8);
+    for (let index = run.archived_segments; index < endIndex; index++) {
       signal.throwIfAborted();
+      if (!binding) throw new Error("Missing backtest journal identity");
       const raw = await readJournalFile(join(directory, `${index}.sealed`), MAX_ARCHIVE_BYTES);
       const events: object[] = [];
       let payloadHash = "";
@@ -207,6 +204,21 @@ class HistoryArchiveWorker {
         }, signal)) return;
       }
       run.archived_events += count;
+      run.archived_segments = index + 1;
+    }
+    if (run.archived_segments === expectedSegments && run.archived_events === expectedEvents) {
+      if (await exists(join(directory, `${expectedSegments}.sealed`))) {
+        throw new Error("Local backtest history extends beyond the confirmed archive range");
+      }
+      if (await exists(join(directory, `${expectedSegments}.open`))) {
+        // A partial segment may hold the only surviving copy of its events.
+        if (run.archive_error) await this.progress(run, false, false, signal);
+        return;
+      }
+      if (!binding) await recoverJournalRun(directory, run.run_id, run.spool_id);
+      await this.spool.acknowledge(run.run_id);
+      await this.progress(run, true, false, signal);
+      return;
     }
   }
 

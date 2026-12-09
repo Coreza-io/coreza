@@ -9,13 +9,14 @@ export const WINDOWS_HISTORY_FILES = ["", "-wal", "-shm", "-journal"].map(suffix
 
 // This startup-only probe uses the OS security descriptor for the spool and its files.
 // The path is a literal environment value and never becomes part of the script.
+// TrustedInstaller's well-known service SID must match the Windows system-directory owner.
 const probe = String.raw`
 $ErrorActionPreference = 'Stop'
 $root = Get-Item -LiteralPath $env:COREZA_HISTORY_PROBE_DIRECTORY -Force
 $drive = [IO.DriveInfo]::new($root.Root.FullName)
 if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { exit 2 }
 $trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544',
-  'S-1-5-80-956008885-3418522649-1831038044-1857532631-2271478464')
+  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $sid = [Security.Principal.SecurityIdentifier]
 $replacement = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, WriteAttributes'
 function Assert-Safe($item, [bool]$private) {

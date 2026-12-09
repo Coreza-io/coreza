@@ -182,13 +182,11 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
     await syncDirectory(directory);
   }
   if (hasManifest) {
-    const manifest = decodeJournalJson(await readJournalFile(join(directory, "manifest.json"), MAX_METADATA_BYTES));
-    const complete = journalObject(manifest) && manifest.state === "complete";
-    if ((complete && sourceEvents !== null && sourceEvents !== recovered.sealedEvents)
-      || !matchesMetadata(manifest, journalManifest(binding, recovered.segments, recovered.sealedEvents, complete, sourceEvents))) {
+    const manifest = await readJournalSeal(directory, binding, sourceEvents);
+    if (!manifest || manifest.events !== recovered.sealedEvents || manifest.segments !== recovered.segments) {
       throw new Error("Backtest journal manifest does not match its sealed segments");
     }
-    recovered.state = complete ? "complete" : "incomplete";
+    recovered.state = manifest.state === "complete" ? "complete" : "incomplete";
   }
   return recovered;
 }
@@ -197,7 +195,7 @@ export async function readJournalBinding(directory: string, runId: string, spool
   return (await readJournalMetadata(directory, runId, spoolId)).binding;
 }
 
-async function readJournalMetadata(directory: string, runId: string, spoolId: string) {
+export async function readJournalMetadata(directory: string, runId: string, spoolId: string) {
   const stored = decodeJournalJson(await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES));
   if (!journalObject(stored) || !matchesMetadata(stored, { version: JOURNAL_VERSION, spoolId, runId })
     || !journalUuid(stored.userId) || !journalUuid(stored.workflowId) || !journalUuid(stored.generation)) {
@@ -211,4 +209,25 @@ async function readJournalMetadata(directory: string, runId: string, spoolId: st
       generation: stored.generation } satisfies JournalBinding,
     sourceEvents,
   };
+}
+
+export async function readJournalSeal(directory: string, binding: JournalBinding, sourceEvents: number | null) {
+  const file = await readJournalFile(join(directory, "manifest.json"), MAX_METADATA_BYTES).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (!file) return;
+  const value = decodeJournalJson(file);
+  if (!journalObject(value) || typeof value.events !== "number" || typeof value.segments !== "number"
+    || !Number.isSafeInteger(value.events) || !Number.isSafeInteger(value.segments)
+    || value.events < 0 || value.segments < 0 || (value.events === 0) !== (value.segments === 0)) {
+    throw new Error("Invalid backtest journal seal counts");
+  }
+  const complete = value.state === "complete";
+  const seal = journalManifest(binding, value.segments, value.events, complete, sourceEvents);
+  if (!matchesMetadata(value, seal) || (sourceEvents !== null
+    && (value.events > sourceEvents || (complete && value.events !== sourceEvents)))) {
+    throw new Error("Backtest journal seal does not match its binding");
+  }
+  return seal;
 }

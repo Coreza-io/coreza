@@ -7,11 +7,15 @@ import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { MAX_HISTORY_ROW_BYTES, type BarRow, type EncodedHistoryRow, type HistorySink } from "./HistorySink";
 import {
   checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, readJournalFile, replaceMetadata,
-  segmentFooter, syncDirectory, writeFrames, type JournalBinding, type RunBinding,
+  segmentFooter, SEGMENT_NAME, syncDirectory, writeFrames, type JournalBinding, type RunBinding,
 } from "./JournalFormat";
-import { journalManifest, privateDirectory, readJournalBinding, recoverJournalRun, type RecoveredJournal } from "./JournalRecovery";
+import { journalManifest, privateDirectory, readJournalBinding, readJournalMetadata, readJournalSeal, recoverJournalRun, type RecoveredJournal } from "./JournalRecovery";
+import { matchesArchiveIdentity, type JournalSeal, type LocalHistorySpool, type LocalRunInspection, type ReclaimAuthorization } from "./LocalHistorySpool";
+
+export type { JournalActivation, JournalSeal } from "./LocalHistorySpool";
 
 const MIB = 1024 * 1024;
+const MAX_SEGMENT_BYTES = MAX_HISTORY_ROW_BYTES + MAX_METADATA_BYTES;
 const OWNER = ".owner";
 // Linux ext2/3/4, XFS and Btrfs on a local persistent volume.
 const LOCAL_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e]);
@@ -71,7 +75,8 @@ export interface SpoolOptions {
   segmentRows?: number;
 }
 
-export class HistoryJournalSpool {
+export class HistoryJournalSpool implements LocalHistorySpool {
+  readonly backend = "linux_file";
   private readonly active = new Set<string>();
   private readonly pendingRemovals = new Map<string, number>();
   private usedBytes = 0;
@@ -119,7 +124,7 @@ export class HistoryJournalSpool {
             });
           }
         } catch (error) {
-          if (!onCorrupt) throw error;
+          if (!identified || !onCorrupt) throw error;
           spool.corrupt = true;
           onCorrupt(entry.name);
         }
@@ -197,9 +202,50 @@ export class HistoryJournalSpool {
   get directory(): string { return this.options.directory; }
   get spoolId(): string { return this.options.spoolId; }
 
+  async inspectRun(runId: string): Promise<LocalRunInspection> {
+    const directory = this.inactiveRunDirectory(runId);
+    const present = await privateDirectory(directory).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (!present) return { state: "absent" };
+    const metadata = await readJournalMetadata(directory, runId, this.spoolId).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (!metadata) return { state: "incomplete" };
+    const { binding, sourceEvents } = metadata;
+    const seal = await readJournalSeal(directory, binding, sourceEvents);
+    return seal ? { state: "sealed", binding, seal } : { state: "incomplete", binding };
+  }
+
+  async sealedBlockBytes(runId: string, index: number): Promise<number> {
+    const stat = await lstat(this.sealedBlockPath(runId, index));
+    if (!stat.isFile() || stat.size < 1 || stat.size > MAX_SEGMENT_BYTES) {
+      throw new Error("Invalid sealed backtest journal block");
+    }
+    return stat.size;
+  }
+
+  async readSealedBlock(runId: string, index: number, signal: AbortSignal): Promise<Buffer> {
+    signal.throwIfAborted();
+    const bytes = await readJournalFile(this.sealedBlockPath(runId, index), MAX_SEGMENT_BYTES);
+    signal.throwIfAborted();
+    return bytes;
+  }
+
+  private sealedBlockPath(runId: string, index: number): string {
+    if (!Number.isSafeInteger(index) || index < 0) throw new Error("Invalid backtest journal block index");
+    return join(this.inactiveRunDirectory(runId), `${index}.sealed`);
+  }
+
+  private inactiveRunDirectory(runId: string): string {
+    if (!journalUuid(runId) || this.active.has(runId)) throw new Error("Backtest journal must be inactive");
+    return join(this.directory, runId);
+  }
+
   async recoverInactiveRun(runId: string): Promise<RecoveredJournal> {
-    if (!journalUuid(runId) || this.active.has(runId)) throw new Error("Cannot recover an active backtest journal");
-    const directory = join(this.directory, runId);
+    const directory = this.inactiveRunDirectory(runId);
     const before = await journalDiskBytes(directory);
     let reserved = 0;
     try {
@@ -244,14 +290,50 @@ export class HistoryJournalSpool {
     return true;
   }
 
-  async acknowledge(runId: string): Promise<void> {
-    if (!journalUuid(runId) || this.active.has(runId)) throw new Error("Cannot remove an active journal");
-    const directory = join(this.directory, runId);
-    const bytes = await journalDiskBytes(directory);
+  async acknowledge(proof: ReclaimAuthorization): Promise<boolean> {
+    const { runId, spoolId } = proof;
+    const directory = this.inactiveRunDirectory(runId);
+    if (spoolId !== this.spoolId) throw new Error("Backtest journal reclamation has the wrong spool identity");
     const name = `${runId}.acked`;
+    const present = await privateDirectory(directory).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (!present) {
+      await this.removeAcknowledged(name);
+      return true;
+    }
+    const binding = await readJournalBinding(directory, runId, spoolId).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (binding && !matchesArchiveIdentity(binding, proof)) {
+      throw new Error("Backtest journal reclamation has the wrong run identity");
+    }
+    let sealedBlocks = 0;
+    let retainEvidence = false;
+    const bytes = await journalDiskBytes(directory, proof.kind === "archived" ? name => {
+      const segment = SEGMENT_NAME.exec(name);
+      if (segment?.[2] === "sealed") {
+        if (Number(segment[1]) >= proof.segments) throw new Error("Backtest journal extends beyond the verified archive");
+        sealedBlocks++;
+      } else if (segment || name === "recovery.quarantine" || name === "recovery.tmp") {
+        retainEvidence = true;
+      } else if (!["run.json", "run.json.tmp", "manifest.json", "manifest.json.tmp"].includes(name)) {
+        throw new Error("Unexpected file in backtest journal");
+      }
+    } : undefined);
+    if (proof.kind === "archived") {
+      if (retainEvidence) return false;
+      if (sealedBlocks !== proof.segments || (!binding && (proof.segments || proof.events))) {
+        throw new Error("Backtest journal does not match the verified archive coverage");
+      }
+      if (!binding) await recoverJournalRun(directory, runId, spoolId);
+    }
     await rename(directory, join(this.directory, name));
     this.pendingRemovals.set(name, bytes);
     await this.removeAcknowledged(name);
+    return true;
   }
 
   private async removeAcknowledged(name: string): Promise<void> {
@@ -287,7 +369,7 @@ export class HistoryJournalSpool {
   }
 }
 
-async function journalDiskBytes(directory: string): Promise<number> {
+async function journalDiskBytes(directory: string, onFile?: (name: string) => void): Promise<number> {
   try {
     await privateDirectory(directory);
   } catch (error) {
@@ -297,6 +379,7 @@ async function journalDiskBytes(directory: string): Promise<number> {
   let bytes = 0;
   for await (const entry of await opendir(directory)) {
     if (!entry.isFile()) throw new Error("Unexpected entry in backtest journal");
+    onFile?.(entry.name);
     bytes += (await lstat(join(directory, entry.name))).size;
   }
   return bytes;
@@ -309,9 +392,6 @@ interface Segment {
   hash: Hash;
   file?: FileHandle;
 }
-
-export type JournalActivation = ReturnType<HistoryJournalSpool["reserveJournal"]>;
-export type JournalSeal = ReturnType<typeof journalManifest>;
 
 class DurableHistoryJournal implements HistorySink {
   sealMetadata?: JournalSeal;

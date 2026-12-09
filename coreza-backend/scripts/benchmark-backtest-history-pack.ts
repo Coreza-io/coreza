@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { ArchivePackBuilder, decodeArchiveRange, type ArchiveGzipLevel } from "../src/backtest/session/history/ArchivePack";
-import { journalUuid, readJournalFile } from "../src/backtest/session/history/JournalFormat";
-import { privateDirectory, readJournalBinding } from "../src/backtest/session/history/JournalRecovery";
+import { journalUuid, readJournalFile, SEGMENT_NAME } from "../src/backtest/session/history/JournalFormat";
+import { privateDirectory, readJournalMetadata, readJournalSeal } from "../src/backtest/session/history/JournalRecovery";
 import { MAX_ARCHIVE_BYTES } from "../src/backtest/session/history/JournalStorage";
 
 async function main() {
@@ -12,12 +13,16 @@ async function main() {
   await privateDirectory(directory);
   const runId = basename(directory);
   if (!journalUuid(runId)) throw new Error("Expected a private UUID-named run directory");
-  const binding = await readJournalBinding(directory, runId, spoolId);
+  const { binding, sourceEvents } = await readJournalMetadata(directory, runId, spoolId);
+  const seal = await readJournalSeal(directory, binding, sourceEvents);
   let segments = 0;
   for await (const entry of await opendir(directory)) {
-    if (entry.isFile() && /^\d+\.sealed$/.test(entry.name)) segments++;
+    const segment = SEGMENT_NAME.exec(entry.name);
+    if (segment?.[2] === "open") throw new Error("Use a private snapshot of an inactive journal as the archive fixture");
+    if (entry.isFile() && segment?.[2] === "sealed") segments++;
   }
   if (!segments) throw new Error("No sealed capture segments");
+  if (seal && seal.segments !== segments) throw new Error("Fixture coverage does not match its manifest");
 
   for (const level of [0, 1, 3, 6] satisfies ArchiveGzipLevel[]) {
     let sequence = 0;
@@ -30,6 +35,7 @@ async function main() {
     let detailDecodeMs = 0;
     let verifyMs = 0;
     let peakRssBytes = process.memoryUsage().rss;
+    const sourceHash = createHash("sha256");
     while (index < segments) {
       const pack = new ArchivePackBuilder(index, sequence, level);
       const firstPath = join(directory, `${index}.sealed`);
@@ -38,6 +44,7 @@ async function main() {
         const path = join(directory, `${index}.sealed`);
         if (!pack.canAdd((await lstat(path)).size)) break;
         const raw = index === pack.index ? firstBlock : await readJournalFile(path, MAX_ARCHIVE_BYTES);
+        sourceHash.update(raw);
         const started = performance.now();
         await pack.append(raw, binding);
         encodeMs += performance.now() - started;
@@ -70,8 +77,10 @@ async function main() {
       sequence += pack.count;
       peakRssBytes = Math.max(peakRssBytes, process.memoryUsage().rss);
     }
+    if (seal && sequence !== seal.events) throw new Error("Fixture event count does not match its manifest");
     process.stdout.write(JSON.stringify({
       level, rows: sequence, segments, packs, rawBytes, storedBytes, indexBytes, encodeMs, detailDecodeMs, verifyMs, peakRssBytes,
+      sourceEvents, captureState: seal?.state ?? "incomplete", sourceSha256: sourceHash.digest("hex"),
     }) + "\n");
   }
 }

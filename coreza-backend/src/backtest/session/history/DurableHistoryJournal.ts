@@ -232,6 +232,7 @@ export class HistoryJournalSpool implements LocalHistorySpool {
 
   async readSealedBlock(runId: string, index: number, signal: AbortSignal): Promise<Buffer> {
     signal.throwIfAborted();
+    await privateDirectory(this.inactiveRunDirectory(runId));
     const bytes = await readJournalFile(this.sealedBlockPath(runId, index), MAX_SEGMENT_BYTES);
     signal.throwIfAborted();
     return bytes;

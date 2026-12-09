@@ -203,11 +203,15 @@ class HistoryArchiveWorker<Spool extends LocalHistorySpool> {
       logger.info({ ...recovered }, "Recovered backtest history journal");
       run.expected_events = recovered.sealedEvents;
       run.expected_segments = recovered.segments;
+      run.source_events ??= recovered.sourceEvents;
     }
     const expectedSegments = run.expected_segments;
     const expectedEvents = run.expected_events;
     if (expectedSegments === null || expectedEvents === null) return;
-    if (local.state === "sealed" && (local.seal.events !== expectedEvents || local.seal.segments !== expectedSegments)) {
+    if (local.state === "sealed" && (
+      local.seal.events !== expectedEvents || local.seal.segments !== expectedSegments
+      || (local.seal.sourceEvents !== undefined && run.source_events !== null && local.seal.sourceEvents !== run.source_events)
+    )) {
       throw new Error("Backtest archive coverage does not match its local seal");
     }
 

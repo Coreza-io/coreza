@@ -192,12 +192,12 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
 }
 
 export async function readJournalBinding(directory: string, runId: string, spoolId: string): Promise<JournalBinding> {
-  return (await readJournalMetadata(directory, runId, spoolId)).binding;
+  return (await readStoredBinding(directory, runId, spoolId)).binding;
 }
 
 export class UnreadableJournalBinding extends Error {}
 
-export async function readJournalMetadata(directory: string, runId: string, spoolId: string) {
+async function readStoredBinding(directory: string, runId: string, spoolId: string) {
   const bytes = await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES);
   let stored: unknown;
   try {
@@ -209,14 +209,19 @@ export async function readJournalMetadata(directory: string, runId: string, spoo
     || !journalUuid(stored.userId) || !journalUuid(stored.workflowId) || !journalUuid(stored.generation)) {
     throw new Error("Invalid backtest journal run binding");
   }
+  return {
+    stored,
+    binding: { version: JOURNAL_VERSION, spoolId, runId, userId: stored.userId, workflowId: stored.workflowId,
+      generation: stored.generation } satisfies JournalBinding,
+  };
+}
+
+export async function readJournalMetadata(directory: string, runId: string, spoolId: string) {
+  const { binding, stored } = await readStoredBinding(directory, runId, spoolId);
   const sourceEvents = stored.sourceEvents ?? null;
   if (sourceEvents !== null && (typeof sourceEvents !== "number" || !Number.isInteger(sourceEvents)
     || sourceEvents < 0 || sourceEvents > 2_147_483_647)) throw new Error("Invalid backtest journal source event count");
-  return {
-    binding: { version: JOURNAL_VERSION, spoolId, runId, userId: stored.userId, workflowId: stored.workflowId,
-      generation: stored.generation } satisfies JournalBinding,
-    sourceEvents,
-  };
+  return { binding, sourceEvents };
 }
 
 export async function readJournalSeal(directory: string, binding: JournalBinding, sourceEvents: number | null) {

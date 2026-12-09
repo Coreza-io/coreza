@@ -26,8 +26,15 @@ let worker: HistoryArchiveWorker | undefined;
 export type ArchiveActivation = (JournalActivation & { transport: "journal" } | ReturnType<typeof reserveDirectHistoryArchive>)
   & { retentionDays: number | null; quota: number; admissionBytes: number };
 
+function historyMode(configured = process.env.BACKTEST_HISTORY_SINK ?? "database"): string {
+  if (process.platform !== "linux" && (configured === "journal" || configured === "journal_archive")) {
+    return "database";
+  }
+  return configured;
+}
+
 export function reserveBacktestJournal(binding: RunBinding, enabled: boolean, ownerToken: string): ArchiveActivation | undefined {
-  const mode = process.env.BACKTEST_HISTORY_SINK ?? "database";
+  const mode = historyMode();
   if (!enabled || mode === "database") return;
   if (!worker) throw new Error("Backtest history archive is unavailable");
   const quota = historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
@@ -48,9 +55,13 @@ export function reserveBacktestJournal(binding: RunBinding, enabled: boolean, ow
 }
 
 export async function startBacktestHistoryArchive(): Promise<void> {
-  const mode = process.env.BACKTEST_HISTORY_SINK ?? "database";
+  const configured = process.env.BACKTEST_HISTORY_SINK ?? "database";
+  const mode = historyMode(configured);
   if (!["database", "journal", "journal_archive", "direct_archive"].includes(mode)) throw new Error("Invalid BACKTEST_HISTORY_SINK");
-  const directory = process.env.BACKTEST_HISTORY_SPOOL_DIR;
+  if (mode !== configured) {
+    logger.warn({ platform: process.platform, configured, mode }, "Backtest history journals require Linux. New runs use database history");
+  }
+  const directory = process.platform === "linux" ? process.env.BACKTEST_HISTORY_SPOOL_DIR : undefined;
   if (!directory && mode === "database" && process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP !== "true") return;
   if (!directory && (mode === "journal" || mode === "journal_archive")) {
     throw new Error("BACKTEST_HISTORY_SPOOL_DIR is required for journal history");

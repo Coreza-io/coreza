@@ -155,6 +155,7 @@ export class WorkflowLifecycleService {
         const runId = randomUUID();
         const token = randomUUID();
         const controller = new AbortController();
+        const admissionStarted = performance.now();
         const logHistory = workflow.backtest_execution_history_enabled === true;
         const untrack = sessions.trackActivation(runId, () => controller.abort());
         const owner = { p_run_id: runId, p_workflow_id: workflow.id, p_user_id: userId, p_owner_token: token };
@@ -194,7 +195,7 @@ export class WorkflowLifecycleService {
             logger.error({ runId, code: error?.code }, "Direct backtest activation could not be confirmed");
             throw createError("Failed to open backtest activation", 503);
           }
-          logger.info({ runId }, "Acquired direct backtest lease");
+          logger.info({ runId, admissionMs: performance.now() - admissionStarted }, "Acquired direct backtest lease");
           heartbeat = setInterval(() => {
             if (renewal) return;
             renewal = Promise.resolve(journalDb.rpc("renew_direct_backtest", {
@@ -245,11 +246,13 @@ export class WorkflowLifecycleService {
             executionError = new Error(message);
             result = { ...result, success: false, error: { code: "BACKTEST_HISTORY_INCOMPLETE", message, phase: "execute" } };
           }
+          const parentCommitStarted = performance.now();
           const outcome = await this.runRepo.finishDirectBacktest(owner,
             result?.success && !executionError ? "success" : "failed",
             executionError instanceof Error ? executionError.message : result?.error?.message ?? null,
             result, journal,
           );
+          logger.info({ runId, outcome, parentCommitMs: performance.now() - parentCommitStarted }, "Committed direct backtest outcome");
           if (outcome === "failed") {
             throw executionError ?? createError("Backtest stopped before completion", 409);
           }

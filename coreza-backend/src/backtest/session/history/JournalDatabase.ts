@@ -27,6 +27,7 @@ export type ArchiveRun = {
   storage_verified_at: string | null;
   archived_at: string | null;
   expires_at: string | null;
+  retention_days: number | null;
   expired_at: string | null;
   discarded_at: string | null;
   local_removed: boolean;

@@ -1,5 +1,5 @@
 import type { HistorySinkFactory } from "./session/history/HistorySink";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
 import { resolveSimulatorCosts, type BacktestConfigurationSnapshot } from "../reporting/backtestConfiguration";
@@ -44,8 +44,8 @@ import { isReplayCandle, toMarketBarEnvelope } from "./simBroker/marketEnvelope"
 import { clampWindowSize } from "../engine/rollingWindowHelpers";
 import {
   HistoricalDataService,
+  createHistoricalFetchMetrics,
   historicalBarTimestamp,
-  normalizeHistoricalBars,
 } from "../marketData/HistoricalDataService";
 import type { HistoricalBar } from "../marketData/HistoricalDataService";
 import { parseBacktestWarmupDays } from "../utils/warmupPeriod";
@@ -423,6 +423,9 @@ export class BacktestExecutor implements INodeExecutor {
       // Date-only End Date keeps the provider's inclusive candle date. An
       // explicit timestamp is an availability cutoff as well as a fetch bound.
       const latestAvailable = Math.min(DATE_ONLY.test(endDate) ? Infinity : endTime, Date.now());
+      const historicalFetch = createHistoricalFetchMetrics();
+      const fetchContext = { userId: context.userId, workflowId: context.workflowId, runId: context.runId,
+        workflowSessionId: context.workflowSessionId, abortSignal: context.abortSignal, historicalFetch };
       const candleFetchStartedAt = performance.now();
       const fetchedHistory = await Promise.all(symbols.map(async (symbol) => {
         const request = {
@@ -438,20 +441,38 @@ export class BacktestExecutor implements INodeExecutor {
         };
         const [warmup, strategy] = await Promise.all([
           warmupDays > 0
-            ? historicalDataService.fetchRange({ ...request, start: warmupStart, end: strategyStart }, context)
+            ? historicalDataService.fetchRange({ ...request, start: warmupStart, end: strategyStart }, fetchContext)
             : [],
-          historicalDataService.fetchRange({ ...request, start: strategyStart, end: strategyEnd }, context),
+          historicalDataService.fetchRange({ ...request, start: strategyStart, end: strategyEnd }, fetchContext),
         ]);
         return { symbol, warmup, strategy };
-      }));
+      })).catch((error: unknown) => {
+        console.warn(`[BacktestExecutor] Candle fetch ended before initialization for ${backtestId}`, {
+          runId: context.runId, provider: broker, symbols: symbols.length,
+          outcome: context.abortSignal?.aborted ? "cancelled" : "failed",
+          candleFetchMs: Math.round(performance.now() - candleFetchStartedAt),
+          historicalFetch: { ...historicalFetch },
+        });
+        throw error;
+      });
       const dataPreparationStartedAt = performance.now();
 
       const history = fetchedHistory.map(({ symbol, warmup, strategy }) => {
         // Resolve overlapping responses by source timestamp before filtering
         // by availability. A candle ending exactly at Start Date is strategy data.
         const unique = new Map<number, HistoricalBar>();
-        for (const bar of normalizeHistoricalBars([...warmup, ...strategy])) {
-          const time = historicalBarTimestamp(bar);
+        let warmupIndex = 0;
+        let strategyIndex = 0;
+        // Both inputs are already normalized in source timestamp order.
+        while (warmupIndex < warmup.length || strategyIndex < strategy.length) {
+          const warmupBar = warmup[warmupIndex];
+          const strategyBar = strategy[strategyIndex];
+          const warmupTime = warmupBar ? historicalBarTimestamp(warmupBar) : Infinity;
+          const strategyTime = strategyBar ? historicalBarTimestamp(strategyBar) : Infinity;
+          const earlierWarmup = warmupTime < strategyTime;
+          const bar = earlierWarmup ? warmup[warmupIndex++] : strategy[strategyIndex++];
+          const time = earlierWarmup ? warmupTime : strategyTime;
+          if (!earlierWarmup && warmupTime === strategyTime) warmupIndex++;
           const availableAt = candleEnd(bar);
           if (!Number.isFinite(availableAt) || availableAt < time || availableAt > latestAvailable || time > endTime) continue;
           if (time < warmupStart.getTime() && availableAt !== startTime) continue;
@@ -514,7 +535,24 @@ export class BacktestExecutor implements INodeExecutor {
         candleFetchMs: Math.round(dataPreparationStartedAt - candleFetchStartedAt),
         dataPreparationMs: Math.round(performance.now() - dataPreparationStartedAt),
       };
-      console.log(`[BacktestExecutor] BacktestInit timing for ${backtestId}`, preparationTiming);
+      let datasetSha256: string | null | undefined;
+      let datasetDigestMs: number | undefined;
+      if (process.env.BACKTEST_BENCHMARK_DATASET_DIGEST === "true") {
+        const digestStarted = performance.now();
+        try {
+          const digest = createHash("sha256");
+          digest.update(JSON.stringify([timezone, interval, startTime, endTime, warmupStart.getTime()]) + "\n");
+          for (const event of barEvents) digest.update(JSON.stringify(event) + "\n");
+          datasetSha256 = digest.digest("hex");
+        } catch {
+          datasetSha256 = null;
+        }
+        datasetDigestMs = performance.now() - digestStarted;
+      }
+      console.log(`[BacktestExecutor] BacktestInit timing for ${backtestId}`, {
+        runId: context.runId, provider: broker, symbols: symbols.length, ...preparationTiming, historicalFetch,
+        datasetSha256, datasetDigestMs,
+      });
 
       // Build the BacktestInit result that downstream nodes need via templates
       const backtestInitData = {
@@ -1002,12 +1040,14 @@ export class BacktestExecutor implements INodeExecutor {
     leaseToken?: string,
   ): Promise<void> {
     if (signal?.aborted) throw new Error("Workflow cancelled by user");
+    const finalizationStarted = performance.now();
     simBroker.releaseAllReservations();
     // Calculate metrics - ALL SYNCHRONOUS (no Redis!)
     const metrics = simBroker.getMetrics(true);
     const trades = simBroker.getTrades();
     const equityCurve = simBroker.getEquityCurve();
     const finalEquity = simBroker.getTotalEquity();
+    const lookupStarted = performance.now();
 
     // Persist to Supabase (only at the END of backtest)
     const supabaseClient = supabase;
@@ -1024,12 +1064,15 @@ export class BacktestExecutor implements INodeExecutor {
       throw new Error("Backtest is no longer executable");
     }
 
+    const schemaStarted = performance.now();
     // Fail before reporting writes when the additive OHLC migration is missing.
     const { error: schemaError } = await (supabaseClient as any).from("portfolio")
       .select("equity_open,equity_high,equity_low,equity_close,equity_sample_count").limit(0);
     if (schemaError) throw new Error(`Equity OHLC storage is not ready; deploy the equity OHLC migration first: ${schemaError.message}`);
 
-    // Update the lifecycle header created with the backtest
+    const headerStarted = performance.now();
+    if (signal?.aborted) throw new Error("Workflow cancelled by user");
+    // Update the lifecycle header and its freshness timestamp together.
     const { data: result, error: resultsError } = await (supabaseClient as any)
       .from("live_strategies")
       .update({ ...finiteMetrics({
@@ -1064,16 +1107,13 @@ export class BacktestExecutor implements INodeExecutor {
       }), metrics_context: {
         ...existing.live_strategies?.metrics_context,
         backtest_statistics: metrics.statistics,
-      } }).eq("backtest_id", backtestId).eq("mode", "backtest").select("id").single();
+      }, metrics_updated_at: new Date().toISOString() }).eq("backtest_id", backtestId).eq("mode", "backtest").select("id").single();
     if (resultsError) {
       throw new Error(`Failed to persist backtest results: ${resultsError.message}`);
     }
 
     const liveStrategyId = result.id;
-    const { error: freshnessError } = await (supabaseClient as any).from("live_strategies")
-      .update({ metrics_updated_at: new Date().toISOString() }).eq("id", liveStrategyId);
-    if (freshnessError) throw freshnessError;
-
+    const tradesStarted = performance.now();
     // Insert trades
     if (trades.length > 0) {
       const tradeRows = trades.map((t) => ({
@@ -1109,6 +1149,7 @@ export class BacktestExecutor implements INodeExecutor {
       }
     }
 
+    const equityStarted = performance.now();
     // Persist equity curve to portfolio (daily resampled)
     const dailyCurve = aggregateDailyEquity(equityCurve);
     if (dailyCurve.length > 0) {
@@ -1136,6 +1177,7 @@ export class BacktestExecutor implements INodeExecutor {
       });
 
       for (let i = 0; i < snapshots.length; i += 500) {
+        if (signal?.aborted) throw new Error("Workflow cancelled by user");
         const { error: snapshotError } = await (supabaseClient as any)
           .from("portfolio")
           .upsert(snapshots.slice(i, i + 500), { onConflict: "live_strategy_id,date" });
@@ -1146,6 +1188,7 @@ export class BacktestExecutor implements INodeExecutor {
     }
 
     if (signal?.aborted) throw new Error("Workflow cancelled by user");
+    const completionStarted = performance.now();
     const completedAt = new Date();
     const { data: completed, error: completionError } = leaseToken
       ? await this.completeLeasedReport(backtestId, leaseToken, completedAt)
@@ -1155,6 +1198,7 @@ export class BacktestExecutor implements INodeExecutor {
         .select("id").maybeSingle();
     if (completionError) throw new Error(`Failed to complete backtest: ${completionError.message}`);
     if (!completed) throw new Error("Backtest was cancelled or already finalized");
+    const completedMs = performance.now();
 
     const elapsedMs = completedAt.getTime() - Date.parse(existing.started_at ?? "");
     const totalTime = Number.isFinite(elapsedMs) && elapsedMs >= 0
@@ -1164,11 +1208,13 @@ export class BacktestExecutor implements INodeExecutor {
     // Cleanup: remove SimBroker from executor cache (free memory)
     this.cleanupSimBroker(backtestId);
 
-    console.log(
-      `[BacktestExecutor] Backtest completed: ${backtestId}, Total Return: ${metrics.totalReturnPct.toFixed(
-        2,
-      )}%, Bars: ${metrics.totalBars} (in-memory mode), Total Time: ${totalTime}`,
-    );
+    console.log(`[BacktestExecutor] Backtest completed: ${backtestId}`, {
+      totalTime, reportFinalizationMs: completedMs - finalizationStarted, metricsMs: lookupStarted - finalizationStarted,
+      reportLookupMs: schemaStarted - lookupStarted, schemaProbeMs: headerStarted - schemaStarted,
+      headerWriteMs: tradesStarted - headerStarted, tradePersistenceMs: equityStarted - tradesStarted,
+      equityPersistenceMs: completionStarted - equityStarted, reportCommitMs: completedMs - completionStarted,
+      bars: metrics.totalBars, trades: trades.length, equityRows: dailyCurve.length,
+    });
   }
 
   private async completeLeasedReport(backtestId: string, leaseToken: string, completedAt: Date) {

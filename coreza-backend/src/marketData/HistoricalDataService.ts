@@ -25,7 +25,19 @@ export interface HistoricalDataContext {
   runId?: string;
   workflowSessionId?: string;
   abortSignal?: AbortSignal;
+  historicalFetch?: HistoricalFetchMetrics;
 }
+
+export function createHistoricalFetchMetrics() {
+  return {
+    ranges: 0, rangeFailures: 0, brokerCalls: 0, completedPages: 0, returnedBars: 0, normalizationMs: 0,
+    credentialMs: 0, authenticationMs: 0, httpRequests: 0, httpFailures: 0, httpMs: 0, rateLimits: 0,
+    reportedResponseBytes: 0, responsesWithReportedSize: 0, paginationWaitMs: 0, transformationMs: 0,
+    brokerPostprocessMs: 0,
+  };
+}
+
+export type HistoricalFetchMetrics = ReturnType<typeof createHistoricalFetchMetrics>;
 
 interface HistoricalRequestBase {
   provider: string;
@@ -83,10 +95,22 @@ export class HistoricalDataService {
     const fetchPage = (page: HistoricalCandlePage) =>
       this.fetchPage(request, page, providerPageSize, context);
     const fetchProviderRange = broker?.historicalCandles?.fetchRange;
-    const bars = fetchProviderRange
-      ? await fetchProviderRange(request, fetchPage)
-      : await fetchPage(request);
-    return normalizeHistoricalBars(bars);
+    const metrics = context.historicalFetch;
+    if (metrics) metrics.ranges++;
+    try {
+      const bars = fetchProviderRange ? await fetchProviderRange(request, fetchPage) : await fetchPage(request);
+      context.abortSignal?.throwIfAborted();
+      const started = metrics ? performance.now() : 0;
+      const normalized = normalizeHistoricalBars(bars);
+      if (metrics) {
+        metrics.normalizationMs += performance.now() - started;
+        metrics.returnedBars += normalized.length;
+      }
+      return normalized;
+    } catch (error) {
+      if (metrics) metrics.rangeFailures++;
+      throw error;
+    }
   }
 
   private async fetchPage(
@@ -123,11 +147,14 @@ export class HistoricalDataService {
       subCategory: request.provider,
       values: input,
     };
+    const metrics = context.historicalFetch;
+    if (metrics) metrics.brokerCalls++;
     const result = await this.brokerExecutor.execute(node, input, {
       userId: context.userId,
       workflowId: context.workflowId || "backtest-init",
       runId: context.runId || context.workflowSessionId || `backtest-${Date.now()}`,
       abortSignal: context.abortSignal,
+      historicalFetch: metrics,
     });
     context.abortSignal?.throwIfAborted();
     if (result.status !== "success") {

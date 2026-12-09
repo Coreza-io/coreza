@@ -17,6 +17,14 @@ import { WINDOWS_HISTORY_FILES } from "./WindowsHistoryDirectory";
 
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
+const archiveRetryFault = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Some backtest history archive work is waiting to retry.");
+
+function archiveBacklogAge(run: ArchiveRun): number | null {
+  if (!run.expires_at || run.retention_days === null) return null;
+  // The archive schema derives expiry from terminalization plus retention days.
+  const expiry = Date.parse(run.expires_at);
+  return Number.isFinite(expiry) ? Math.max(0, Date.now() - expiry + run.retention_days * 86_400_000) : null;
+}
 type ArchiveIdentity = Pick<ArchiveRun, "run_id" | "generation" | "spool_id">;
 type Sweep = {
   run: (signal: AbortSignal) => Promise<void>;
@@ -50,7 +58,7 @@ export function backtestHistoryReadiness() {
   const readiness = stopping ? "stopping" : fault ? "unavailable" : ready ? "ready" : "starting";
   const effectiveHistorySink = readiness === "ready" ? admission?.mode ?? null : null;
   const cleanupFault = maintenanceError ?? worker?.cleanupFault;
-  const recoveryFault = worker?.spool?.corruption ?? worker?.packedUploadFault ?? worker?.localSweepFault;
+  const recoveryFault = worker?.spool?.corruption ?? worker?.packedUploadFault ?? worker?.localSweepFault ?? worker?.runArchiveFault;
   return {
     configuredHistorySink: configuredMode,
     effectiveHistorySink,
@@ -197,6 +205,14 @@ class HistoryArchiveWorker {
   private runs?: AsyncGenerator<string>;
   private checkedUntil?: string;
   private removalCheckedUntil?: string;
+  private retrySeenInScan = false;
+
+  runArchiveFault?: HistoryAdmissionError;
+
+  private noteArchiveRetry(): void {
+    this.retrySeenInScan = true;
+    this.runArchiveFault = archiveRetryFault;
+  }
 
   cleanupReadiness: "starting" | "ready" | "degraded" = "starting";
   cleanupFault?: HistoryAdmissionError;
@@ -289,6 +305,11 @@ class HistoryArchiveWorker {
       if (error) throw new Error("Backtest archive metadata is unavailable");
       await this.archiveBatch(spool, runIds, data ?? [], signal);
     }
+    if (!this.runs && !signal.aborted) {
+      // A successful page can coexist with retrying runs elsewhere in the spool.
+      if (!this.retrySeenInScan) this.runArchiveFault = undefined;
+      this.retrySeenInScan = false;
+    }
   }
 
   private async archiveBatch(spool: LocalHistorySpool, runIds: string[], metadata: ArchiveRun[], signal: AbortSignal): Promise<void> {
@@ -300,13 +321,20 @@ class HistoryArchiveWorker {
         logger.warn({ runId }, "Backtest history has no registered archive and was retained");
         continue;
       }
-      if (!run.discarded_at && run.archive_retry_at && Date.parse(run.archive_retry_at) > Date.now()) continue;
+      const now = Date.now();
+      const retryAt = run.archive_retry_at ? Date.parse(run.archive_retry_at) : 0;
+      if (!run.discarded_at && retryAt > now) {
+        if (!run.quota_blocked) this.noteArchiveRetry();
+        continue;
+      }
       try {
         await this.archive(spool, run, signal);
       } catch (error) {
         if (signal.aborted) return;
         const quotaBlocked = error instanceof ArchiveQuotaError;
-        logger.warn({ runId, archivedSegments: run.archived_segments, quotaBlocked }, "Backtest history archival will retry");
+        if (!quotaBlocked) this.noteArchiveRetry();
+        logger.warn({ runId, archivedSegments: run.archived_segments, quotaBlocked,
+          estimatedBacklogAgeMs: archiveBacklogAge(run) }, "Backtest history archival will retry");
         await this.progress(run, false, true, signal, false, quotaBlocked).catch(() => {});
       }
     }
@@ -365,12 +393,18 @@ class HistoryArchiveWorker {
       }
     }
     if (run.archived_segments === expectedSegments && run.archived_events === expectedEvents) {
+      const reclaimStarted = performance.now();
       const removed = await spool.acknowledge({
         ...identity, kind: "archived", segments: expectedSegments, events: expectedEvents,
       }, signal);
+      const reclaimMs = performance.now() - reclaimStarted;
+      const confirmationStarted = performance.now();
       if (removed || run.archive_error) {
         await this.progress(run, removed, false, signal);
       }
+      if (removed) logger.info({ runId: run.run_id, journalBackend: spool.backend,
+        estimatedBacklogAgeMs: archiveBacklogAge(run), reclaimMs,
+        reclaimConfirmationMs: performance.now() - confirmationStarted }, "Reclaimed archived backtest history");
     }
   }
 
@@ -403,6 +437,8 @@ class HistoryArchiveWorker {
           archiveStoredBytes, archiveRpcAttempts } = metrics;
         logger.info({ runId: run.run_id, journalBackend: spool.backend, sourceEvents: run.source_events, expectedEvents: run.expected_events,
           publishedEvents: run.archived_events, newlyPublishedEvents: run.archived_events - previousPublished,
+          estimatedBacklogAgeMs: archiveBacklogAge(run),
+          publicationComplete: run.archived_segments === expected && run.archived_events === run.expected_events,
           archiveEncodeMs, archiveUploadMs, archiveVerificationMs, archiveUploadBytes, archiveVerificationBytes,
           archiveStoredBytes, archiveRpcAttempts }, "Backtest history archive publication");
       }

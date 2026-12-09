@@ -544,6 +544,7 @@ export class BacktestSession {
     const actualHistorySink = history?.sinkMode === "journal" ? "journal_archive" : history?.sinkMode;
     console.log(`[BacktestBenchmark] Mode: ${p.mode}`, {
       backtestId: this.backtestId,
+      executionId: this.executionId,
       outcome,
       totalRuntimeMs: +elapsed.toFixed(1),
       initialization: this.initializationTiming,

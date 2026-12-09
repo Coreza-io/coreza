@@ -1,3 +1,4 @@
+import type { HistorySinkFactory } from "../../backtest/session/history/HistorySink";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -321,7 +322,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     edges: any[],
     backtestInitNode: any,
     abortSignal?: AbortSignal,
-    lease?: { token: string; barHistory: boolean },
+    lease?: { token: string; barHistory: boolean; historySink?: HistorySinkFactory },
   ): Promise<NodeResult> {
     if (abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
     let barHistory = lease?.barHistory;
@@ -380,6 +381,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
         userId, workflowId, runId, nodes, edges, abortSignal: signal, persistence: "database" as const,
         logBacktestExecutionHistory: typeof barHistory === "boolean" ? barHistory : undefined,
         leaseToken: lease?.token,
+        historySink: lease?.historySink,
         resolveNodeParameters: (node: WorkflowNode, input: unknown) => resolver.resolve(node, input, () => ({})),
       };
       const result = await backtestExecutor.execute(backtestInitNode, backtestInitNode?.values || {}, context);

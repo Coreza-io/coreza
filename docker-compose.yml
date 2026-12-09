@@ -27,6 +27,12 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - JWT_SECRET=${JWT_SECRET}
       - COREZA_ENCRYPTION_KEY=${COREZA_ENCRYPTION_KEY}
+      - BACKTEST_HISTORY_SINK=${BACKTEST_HISTORY_SINK:-database}
+      - BACKTEST_HISTORY_SPOOL_DIR=${BACKTEST_HISTORY_SPOOL_DIR:-}
+      - BACKTEST_HISTORY_SPOOL_ID=${BACKTEST_HISTORY_SPOOL_ID:-}
+      - BACKTEST_HISTORY_MAX_SPOOL_BYTES=${BACKTEST_HISTORY_MAX_SPOOL_BYTES:-}
+      - BACKTEST_HISTORY_MAX_RUN_BYTES=${BACKTEST_HISTORY_MAX_RUN_BYTES:-}
+      - BACKTEST_HISTORY_MIN_FREE_BYTES=${BACKTEST_HISTORY_MIN_FREE_BYTES:-}
     depends_on:
       redis-queue:
         condition: service_healthy
@@ -36,6 +42,7 @@ services:
       - coreza-network
     volumes:
       - ./logs:/app/logs
+      - backtest-history:/app/backtest-history
     healthcheck:
       test: ["CMD", "node", "healthcheck.js"]
       interval: 30s
@@ -252,6 +259,7 @@ networks:
     driver: bridge
 
 volumes:
+  backtest-history:
   redis-cache-data:
   prometheus-data:
   grafana-data:

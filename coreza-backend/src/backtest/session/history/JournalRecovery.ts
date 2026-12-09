@@ -72,14 +72,7 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
     }
     return recovered;
   }
-  const stored = decodeJournalJson(await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES));
-  if (!journalObject(stored) || !matchesMetadata(stored, { version: JOURNAL_VERSION, spoolId, runId })
-    || !journalUuid(stored.userId) || !journalUuid(stored.workflowId) || !journalUuid(stored.generation)) {
-    throw new Error("Invalid backtest journal run binding");
-  }
-  const binding: JournalBinding = {
-    version: JOURNAL_VERSION, spoolId, runId, userId: stored.userId, workflowId: stored.workflowId, generation: stored.generation,
-  };
+  const binding = await readJournalBinding(directory, runId, spoolId);
 
   for (let index = 0; index < recovered.segments; index++) {
     const raw = await readJournalFile(join(directory, `${index}.sealed`), maxSegmentBytes);
@@ -99,4 +92,15 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
     recovered.state = complete ? "complete" : "incomplete";
   }
   return recovered;
+}
+
+export async function readJournalBinding(directory: string, runId: string, spoolId: string): Promise<JournalBinding> {
+  const stored = decodeJournalJson(await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES));
+  if (!journalObject(stored) || !matchesMetadata(stored, { version: JOURNAL_VERSION, spoolId, runId })
+    || !journalUuid(stored.userId) || !journalUuid(stored.workflowId) || !journalUuid(stored.generation)) {
+    throw new Error("Invalid backtest journal run binding");
+  }
+  return {
+    version: JOURNAL_VERSION, spoolId, runId, userId: stored.userId, workflowId: stored.workflowId, generation: stored.generation,
+  };
 }

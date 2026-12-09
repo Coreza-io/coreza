@@ -1,0 +1,267 @@
+import { randomUUID } from "node:crypto";
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
+import logger from "../../../utils/logger";
+import { HistoryJournalSpool, type JournalActivation } from "./DurableHistoryJournal";
+import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
+import { journalSegmentId, readJournalFile, readSegment, type RunBinding } from "./JournalFormat";
+import { privateDirectory, readJournalBinding, recoverJournalRun } from "./JournalRecovery";
+import { archiveHash, MAX_ARCHIVE_BYTES, removeArchiveObject, uploadArchiveObject } from "./JournalStorage";
+
+const terminal = ["success", "failed", "cancelled"];
+const SCAN_INTERVAL_MS = 5000;
+let worker: HistoryArchiveWorker | undefined;
+
+export function reserveBacktestJournal(binding: RunBinding, enabled: boolean): JournalActivation | undefined {
+  const mode = process.env.BACKTEST_HISTORY_SINK ?? "database";
+  if (!enabled || mode === "database") return;
+  if (mode !== "journal" || !worker) throw new Error("Backtest history journal spool is unavailable");
+  return worker.spool.reserveJournal(binding);
+}
+
+export async function startBacktestHistoryArchive(): Promise<void> {
+  const mode = process.env.BACKTEST_HISTORY_SINK ?? "database";
+  if (mode !== "database" && mode !== "journal") throw new Error("Invalid BACKTEST_HISTORY_SINK");
+  const directory = process.env.BACKTEST_HISTORY_SPOOL_DIR;
+  if (!directory && mode === "database") return;
+  if (!directory) throw new Error("BACKTEST_HISTORY_SPOOL_DIR is required for journal history");
+  const { error } = await journalDb.from("backtest_history_archives").select("run_id").limit(0)
+    .abortSignal(AbortSignal.timeout(10_000));
+  if (error) throw new Error("Backtest history archive migration is required");
+  const spool = await HistoryJournalSpool.open({
+    directory,
+    spoolId: process.env.BACKTEST_HISTORY_SPOOL_ID ?? "",
+    maxSpoolBytes: Number(process.env.BACKTEST_HISTORY_MAX_SPOOL_BYTES),
+    maxRunBytes: Number(process.env.BACKTEST_HISTORY_MAX_RUN_BYTES),
+    minFreeBytes: Number(process.env.BACKTEST_HISTORY_MIN_FREE_BYTES),
+  }, run => {
+    logger.info({ ...run }, "Recovered backtest history journal");
+  }, runId => logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused"));
+  worker = new HistoryArchiveWorker(spool);
+  worker.start();
+}
+
+export function pauseBacktestHistoryArchive(): void { worker?.pause(); }
+export async function stopBacktestHistoryArchive(): Promise<void> {
+  await worker?.stop();
+  worker = undefined;
+}
+
+async function exists(path: string): Promise<boolean> {
+  try { await lstat(path); return true; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+class HistoryArchiveWorker {
+  private readonly stopping = new AbortController();
+  private readonly claim = randomUUID();
+  private timer?: ReturnType<typeof setTimeout>;
+  private scan?: Promise<void>;
+  private runs?: AsyncGenerator<string>;
+  private failures = 0;
+  private checkedUntil?: string;
+
+  constructor(readonly spool: HistoryJournalSpool) {}
+
+  start(): void {
+    const tick = () => {
+      const signal = this.stopping.signal;
+      if (signal.aborted) return;
+      this.scan = this.sweep(signal).then(ok => {
+        this.failures = ok ? 0 : Math.min(4, this.failures + 1);
+      }).catch(() => {
+        if (!signal.aborted) logger.warn("Backtest history archive sweep failed");
+        this.failures = Math.min(4, this.failures + 1);
+      }).finally(() => {
+        if (signal.aborted) return;
+        const delay = Math.min(60_000, SCAN_INTERVAL_MS * 2 ** this.failures);
+        this.timer = setTimeout(tick, delay + Math.random() * 1000);
+        this.timer.unref();
+      });
+    };
+    this.timer = setTimeout(tick, 0);
+    this.timer.unref();
+  }
+
+  pause(): void {
+    clearTimeout(this.timer);
+    this.stopping.abort();
+  }
+
+  async stop(): Promise<void> {
+    this.pause();
+    await this.scan;
+    await this.runs?.return(undefined);
+    await this.spool.close();
+  }
+
+  private async sweep(signal: AbortSignal): Promise<boolean> {
+    let ok = true;
+    const runs = this.runs ??= this.spool.inactiveRuns();
+    for (let scanned = 0; scanned < 16; scanned++) {
+      if (signal.aborted) return true;
+      const next = await runs.next();
+      if (next.done) {
+        this.runs = undefined;
+        break;
+      }
+      const runId = next.value;
+      const { data: run, error } = await journalDb.from("backtest_history_archives").select("*")
+        .eq("run_id", runId).eq("spool_id", this.spool.spoolId)
+        .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)])).maybeSingle();
+      if (error) throw new Error("Backtest archive metadata is unavailable");
+      if (!run) {
+        logger.warn({ runId }, "Backtest history has no registered archive and was retained");
+        continue;
+      }
+      try {
+        await this.archive(run, signal);
+      } catch {
+        if (signal.aborted) return true;
+        ok = false;
+        logger.warn({ runId, archivedSegments: run.archived_segments }, "Backtest history archival will retry");
+        await this.progress(run, false, true, signal).catch(() => {});
+      }
+    }
+    if (!signal.aborted) await this.cleanup(signal);
+    if (!signal.aborted) await this.detectMissingJournals(signal);
+    return ok;
+  }
+
+  private async archive(run: ArchiveRun, signal: AbortSignal): Promise<void> {
+    const directory = join(this.spool.directory, run.run_id);
+    const scope = { p_run_id: run.run_id, p_generation: run.generation, p_spool_id: run.spool_id };
+    if (run.discarded_at) {
+      await this.spool.acknowledge(run.run_id);
+      await this.progress(run, true, false, signal);
+      return;
+    }
+
+    await privateDirectory(directory);
+    const binding = await exists(join(directory, "run.json"))
+      ? await readJournalBinding(directory, run.run_id, run.spool_id)
+      : undefined;
+    if (binding && (binding.generation !== run.generation || binding.userId !== run.user_id || binding.workflowId !== run.workflow_id)) {
+      throw new Error("Backtest archive ownership does not match its journal");
+    }
+
+    if (run.expected_events === null || run.expected_segments === null || run.capture_state === "capturing") {
+      const { data: parent, error } = await journalDb.from("workflow_runs").select("status")
+        .eq("id", run.run_id).eq("workflow_id", run.workflow_id).eq("initiated_by", run.user_id)
+        .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)])).maybeSingle();
+      if (error) throw new Error("Backtest parent status is unavailable");
+      if (!parent || !terminal.includes(parent.status)) return;
+      const recovered = await recoverJournalRun(directory, run.run_id, run.spool_id);
+      if (!await journalRpc<boolean>("reconcile_backtest_journal", {
+        ...scope, p_events: recovered.sealedEvents, p_segments: recovered.segments,
+      }, signal)) return;
+      run.expected_events = recovered.sealedEvents;
+      run.expected_segments = recovered.segments;
+    }
+    const expectedSegments = run.expected_segments;
+    const expectedEvents = run.expected_events;
+    if (expectedSegments === null || expectedEvents === null) return;
+
+    if (run.archived_segments === expectedSegments && run.archived_events === expectedEvents) {
+      if (await exists(join(directory, `${expectedSegments}.sealed`))) {
+        throw new Error("Local backtest history extends beyond the confirmed archive range");
+      }
+      if (await exists(join(directory, `${expectedSegments}.open`))) {
+        // A partial segment may hold the only surviving copy of its events.
+        if (run.archive_error) await this.progress(run, false, false, signal);
+        return;
+      }
+      if (!binding) await recoverJournalRun(directory, run.run_id, run.spool_id);
+      await this.spool.acknowledge(run.run_id);
+      await this.progress(run, true, false, signal);
+      return;
+    }
+    if (!binding) throw new Error("Missing backtest journal identity");
+    // Cap one run's work per sweep so concurrent captures and cleanup get a turn.
+    for (let index = run.archived_segments; index < Math.min(expectedSegments, run.archived_segments + 8); index++) {
+      signal.throwIfAborted();
+      const raw = await readJournalFile(join(directory, `${index}.sealed`), MAX_ARCHIVE_BYTES);
+      const events: object[] = [];
+      let payloadHash = "";
+      const first = run.archived_events;
+      const count = readSegment(raw, binding, index, first, true, (row, sequence) => {
+        const fields = row.scope_snapshot as Record<string, unknown>;
+        events.push({
+          sequence, id: row.id, status: row.status, started_at: row.started_at, completed_at: row.completed_at,
+          bar_time: fields.backtestBarTime, bar_index: fields.backtestBarIndex, bar_symbol: fields.backtestBarSymbol,
+        });
+      }, hash => { payloadHash = hash; });
+      const hash = archiveHash(raw);
+      const id = journalSegmentId(binding.generation, index);
+      const key = await journalRpc<string | null>("claim_backtest_history_segment", {
+        ...scope, p_claim: this.claim,
+        p_segment: { index, id, first, count, bytes: raw.length, hash, payloadHash },
+      }, signal);
+      if (!key) return;
+      if (key !== "published") {
+        await uploadArchiveObject(key, raw, hash, signal);
+        if (!await journalRpc<boolean>("publish_backtest_history_segment", {
+          ...scope, p_claim: this.claim, p_index: index, p_events: events, p_verified_at: new Date().toISOString(),
+        }, signal)) return;
+      }
+      run.archived_events += count;
+    }
+  }
+
+  private progress(run: ArchiveRun, removed: boolean, failed: boolean, signal: AbortSignal, missing = false) {
+    return journalRpc<void>("backtest_journal_archive_progress", {
+      p_run_id: run.run_id, p_generation: run.generation, p_spool_id: run.spool_id,
+      p_local_removed: removed, p_failed: failed, p_missing: missing,
+    }, signal);
+  }
+
+  private async detectMissingJournals(signal: AbortSignal): Promise<void> {
+    let query = journalDb.from("backtest_history_archives").select("*").eq("spool_id", this.spool.spoolId)
+      .is("archived_at", null).is("discarded_at", null).gt("expected_events", 0).eq("local_missing", false);
+    if (this.checkedUntil) query = query.gt("run_id", this.checkedUntil);
+    const { data, error } = await query.order("run_id").limit(16)
+      .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+    if (error) throw new Error("Backtest archive backlog is unavailable");
+    for (const run of data ?? []) {
+      if (!await exists(join(this.spool.directory, run.run_id))) {
+        logger.error({ runId: run.run_id }, "Backtest history journal is missing from its configured spool");
+        await this.progress(run, false, false, signal, true);
+      }
+    }
+    this.checkedUntil = data?.length === 16 ? data[15].run_id : undefined;
+  }
+
+  private async cleanup(signal: AbortSignal): Promise<void> {
+    const { data: segments, error } = await journalDb.from("backtest_history_archive_segments")
+      .select("run_id,generation,segment_index,object_key").lte("cleanup_after", new Date().toISOString())
+      .order("cleanup_after").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+    if (error) throw new Error("Backtest archive cleanup queue is unavailable");
+    for (const segment of segments ?? []) {
+      signal.throwIfAborted();
+      let removed = false;
+      try {
+        await removeArchiveObject(segment.object_key, signal);
+        removed = true;
+      } catch {
+        signal.throwIfAborted();
+        logger.warn({ runId: segment.run_id, segment: segment.segment_index }, "Backtest archive cleanup will retry");
+      }
+      await journalRpc<void>("confirm_backtest_journal_cleanup", {
+        p_run_id: segment.run_id, p_generation: segment.generation, p_index: segment.segment_index, p_removed: removed,
+      }, signal);
+    }
+
+    const { data: cleared, error: clearedError } = await journalDb.from("backtest_history_archives").select("*")
+      .eq("spool_id", this.spool.spoolId).eq("local_removed", false).not("discarded_at", "is", null)
+      .order("discarded_at").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+    if (clearedError) throw new Error("Cleared backtest journal metadata is unavailable");
+    for (const run of cleared ?? []) {
+      if (!await exists(join(this.spool.directory, run.run_id))
+        && !await exists(join(this.spool.directory, `${run.run_id}.acked`))) {
+        await this.progress(run, true, false, signal);
+      }
+    }
+  }
+}

@@ -1,3 +1,6 @@
+import { journalHistoryStatus, invalidateJournalReadCache } from "../backtest/session/history/HistoryReadService";
+import type { JournalActivation } from "../backtest/session/history/DurableHistoryJournal";
+import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
 import { supabase } from "../config/supabase";
@@ -19,14 +22,19 @@ export class WorkflowRunRepository {
     status: "success" | "failed",
     message: string | null,
     result?: WorkflowExecutionResult,
+    journal?: JournalActivation,
   ): Promise<"success" | "failed" | "cancelled"> {
     const args = {
       ...owner, p_status: status, p_message: message,
       p_result: result ? serializeWorkflowRunResult(result) : null,
     };
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const { data, error } = await supabase.rpc("finish_direct_backtest", args)
-        .abortSignal(AbortSignal.timeout(5_000));
+      const request = journal
+        ? journalDb.rpc("finish_direct_backtest_journal", {
+          ...args, p_generation: journal.binding.generation, p_seal: journal.seal ?? null,
+        })
+        : journalDb.rpc("finish_direct_backtest", args);
+      const { data, error } = await request.abortSignal(AbortSignal.timeout(5_000));
       if (data === "success" || data === "failed" || data === "cancelled") return data;
       if (!error) {
         logger.warn({ runId: owner.p_run_id }, "Direct backtest no longer owns terminalization");
@@ -178,7 +186,7 @@ export class WorkflowRunRepository {
       .select("id,status,started_at,completed_at,history_cleared_at,workflow_version_id")
       .eq("workflow_id", workflowId).eq("user_id", userId).eq("mode", "live");
     const backtestParents = () => db.from("workflow_runs")
-      .select("id,status,started_at,completed_at,workflow_version_id")
+      .select("id,status,started_at,completed_at,workflow_version_id,journal_enabled:scope_snapshot->historyJournal")
       .eq("workflow_id", workflowId).eq("initiated_by", userId)
       .eq("scope_snapshot->>executionMode", "backtest").is(BACKTEST_PARENT, null);
     const read = async (query: PromiseLike<{ data: any; error: unknown }>) => {
@@ -199,10 +207,12 @@ export class WorkflowRunRepository {
             .eq("id", run.workflow_version_id).eq("workflow_id", workflowId).maybeSingle())
           : await read(backtestParents().select("nodes,edges,node_clusters").eq("id", id).maybeSingle());
       }
+      const journal = id && run?.journal_enabled === true ? await journalHistoryStatus({ userId, workflowId, runId: id }, Boolean(run.completed_at)) : undefined;
       return {
         kind: "backtest" as const, id, reportId: report?.id ?? null, versionId: run?.workflow_version_id ?? null,
         status: run?.status ?? report?.status ?? "pending", startedAt: run?.started_at ?? report?.started_at ?? null,
-        completedAt: run?.completed_at ?? report?.completed_at ?? null, graph: graph(snapshot),
+        completedAt: run?.completed_at ?? report?.completed_at ?? null, graph: graph(snapshot), journal,
+        historyCleared: journal?.state === "cleared" || journal?.state === "clearing",
       };
     };
     const liveScope = async (run: any) => ({
@@ -267,7 +277,13 @@ export class WorkflowRunRepository {
       }
     }
     if (backtestRunId || liveExecutionId) {
-      const rpc = liveExecutionId ? "clear_live_execution_history_batch" : "clear_backtest_execution_history_batch";
+      let rpc = liveExecutionId ? "clear_live_execution_history_batch" : "clear_backtest_execution_history_batch";
+      if (backtestRunId) {
+        const { data: parent, error } = await journalDb.from("workflow_runs").select("scope_snapshot")
+          .eq("id", backtestRunId).eq("workflow_id", workflowId).eq("initiated_by", userId).maybeSingle();
+        if (error) throw createError("Failed to find backtest history", 500);
+        if (parent?.scope_snapshot?.historyJournal === true) rpc = "clear_backtest_journal";
+      }
       const args = {
         p_user_id: userId,
         p_workflow_id: workflowId,
@@ -281,6 +297,7 @@ export class WorkflowRunRepository {
           const status = error.code === "P0002" ? 404 : error.code === "40001" ? 409 : 500;
           throw createError(error.message, status);
         }
+        if (rpc === "clear_backtest_journal" && backtestRunId) invalidateJournalReadCache(backtestRunId);
         deleted += batch.deleted;
         if (singleBatch || !batch.hasMore) return { deleted, hasMore: batch.hasMore };
       }

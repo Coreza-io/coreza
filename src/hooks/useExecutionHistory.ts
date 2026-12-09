@@ -279,6 +279,11 @@ export function useExecutionHistory(
   const runKind = runScope?.kind;
   const scopeId = runScope?.id;
   const scopeGraph = runScope?.graph;
+  const journalMode = runKind === "backtest" && Boolean(runScope?.journal);
+  const journalPath = journalMode && workflowId && scopeId
+    ? `/workflows/${encodeURIComponent(workflowId)}/backtest-history/${encodeURIComponent(scopeId)}`
+    : null;
+  const historyCleared = Boolean(runScope?.historyCleared);
   const canRead = enabled && !runScope?.historyCleared && (!runKind || Boolean(scopeId));
   const [executions, setExecutions] = useState<ExecutionSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -295,7 +300,7 @@ export function useExecutionHistory(
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, journalMode, historyCleared]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
   const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId]);
@@ -303,6 +308,8 @@ export function useExecutionHistory(
   currentScope.current = scope;
   const selection = useRef<string | null>(null);
   const detailRequest = useRef(0);
+  const journalDetailRequest = useRef<AbortController>();
+  const journalPageRequests = useRef(new Set<AbortController>());
   const details = useRef(new Map<string, ExecutionRun>());
   const cursor = useRef<ExecutionSummary | null>(null);
   const firstRow = useRef<ExecutionSummary | null>(null);
@@ -318,6 +325,34 @@ export function useExecutionHistory(
     ascending ? compareSummaries(b, a, timeColumn) : compareSummaries(a, b, timeColumn), [ascending, timeColumn]);
   const isCurrent = useCallback(() => currentScope.current === scope, [scope]);
 
+  const fetchJournalPage = useCallback(async (after?: ExecutionSummary): Promise<ExecutionSummary[]> => {
+    if (!journalPath) return [];
+    const query = new URLSearchParams();
+    if (status && status !== "all") query.set("status", status);
+    if (ascending) query.set("ascending", "1");
+    if (normalizedFilters.dateFrom) query.set("dateFrom", normalizedFilters.dateFrom.toISOString());
+    if (normalizedFilters.dateTo) query.set("dateTo", toExclusiveDateTo(normalizedFilters.dateTo).toISOString());
+    if (barSymbol) query.set("barSymbol", barSymbol);
+    if (barFrom) query.set("barFrom", barFrom);
+    if (barTo) query.set("barTo", barTo);
+    if (hideWarmupBars) query.set("hideWarmup", "1");
+    const afterTime = after?.[timeColumn];
+    if (after && afterTime) {
+      query.set("afterTime", afterTime);
+      query.set("afterId", after.id);
+    }
+    const controller = new AbortController();
+    journalPageRequests.current.add(controller);
+    try {
+      const response = await apiClient.request(`${journalPath}?${query}`, { token: session?.access_token, signal: controller.signal });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
+      return body.rows;
+    } finally {
+      journalPageRequests.current.delete(controller);
+    }
+  }, [journalPath, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token]);
+
   const loadDetail = useCallback((runId: string, force = false): Promise<void> => {
     if (!isCurrent() || !scope.enabled || !scope.owner || !scope.workflowId) return Promise.resolve();
     if (detailFlight.current?.id === runId) { detailFlight.current.queued ||= force; return detailFlight.current.promise; }
@@ -327,16 +362,37 @@ export function useExecutionHistory(
     setDetailLoading(true); setError(null);
     const promise = (async () => {
       try {
-        let query = supabase.from("workflow_runs").select("*")
-          .eq("workflow_id", scope.workflowId!).eq("id", runId);
-        if (scope.runKind === "backtest" && scope.scopeId) query = query.or(
-          `id.eq.${scope.scopeId},${BAR_PARENT}.eq.${scope.scopeId}`,
-        );
-        if (scope.runKind === "live" && scope.scopeId) query = query.eq("execution_id", scope.scopeId).is(BAR_PARENT, null);
-        const { data, error: queryError } = await query.single();
+        let next: ExecutionRun;
+        if (journalPath && runId !== scopeId) {
+          journalDetailRequest.current?.abort();
+          const controller = new AbortController();
+          journalDetailRequest.current = controller;
+          const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}`, {
+            token: session?.access_token, signal: controller.signal,
+          });
+          const body = await response.json();
+          if (!response.ok) {
+            if (response.status === 404) {
+              details.current.delete(runId);
+              if (isCurrent() && request === detailRequest.current && selection.current === runId) {
+                publishSelectedExecution(null);
+              }
+            }
+            throw new Error(body.message || "Failed to load archived backtest history");
+          }
+          next = body.event;
+        } else {
+          let query = supabase.from("workflow_runs").select("*")
+            .eq("workflow_id", scope.workflowId!).eq("id", runId);
+          if (scope.runKind === "backtest" && scope.scopeId) query = query.or(
+            `id.eq.${scope.scopeId},${BAR_PARENT}.eq.${scope.scopeId}`,
+          );
+          if (scope.runKind === "live" && scope.scopeId) query = query.eq("execution_id", scope.scopeId).is(BAR_PARENT, null);
+          const { data, error: queryError } = await query.single();
+          if (queryError) throw queryError;
+          next = { ...(data as Omit<ExecutionRun, keyof ReturnType<typeof barMetadata>>), ...barMetadata(data?.scope_snapshot) };
+        }
         if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
-        if (queryError) throw queryError;
-        let next: ExecutionRun = { ...(data as Omit<ExecutionRun, keyof ReturnType<typeof barMetadata>>), ...barMetadata(data?.scope_snapshot) };
         if (!inHistoryScope(next, scope.runKind, scope.scopeId)) throw new Error("Execution is outside the selected run");
         if (scopeGraph) {
           next = { ...next, ...scopeGraph };
@@ -383,12 +439,13 @@ export function useExecutionHistory(
     })();
     detailFlight.current = { id: runId, promise, queued: false };
     return promise;
-  }, [scope, scopeGraph, isCurrent, normalizedFilters]);
+  }, [scope, scopeGraph, isCurrent, normalizedFilters, journalPath, scopeId, session?.access_token]);
 
   const setSelectedExecution = useCallback((run: ExecutionSummary | null) => {
     if (!isCurrent()) return Promise.resolve();
     if (run && !inHistoryScope(run, runKind, scopeId)) return Promise.resolve();
     if (run && selection.current === run.id && detailFlight.current?.id === run.id) return detailFlight.current.promise;
+    journalDetailRequest.current?.abort();
     selection.current = run?.id ?? null;
     setSelectedExecutionId(run?.id ?? null);
     detailRequest.current += 1;
@@ -405,11 +462,15 @@ export function useExecutionHistory(
     const flight = {}; firstFlight.current = flight;
     setLoading(true); setError(null);
     try {
-      const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
-        .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
+      let rows: ExecutionSummary[];
+      if (journalPath) rows = await fetchJournalPage();
+      else {
+        const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
+          .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
+        if (queryError) throw queryError;
+        rows = (data ?? []) as unknown as ExecutionSummary[];
+      }
       if (!isCurrent() || firstFlight.current !== flight) return;
-      if (queryError) throw queryError;
-      const rows = (data ?? []) as unknown as ExecutionSummary[];
       const boundary = rows[rows.length - 1];
       const hasGap = boundary && firstRow.current && compare(boundary, firstRow.current) < 0;
       firstRow.current = rows[0] ?? null;
@@ -438,7 +499,7 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && firstFlight.current === flight) { firstFlight.current = null; setLoading(false); }
     }
-  }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail]);
+  }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail, journalPath, fetchJournalPage]);
 
   const refreshClearedHistory = useRef<(owner: string, workflowId: string) => Promise<void>>();
   refreshClearedHistory.current = async (owner, clearedWorkflowId) => {
@@ -489,12 +550,16 @@ export function useExecutionHistory(
     try {
       const afterTime = after[timeColumn];
       const operator = ascending ? "gt" : "lt";
-      const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
-        .or(`${timeQueryColumn}.${operator}.${afterTime},and(${timeQueryColumn}.eq.${afterTime},id.${operator}.${after.id})`)
-        .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
+      let rows: ExecutionSummary[];
+      if (journalPath) rows = await fetchJournalPage(after);
+      else {
+        const { data, error: queryError } = await applyFiltersToQuery(workflowId, normalizedFilters, runKind, scopeId)
+          .or(`${timeQueryColumn}.${operator}.${afterTime},and(${timeQueryColumn}.eq.${afterTime},id.${operator}.${after.id})`)
+          .order(timeQueryColumn, { ascending }).order("id", { ascending }).limit(PAGE_SIZE);
+        if (queryError) throw queryError;
+        rows = (data ?? []) as unknown as ExecutionSummary[];
+      }
       if (!isCurrent() || pageFlight.current !== flight) return;
-      if (queryError) throw queryError;
-      const rows = (data ?? []) as unknown as ExecutionSummary[];
       // Keep the cursor independent of retained rows so eviction cannot skip or repeat a page.
       if (rows.length) cursor.current = rows[rows.length - 1]!;
       setExecutions(previous => mergeSummaries(previous, rows, compare).slice(-MAX_CACHED_EXECUTIONS));
@@ -504,7 +569,7 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && pageFlight.current === flight) { pageFlight.current = null; setLoadingMore(false); }
     }
-  }, [canRead, workflowId, scope.owner, hasMore, normalizedFilters, runKind, scopeId, ascending, compare, timeColumn, timeQueryColumn, isCurrent]);
+  }, [canRead, workflowId, scope.owner, hasMore, normalizedFilters, runKind, scopeId, ascending, compare, timeColumn, timeQueryColumn, isCurrent, journalPath, fetchJournalPage]);
 
   useEffect(() => {
     currentScope.current = scope;
@@ -523,8 +588,24 @@ export function useExecutionHistory(
     setLoading(false); setLoadingMore(false); setDetailLoading(false);
     void fetchExecutions();
     if (enabled && selection.current) void loadDetail(selection.current, true);
-    return () => { if (currentScope.current === scope) currentScope.current = null; };
+    return () => {
+      journalDetailRequest.current?.abort();
+      for (const request of journalPageRequests.current) request.abort();
+      if (currentScope.current === scope) currentScope.current = null;
+    };
   }, [scope, dataScope, ascending, fetchExecutions, enabled, loadDetail]);
+
+  const archivedEvents = runScope?.journal?.archivedEvents;
+  useEffect(() => {
+    if (!journalMode || !archivedEvents) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      if (firstFlight.current) timer = setTimeout(refresh, 250);
+      else void fetchExecutions();
+    };
+    refresh();
+    return () => clearTimeout(timer);
+  }, [journalMode, archivedEvents, fetchExecutions]);
 
   useEffect(() => {
     if (!canRead || !workflowId || !scope.owner) return;

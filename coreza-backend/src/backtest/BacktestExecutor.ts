@@ -1,3 +1,4 @@
+import type { HistorySinkFactory } from "./session/history/HistorySink";
 import { randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
@@ -80,6 +81,7 @@ interface BacktestInitContext {
   persistence?: "memory" | "database";
   logBacktestExecutionHistory?: boolean;
   leaseToken?: string;
+  historySink?: HistorySinkFactory;
 }
 
 function extractStrategySubgraph(
@@ -600,6 +602,7 @@ export class BacktestExecutor implements INodeExecutor {
         context.logBacktestExecutionHistory,
         { node, edges: entryEdges },
         context.leaseToken,
+        context.historySink,
       );
       await session.initialize();
       if (context.abortSignal?.aborted) throw new Error("Workflow cancelled by user");

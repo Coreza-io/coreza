@@ -10,6 +10,14 @@ export interface ExecutionHistoryScope {
   versionId: string | null;
   status: string;
   historyCleared?: boolean;
+  journal?: {
+    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "missing" | "clearing" | "cleared";
+    captureState: "capturing" | "complete" | "incomplete" | "failed";
+    archivedEvents: number;
+    expectedEvents: number | null;
+    storageVerifiedAt: string | null;
+    archivedAt: string | null;
+  };
   startedAt: string | null;
   completedAt: string | null;
   graph: Pick<ExecutionRun, "nodes" | "edges" | "node_clusters"> | null;

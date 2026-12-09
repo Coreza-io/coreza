@@ -1,3 +1,4 @@
+import type { HistorySinkFactory } from "./session/history/HistorySink";
 import { WorkflowEdge, WorkflowNode, type NodeResult } from "../nodes/types";
 import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
 import { BacktestSessionManager } from "./session/BacktestSessionManager";
@@ -19,13 +20,13 @@ export class BacktestLifecycleAdapter {
     nodes: WorkflowNode[],
     edges: WorkflowEdge[],
     triggerNode: WorkflowNode,
-    lease: { token: string; controller: AbortController; barHistory: boolean },
+    lease: { token: string; controller: AbortController; barHistory: boolean; historySink?: HistorySinkFactory },
   ): Promise<NodeResult> {
     if (BacktestSessionManager.getInstance().isShuttingDown) {
       throw new Error("Backtests cannot start during server shutdown");
     }
-    const { controller, token, barHistory } = lease;
-    const execution = jobQueue.startBacktest(runId, workflowId, userId, nodes, edges, triggerNode, controller.signal, { token, barHistory });
+    const { controller, token, barHistory, historySink } = lease;
+    const execution = jobQueue.startBacktest(runId, workflowId, userId, nodes, edges, triggerNode, controller.signal, { token, barHistory, historySink });
     BacktestLifecycleAdapter.active.set(runId, { controller, execution });
     try {
       return await execution;

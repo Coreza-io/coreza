@@ -238,6 +238,7 @@ const toSummary = (run: ExecutionSummary): ExecutionSummary => ({
 });
 
 type HistoryTime = "started_at" | "bar_time";
+type JournalSearch = { token: string; rows: ExecutionSummary[]; after?: ExecutionSummary };
 
 function compareSummaries(a: ExecutionSummary, b: ExecutionSummary, timeColumn: HistoryTime): number {
   const aTime = a[timeColumn] ?? "";
@@ -292,7 +293,8 @@ export function useExecutionHistory(
   const [detailLoading, setDetailLoading] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [continuingSearch, setContinuingSearch] = useState(false);
-  const journalSearch = useRef<{ token: string; rows: ExecutionSummary[]; after?: ExecutionSummary }>();
+  const journalSearch = useRef<JournalSearch>();
+  const archiveSnapshot = useRef<string>();
   const hasMoreRef = useRef(hasMore);
   hasMoreRef.current = hasMore;
   const [selectedExecution, publishSelectedExecution] = useState<ExecutionRun | null>(null);
@@ -329,7 +331,9 @@ export function useExecutionHistory(
     ascending ? compareSummaries(b, a, timeColumn) : compareSummaries(a, b, timeColumn), [ascending, timeColumn]);
   const isCurrent = useCallback(() => currentScope.current === scope, [scope]);
 
-  const fetchJournalPage = useCallback(async (after?: ExecutionSummary, pending?: typeof journalSearch.current) => {
+  const fetchJournalPage = useCallback(async (
+    after?: ExecutionSummary, pending?: JournalSearch, snapshot?: string,
+  ): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean; snapshot?: string; next?: JournalSearch }> => {
     if (!journalPath) return { rows: [] };
     const query = new URLSearchParams();
     if (status && status !== "all") query.set("status", status);
@@ -346,6 +350,7 @@ export function useExecutionHistory(
       query.set("afterId", after.id);
     }
     if (pending) query.set("continuation", pending.token);
+    if (snapshot) query.set("snapshot", snapshot);
     const controller = new AbortController();
     journalPageRequests.current.add(controller);
     try {
@@ -355,21 +360,22 @@ export function useExecutionHistory(
       if (body.unavailable) return { rows: [], unavailable: true };
       if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
       const rows = mergeSummaries(pending?.rows ?? [], body.rows, compare).slice(0, PAGE_SIZE);
-      if (!body.more) return { rows };
+      const page = { rows, snapshot: body.snapshot as string | undefined };
+      if (!body.more) return page;
       const boundary = rows[PAGE_SIZE - 1]?.[timeColumn];
       if (boundary) {
         const nextBound = Date.parse(body.more.nextBound);
         const last = Date.parse(boundary);
         // Strict comparison leaves same-millisecond ties to the complete scan.
-        if (ascending ? nextBound > last : nextBound < last) return { rows };
+        if (ascending ? nextBound > last : nextBound < last) return page;
       }
-      return { rows, next: { token: body.more.token as string, rows, after } };
+      return { ...page, next: { token: body.more.token as string, rows, after } };
     } finally {
       journalPageRequests.current.delete(controller);
     }
   }, [journalPath, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token, compare]);
 
-  const updateJournalSearch = useCallback((next?: typeof journalSearch.current) => {
+  const updateJournalSearch = useCallback((next?: JournalSearch) => {
     journalSearch.current = next;
     setContinuingSearch(Boolean(next));
   }, []);
@@ -484,6 +490,7 @@ export function useExecutionHistory(
     firstFlight.current = pageFlight.current = null;
     for (const request of journalPageRequests.current) request.abort();
     cursor.current = firstRow.current = null;
+    archiveSnapshot.current = undefined;
     updateJournalSearch();
     void setSelectedExecution(null);
     details.current.clear();
@@ -506,9 +513,10 @@ export function useExecutionHistory(
     try {
       let rows: ExecutionSummary[];
       if (journalPath) {
-        const page = await fetchJournalPage();
+        const page = await fetchJournalPage(undefined, undefined, manual ? undefined : archiveSnapshot.current);
         if (!isCurrent() || firstFlight.current !== flight) return;
         if (page.unavailable) { resetHistoryRows(); return; }
+        archiveSnapshot.current = page.snapshot;
         updateJournalSearch(page.next);
         if (page.next) { setHasMore(true); return; }
         rows = page.rows;
@@ -595,9 +603,10 @@ export function useExecutionHistory(
     try {
       let rows: ExecutionSummary[];
       if (journalPath) {
-        const page = await fetchJournalPage(after, pending);
+        const page = await fetchJournalPage(after, pending, archiveSnapshot.current);
         if (!isCurrent() || pageFlight.current !== flight) return;
         if (page.unavailable) { resetHistoryRows(); return; }
+        archiveSnapshot.current = page.snapshot;
         updateJournalSearch(page.next);
         if (page.next) return;
         rows = page.rows;
@@ -636,6 +645,7 @@ export function useExecutionHistory(
     if (filtersChanged || previousAscending.current !== ascending) {
       previousAscending.current = ascending;
       cursor.current = firstRow.current = null;
+      archiveSnapshot.current = undefined;
       updateJournalSearch();
       setExecutions([]); setHasMore(false); setError(null);
     }
@@ -650,22 +660,23 @@ export function useExecutionHistory(
   }, [scope, dataScope, ascending, fetchExecutions, enabled, loadDetail, updateJournalSearch]);
 
   const archivedEvents = runScope?.journal?.archivedEvents ?? 0;
-  const archiveRefresh = useRef(fetchExecutions);
-  archiveRefresh.current = fetchExecutions;
-  const previousArchive = useRef<{ path: string | null; events: number }>();
+  const previousArchive = useRef<{ path: string; events: number; refreshQueued: boolean }>();
   useEffect(() => {
+    if (!journalPath || !canRead) {
+      previousArchive.current = undefined;
+      return;
+    }
     const previous = previousArchive.current;
-    previousArchive.current = { path: journalPath, events: archivedEvents };
     // The scope effect already loads the first page on initial open.
-    if (!journalPath || previous?.path !== journalPath || archivedEvents <= previous.events) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = () => {
-      if (firstFlight.current) timer = setTimeout(refresh, 250);
-      else void archiveRefresh.current();
-    };
-    refresh();
-    return () => clearTimeout(timer);
-  }, [journalPath, archivedEvents]);
+    const refreshQueued = previous?.path === journalPath && (previous.refreshQueued || archivedEvents > previous.events);
+    const next = { path: journalPath, events: archivedEvents, refreshQueued };
+    previousArchive.current = next;
+    if (refreshQueued && !journalSearch.current && !firstFlight.current && !pageFlight.current) {
+      next.refreshQueued = false;
+      // New ranges can sort into already loaded pages. Start a fresh snapshot.
+      void fetchExecutions(true);
+    }
+  }, [journalPath, canRead, archivedEvents, continuingSearch, loading, loadingMore, fetchExecutions]);
 
   useEffect(() => {
     if (!canRead || !workflowId || !scope.owner) return;

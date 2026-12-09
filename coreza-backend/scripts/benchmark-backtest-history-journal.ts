@@ -3,7 +3,6 @@ import { mkdtemp, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { BacktestBarHistory } from "../src/backtest/session/BacktestBarHistory";
 import { HistoryJournalSpool } from "../src/backtest/session/history/DurableHistoryJournal";
-import type { RecoveredJournal } from "../src/backtest/session/history/JournalRecovery";
 import { resultSuccess } from "../src/contracts/nodeResult";
 
 const SYMBOLS = ["SNPS", "CDNS"];
@@ -64,11 +63,10 @@ async function main() {
   if (history.failure) throw history.failure;
   const captureAndSealMs = performance.now() - startedAt;
 
-  let recovered: RecoveredJournal | undefined;
   const recoveryStartedAt = performance.now();
-  const reopened = await HistoryJournalSpool.open(options, run => { recovered = run; });
+  const reopened = await HistoryJournalSpool.open(options);
+  const recovered = await reopened.recoverInactiveRun(binding.runId).finally(() => reopened.close());
   const recoveryMs = performance.now() - recoveryStartedAt;
-  await reopened.close();
   console.log(JSON.stringify({
     directory, workload: "synthetic capture", expectedEvents, captureAndSealMs, recoveryMs, recovered,
     history: history.metrics.summary(),

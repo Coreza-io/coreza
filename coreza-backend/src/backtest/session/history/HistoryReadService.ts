@@ -78,26 +78,31 @@ function scopeArgs(owner: HistoryOwner) {
   return { p_run_id: owner.runId, p_workflow_id: owner.workflowId, p_user_id: owner.userId };
 }
 
-function signHistoryCursor(payload: string, owner: HistoryOwner, generation: string, options: HistoryPage): Buffer {
+function signHistoryCursor(
+  payload: string, owner: HistoryOwner, generation: string, options: HistoryPage, kind: "scan" | "snapshot",
+): Buffer {
   const key = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!key) throw createError("Backtest history continuation is unavailable", 503);
   const { userId, workflowId, runId } = owner;
   const { status, ascending, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmup, afterTime, afterId } = options;
   return createHmac("sha256", key).update(JSON.stringify([
-    "backtest-history-continuation-v1", userId, workflowId, runId, generation,
-    status, ascending, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmup, afterTime, afterId, payload,
+    "backtest-history-continuation-v1", kind, userId, workflowId, runId, generation,
+    status, ascending, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmup,
+    kind === "scan" ? afterTime : null, kind === "scan" ? afterId : null, payload,
   ])).digest();
 }
 
-function readHistoryCursor(token: string, owner: HistoryOwner, generation: string, options: HistoryPage): PackCursor {
-  const [payload, encodedSignature] = token.split(".");
+function readHistoryCursor<T>(
+  token: string, owner: HistoryOwner, generation: string, options: HistoryPage, kind: "scan" | "snapshot",
+): T {
   if (!/^[\w-]+\.[\w-]{43}$/.test(token)) throw createError("Invalid backtest history continuation", 400);
+  const [payload, encodedSignature] = token.split(".");
   const signature = Buffer.from(encodedSignature, "base64url");
-  const expected = signHistoryCursor(payload, owner, generation, options);
+  const expected = signHistoryCursor(payload, owner, generation, options, kind);
   if (signature.length !== expected.length || !timingSafeEqual(signature, expected)) {
     throw createError("Invalid or stale backtest history continuation", 400);
   }
-  return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as PackCursor;
+  return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as T;
 }
 
 function summary(event: ArchiveEvent, owner: HistoryOwner) {
@@ -110,21 +115,32 @@ function summary(event: ArchiveEvent, owner: HistoryOwner) {
   };
 }
 
-export async function listJournalHistory(owner: HistoryOwner, options: HistoryPage & { continuation?: string }, signal: AbortSignal) {
+export async function listJournalHistory(
+  owner: HistoryOwner, options: HistoryPage & { continuation?: string; snapshot?: string }, signal: AbortSignal,
+) {
   const run = await journalRun(owner, signal);
   if (run.discarded_at || historyExpired(run)) return { rows: [], unavailable: true };
   if (run.format_version === 2) {
-    const scan = options.continuation && readHistoryCursor(options.continuation, owner, run.generation, options);
+    const scan = options.continuation
+      ? readHistoryCursor<PackCursor>(options.continuation, owner, run.generation, options, "scan") : undefined;
+    const through = options.snapshot
+      ? readHistoryCursor<number>(options.snapshot, owner, run.generation, options, "snapshot")
+      : scan?.through ?? run.archived_segments;
+    if (scan && scan.through !== through) throw createError("Mismatched backtest history continuation", 400);
     const parent = scan || options.barSymbol || options.barFrom || options.barTo
       ? [] : await listLegacyHistory(owner, options, signal);
-    const { more, ...page } = await listPackedHistory(owner, run.generation, run.archived_segments,
-      scan ? { ...options, scanTime: scan.time, scanIndex: scan.index, scanThrough: scan.through } : options, signal, parent);
-    if (!more) return page;
-    const payload = Buffer.from(JSON.stringify(more)).toString("base64url");
-    return { ...page, more: { token: `${payload}.${signHistoryCursor(payload, owner, run.generation, options).toString("base64url")}`,
-      nextBound: more.nextBound } };
+    const { more, ...page } = await listPackedHistory(owner, run.generation, run.archived_segments, {
+      ...options, scanTime: scan?.time, scanIndex: scan?.index, scanThrough: through,
+    }, signal, parent);
+    if (page.unavailable) return page;
+    const encode = (value: number | PackCursor, kind: "scan" | "snapshot") => {
+      const payload = Buffer.from(JSON.stringify(value)).toString("base64url");
+      return `${payload}.${signHistoryCursor(payload, owner, run.generation, options, kind).toString("base64url")}`;
+    };
+    const snapshot = options.snapshot ?? encode(through, "snapshot");
+    return { ...page, snapshot, more: more && { token: encode(more, "scan"), nextBound: more.nextBound } };
   }
-  if (options.continuation) throw createError("Invalid backtest history continuation", 400);
+  if (options.continuation || options.snapshot) throw createError("Invalid backtest history continuation", 400);
   return { rows: await listLegacyHistory(owner, options, signal) };
 }
 

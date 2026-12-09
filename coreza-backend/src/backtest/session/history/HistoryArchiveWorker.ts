@@ -14,6 +14,13 @@ import { archiveHash, MAX_ARCHIVE_BYTES, removeArchiveObject, uploadArchiveObjec
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
 type ArchiveIdentity = Pick<ArchiveRun, "run_id" | "generation" | "spool_id">;
+type Sweep = {
+  run: (signal: AbortSignal) => Promise<void>;
+  name: string;
+  failures: number;
+  timer?: ReturnType<typeof setTimeout>;
+  pending?: Promise<void>;
+};
 let worker: HistoryArchiveWorker | undefined;
 
 export type ArchiveActivation = (JournalActivation & { transport: "journal" } | ReturnType<typeof reserveDirectHistoryArchive>)
@@ -58,8 +65,6 @@ export async function startBacktestHistoryArchive(): Promise<void> {
     maxSpoolBytes: Number(process.env.BACKTEST_HISTORY_MAX_SPOOL_BYTES),
     maxRunBytes: Number(process.env.BACKTEST_HISTORY_MAX_RUN_BYTES),
     minFreeBytes: Number(process.env.BACKTEST_HISTORY_MIN_FREE_BYTES),
-  }, run => {
-    logger.info({ ...run }, "Recovered backtest history journal");
   }, runId => logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused")) : undefined;
   worker = new HistoryArchiveWorker(spool);
   worker.start();
@@ -81,50 +86,53 @@ async function exists(path: string): Promise<boolean> {
 class HistoryArchiveWorker {
   private readonly stopping = new AbortController();
   private readonly claim = randomUUID();
-  private timer?: ReturnType<typeof setTimeout>;
-  private scan?: Promise<void>;
+  private readonly sweeps: Sweep[] = [];
   private runs?: AsyncGenerator<string>;
-  private failures = 0;
   private checkedUntil?: string;
   private removalCheckedUntil?: string;
 
   constructor(readonly spool?: HistoryJournalSpool) {}
 
   start(): void {
-    const tick = () => {
-      const signal = this.stopping.signal;
-      if (signal.aborted) return;
-      this.scan = this.sweep(signal).then(() => {
-        this.failures = 0;
+    const spool = this.spool;
+    if (spool) {
+      this.sweeps.push({ name: "upload", failures: 0, run: signal => this.sweepLocal(spool, signal) });
+    }
+    this.sweeps.push({ name: "cleanup", failures: 0, run: async signal => {
+      await this.cleanup(signal);
+      if (spool && !signal.aborted) await this.reconcileLocalRemovals(spool, signal);
+      if (spool && !signal.aborted) await this.detectMissingJournals(spool, signal);
+    } });
+    for (const sweep of this.sweeps) this.schedule(sweep, 0);
+  }
+
+  private schedule(sweep: Sweep, delay: number): void {
+    const signal = this.stopping.signal;
+    if (signal.aborted) return;
+    sweep.timer = setTimeout(() => {
+      sweep.pending = sweep.run(signal).then(() => {
+        sweep.failures = 0;
       }).catch(() => {
-        if (!signal.aborted) logger.warn("Backtest history archive sweep failed");
-        this.failures = Math.min(4, this.failures + 1);
+        if (!signal.aborted) logger.warn({ sweep: sweep.name }, "Backtest history archive sweep failed");
+        sweep.failures = Math.min(4, sweep.failures + 1);
       }).finally(() => {
-        if (signal.aborted) return;
-        const delay = Math.min(60_000, SCAN_INTERVAL_MS * 2 ** this.failures);
-        this.timer = setTimeout(tick, delay + Math.random() * 1000);
-        this.timer.unref();
+        const delay = Math.min(60_000, SCAN_INTERVAL_MS * 2 ** sweep.failures);
+        this.schedule(sweep, delay + Math.random() * 1000);
       });
-    };
-    this.timer = setTimeout(tick, 0);
-    this.timer.unref();
+    }, delay);
+    sweep.timer.unref();
   }
 
   pause(): void {
-    clearTimeout(this.timer);
     this.stopping.abort();
+    for (const sweep of this.sweeps) clearTimeout(sweep.timer);
   }
 
   async stop(): Promise<void> {
     this.pause();
-    await this.scan;
+    await Promise.all(this.sweeps.map(sweep => sweep.pending));
     await this.runs?.return(undefined);
     await this.spool?.close();
-  }
-
-  private async sweep(signal: AbortSignal): Promise<void> {
-    if (this.spool) await this.sweepLocal(this.spool, signal);
-    if (!signal.aborted) await this.cleanup(signal);
   }
 
   private async sweepLocal(spool: HistoryJournalSpool, signal: AbortSignal): Promise<void> {
@@ -148,8 +156,6 @@ class HistoryArchiveWorker {
       if (error) throw new Error("Backtest archive metadata is unavailable");
       await this.archiveBatch(spool, runIds, data ?? [], signal);
     }
-    if (!signal.aborted) await this.reconcileLocalRemovals(spool, signal);
-    if (!signal.aborted) await this.detectMissingJournals(spool, signal);
   }
 
   private async archiveBatch(spool: HistoryJournalSpool, runIds: string[], metadata: ArchiveRun[], signal: AbortSignal): Promise<void> {
@@ -202,6 +208,7 @@ class HistoryArchiveWorker {
         ...scope, p_events: recovered.sealedEvents, p_segments: recovered.segments, p_complete: recovered.state === "complete",
         p_source_events: recovered.sourceEvents,
       }, signal)) return;
+      logger.info({ ...recovered }, "Recovered backtest history journal");
       run.expected_events = recovered.sealedEvents;
       run.expected_segments = recovered.segments;
     }
@@ -297,7 +304,7 @@ class HistoryArchiveWorker {
 
   private async detectMissingJournals(spool: HistoryJournalSpool, signal: AbortSignal): Promise<void> {
     let query = journalDb.from("backtest_history_archives").select("run_id,generation,spool_id,expected_events").eq("spool_id", spool.spoolId)
-      .is("archived_at", null).is("discarded_at", null).eq("local_missing", false);
+      .eq("transport", "journal").is("archived_at", null).is("discarded_at", null).eq("local_missing", false);
     if (this.checkedUntil) query = query.gt("run_id", this.checkedUntil);
     const { data, error } = await query.order("run_id").limit(16)
       .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
@@ -322,7 +329,7 @@ class HistoryArchiveWorker {
     await journalRpc<void>("recover_abandoned_direct_history", {}, signal);
     await journalRpc<void>("expire_backtest_history_archives", {}, signal);
     const { data: segments, error } = await journalDb.from("backtest_history_archive_segments")
-      .select("run_id,generation,segment_index,object_key").lte("cleanup_after", new Date().toISOString())
+      .select("run_id,generation,segment_index,object_key,cleanup_after").lte("cleanup_after", new Date().toISOString())
       .order("cleanup_after").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (error) throw new Error("Backtest archive cleanup queue is unavailable");
     for (const segment of segments ?? []) {
@@ -336,7 +343,8 @@ class HistoryArchiveWorker {
         logger.warn({ runId: segment.run_id, segment: segment.segment_index }, "Backtest archive cleanup will retry");
       }
       await journalRpc<void>("confirm_backtest_journal_cleanup", {
-        p_run_id: segment.run_id, p_generation: segment.generation, p_index: segment.segment_index, p_removed: removed,
+        p_run_id: segment.run_id, p_generation: segment.generation, p_index: segment.segment_index,
+        p_cleanup_after: segment.cleanup_after, p_removed: removed,
       }, signal);
     }
   }

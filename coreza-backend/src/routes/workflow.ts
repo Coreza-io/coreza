@@ -149,6 +149,7 @@ const historyQuery = z.object({
   hideWarmup: z.literal("1").optional(),
   afterTime: z.string().datetime({ offset: true }).optional(), afterId: z.string().uuid().optional(),
   continuation: z.string().max(512).optional(),
+  snapshot: z.string().min(1).max(96).optional(),
 }).strict().refine(value => Boolean(value.afterTime) === Boolean(value.afterId));
 
 router.get("/:workflowId/backtest-history/:runId", async (req, res, next) => {

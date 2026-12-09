@@ -46,7 +46,7 @@ CREATE INDEX backtest_history_pending_local_cleanup ON public.backtest_history_a
 CREATE INDEX backtest_history_expires ON public.backtest_history_archives (expires_at,run_id)
   WHERE discarded_at IS NULL AND expires_at IS NOT NULL;
 CREATE INDEX backtest_history_pending_archive ON public.backtest_history_archives (spool_id, run_id)
-  WHERE discarded_at IS NULL AND archived_at IS NULL AND expected_events > 0 AND NOT local_missing;
+  WHERE transport='journal' AND discarded_at IS NULL AND archived_at IS NULL AND NOT local_missing;
 
 CREATE TABLE public.backtest_history_archive_segments (
   run_id uuid NOT NULL,
@@ -331,7 +331,7 @@ BEGIN
     WHERE run_id=p_run_id AND discarded_at IS NULL RETURNING archived_events INTO archived;
   IF NOT FOUND THEN RETURN 0; END IF;
   UPDATE public.backtest_history_archive_segments SET cleanup_after=greatest(claim_until,clock_timestamp())+interval '2 minutes'
-    WHERE run_id=p_run_id;
+    WHERE run_id=p_run_id AND cleanup_after IS NULL;
   RETURN archived;
 END $$;
 
@@ -355,9 +355,11 @@ END $$;
 CREATE TRIGGER discard_deleted_backtest_journal AFTER DELETE ON public.workflow_runs
   FOR EACH ROW WHEN (OLD.scope_snapshot->>'historyJournal'='true') EXECUTE FUNCTION public.discard_deleted_backtest_journal();
 
-CREATE FUNCTION public.confirm_backtest_journal_cleanup(p_run_id uuid,p_generation uuid,p_index integer,p_removed boolean)
+CREATE FUNCTION public.confirm_backtest_journal_cleanup(
+  p_run_id uuid,p_generation uuid,p_index integer,p_cleanup_after timestamptz,p_removed boolean
+)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
-DECLARE freed integer;
+DECLARE freed integer; prior_removal timestamptz; legacy boolean;
 BEGIN
   PERFORM 1 FROM public.backtest_history_archives h WHERE h.run_id=p_run_id AND h.generation=p_generation
     AND (h.discarded_at IS NOT NULL OR (h.transport='direct' AND h.capture_state<>'capturing' AND EXISTS (
@@ -365,26 +367,35 @@ BEGIN
         AND s.generation=h.generation AND s.segment_index=p_index AND NOT s.published AND s.cleanup_after IS NOT NULL
     ))) FOR UPDATE;
   IF NOT FOUND THEN RETURN; END IF;
+  -- A confirmation applies to the scheduled attempt the worker actually observed.
+  SELECT s.cleaned_at,s.directory IS NULL INTO prior_removal,legacy FROM public.backtest_history_archive_segments s
+    WHERE s.run_id=p_run_id AND s.generation=p_generation AND s.segment_index=p_index
+      AND s.cleanup_after=p_cleanup_after AND s.cleanup_after<=clock_timestamp();
+  IF NOT FOUND THEN RETURN; END IF;
   IF NOT p_removed THEN
     UPDATE public.backtest_history_archive_segments SET cleanup_attempts=least(cleanup_attempts+1,10),
       cleanup_after=clock_timestamp()+(least(3600,10*(2^cleanup_attempts))+random()*10)*interval '1 second'
-      WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index AND cleanup_after<=clock_timestamp();
+      WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
     RETURN;
   END IF;
-  DELETE FROM public.backtest_history_archive_events WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
   -- Resweep once after a grace period in case Storage committed a timed-out upload late.
+  IF prior_removal IS NULL THEN
+    IF legacy THEN
+      DELETE FROM public.backtest_history_archive_events WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
+    END IF;
+    UPDATE public.backtest_history_archive_segments
+      SET cleanup_after=clock_timestamp()+interval '1 day',cleaned_at=clock_timestamp(),cleanup_attempts=0
+      WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index;
+    RETURN;
+  END IF;
   -- After the second verified absence, only the run tombstone is needed to fence publication.
   DELETE FROM public.backtest_history_archive_segments
     WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index
-      AND cleaned_at IS NOT NULL AND cleanup_after<=clock_timestamp()
     RETURNING CASE WHEN directory IS NOT NULL THEN object_bytes END INTO freed;
   IF freed IS NOT NULL THEN
     UPDATE public.backtest_history_archive_usage SET reserved_bytes=reserved_bytes-freed
       WHERE user_id=(SELECT user_id FROM public.backtest_history_archives WHERE run_id=p_run_id);
   END IF;
-  UPDATE public.backtest_history_archive_segments
-    SET cleanup_after=clock_timestamp()+interval '1 day',cleaned_at=clock_timestamp(),cleanup_attempts=0
-    WHERE run_id=p_run_id AND generation=p_generation AND segment_index=p_index AND cleanup_after<=clock_timestamp();
 END $$;
 
 -- Use one database snapshot for authorization, the clear marker, and each page.
@@ -473,7 +484,7 @@ REVOKE ALL ON FUNCTION
   public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz),
   public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean,boolean),
   public.clear_backtest_journal(uuid,uuid,uuid),
-  public.confirm_backtest_journal_cleanup(uuid,uuid,integer,boolean),
+  public.confirm_backtest_journal_cleanup(uuid,uuid,integer,timestamptz,boolean),
   public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid),
   public.locate_backtest_journal_event(uuid,uuid,uuid,uuid), public.backtest_journal_is_readable(uuid,uuid,uuid,uuid),
   public.discard_backtest_journal(uuid), public.discard_deleted_backtest_journal()
@@ -486,7 +497,7 @@ GRANT EXECUTE ON FUNCTION
   public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz),
   public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean,boolean),
   public.clear_backtest_journal(uuid,uuid,uuid),
-  public.confirm_backtest_journal_cleanup(uuid,uuid,integer,boolean),
+  public.confirm_backtest_journal_cleanup(uuid,uuid,integer,timestamptz,boolean),
   public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid),
   public.locate_backtest_journal_event(uuid,uuid,uuid,uuid), public.backtest_journal_is_readable(uuid,uuid,uuid,uuid)
   TO service_role;

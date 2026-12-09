@@ -9,7 +9,7 @@ import {
   checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, readJournalFile, replaceMetadata,
   segmentFooter, syncDirectory, writeFrames, type JournalBinding, type RunBinding,
 } from "./JournalFormat";
-import { journalManifest, privateDirectory, recoverJournalRun, type RecoveredJournal } from "./JournalRecovery";
+import { journalManifest, privateDirectory, readJournalBinding, recoverJournalRun, type RecoveredJournal } from "./JournalRecovery";
 
 const MIB = 1024 * 1024;
 const OWNER = ".owner";
@@ -82,7 +82,7 @@ export class HistoryJournalSpool {
   private constructor(private readonly options: Readonly<Required<SpoolOptions>>, private readonly lock: FileHandle) {}
 
   static async open(
-    options: SpoolOptions, onRecovered?: (run: RecoveredJournal) => void, onCorrupt?: (runId: string) => void,
+    options: SpoolOptions, onCorrupt?: (runId: string) => void,
   ): Promise<HistoryJournalSpool> {
     const config = {
       maxActiveJournals: 2, batchRows: 256, batchBytes: MIB, syncMs: 250, segmentBytes: 4 * MIB, segmentRows: 512,
@@ -109,10 +109,15 @@ export class HistoryJournalSpool {
         }
         if (!entry.isDirectory() || !journalUuid(entry.name)) throw new Error("Unexpected entry in backtest journal spool");
         try {
-          const run = await recoverJournalRun(join(config.directory, entry.name), entry.name, config.spoolId,
-            (bytes, write) => spool.writeWithFreeSpace(bytes, write));
-          spool.usedBytes += run.diskBytes;
-          onRecovered?.(run);
+          const directory = join(config.directory, entry.name);
+          // Establish the spool budget before the worker can stage recovery copies.
+          const bytes = await journalDiskBytes(directory);
+          spool.usedBytes += bytes;
+          if (!identified) {
+            await readJournalBinding(directory, entry.name, config.spoolId).catch(error => {
+              if (error.code !== "ENOENT") throw error;
+            });
+          }
         } catch (error) {
           if (!onCorrupt) throw error;
           spool.corrupt = true;
@@ -206,7 +211,8 @@ export class HistoryJournalSpool {
         return this.writeWithFreeSpace(bytes, write);
       });
     } finally {
-      this.usedBytes += await journalDiskBytes(directory) - before - reserved;
+      const after = await journalDiskBytes(directory);
+      this.usedBytes += after - before - reserved;
     }
   }
 

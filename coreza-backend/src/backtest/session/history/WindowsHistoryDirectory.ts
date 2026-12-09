@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat, readdir, realpath } from "node:fs/promises";
+import { lstat, opendir, realpath } from "node:fs/promises";
 import { win32 } from "node:path";
 import { promisify } from "node:util";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
@@ -53,16 +53,20 @@ export async function checkWindowsHistoryDirectory(directory: string): Promise<s
     "Use an existing private Windows journal directory owned by the backend account, with trusted permissions and no junctions or links.");
   const canonical = await realpath(directory).catch(() => { throw unsafe(); });
   if (win32.resolve(directory).toLowerCase() !== win32.resolve(canonical).toLowerCase()) throw unsafe();
-  const entries = await readdir(canonical, { withFileTypes: true }).catch(() => { throw unsafe(); });
-  if (entries.length && !entries.some(entry => entry.name.toLowerCase() === WINDOWS_HISTORY_DATABASE)) {
-    throw new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The SQLite journal has sidecar files without its main database.");
-  }
-  for (const entry of entries) {
-    if (!WINDOWS_HISTORY_FILES.includes(entry.name.toLowerCase())) {
+  let main = false;
+  let sidecar = false;
+  for await (const entry of await opendir(canonical).catch(() => { throw unsafe(); })) {
+    const name = entry.name.toLowerCase();
+    if (!WINDOWS_HISTORY_FILES.includes(name)) {
       throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "Use a separate directory for the Windows SQLite journal.");
     }
     const stat = await lstat(win32.join(canonical, entry.name)).catch(() => { throw unsafe(); });
     if (!entry.isFile() || !stat.isFile() || stat.nlink !== 1) throw unsafe();
+    if (name === WINDOWS_HISTORY_DATABASE) main = true;
+    else sidecar = true;
+  }
+  if (sidecar && !main) {
+    throw new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The SQLite journal has sidecar files without its main database.");
   }
   const powershell = win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   await promisify(execFile)(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",

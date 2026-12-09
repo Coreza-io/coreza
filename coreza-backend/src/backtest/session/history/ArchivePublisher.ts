@@ -30,7 +30,8 @@ export async function publishArchivePack(
   const scope = { p_run_id: binding.runId, p_generation: binding.generation, p_spool_id: binding.spoolId,
     p_owner_token: ownerToken ?? null };
   const descriptor = { index: pack.index, id: journalSegmentId(binding.generation, pack.index),
-    first: pack.first, count: pack.count, bytes: bytes.length, hash, rawBytes, directory, sourceEvents: metrics?.expectedSourceEvents };
+    first: pack.first, count: pack.count, bytes: bytes.length, hash, rawBytes, directory,
+    sourceEvents: ownerToken ? metrics?.expectedSourceEvents : undefined };
   for (let attempt = 0; ; attempt++) {
     try {
       signal.throwIfAborted();

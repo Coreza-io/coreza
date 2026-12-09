@@ -19,7 +19,7 @@ Check `/health.backtestHistory` for `sqlite_wal`, `local_seal` and the separate 
 
 ## Local checks
 
-Run these from `coreza-backend` in a clean checkout. Use a private NTFS test parent with permissions that inherit to new child directories and files. The fault harness creates its own disposable spool and uses synthetic rows. It checks competing ownership, restart after forced process exit with a committed prefix or final seal, exact recovered frames, acknowledgement identity and coverage, capacity reserve and hard-link rejection.
+Run these from `coreza-backend` in a clean checkout. Use a private NTFS test parent with permissions that inherit to new child directories and files. The fault harness creates its own disposable spool and uses synthetic rows. It checks competing ownership, restart after forced process exit with a committed prefix or final seal, exact recovery of an oversized frame, cancellation checkpoints, acknowledgement identity and coverage, capacity reserve and hard-link rejection.
 
 ```powershell
 npx tsx --test scripts/test-backtest-history-config.ts
@@ -33,7 +33,7 @@ For a real-payload local comparison, take a private snapshot of a fully sealed L
 npx tsx scripts/benchmark-backtest-history-journal.ts C:/Coreza/private-history-test 7488 512 C:/Coreza/private-fixtures/reference-run
 ```
 
-The optional fixture path replays the exact captured row frames and verifies a source digest against every recovered row. Timings include fixture reading and validation. Use controlled workflow runs for execution, financial completion, publication and UI latency. The SQLite allocation peak is sampled, and reusable pages are reported separately from physically occupied bytes. Commit time is included in append latency.
+The optional fixture path replays the exact captured row frames and verifies a source digest against every recovered row. Timings include fixture reading and validation. Use controlled workflow runs for execution, financial completion, publication and UI latency. The SQLite allocation peak is sampled, and reusable pages are reported separately from physically occupied bytes. Commit time is included in append latency. Correlate capture with the worker's archive publication logs by run ID to measure pack encoding, storage upload, verification, RPC attempts and confirmed remote coverage.
 
 ## Acceptance still pending
 

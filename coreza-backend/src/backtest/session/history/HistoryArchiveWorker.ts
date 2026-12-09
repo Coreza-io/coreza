@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { opendir } from "node:fs/promises";
+import { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { ArchivePackBuilder } from "./ArchivePack";
 import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
 import { historyDurabilityMode, resolveHistoryAdmission, type Admission, type ConfiguredMode } from "./HistoryArchiveConfig";
@@ -13,7 +13,7 @@ import { journalSegmentId, readSegment, type JournalBinding, type RunBinding } f
 import { archiveHash, removeArchiveObject, uploadArchiveObject } from "./JournalStorage";
 import { matchesArchiveIdentity, type ArchiveRunIdentity, type JournalActivation, type LocalHistorySpool } from "./LocalHistorySpool";
 import { SqliteHistorySpool } from "./SqliteHistorySpool";
-import { WINDOWS_HISTORY_DATABASE } from "./WindowsHistoryDirectory";
+import { WINDOWS_HISTORY_FILES } from "./WindowsHistoryDirectory";
 
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
@@ -114,8 +114,12 @@ export async function startBacktestHistoryArchive(): Promise<void> {
     if (windows && /^[a-z]:[\\/]/i.test(directory)) {
       // Recovery remains enabled for an existing native spool after disabling new Windows captures.
       try {
-        await lstat(join(directory, WINDOWS_HISTORY_DATABASE));
-        localDirectory = directory;
+        for await (const { name } of await opendir(directory)) {
+          if (WINDOWS_HISTORY_FILES.includes(name.toLowerCase())) {
+            localDirectory = directory;
+            break;
+          }
+        }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") spoolError = backendUnavailable();
       }
@@ -314,7 +318,7 @@ class HistoryArchiveWorker {
     };
     const scope = { p_run_id: run.run_id, p_generation: run.generation, p_spool_id: run.spool_id };
     if (run.discarded_at) {
-      if (await spool.acknowledge({ ...identity, kind: "discarded" })) await this.progress(run, true, false, signal);
+      if (await spool.acknowledge({ ...identity, kind: "discarded" }, signal)) await this.progress(run, true, false, signal);
       return;
     }
     if (run.expires_at && Date.parse(run.expires_at) <= Date.now()) return;
@@ -332,7 +336,7 @@ class HistoryArchiveWorker {
         .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)])).maybeSingle();
       if (error) throw new Error("Backtest parent status is unavailable");
       if (!parent || !terminal.includes(parent.status)) return;
-      const recovered = await spool.recoverInactiveRun(run.run_id);
+      const recovered = await spool.recoverInactiveRun(run.run_id, signal);
       if (!await journalRpc<boolean>("reconcile_backtest_journal", {
         ...scope, p_events: recovered.sealedEvents, p_segments: recovered.segments, p_complete: recovered.state === "complete",
         p_source_events: recovered.sourceEvents,
@@ -363,7 +367,7 @@ class HistoryArchiveWorker {
     if (run.archived_segments === expectedSegments && run.archived_events === expectedEvents) {
       const removed = await spool.acknowledge({
         ...identity, kind: "archived", segments: expectedSegments, events: expectedEvents,
-      });
+      }, signal);
       if (removed || run.archive_error) {
         await this.progress(run, removed, false, signal);
       }
@@ -373,19 +377,35 @@ class HistoryArchiveWorker {
   private async archivePacked(spool: LocalHistorySpool, run: ArchiveRun, binding: JournalBinding, expected: number, signal: AbortSignal) {
     const quota = this.packedQuota;
     if (quota === undefined) throw this.packedUploadFault ?? backendUnavailable();
-    for (let pass = 0; pass < 2 && run.archived_segments < expected; pass++) {
-      const pack = new ArchivePackBuilder(run.archived_segments, run.archived_events);
-      for (let index = pack.index; index < expected; index++) {
-        signal.throwIfAborted();
-        if (!pack.canAdd(await spool.sealedBlockBytes(run.run_id, index))) {
-          if (!pack.blockCount) throw new Error("Backtest history segment exceeds its pack limit");
-          break;
+    const metrics = new BacktestHistoryMetrics();
+    const previousPublished = run.archived_events;
+    try {
+      for (let pass = 0; pass < 2 && run.archived_segments < expected; pass++) {
+        const pack = new ArchivePackBuilder(run.archived_segments, run.archived_events);
+        for (let index = pack.index; index < expected; index++) {
+          signal.throwIfAborted();
+          if (!pack.canAdd(await spool.sealedBlockBytes(run.run_id, index))) {
+            if (!pack.blockCount) throw new Error("Backtest history segment exceeds its pack limit");
+            break;
+          }
+          const block = await spool.readSealedBlock(run.run_id, index, signal);
+          const started = performance.now();
+          await pack.append(block, binding);
+          metrics.archiveEncodeMs += performance.now() - started;
         }
-        await pack.append(await spool.readSealedBlock(run.run_id, index, signal), binding);
+        await publishArchivePack(binding, this.claim, pack, quota, signal, undefined, metrics);
+        run.archived_segments += pack.blockCount;
+        run.archived_events += pack.count;
       }
-      await publishArchivePack(binding, this.claim, pack, quota, signal);
-      run.archived_segments += pack.blockCount;
-      run.archived_events += pack.count;
+    } finally {
+      if (metrics.archiveRpcAttempts) {
+        const { archiveEncodeMs, archiveUploadMs, archiveVerificationMs, archiveUploadBytes, archiveVerificationBytes,
+          archiveStoredBytes, archiveRpcAttempts } = metrics;
+        logger.info({ runId: run.run_id, journalBackend: spool.backend, sourceEvents: run.source_events, expectedEvents: run.expected_events,
+          publishedEvents: run.archived_events, newlyPublishedEvents: run.archived_events - previousPublished,
+          archiveEncodeMs, archiveUploadMs, archiveVerificationMs, archiveUploadBytes, archiveVerificationBytes,
+          archiveStoredBytes, archiveRpcAttempts }, "Backtest history archive publication");
+      }
     }
   }
 

@@ -38,10 +38,10 @@ export interface LocalHistorySpool {
   reserveJournal(binding: RunBinding): JournalActivation;
   inactiveRuns(onCleanupFailure: (runId: string) => void): AsyncGenerator<string>;
   inspectRun(runId: string): Promise<LocalRunInspection>;
-  recoverInactiveRun(runId: string): Promise<RecoveredJournal>;
+  recoverInactiveRun(runId: string, signal?: AbortSignal): Promise<RecoveredJournal>;
   sealedBlockBytes(runId: string, index: number): Promise<number>;
   readSealedBlock(runId: string, index: number, signal: AbortSignal): Promise<Buffer>;
-  acknowledge(proof: ReclaimAuthorization): Promise<boolean>;
+  acknowledge(proof: ReclaimAuthorization, signal?: AbortSignal): Promise<boolean>;
   isRemovalComplete(runId: string): Promise<boolean>;
   close(): Promise<void>;
 }

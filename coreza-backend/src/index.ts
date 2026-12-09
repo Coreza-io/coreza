@@ -280,6 +280,7 @@ async function startServer() {
     await startBacktestHistoryArchive().catch(() => {
       logger.error(backtestHistoryReadiness(), "Backtest history initialization could not finish");
     });
+    if (shuttingDown) return;
 
     // Initialize BullMQ job queue workers
     logger.info("Starting BullMQ workers...");

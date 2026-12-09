@@ -10,7 +10,7 @@ import { HistoryAdmissionError } from "../src/backtest/session/history/HistoryAd
 import { historyBarId, type BarRow } from "../src/backtest/session/history/HistorySink";
 import { encodeJournalRow, readSegment, type RunBinding } from "../src/backtest/session/history/JournalFormat";
 import { SqliteHistorySpool } from "../src/backtest/session/history/SqliteHistorySpool";
-import { SQLITE_BATCH_ROWS, type SqliteHistoryOptions } from "../src/backtest/session/history/SqliteHistoryStore";
+import type { SqliteHistoryOptions } from "../src/backtest/session/history/SqliteHistoryStore";
 import { WINDOWS_HISTORY_DATABASE } from "../src/backtest/session/history/WindowsHistoryDirectory";
 
 const MIB = 1024 * 1024;
@@ -20,6 +20,8 @@ async function expectOpenFailure(options: SqliteHistoryOptions, code: string) {
 }
 const newRun = () => ({ runId: randomUUID(), workflowId: randomUUID(), userId: randomUUID() });
 const time = "2025-01-02T14:30:00.000Z";
+// One oversized frame commits immediately, independent of the batch age timer.
+const fixtureOutput = "x".repeat(MIB + 1);
 function makeRow(run: RunBinding, sequence: number): BarRow {
   return {
     id: historyBarId(run.runId, sequence), workflow_id: run.workflowId, initiated_by: run.userId,
@@ -28,21 +30,22 @@ function makeRow(run: RunBinding, sequence: number): BarRow {
       backtestParentRunId: run.runId, backtestBarSequence: sequence, backtestBarIndex: sequence,
       backtestBarTime: time, backtestBarSymbol: "SNPS",
     },
-    result: { resultFinalized: true, success: true, executionOrder: [], nodeOutcomes: {}, nodeResults: {}, timing: {} },
+    result: {
+      resultFinalized: true, success: true, executionOrder: [], nodeOutcomes: {},
+      nodeResults: { fixture: { output: fixtureOutput } }, timing: {},
+    },
   };
 }
 
 async function capture(spool: SqliteHistorySpool, run: RunBinding, seal: boolean) {
   const activation = spool.reserveJournal(run);
   const metrics = new BacktestHistoryMetrics();
-  metrics.expectedSourceEvents = SQLITE_BATCH_ROWS + Number(!seal);
+  metrics.expectedSourceEvents = seal ? 1 : 2;
   let failure: unknown;
   const sink = activation.createSink(metrics, error => { failure ??= error; }, new AbortController().signal);
-  for (let sequence = 0; sequence < SQLITE_BATCH_ROWS; sequence++) {
-    const row = makeRow(run, sequence);
-    await sink.enqueue(() => ({ row, ...sink.encodeRow(row) }));
-  }
-  assert.equal(metrics.locallyDurableRows, SQLITE_BATCH_ROWS);
+  const row = makeRow(run, 0);
+  await sink.enqueue(() => ({ row, ...sink.encodeRow(row) }));
+  assert.equal(metrics.locallyDurableRows, 1);
   if (seal) {
     await sink.close(true);
     assert.equal(activation.seal?.state, "complete");
@@ -95,10 +98,11 @@ async function main() {
       for (const [run, state] of [[incomplete, "incomplete"], [complete, "complete"]] as const) {
         const local = await spool.inspectRun(run.runId);
         assert.ok(local.state !== "absent" && local.binding);
+        await assert.rejects(spool.recoverInactiveRun(run.runId, AbortSignal.abort()), { name: "AbortError" });
         const recovered = await spool.recoverInactiveRun(run.runId);
         assert.equal(recovered.state, state);
-        assert.equal(recovered.sourceEvents, SQLITE_BATCH_ROWS + Number(state === "incomplete"));
-        assert.equal(recovered.sealedEvents, SQLITE_BATCH_ROWS);
+        assert.equal(recovered.sourceEvents, state === "complete" ? 1 : 2);
+        assert.equal(recovered.sealedEvents, 1);
         const signal = new AbortController().signal;
         let sequence = 0;
         for (let index = 0; index < recovered.segments; index++) {
@@ -109,8 +113,9 @@ async function main() {
             offset = end;
           });
         }
-        assert.equal(sequence, SQLITE_BATCH_ROWS);
+        assert.equal(sequence, 1);
         const proof = { ...local.binding, kind: "archived" as const, segments: recovered.segments, events: sequence };
+        await assert.rejects(spool.acknowledge(proof, AbortSignal.abort()), { name: "AbortError" });
         await assert.rejects(spool.acknowledge({ ...proof, generation: randomUUID() }));
         await assert.rejects(spool.acknowledge({ ...proof, events: sequence - 1 }));
         assert.equal(await spool.isRemovalComplete(run.runId), false);
@@ -124,7 +129,10 @@ async function main() {
 
     const lowDisk = await SqliteHistorySpool.open({ ...options, minFreeBytes: Number.MAX_SAFE_INTEGER });
     try {
+      const before = await lowDisk.usage();
       await assert.rejects(lowDisk.checkAdmissionSpace(), expectCode("HISTORY_DISK_LOW"));
+      const after = await lowDisk.usage();
+      assert.ok(after.allocatedBytes <= before.allocatedBytes);
     } finally {
       await lowDisk.close();
     }

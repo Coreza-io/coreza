@@ -46,7 +46,9 @@ export async function privateDirectory(path: string) {
 
 export async function recoverJournalRun(directory: string, runId: string, spoolId: string,
   storeRecovery: (bytes: number, write: () => Promise<void>) => Promise<void> = (_bytes, write) => write(),
+  signal?: AbortSignal,
 ): Promise<RecoveredJournal> {
+  signal?.throwIfAborted();
   const recovered: RecoveredJournal & { allocatedBytes: number } = {
     runId, state: "incomplete", sealedEvents: 0, unsealedEvents: 0, segments: 0, sourceEvents: null,
     diskBytes: 0, allocatedBytes: (await privateDirectory(directory)).blocks * 512,
@@ -59,6 +61,7 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
   let openSegment: number | undefined;
   const maxSegmentBytes = MAX_HISTORY_ROW_BYTES + MAX_METADATA_BYTES;
   for await (const entry of await opendir(directory)) {
+    signal?.throwIfAborted();
     const segment = SEGMENT_NAME.exec(entry.name);
     const recoveryFile = entry.name === "recovery.tmp" || entry.name === "recovery.quarantine";
     if (!entry.isFile() || (!segment && !recoveryFile
@@ -95,6 +98,7 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
 
   let salvagedSegment: number | undefined;
   for (let index = 0; index < recovered.segments; index++) {
+    signal?.throwIfAborted();
     const raw = await readJournalFile(join(directory, `${index}.sealed`), maxSegmentBytes);
     const events = readSegment(raw, binding, index, recovered.sealedEvents, true, undefined, (_hash, salvaged) => {
       if (!salvaged) return;
@@ -111,6 +115,8 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
     || (hasManifest && (hasQuarantine || salvagedSegment !== undefined))) {
     throw new Error("Invalid backtest history recovery state");
   }
+  // After this point, finish the bounded recovery writes if shutdown starts.
+  signal?.throwIfAborted();
   const stagingPath = join(directory, "recovery.tmp");
   if (staging) {
     // A staged copy is disposable while its original is still present.

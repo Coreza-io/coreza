@@ -20,6 +20,8 @@ export interface SqliteHistoryOptions {
 export const SQLITE_BATCH_ROWS = 256;
 const PAGE_BYTES = 4096;
 const WRITE_RESERVE = 64 * PAGE_BYTES;
+const MAX_VACUUM_PAGES = 256;
+const VACUUM_BYTES_PER_PAGE = 4 * PAGE_BYTES;
 const SQLITE_APPLICATION_ID = 0x435a484a;
 const SQLITE_SPOOL_VERSION = 1;
 
@@ -79,7 +81,12 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
   const Sqlite = require("better-sqlite3") as typeof Database;
   const db = new Sqlite(join(directory, WINDOWS_HISTORY_DATABASE), { timeout: 0 });
   const pragma = (sql: string) => db.pragma(sql, { simple: true });
-  const checkpoint = () => { db.pragma("wal_checkpoint(TRUNCATE)"); };
+  const checkpoint = () => {
+    const [result] = db.pragma("wal_checkpoint(TRUNCATE)") as [{ busy: number }];
+    if (result?.busy !== 0) {
+      throw new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The SQLite journal checkpoint could not finish.");
+    }
+  };
   try {
     // In WAL mode this connection keeps the exclusive lifetime lock after the first write.
     if (pragma("locking_mode = EXCLUSIVE") !== "exclusive") throw sqliteHistoryCorruption();
@@ -105,6 +112,7 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
     db.pragma("synchronous = FULL");
     db.pragma("foreign_keys = ON");
     db.pragma("temp_store = MEMORY");
+    db.pragma("cache_size = -4096");
     if (pragma("synchronous") !== 2 || pragma("foreign_keys") !== 1
       || pragma("page_size") !== PAGE_BYTES || pragma("auto_vacuum") !== 2) throw sqliteHistoryCorruption();
     db.pragma("wal_autocheckpoint = 256");
@@ -144,23 +152,51 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
     throw error;
   }
 
-  function reclaimPages() {
-    if (Number(pragma("freelist_count")) > 0) db.pragma("incremental_vacuum(256)");
+  function footprint() {
+    const { unit, free } = disk();
+    const [databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes] = WINDOWS_HISTORY_FILES.map(name => fileBytes(name, unit));
+    // WAL may contain newly allocated pages that still need space in the main file during checkpoint.
+    const logicalBytes = Number(pragma("page_count")) * PAGE_BYTES;
+    const checkpointBytes = Math.max(0, Math.ceil(logicalBytes / unit) * unit - databaseBytes);
+    return { unit, free, databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, checkpointBytes,
+      allocatedBytes: databaseBytes + walBytes + sharedMemoryBytes + rollbackBytes + unit };
+  }
+
+  function fits(space: ReturnType<typeof footprint>, extra: number) {
+    const growth = space.checkpointBytes + extra;
+    return space.allocatedBytes <= maxSpoolBytes - growth && space.free >= BigInt(minFreeBytes) + BigInt(growth);
+  }
+
+  function reclaimPages(space: ReturnType<typeof footprint>) {
+    // Moving pages can temporarily grow the WAL. Scale the vacuum batch to available headroom.
+    const reserved = space.checkpointBytes + WRITE_RESERVE + 4 * space.unit;
+    const spoolSpace = maxSpoolBytes - space.allocatedBytes - reserved;
+    const volumeSpace = space.free - BigInt(minFreeBytes) - BigInt(reserved);
+    const pages = Math.min(MAX_VACUUM_PAGES, Math.floor(spoolSpace / VACUUM_BYTES_PER_PAGE),
+      Number(volumeSpace / BigInt(VACUUM_BYTES_PER_PAGE)));
+    if (pages <= 0 || Number(pragma("freelist_count")) === 0) return;
+    db.pragma(`incremental_vacuum(${pages})`);
     checkpoint();
   }
 
-  function checkSpace(payload = 0) {
-    // Count both copies during checkpoint and allow transaction metadata and allocation rounding.
-    const { unit, free } = disk();
-    const extra = 2 * (payload + Math.ceil(payload / PAGE_BYTES) * 128 + WRITE_RESERVE) + 4 * unit;
-    const current = occupied(unit);
-    const minimum = BigInt(minFreeBytes) + BigInt(extra);
-    if (current > maxSpoolBytes - extra || free < minimum) {
-      reclaimPages();
-      if (occupied(unit) > maxSpoolBytes - extra) throw spoolFull();
-      if (disk().free < minimum) {
-        throw new HistoryAdmissionError("HISTORY_DISK_LOW", "The Windows history volume is below its configured free-space reserve.", 429);
-      }
+  function checkSpace(payload = 0, cleanup = false) {
+    let space = footprint();
+    const extra = (cleanup ? WRITE_RESERVE : 2 * (payload + Math.ceil(payload / PAGE_BYTES) * 128 + WRITE_RESERVE))
+      + 4 * space.unit;
+    if (fits(space, extra)) return;
+    if (space.walBytes && (!space.checkpointBytes || fits(space, 0))) {
+      checkpoint();
+      space = footprint();
+      if (fits(space, extra)) return;
+    }
+    if (!cleanup) {
+      reclaimPages(space);
+      space = footprint();
+    }
+    const growth = space.checkpointBytes + extra;
+    if (space.allocatedBytes > maxSpoolBytes - growth) throw spoolFull();
+    if (space.free < BigInt(minFreeBytes) + BigInt(growth)) {
+      throw new HistoryAdmissionError("HISTORY_DISK_LOW", "The Windows history volume is below its configured free-space reserve.", 429);
     }
   }
 
@@ -192,7 +228,9 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
   const extraBlock = db.prepare("SELECT 1 FROM blocks WHERE runId = ? AND idx >= ? LIMIT 1");
   const removeBlocks = db.prepare("DELETE FROM blocks WHERE runId = ? AND idx <= ?");
   const removeRun = db.prepare("DELETE FROM runs WHERE runId = ?");
-  const remove = db.transaction((runId: string) => {
+  const remove = db.transaction(({ runId, reclaiming }: Run) => {
+    // Authorize and remove the first batch in one durable transaction.
+    if (!reclaiming) markReclaiming.run(runId);
     const blocks = firstBlocks.all(runId);
     let bytes = 0;
     let count = 0;
@@ -227,10 +265,8 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
   return {
     checkSpace,
     usage() {
-      const { unit } = disk();
-      const [databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes] = WINDOWS_HISTORY_FILES.map(name => fileBytes(name, unit));
-      return { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes,
-        allocatedBytes: databaseBytes + walBytes + sharedMemoryBytes + rollbackBytes + unit,
+      const { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes } = footprint();
+      return { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes,
         reusableBytes: Number(pragma("freelist_count")) * PAGE_BYTES };
     },
     begin(id: JournalBinding, sourceEvents: number | null) {
@@ -285,15 +321,13 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
       const run = runQuery.get(proof.runId);
       if (!run) return true;
       if (!matchesArchiveIdentity(binding(run), proof)) throw new Error("Incorrect SQLite history run identity");
-      if (proof.kind === "archived" && (run.events !== proof.events || run.segments !== proof.segments)) {
+      if (proof.kind === "archived" && (run.events !== proof.events || run.segments !== proof.segments
+        || extraBlock.get(run.runId, run.segments))) {
         throw new Error("SQLite history does not match the verified archive coverage");
       }
-      // Persist authorization before any deletion. A later sweep can resume from this state.
-      checkpoint();
-      if (!run.reclaiming) markReclaiming.run(proof.runId);
-      const removed = remove(proof.runId);
-      // Reuse free pages in SQLite. Reclaim a bounded amount of actual disk per call.
-      reclaimPages();
+      checkSpace(0, true);
+      const removed = remove(run);
+      reclaimPages(footprint());
       return removed;
     },
     close() { db.close(); },

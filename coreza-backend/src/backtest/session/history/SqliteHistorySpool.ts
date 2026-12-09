@@ -189,17 +189,20 @@ export class SqliteHistorySpool implements LocalHistorySpool {
       seal: journalManifest(run.binding, run.segments, run.events, run.sealed === "complete", run.sourceEvents) };
   }
 
-  async recoverInactiveRun(runId: string): Promise<RecoveredJournal> {
+  async recoverInactiveRun(runId: string, signal?: AbortSignal): Promise<RecoveredJournal> {
     this.ensureInactive(runId);
+    signal?.throwIfAborted();
     const run = await this.request("run", [runId]);
     if (!run || run.reclaiming) throw new Error("SQLite history changed before recovery");
     let sealedEvents = 0;
     let diskBytes = 0;
     for (let index = 0; index < run.segments; index++) {
+      signal?.throwIfAborted();
       const block = await this.request("verify", [runId, index, sealedEvents]);
       sealedEvents += block.events;
       diskBytes += block.bytes;
     }
+    signal?.throwIfAborted();
     if (sealedEvents !== run.events || diskBytes !== run.bytes) throw this.corrupt ??= sqliteHistoryCorruption();
     const usage = await this.usage();
     return { runId, state: run.sealed === "complete" ? "complete" : "incomplete", sealedEvents, unsealedEvents: 0,
@@ -220,9 +223,10 @@ export class SqliteHistorySpool implements LocalHistorySpool {
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
 
-  async acknowledge(proof: ReclaimAuthorization) {
+  async acknowledge(proof: ReclaimAuthorization, signal?: AbortSignal) {
     this.ensureInactive(proof.runId);
     for (let pass = 0; pass < 4; pass++) {
+      signal?.throwIfAborted();
       if (await this.request("acknowledge", [proof])) return true;
     }
     return false;

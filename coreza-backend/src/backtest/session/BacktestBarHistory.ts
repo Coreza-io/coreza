@@ -25,6 +25,8 @@ export class BacktestHistoryMetrics {
   archiveVerificationBytes = 0;
   archiveRpcAttempts = 0;
   archiveEncodeMs = 0;
+  archiveUploadMs = 0;
+  archiveVerificationMs = 0;
   journalAppendMs = 0;
   journalSyncMs = 0;
   journalSealMs = 0;

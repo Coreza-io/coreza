@@ -205,7 +205,7 @@ export class HistoryJournalSpool implements LocalHistorySpool {
     };
     return {
       binding: identity,
-      createSink: (metrics: BacktestHistoryMetrics, onFailure: (error: unknown) => void) => {
+      createSink: (metrics: BacktestHistoryMetrics, onFailure: (error: unknown) => void, signal?: AbortSignal) => {
         if (released || journal) throw new Error("Backtest history activation has already used its journal");
         sourceEvents = metrics.expectedSourceEvents;
         metrics.journalBackend = this.backend;
@@ -215,7 +215,7 @@ export class HistoryJournalSpool implements LocalHistorySpool {
             if (bytes > this.options.maxSpoolBytes - this.usedBytes) throw new Error("Backtest history spool quota exceeded");
             this.usedBytes += bytes;
           },
-          (bytes, write) => this.writeWithFreeSpace(bytes, write), release,
+          (bytes, write) => this.writeWithFreeSpace(bytes, write), release, signal,
         );
       },
       get sourceEvents() { return sourceEvents; },
@@ -278,21 +278,26 @@ export class HistoryJournalSpool implements LocalHistorySpool {
     return join(this.directory, runId);
   }
 
-  async recoverInactiveRun(runId: string): Promise<RecoveredJournal> {
+  async recoverInactiveRun(runId: string, signal?: AbortSignal): Promise<RecoveredJournal> {
     const directory = this.inactiveRunDirectory(runId);
-    const before = await journalDiskBytes(directory);
+    const before = await journalDiskBytes(directory, undefined, signal);
     let reserved = 0;
     try {
-      return await recoverJournalRun(directory, runId, this.spoolId, (bytes, write) => {
+      const recovered = await recoverJournalRun(directory, runId, this.spoolId, (bytes, write) => {
         if (bytes > this.options.maxSpoolBytes - this.usedBytes) throw new Error("Backtest history recovery requires spool capacity");
         // Charge during the write, including while another producer is admitting rows.
         reserved = bytes;
         this.usedBytes += bytes;
         return this.writeWithFreeSpace(bytes, write);
-      });
-    } finally {
-      const after = await journalDiskBytes(directory);
-      this.usedBytes += after - before - reserved;
+      }, signal);
+      this.usedBytes += recovered.diskBytes - before - reserved;
+      return recovered;
+    } catch (error) {
+      // Cooperative cancellation happens before recovery changes any files.
+      if (!signal?.aborted || error !== signal.reason) {
+        this.usedBytes += await journalDiskBytes(directory) - before - reserved;
+      }
+      throw error;
     }
   }
 
@@ -324,7 +329,8 @@ export class HistoryJournalSpool implements LocalHistorySpool {
     return true;
   }
 
-  async acknowledge(proof: ReclaimAuthorization): Promise<boolean> {
+  async acknowledge(proof: ReclaimAuthorization, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
     const { runId, spoolId } = proof;
     const directory = this.inactiveRunDirectory(runId);
     if (spoolId !== this.spoolId) throw new Error("Backtest journal reclamation has the wrong spool identity");
@@ -337,10 +343,13 @@ export class HistoryJournalSpool implements LocalHistorySpool {
       await this.removeAcknowledged(name);
       return true;
     }
-    const binding = await readJournalBinding(directory, runId, spoolId).catch(error => {
+    const metadata = await (proof.kind === "archived"
+      ? readJournalMetadata(directory, runId, spoolId)
+      : readJournalBinding(directory, runId, spoolId).then(binding => ({ binding, sourceEvents: null }))).catch(error => {
       if (error.code !== "ENOENT" && !(proof.kind === "discarded" && error instanceof UnreadableJournalBinding)) throw error;
       return undefined;
     });
+    const binding = metadata?.binding;
     if (binding && !matchesArchiveIdentity(binding, proof)) {
       throw new Error("Backtest journal reclamation has the wrong run identity");
     }
@@ -356,14 +365,19 @@ export class HistoryJournalSpool implements LocalHistorySpool {
       } else if (!["run.json", "run.json.tmp", "manifest.json", "manifest.json.tmp"].includes(name)) {
         throw new Error("Unexpected file in backtest journal");
       }
-    } : undefined);
+    } : undefined, signal);
     if (proof.kind === "archived") {
       if (retainEvidence) return false;
       if (sealedBlocks !== proof.segments || (!binding && (proof.segments || proof.events))) {
         throw new Error("Backtest journal does not match the verified archive coverage");
       }
-      if (!binding) await recoverJournalRun(directory, runId, spoolId);
+      const seal = metadata && await readJournalSeal(directory, metadata.binding, metadata.sourceEvents);
+      if (seal && (seal.events !== proof.events || seal.segments !== proof.segments)) {
+        throw new Error("Backtest journal seal does not match the verified archive coverage");
+      }
+      if (!binding) await recoverJournalRun(directory, runId, spoolId, undefined, signal);
     }
+    signal?.throwIfAborted();
     await rename(directory, join(this.directory, name));
     this.pendingRemovals.set(name, bytes);
     await this.removeAcknowledged(name);
@@ -414,7 +428,8 @@ function journalCorruption() {
   return new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The journal spool needs recovery before admitting more runs.");
 }
 
-async function journalDiskBytes(directory: string, onFile?: (name: string) => void): Promise<number> {
+async function journalDiskBytes(directory: string, onFile?: (name: string) => void, signal?: AbortSignal): Promise<number> {
+  signal?.throwIfAborted();
   try {
     await privateDirectory(directory);
   } catch (error) {
@@ -423,6 +438,7 @@ async function journalDiskBytes(directory: string, onFile?: (name: string) => vo
   }
   let bytes = 0;
   for await (const entry of await opendir(directory)) {
+    signal?.throwIfAborted();
     if (!entry.isFile()) throw new Error("Unexpected entry in backtest journal");
     onFile?.(entry.name);
     bytes += (await lstat(join(directory, entry.name))).size;
@@ -468,6 +484,7 @@ class DurableHistoryJournal implements HistorySink {
     private readonly chargeSpool: (bytes: number) => void,
     private readonly writeWithFreeSpace: (bytes: number, write: () => Promise<void>) => Promise<void>,
     private readonly releaseRun: (failedReservation: number) => Promise<void>,
+    private readonly signal?: AbortSignal,
   ) {
     this.directory = join(options.directory, binding.runId);
     metrics.sinkMode = "journal";
@@ -505,7 +522,7 @@ class DurableHistoryJournal implements HistorySink {
         await this.initialize();
         if (this.segment) await this.seal(this.segment);
         const manifest = journalManifest(this.binding, this.measurements.segments, this.sealedEvents,
-          complete && !this.failed && !this.incomplete, this.metrics.expectedSourceEvents);
+          complete && !this.failed && !this.incomplete && !this.signal?.aborted, this.metrics.expectedSourceEvents);
         const sealing = performance.now();
         await this.writeMetadata("manifest.json", manifest);
         this.metrics.journalSealMs = performance.now() - sealing;

@@ -195,8 +195,16 @@ export async function readJournalBinding(directory: string, runId: string, spool
   return (await readJournalMetadata(directory, runId, spoolId)).binding;
 }
 
+export class UnreadableJournalBinding extends Error {}
+
 export async function readJournalMetadata(directory: string, runId: string, spoolId: string) {
-  const stored = decodeJournalJson(await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES));
+  const bytes = await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES);
+  let stored: unknown;
+  try {
+    stored = decodeJournalJson(bytes);
+  } catch {
+    throw new UnreadableJournalBinding("Invalid UTF-8 or JSON in the backtest journal binding");
+  }
   if (!journalObject(stored) || !matchesMetadata(stored, { version: JOURNAL_VERSION, spoolId, runId })
     || !journalUuid(stored.userId) || !journalUuid(stored.workflowId) || !journalUuid(stored.generation)) {
     throw new Error("Invalid backtest journal run binding");

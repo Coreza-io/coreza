@@ -9,7 +9,10 @@ import {
   checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, readJournalFile, replaceMetadata,
   segmentFooter, SEGMENT_NAME, syncDirectory, writeFrames, type JournalBinding, type RunBinding,
 } from "./JournalFormat";
-import { journalManifest, privateDirectory, readJournalBinding, readJournalMetadata, readJournalSeal, recoverJournalRun, type RecoveredJournal } from "./JournalRecovery";
+import {
+  journalManifest, privateDirectory, readJournalBinding, readJournalMetadata, readJournalSeal,
+  recoverJournalRun, UnreadableJournalBinding, type RecoveredJournal,
+} from "./JournalRecovery";
 import { matchesArchiveIdentity, type JournalSeal, type LocalHistorySpool, type LocalRunInspection, type ReclaimAuthorization } from "./LocalHistorySpool";
 
 export type { JournalActivation, JournalSeal } from "./LocalHistorySpool";
@@ -304,7 +307,7 @@ export class HistoryJournalSpool implements LocalHistorySpool {
       return true;
     }
     const binding = await readJournalBinding(directory, runId, spoolId).catch(error => {
-      if (error.code !== "ENOENT") throw error;
+      if (error.code !== "ENOENT" && !(proof.kind === "discarded" && error instanceof UnreadableJournalBinding)) throw error;
       return undefined;
     });
     if (binding && !matchesArchiveIdentity(binding, proof)) {

@@ -13,7 +13,7 @@ const env = {
 const expectCode = (fn: () => unknown, code: string) =>
   assert.throws(fn, (error: unknown) => error instanceof HistoryAdmissionError && error.code === code);
 
-test("native Windows and macOS never silently fall back for journal", () => {
+test("Windows still requires explicit opt-in, and unsupported platforms never silently fall back", () => {
   for (const platform of ["win32", "darwin"] as const) {
     for (const mode of ["journal", "journal_archive"]) {
       expectCode(() => resolveHistoryAdmission(mode, platform, env), "HISTORY_PLATFORM_UNSUPPORTED");
@@ -21,6 +21,17 @@ test("native Windows and macOS never silently fall back for journal", () => {
         { mode: "database", fallbackReason: "HISTORY_PLATFORM_UNSUPPORTED" });
     }
   }
+});
+
+test("native Windows selects SQLite journal capture with explicit opt-in", () => {
+  const experimental = { ...env, BACKTEST_HISTORY_WINDOWS_JOURNAL: "experimental", BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "database" };
+  for (const mode of ["journal", "journal_archive"]) {
+    const admission = resolveHistoryAdmission(mode, "win32", experimental);
+    assert.equal(admission.mode, "journal_archive");
+    assert.equal(admission.fallbackReason, null);
+  }
+  expectCode(() => resolveHistoryAdmission("journal_archive", "win32", { ...experimental, BACKTEST_HISTORY_MAX_RUN_BYTES: "0" }),
+    "HISTORY_SPOOL_INVALID_CONFIG");
 });
 
 test("direct archive selection is independent of old spool variables", () => {

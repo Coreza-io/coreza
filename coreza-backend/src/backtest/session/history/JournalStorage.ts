@@ -89,21 +89,31 @@ export async function uploadArchiveObject(
   const path = `${BUCKET}/${objectPath(key)}`;
   signal.throwIfAborted();
   if (metrics) metrics.archiveUploadBytes += bytes.length;
-  const response = await storageRequest(path, {
-    method: "POST", headers: { "Content-Type": "application/octet-stream", "x-upsert": "false" },
-    body: bytes as unknown as RequestInit["body"],
-  }, signal).catch(error => {
-    if (signal.aborted) throw error;
-    // An interrupted request may have committed. Verify the immutable key below.
-    return undefined;
-  });
-  await response?.body?.cancel().catch(() => {});
-  if (response && !response.ok && response.status < 500 && ![400, 408, 409].includes(response.status)) {
-    throw new Error(`Backtest archive upload failed (HTTP ${response.status})`);
+  const uploadStarted = performance.now();
+  try {
+    const response = await storageRequest(path, {
+      method: "POST", headers: { "Content-Type": "application/octet-stream", "x-upsert": "false" },
+      body: bytes as unknown as RequestInit["body"],
+    }, signal).catch(error => {
+      if (signal.aborted) throw error;
+      // An interrupted request may have committed. Verify the immutable key below.
+      return undefined;
+    });
+    await response?.body?.cancel().catch(() => {});
+    if (response && !response.ok && response.status < 500 && ![400, 408, 409].includes(response.status)) {
+      throw new Error(`Backtest archive upload failed (HTTP ${response.status})`);
+    }
+  } finally {
+    if (metrics) metrics.archiveUploadMs += performance.now() - uploadStarted;
   }
   // Packed history needs ranged reads. Verify Storage's range response before publishing its index.
   const range = key.endsWith(".pack") ? { offset: 0, total: bytes.length } : undefined;
-  await readVerifiedObject(path, bytes.length, hash, signal, undefined, range, metrics);
+  const verificationStarted = performance.now();
+  try {
+    await readVerifiedObject(path, bytes.length, hash, signal, undefined, range, metrics);
+  } finally {
+    if (metrics) metrics.archiveVerificationMs += performance.now() - verificationStarted;
+  }
 }
 
 async function isMissingObject(path: string, signal: AbortSignal): Promise<boolean> {

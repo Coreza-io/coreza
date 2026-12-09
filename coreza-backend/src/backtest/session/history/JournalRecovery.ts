@@ -18,7 +18,9 @@ export interface RecoveredJournal {
   recoveryReason?: "unsealed" | "invalid_frame_or_footer";
   segments: number;
   diskBytes: number;
-  allocatedBytes: number;
+  allocatedBytes: number | null;
+  spoolAllocatedBytes?: number;
+  spoolReusableBytes?: number;
 }
 
 export function journalManifest(binding: JournalBinding, segments: number, events: number, complete: boolean,
@@ -44,8 +46,10 @@ export async function privateDirectory(path: string) {
 
 export async function recoverJournalRun(directory: string, runId: string, spoolId: string,
   storeRecovery: (bytes: number, write: () => Promise<void>) => Promise<void> = (_bytes, write) => write(),
+  signal?: AbortSignal,
 ): Promise<RecoveredJournal> {
-  const recovered: RecoveredJournal = {
+  signal?.throwIfAborted();
+  const recovered: RecoveredJournal & { allocatedBytes: number } = {
     runId, state: "incomplete", sealedEvents: 0, unsealedEvents: 0, segments: 0, sourceEvents: null,
     diskBytes: 0, allocatedBytes: (await privateDirectory(directory)).blocks * 512,
   };
@@ -57,6 +61,7 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
   let openSegment: number | undefined;
   const maxSegmentBytes = MAX_HISTORY_ROW_BYTES + MAX_METADATA_BYTES;
   for await (const entry of await opendir(directory)) {
+    signal?.throwIfAborted();
     const segment = SEGMENT_NAME.exec(entry.name);
     const recoveryFile = entry.name === "recovery.tmp" || entry.name === "recovery.quarantine";
     if (!entry.isFile() || (!segment && !recoveryFile
@@ -93,6 +98,7 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
 
   let salvagedSegment: number | undefined;
   for (let index = 0; index < recovered.segments; index++) {
+    signal?.throwIfAborted();
     const raw = await readJournalFile(join(directory, `${index}.sealed`), maxSegmentBytes);
     const events = readSegment(raw, binding, index, recovered.sealedEvents, true, undefined, (_hash, salvaged) => {
       if (!salvaged) return;
@@ -109,6 +115,8 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
     || (hasManifest && (hasQuarantine || salvagedSegment !== undefined))) {
     throw new Error("Invalid backtest history recovery state");
   }
+  // After this point, finish the bounded recovery writes if shutdown starts.
+  signal?.throwIfAborted();
   const stagingPath = join(directory, "recovery.tmp");
   if (staging) {
     // A staged copy is disposable while its original is still present.
@@ -183,33 +191,65 @@ export async function recoverJournalRun(directory: string, runId: string, spoolI
     await syncDirectory(directory);
   }
   if (hasManifest) {
-    const manifest = decodeJournalJson(await readJournalFile(join(directory, "manifest.json"), MAX_METADATA_BYTES));
-    const complete = journalObject(manifest) && manifest.state === "complete";
-    if ((complete && sourceEvents !== null && sourceEvents !== recovered.sealedEvents)
-      || !matchesMetadata(manifest, journalManifest(binding, recovered.segments, recovered.sealedEvents, complete, sourceEvents))) {
+    const manifest = await readJournalSeal(directory, binding, sourceEvents);
+    if (!manifest || manifest.events !== recovered.sealedEvents || manifest.segments !== recovered.segments) {
       throw new Error("Backtest journal manifest does not match its sealed segments");
     }
-    recovered.state = complete ? "complete" : "incomplete";
+    recovered.state = manifest.state === "complete" ? "complete" : "incomplete";
   }
   return recovered;
 }
 
 export async function readJournalBinding(directory: string, runId: string, spoolId: string): Promise<JournalBinding> {
-  return (await readJournalMetadata(directory, runId, spoolId)).binding;
+  return (await readStoredBinding(directory, runId, spoolId)).binding;
 }
 
-async function readJournalMetadata(directory: string, runId: string, spoolId: string) {
-  const stored = decodeJournalJson(await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES));
+export class UnreadableJournalBinding extends Error {}
+
+async function readStoredBinding(directory: string, runId: string, spoolId: string) {
+  const bytes = await readJournalFile(join(directory, "run.json"), MAX_METADATA_BYTES);
+  let stored: unknown;
+  try {
+    stored = decodeJournalJson(bytes);
+  } catch {
+    throw new UnreadableJournalBinding("Invalid UTF-8 or JSON in the backtest journal binding");
+  }
   if (!journalObject(stored) || !matchesMetadata(stored, { version: JOURNAL_VERSION, spoolId, runId })
     || !journalUuid(stored.userId) || !journalUuid(stored.workflowId) || !journalUuid(stored.generation)) {
     throw new Error("Invalid backtest journal run binding");
   }
+  return {
+    stored,
+    binding: { version: JOURNAL_VERSION, spoolId, runId, userId: stored.userId, workflowId: stored.workflowId,
+      generation: stored.generation } satisfies JournalBinding,
+  };
+}
+
+export async function readJournalMetadata(directory: string, runId: string, spoolId: string) {
+  const { binding, stored } = await readStoredBinding(directory, runId, spoolId);
   const sourceEvents = stored.sourceEvents ?? null;
   if (sourceEvents !== null && (typeof sourceEvents !== "number" || !Number.isInteger(sourceEvents)
     || sourceEvents < 0 || sourceEvents > 2_147_483_647)) throw new Error("Invalid backtest journal source event count");
-  return {
-    binding: { version: JOURNAL_VERSION, spoolId, runId, userId: stored.userId, workflowId: stored.workflowId,
-      generation: stored.generation } satisfies JournalBinding,
-    sourceEvents,
-  };
+  return { binding, sourceEvents };
+}
+
+export async function readJournalSeal(directory: string, binding: JournalBinding, sourceEvents: number | null) {
+  const file = await readJournalFile(join(directory, "manifest.json"), MAX_METADATA_BYTES).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (!file) return;
+  const value = decodeJournalJson(file);
+  if (!journalObject(value) || typeof value.events !== "number" || typeof value.segments !== "number"
+    || !Number.isSafeInteger(value.events) || !Number.isSafeInteger(value.segments)
+    || value.events < 0 || value.segments < 0 || (value.events === 0) !== (value.segments === 0)) {
+    throw new Error("Invalid backtest journal seal counts");
+  }
+  const complete = value.state === "complete";
+  const seal = journalManifest(binding, value.segments, value.events, complete, sourceEvents);
+  if (!matchesMetadata(value, seal) || (sourceEvents !== null
+    && (value.events > sourceEvents || (complete && value.events !== sourceEvents)))) {
+    throw new Error("Backtest journal seal does not match its binding");
+  }
+  return seal;
 }

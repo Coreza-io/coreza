@@ -552,7 +552,7 @@ export class BacktestSession {
         ...backtestHistoryReadiness(),
         effectiveHistorySink: actualHistorySink,
         durabilityMode: actualHistorySink ? historyDurabilityMode(actualHistorySink) : null,
-        journalBackend: actualHistorySink === "journal_archive" ? "linux_file" : null,
+        journalBackend: history.journalBackend,
       } }),
       totalBars: this.totalBars,
       barsPerSec: elapsed > 0 ? +(completedStrategyTimestamps / (elapsed / 1000)).toFixed(0) : 0,

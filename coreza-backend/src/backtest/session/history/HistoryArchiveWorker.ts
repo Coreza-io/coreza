@@ -1,17 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { opendir } from "node:fs/promises";
+import { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { ArchivePackBuilder } from "./ArchivePack";
 import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
 import { historyDurabilityMode, resolveHistoryAdmission, type Admission, type ConfiguredMode } from "./HistoryArchiveConfig";
 import { reserveDirectHistoryArchive } from "./DirectHistoryArchive";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import logger from "../../../utils/logger";
-import { HistoryJournalSpool, type JournalActivation } from "./DurableHistoryJournal";
+import { HistoryJournalSpool } from "./DurableHistoryJournal";
 import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
-import { journalSegmentId, readJournalFile, readSegment, type JournalBinding, type RunBinding } from "./JournalFormat";
-import { privateDirectory, readJournalBinding, recoverJournalRun } from "./JournalRecovery";
-import { archiveHash, MAX_ARCHIVE_BYTES, removeArchiveObject, uploadArchiveObject } from "./JournalStorage";
+import { journalSegmentId, readSegment, type JournalBinding, type RunBinding } from "./JournalFormat";
+import { archiveHash, removeArchiveObject, uploadArchiveObject } from "./JournalStorage";
+import { matchesArchiveIdentity, type ArchiveRunIdentity, type JournalActivation, type LocalHistorySpool } from "./LocalHistorySpool";
+import { SqliteHistorySpool } from "./SqliteHistorySpool";
+import { WINDOWS_HISTORY_FILES } from "./WindowsHistoryDirectory";
 
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
@@ -47,20 +49,22 @@ export function backtestHistoryReadiness() {
   const ready = admission && (admission.mode === "database" || worker);
   const readiness = stopping ? "stopping" : fault ? "unavailable" : ready ? "ready" : "starting";
   const effectiveHistorySink = readiness === "ready" ? admission?.mode ?? null : null;
+  const cleanupFault = maintenanceError ?? worker?.cleanupFault;
+  const recoveryFault = worker?.spool?.corruption ?? worker?.packedUploadFault ?? worker?.localSweepFault;
   return {
     configuredHistorySink: configuredMode,
     effectiveHistorySink,
     platform: process.platform,
-    journalBackend: effectiveHistorySink === "journal_archive" ? "linux_file" : null,
+    journalBackend: effectiveHistorySink === "journal_archive" ? worker?.spool?.backend ?? null : null,
     durabilityMode: effectiveHistorySink ? historyDurabilityMode(effectiveHistorySink) : null,
     fallbackReason: admission?.fallbackReason ?? null,
     readiness,
     reason: reason(fault),
-    remoteCleanup: stopping || !worker ? (maintenanceError ? "unavailable" : "inactive") : "ready",
-    remoteCleanupReason: reason(maintenanceError),
+    remoteCleanup: stopping ? "inactive" : maintenanceError ? "unavailable" : worker?.cleanupReadiness ?? "inactive",
+    remoteCleanupReason: reason(cleanupFault),
     spoolRecovery: stopping ? "inactive" : spoolError ? "unavailable"
-      : worker?.spool?.corruption ? "degraded" : worker?.spool ? "ready" : "inactive",
-    spoolRecoveryReason: reason(spoolError ?? worker?.spool?.corruption),
+      : recoveryFault ? "degraded" : worker?.spool ? "ready" : "inactive",
+    spoolRecoveryReason: reason(spoolError ?? recoveryFault),
   };
 }
 
@@ -88,22 +92,42 @@ export async function reserveBacktestJournal(
 export async function startBacktestHistoryArchive(): Promise<void> {
   const configured = process.env.BACKTEST_HISTORY_SINK ?? "database";
   const directory = process.env.BACKTEST_HISTORY_SPOOL_DIR;
-  const localDirectory = process.platform === "linux" ? directory : undefined;
+  const windows = process.platform === "win32";
+  let localDirectory = process.platform === "linux" ? directory : undefined;
   try {
     if (configured !== "database" && configured !== "journal" && configured !== "journal_archive" && configured !== "direct_archive") {
       throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SINK to database, direct_archive, or journal_archive.");
     }
     configuredMode = configured;
     admission = resolveHistoryAdmission(configured, process.platform, process.env);
-    if (admission.mode === "journal_archive" && !localDirectory) {
-      throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SPOOL_DIR to a private persistent Linux directory.");
+    if (admission.mode === "journal_archive") {
+      if (!directory) {
+        throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SPOOL_DIR to a private persistent directory.");
+      }
+      localDirectory = directory;
     }
   } catch (error) {
     admissionError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
   }
 
   if (directory && !localDirectory) {
-    spoolError = new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED", "Recover this local journal volume from a Linux backend.");
+    if (windows && /^[a-z]:[\\/]/i.test(directory)) {
+      // Recovery remains enabled for an existing native spool after disabling new Windows captures.
+      try {
+        for await (const { name } of await opendir(directory)) {
+          if (WINDOWS_HISTORY_FILES.includes(name.toLowerCase())) {
+            localDirectory = directory;
+            break;
+          }
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") spoolError = backendUnavailable();
+      }
+    }
+    if (!localDirectory) {
+      spoolError ??= new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
+        "No compatible local journal could be opened for recovery. Use the spool's original backend and directory.");
+    }
   }
   const needsArchive = !admissionError && admission && admission.mode !== "database";
   if (needsArchive || localDirectory || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
@@ -114,16 +138,20 @@ export async function startBacktestHistoryArchive(): Promise<void> {
         logger.warn({ code: error.code }, "Backtest archive schema probe failed");
         throw new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE", "Confirm that the archive migration is applied and the database is reachable.");
       }
-      let spool: HistoryJournalSpool | undefined;
+      let spool: LocalHistorySpool | undefined;
       if (localDirectory && !stopping) {
         try {
-          spool = await HistoryJournalSpool.open({
+          const options = {
             directory: localDirectory,
             spoolId: process.env.BACKTEST_HISTORY_SPOOL_ID ?? "",
             maxSpoolBytes: Number(process.env.BACKTEST_HISTORY_MAX_SPOOL_BYTES),
             maxRunBytes: Number(process.env.BACKTEST_HISTORY_MAX_RUN_BYTES),
             minFreeBytes: Number(process.env.BACKTEST_HISTORY_MIN_FREE_BYTES),
-          }, runId => logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused"));
+          };
+          spool = windows ? await SqliteHistorySpool.open(options)
+            : await HistoryJournalSpool.open(options, runId => {
+              logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused");
+            });
         } catch (error) {
           spoolError = error instanceof HistoryAdmissionError ? error
             : new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The local journal spool could not open. Check directory permissions and volume availability.");
@@ -161,22 +189,29 @@ export async function stopBacktestHistoryArchive(): Promise<void> {
   worker = undefined;
 }
 
-async function exists(path: string): Promise<boolean> {
-  try { await lstat(path); return true; } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-}
-
 class HistoryArchiveWorker {
   private readonly stopping = new AbortController();
   private readonly claim = randomUUID();
   private readonly sweeps: Sweep[] = [];
+  private readonly packedQuota?: number;
   private runs?: AsyncGenerator<string>;
   private checkedUntil?: string;
   private removalCheckedUntil?: string;
 
-  constructor(readonly spool?: HistoryJournalSpool) {}
+  cleanupReadiness: "starting" | "ready" | "degraded" = "starting";
+  cleanupFault?: HistoryAdmissionError;
+  localSweepFault?: HistoryAdmissionError;
+  readonly packedUploadFault?: HistoryAdmissionError;
+
+  constructor(readonly spool?: LocalHistorySpool) {
+    if (spool) {
+      try {
+        this.packedQuota = historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
+      } catch (error) {
+        this.packedUploadFault = error instanceof HistoryAdmissionError ? error : backendUnavailable();
+      }
+    }
+  }
 
   start(): void {
     const spool = this.spool;
@@ -184,7 +219,16 @@ class HistoryArchiveWorker {
       this.sweeps.push({ name: "upload", failures: 0, run: signal => this.sweepLocal(spool, signal) });
     }
     this.sweeps.push({ name: "cleanup", failures: 0, run: async signal => {
-      await this.cleanup(signal);
+      try {
+        this.cleanupReadiness = await this.cleanup(signal) ? "ready" : "degraded";
+        this.cleanupFault = this.cleanupReadiness === "degraded"
+          ? new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Object cleanup will retry after a storage error.")
+          : undefined;
+      } catch (error) {
+        this.cleanupReadiness = "degraded";
+        this.cleanupFault = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Remote archive cleanup could not finish its sweep.");
+        throw error;
+      }
       if (spool && !signal.aborted) await this.reconcileLocalRemovals(spool, signal);
       if (spool && !signal.aborted) await this.detectMissingJournals(spool, signal);
     } });
@@ -197,9 +241,13 @@ class HistoryArchiveWorker {
     sweep.timer = setTimeout(() => {
       sweep.pending = sweep.run(signal).then(() => {
         sweep.failures = 0;
+        if (sweep.name === "upload") this.localSweepFault = undefined;
       }).catch(() => {
         if (!signal.aborted) logger.warn({ sweep: sweep.name }, "Backtest history archive sweep failed");
         sweep.failures = Math.min(4, sweep.failures + 1);
+        if (sweep.name === "upload" && sweep.failures >= 2) {
+          this.localSweepFault = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Local journal recovery will retry after repeated upload sweep errors.");
+        }
       }).finally(() => {
         const delay = Math.min(60_000, SCAN_INTERVAL_MS * 2 ** sweep.failures);
         this.schedule(sweep, delay + Math.random() * 1000);
@@ -220,7 +268,7 @@ class HistoryArchiveWorker {
     await this.spool?.close();
   }
 
-  private async sweepLocal(spool: HistoryJournalSpool, signal: AbortSignal): Promise<void> {
+  private async sweepLocal(spool: LocalHistorySpool, signal: AbortSignal): Promise<void> {
     const runs = this.runs ??= spool.inactiveRuns(runId => {
       if (!signal.aborted) logger.warn({ runId }, "Acknowledged backtest journal cleanup will retry");
     });
@@ -243,7 +291,7 @@ class HistoryArchiveWorker {
     }
   }
 
-  private async archiveBatch(spool: HistoryJournalSpool, runIds: string[], metadata: ArchiveRun[], signal: AbortSignal): Promise<void> {
+  private async archiveBatch(spool: LocalHistorySpool, runIds: string[], metadata: ArchiveRun[], signal: AbortSignal): Promise<void> {
     const byId = new Map(metadata.map(run => [run.run_id, run]));
     for (const runId of runIds) {
       if (signal.aborted) break;
@@ -264,21 +312,21 @@ class HistoryArchiveWorker {
     }
   }
 
-  private async archive(spool: HistoryJournalSpool, run: ArchiveRun, signal: AbortSignal): Promise<void> {
-    const directory = join(spool.directory, run.run_id);
+  private async archive(spool: LocalHistorySpool, run: ArchiveRun, signal: AbortSignal): Promise<void> {
+    const identity: ArchiveRunIdentity = {
+      runId: run.run_id, workflowId: run.workflow_id, userId: run.user_id, generation: run.generation, spoolId: run.spool_id,
+    };
     const scope = { p_run_id: run.run_id, p_generation: run.generation, p_spool_id: run.spool_id };
     if (run.discarded_at) {
-      await spool.acknowledge(run.run_id);
-      await this.progress(run, true, false, signal);
+      if (await spool.acknowledge({ ...identity, kind: "discarded" }, signal)) await this.progress(run, true, false, signal);
       return;
     }
     if (run.expires_at && Date.parse(run.expires_at) <= Date.now()) return;
 
-    await privateDirectory(directory);
-    const binding = await exists(join(directory, "run.json"))
-      ? await readJournalBinding(directory, run.run_id, run.spool_id)
-      : undefined;
-    if (binding && (binding.generation !== run.generation || binding.userId !== run.user_id || binding.workflowId !== run.workflow_id)) {
+    const local = await spool.inspectRun(run.run_id);
+    if (local.state === "absent") return;
+    const { binding } = local;
+    if (binding && !matchesArchiveIdentity(binding, identity)) {
       throw new Error("Backtest archive ownership does not match its journal");
     }
 
@@ -288,7 +336,7 @@ class HistoryArchiveWorker {
         .abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)])).maybeSingle();
       if (error) throw new Error("Backtest parent status is unavailable");
       if (!parent || !terminal.includes(parent.status)) return;
-      const recovered = await spool.recoverInactiveRun(run.run_id);
+      const recovered = await spool.recoverInactiveRun(run.run_id, signal);
       if (!await journalRpc<boolean>("reconcile_backtest_journal", {
         ...scope, p_events: recovered.sealedEvents, p_segments: recovered.segments, p_complete: recovered.state === "complete",
         p_source_events: recovered.sourceEvents,
@@ -296,62 +344,79 @@ class HistoryArchiveWorker {
       logger.info({ ...recovered }, "Recovered backtest history journal");
       run.expected_events = recovered.sealedEvents;
       run.expected_segments = recovered.segments;
+      run.source_events ??= recovered.sourceEvents;
     }
     const expectedSegments = run.expected_segments;
     const expectedEvents = run.expected_events;
     if (expectedSegments === null || expectedEvents === null) return;
+    if (local.state === "sealed" && (
+      local.seal.events !== expectedEvents || local.seal.segments !== expectedSegments
+      || (local.seal.sourceEvents !== undefined && run.source_events !== null && local.seal.sourceEvents !== run.source_events)
+    )) {
+      throw new Error("Backtest archive coverage does not match its local seal");
+    }
 
     if (run.archived_segments < expectedSegments) {
       if (!binding) throw new Error("Missing backtest journal identity");
       if (run.format_version === 2) {
-        await this.archivePacked(run, binding, directory, expectedSegments, signal);
+        await this.archivePacked(spool, run, binding, expectedSegments, signal);
       } else {
-        await this.archiveLegacy(run, binding, directory, expectedSegments, scope, signal);
+        await this.archiveLegacy(spool, run, binding, expectedSegments, scope, signal);
       }
     }
     if (run.archived_segments === expectedSegments && run.archived_events === expectedEvents) {
-      if (await exists(join(directory, `${expectedSegments}.sealed`))) {
-        throw new Error("Local backtest history extends beyond the confirmed archive range");
+      const removed = await spool.acknowledge({
+        ...identity, kind: "archived", segments: expectedSegments, events: expectedEvents,
+      }, signal);
+      if (removed || run.archive_error) {
+        await this.progress(run, removed, false, signal);
       }
-      if (await exists(join(directory, `${expectedSegments}.open`)) || await exists(join(directory, "recovery.quarantine"))) {
-        // Keep the private recovery evidence until this history is cleared or expires.
-        if (run.archive_error) await this.progress(run, false, false, signal);
-        return;
-      }
-      if (!binding) await recoverJournalRun(directory, run.run_id, run.spool_id);
-      await spool.acknowledge(run.run_id);
-      await this.progress(run, true, false, signal);
-      return;
     }
   }
 
-  private async archivePacked(run: ArchiveRun, binding: JournalBinding, directory: string, expected: number, signal: AbortSignal) {
-    const quota = historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
-    for (let pass = 0; pass < 2 && run.archived_segments < expected; pass++) {
-      const pack = new ArchivePackBuilder(run.archived_segments, run.archived_events);
-      for (let index = pack.index; index < expected; index++) {
-        signal.throwIfAborted();
-        const path = join(directory, `${index}.sealed`);
-        if (!pack.canAdd((await lstat(path)).size)) {
-          if (!pack.blockCount) throw new Error("Backtest history segment exceeds its pack limit");
-          break;
+  private async archivePacked(spool: LocalHistorySpool, run: ArchiveRun, binding: JournalBinding, expected: number, signal: AbortSignal) {
+    const quota = this.packedQuota;
+    if (quota === undefined) throw this.packedUploadFault ?? backendUnavailable();
+    const metrics = new BacktestHistoryMetrics();
+    const previousPublished = run.archived_events;
+    try {
+      for (let pass = 0; pass < 2 && run.archived_segments < expected; pass++) {
+        const pack = new ArchivePackBuilder(run.archived_segments, run.archived_events);
+        for (let index = pack.index; index < expected; index++) {
+          signal.throwIfAborted();
+          if (!pack.canAdd(await spool.sealedBlockBytes(run.run_id, index))) {
+            if (!pack.blockCount) throw new Error("Backtest history segment exceeds its pack limit");
+            break;
+          }
+          const block = await spool.readSealedBlock(run.run_id, index, signal);
+          const started = performance.now();
+          await pack.append(block, binding);
+          metrics.archiveEncodeMs += performance.now() - started;
         }
-        await pack.append(await readJournalFile(path, MAX_ARCHIVE_BYTES), binding);
+        await publishArchivePack(binding, this.claim, pack, quota, signal, undefined, metrics);
+        run.archived_segments += pack.blockCount;
+        run.archived_events += pack.count;
       }
-      await publishArchivePack(binding, this.claim, pack, quota, signal);
-      run.archived_segments += pack.blockCount;
-      run.archived_events += pack.count;
+    } finally {
+      if (metrics.archiveRpcAttempts) {
+        const { archiveEncodeMs, archiveUploadMs, archiveVerificationMs, archiveUploadBytes, archiveVerificationBytes,
+          archiveStoredBytes, archiveRpcAttempts } = metrics;
+        logger.info({ runId: run.run_id, journalBackend: spool.backend, sourceEvents: run.source_events, expectedEvents: run.expected_events,
+          publishedEvents: run.archived_events, newlyPublishedEvents: run.archived_events - previousPublished,
+          archiveEncodeMs, archiveUploadMs, archiveVerificationMs, archiveUploadBytes, archiveVerificationBytes,
+          archiveStoredBytes, archiveRpcAttempts }, "Backtest history archive publication");
+      }
     }
   }
 
-  private async archiveLegacy(run: ArchiveRun, binding: JournalBinding, directory: string, expectedSegments: number,
+  private async archiveLegacy(spool: LocalHistorySpool, run: ArchiveRun, binding: JournalBinding, expectedSegments: number,
     scope: Record<string, unknown>, signal: AbortSignal,
   ) {
     // Cap one run's work per sweep so concurrent captures and cleanup get a turn.
     const endIndex = Math.min(expectedSegments, run.archived_segments + 8);
     for (let index = run.archived_segments; index < endIndex; index++) {
       signal.throwIfAborted();
-      const raw = await readJournalFile(join(directory, `${index}.sealed`), MAX_ARCHIVE_BYTES);
+      const raw = await spool.readSealedBlock(run.run_id, index, signal);
       const events: object[] = [];
       let payloadHash = "";
       const first = run.archived_events;
@@ -387,7 +452,7 @@ class HistoryArchiveWorker {
     }, signal);
   }
 
-  private async detectMissingJournals(spool: HistoryJournalSpool, signal: AbortSignal): Promise<void> {
+  private async detectMissingJournals(spool: LocalHistorySpool, signal: AbortSignal): Promise<void> {
     let query = journalDb.from("backtest_history_archives").select("run_id,generation,spool_id,expected_events").eq("spool_id", spool.spoolId)
       .eq("transport", "journal").is("archived_at", null).is("discarded_at", null).eq("local_missing", false);
     if (this.checkedUntil) query = query.gt("run_id", this.checkedUntil);
@@ -410,13 +475,14 @@ class HistoryArchiveWorker {
     this.checkedUntil = data?.length === 16 ? data[15].run_id : undefined;
   }
 
-  private async cleanup(signal: AbortSignal): Promise<void> {
+  private async cleanup(signal: AbortSignal): Promise<boolean> {
     await journalRpc<void>("recover_abandoned_direct_history", {}, signal);
     await journalRpc<void>("expire_backtest_history_archives", {}, signal);
     const { data: segments, error } = await journalDb.from("backtest_history_archive_segments")
       .select("run_id,generation,segment_index,object_key,cleanup_after").lte("cleanup_after", new Date().toISOString())
       .order("cleanup_after").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (error) throw new Error("Backtest archive cleanup queue is unavailable");
+    let healthy = true;
     for (const segment of segments ?? []) {
       signal.throwIfAborted();
       let removed = false;
@@ -425,6 +491,7 @@ class HistoryArchiveWorker {
         removed = true;
       } catch {
         signal.throwIfAborted();
+        healthy = false;
         logger.warn({ runId: segment.run_id, segment: segment.segment_index }, "Backtest archive cleanup will retry");
       }
       await journalRpc<void>("confirm_backtest_journal_cleanup", {
@@ -432,9 +499,10 @@ class HistoryArchiveWorker {
         p_cleanup_after: segment.cleanup_after, p_removed: removed,
       }, signal);
     }
+    return healthy;
   }
 
-  private async reconcileLocalRemovals(spool: HistoryJournalSpool, signal: AbortSignal): Promise<void> {
+  private async reconcileLocalRemovals(spool: LocalHistorySpool, signal: AbortSignal): Promise<void> {
     let query = journalDb.from("backtest_history_archives").select("run_id,generation,spool_id")
       .eq("spool_id", spool.spoolId).eq("local_removed", false)
       .or("discarded_at.not.is.null,archived_at.not.is.null");

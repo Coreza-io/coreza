@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { ArchivePackBuilder } from "./ArchivePack";
 import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
+import { historyDurabilityMode, resolveHistoryAdmission, type Admission, type ConfiguredMode } from "./HistoryArchiveConfig";
 import { reserveDirectHistoryArchive } from "./DirectHistoryArchive";
+import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import logger from "../../../utils/logger";
 import { HistoryJournalSpool } from "./DurableHistoryJournal";
 import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
@@ -24,52 +26,135 @@ let worker: HistoryArchiveWorker<HistoryJournalSpool> | undefined;
 export type ArchiveActivation = (JournalActivation & { transport: "journal" } | ReturnType<typeof reserveDirectHistoryArchive>)
   & { retentionDays: number | null; quota: number; admissionBytes: number };
 
-export function reserveBacktestJournal(binding: RunBinding, enabled: boolean, ownerToken: string): ArchiveActivation | undefined {
-  const mode = process.env.BACKTEST_HISTORY_SINK ?? "database";
-  if (!enabled || mode === "database") return;
-  if (!worker) throw new Error("Backtest history archive is unavailable");
-  const quota = historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
-  const maxRunBytes = historyByteLimit("BACKTEST_HISTORY_MAX_RUN_BYTES");
-  const admission = { quota, admissionBytes: Math.min(quota, maxRunBytes) };
-  const configuredRetention = process.env.BACKTEST_HISTORY_RETENTION_DAYS;
-  const retentionDays = configuredRetention ? Number(configuredRetention) : null;
-  if (retentionDays !== null && (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650)) {
-    throw new Error("Invalid BACKTEST_HISTORY_RETENTION_DAYS");
-  }
+let configuredMode: ConfiguredMode | null = null;
+let admission: Admission | undefined;
+let admissionError: HistoryAdmissionError | undefined;
+let maintenanceError: HistoryAdmissionError | undefined;
+let spoolError: HistoryAdmissionError | undefined;
+let stopping = false;
+
+const backendUnavailable = () => new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Backtest history is unavailable. Check archive readiness in /health.");
+const reason = (error: HistoryAdmissionError | undefined) => error ? { code: error.code, message: error.message } : null;
+
+function historyFault(): HistoryAdmissionError | undefined {
+  return admissionError ?? (admission?.mode === "journal_archive" ? worker?.spool?.corruption : undefined);
+}
+
+export function backtestHistoryReadiness() {
+  const fault = historyFault();
+  const ready = admission && (admission.mode === "database" || worker);
+  const readiness = stopping ? "stopping" : fault ? "unavailable" : ready ? "ready" : "starting";
+  const effectiveHistorySink = readiness === "ready" ? admission?.mode ?? null : null;
+  return {
+    configuredHistorySink: configuredMode,
+    effectiveHistorySink,
+    platform: process.platform,
+    journalBackend: effectiveHistorySink === "journal_archive" ? "linux_file" : null,
+    durabilityMode: effectiveHistorySink ? historyDurabilityMode(effectiveHistorySink) : null,
+    fallbackReason: admission?.fallbackReason ?? null,
+    readiness,
+    reason: reason(fault),
+    remoteCleanup: stopping || !worker ? (maintenanceError ? "unavailable" : "inactive") : "ready",
+    remoteCleanupReason: reason(maintenanceError),
+    spoolRecovery: stopping ? "inactive" : spoolError ? "unavailable"
+      : worker?.spool?.corruption ? "degraded" : worker?.spool ? "ready" : "inactive",
+    spoolRecoveryReason: reason(spoolError ?? worker?.spool?.corruption),
+  };
+}
+
+export async function reserveBacktestJournal(
+  binding: RunBinding, ownerToken: string,
+): Promise<ArchiveActivation | undefined> {
+  if (stopping) throw backendUnavailable();
+  const fault = historyFault();
+  if (fault) throw fault;
+  if (!admission) throw backendUnavailable();
+  if (admission.mode === "database") return;
+  if (!worker) throw backendUnavailable();
+  const { mode, quota, maxRunBytes, admissionBytes, retentionDays } = admission;
   if (mode === "direct_archive") {
-    const activation = reserveDirectHistoryArchive(binding, quota, maxRunBytes, ownerToken);
-    return Object.assign(activation, { ...admission, retentionDays });
+    return Object.assign(reserveDirectHistoryArchive(binding, quota, maxRunBytes, ownerToken), { quota, admissionBytes, retentionDays });
   }
-  if (!worker.spool) throw new Error("Backtest history journal spool is unavailable");
+  const spool = worker.spool;
+  if (!spool) throw backendUnavailable();
+  await spool.checkAdmissionSpace();
+  if (stopping) throw backendUnavailable();
   // Preserve the spool's live seal getter.
-  return Object.assign(worker.spool.reserveJournal(binding), { ...admission, transport: "journal" as const, retentionDays });
+  return Object.assign(spool.reserveJournal(binding), { quota, admissionBytes, transport: "journal" as const, retentionDays });
 }
 
 export async function startBacktestHistoryArchive(): Promise<void> {
-  const mode = process.env.BACKTEST_HISTORY_SINK ?? "database";
-  if (!["database", "journal", "journal_archive", "direct_archive"].includes(mode)) throw new Error("Invalid BACKTEST_HISTORY_SINK");
+  const configured = process.env.BACKTEST_HISTORY_SINK ?? "database";
   const directory = process.env.BACKTEST_HISTORY_SPOOL_DIR;
-  if (!directory && mode === "database" && process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP !== "true") return;
-  if (!directory && (mode === "journal" || mode === "journal_archive")) {
-    throw new Error("BACKTEST_HISTORY_SPOOL_DIR is required for journal history");
+  const localDirectory = process.platform === "linux" ? directory : undefined;
+  try {
+    if (configured !== "database" && configured !== "journal" && configured !== "journal_archive" && configured !== "direct_archive") {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SINK to database, direct_archive, or journal_archive.");
+    }
+    configuredMode = configured;
+    admission = resolveHistoryAdmission(configured, process.platform, process.env);
+    if (admission.mode === "journal_archive" && !localDirectory) {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SPOOL_DIR to a private persistent Linux directory.");
+    }
+  } catch (error) {
+    admissionError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
   }
-  if (mode !== "database") historyByteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
-  const { error } = await journalDb.from("backtest_history_archives").select("source_events,quota_blocked").limit(0)
-    .abortSignal(AbortSignal.timeout(10_000));
-  if (error) throw new Error("Backtest history archive migration is required");
-  const spool = directory ? await HistoryJournalSpool.open({
-    directory,
-    spoolId: process.env.BACKTEST_HISTORY_SPOOL_ID ?? "",
-    maxSpoolBytes: Number(process.env.BACKTEST_HISTORY_MAX_SPOOL_BYTES),
-    maxRunBytes: Number(process.env.BACKTEST_HISTORY_MAX_RUN_BYTES),
-    minFreeBytes: Number(process.env.BACKTEST_HISTORY_MIN_FREE_BYTES),
-  }, runId => logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused")) : undefined;
-  worker = new HistoryArchiveWorker(spool);
-  worker.start();
+
+  if (directory && !localDirectory) {
+    spoolError = new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED", "Recover this local journal volume from a Linux backend.");
+  }
+  const needsArchive = !admissionError && admission && admission.mode !== "database";
+  if (needsArchive || localDirectory || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
+    try {
+      const { error } = await journalDb.from("backtest_history_archives").select("source_events,quota_blocked").limit(0)
+        .abortSignal(AbortSignal.timeout(10_000));
+      if (error) {
+        logger.warn({ code: error.code }, "Backtest archive schema probe failed");
+        throw new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE", "Confirm that the archive migration is applied and the database is reachable.");
+      }
+      let spool: HistoryJournalSpool | undefined;
+      if (localDirectory && !stopping) {
+        try {
+          spool = await HistoryJournalSpool.open({
+            directory: localDirectory,
+            spoolId: process.env.BACKTEST_HISTORY_SPOOL_ID ?? "",
+            maxSpoolBytes: Number(process.env.BACKTEST_HISTORY_MAX_SPOOL_BYTES),
+            maxRunBytes: Number(process.env.BACKTEST_HISTORY_MAX_RUN_BYTES),
+            minFreeBytes: Number(process.env.BACKTEST_HISTORY_MIN_FREE_BYTES),
+          }, runId => logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused"));
+        } catch (error) {
+          spoolError = error instanceof HistoryAdmissionError ? error
+            : new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The local journal spool could not open. Check directory permissions and volume availability.");
+          if (admission?.mode === "journal_archive") admissionError ??= spoolError;
+        }
+      }
+      if (stopping) {
+        await spool?.close();
+        return;
+      }
+      worker = new HistoryArchiveWorker(spool);
+      worker.start();
+    } catch (error) {
+      maintenanceError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
+      if (localDirectory) spoolError ??= maintenanceError;
+      if (needsArchive) admissionError ??= maintenanceError;
+    }
+  }
+
+  const status = backtestHistoryReadiness();
+  if (status.reason || status.remoteCleanupReason || status.spoolRecoveryReason || status.fallbackReason) {
+    logger.warn(status, "Backtest history readiness requires attention");
+  } else {
+    logger.info(status, "Backtest history is ready");
+  }
 }
 
-export function pauseBacktestHistoryArchive(): void { worker?.pause(); }
+export function pauseBacktestHistoryArchive(): void {
+  stopping = true;
+  worker?.pause();
+}
 export async function stopBacktestHistoryArchive(): Promise<void> {
+  pauseBacktestHistoryArchive();
   await worker?.stop();
   worker = undefined;
 }

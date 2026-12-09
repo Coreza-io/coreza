@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import type { ArchivePackBuilder } from "./ArchivePack";
+import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import { JournalDatabaseError, journalRpc } from "./JournalDatabase";
 import { journalSegmentId, type JournalBinding } from "./JournalFormat";
 import { archiveHash, uploadArchiveObject } from "./JournalStorage";
@@ -11,7 +12,9 @@ export class ArchiveQuotaError extends Error {
 
 export function historyByteLimit(variable: string): number {
   const bytes = Number(process.env[variable]);
-  if (!Number.isSafeInteger(bytes) || bytes < 1) throw new Error(`Set a positive byte limit in ${variable}`);
+  if (!Number.isSafeInteger(bytes) || bytes < 1) {
+    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", `Set a positive byte limit in ${variable}`);
+  }
   return bytes;
 }
 

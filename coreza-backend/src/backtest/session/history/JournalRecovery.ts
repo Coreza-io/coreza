@@ -7,6 +7,7 @@ import {
   MAX_METADATA_BYTES, readJournalFile, readSegment, segmentFooter, SEGMENT_NAME, syncDirectory, writeFrames, type JournalBinding,
 } from "./JournalFormat";
 import { MAX_HISTORY_ROW_BYTES } from "./HistorySink";
+import { HistoryAdmissionError } from "./HistoryAdmissionError";
 
 export interface RecoveredJournal {
   runId: string;
@@ -36,7 +37,7 @@ export function journalManifest(binding: JournalBinding, segments: number, event
 export async function privateDirectory(path: string) {
   const stat = await lstat(path);
   if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) {
-    throw new Error("Backtest journal directory must be private and owned by this process user");
+    throw new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH", "The backtest journal directory must be private and owned by the backend user.");
   }
   return stat;
 }

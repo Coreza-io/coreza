@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { open, rename, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { validate as isUuid, v5 as uuidv5 } from "uuid";
-import { historyBarId, MAX_HISTORY_ROW_BYTES } from "./HistorySink";
+import { historyBarId, MAX_HISTORY_ROW_BYTES, type BarRow, type EncodedHistoryRow } from "./HistorySink";
 
 export const JOURNAL_VERSION = 1;
 export const MAX_METADATA_BYTES = 4096;
@@ -159,4 +159,16 @@ export function readSegment(
   }
   if (sealed) throw new Error("Missing backtest history segment footer");
   return events;
+}
+
+export function encodeJournalRow(row: BarRow): EncodedHistoryRow {
+  // Use the DB encoder's nesting so the common deep-output fallback still applies.
+  const encoded = JSON.stringify({ p_rows: [row] });
+  const json = encoded.slice('{"p_rows":['.length, -2);
+  if (json.length + 2 > MAX_HISTORY_ROW_BYTES
+    || (json.length * 3 + 2 > MAX_HISTORY_ROW_BYTES && Buffer.byteLength(json) + 2 > MAX_HISTORY_ROW_BYTES)) {
+    throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
+  }
+  const frame = Buffer.from(`${json}\n`);
+  return { frame, bytes: frame.length };
 }

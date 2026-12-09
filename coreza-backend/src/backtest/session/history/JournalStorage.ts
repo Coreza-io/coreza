@@ -4,11 +4,12 @@ import { MAX_HISTORY_ROW_BYTES } from "./HistorySink";
 
 const BUCKET = "backtest-history";
 export const MAX_ARCHIVE_BYTES = MAX_HISTORY_ROW_BYTES + MAX_METADATA_BYTES;
+export const MAX_PACK_BYTES = 16 * 1024 * 1024;
 
 function objectPath(key: string): string {
   const parts = key.split("/");
   if (parts.length !== 4 || !parts.slice(0, 3).every(journalUuid)
-    || !parts[3].endsWith(".ndjson") || !journalUuid(parts[3].slice(0, -7))) {
+    || !/\.(ndjson|pack)$/.test(parts[3]) || !journalUuid(parts[3].split(".")[0]) || parts[3].split(".").length !== 2) {
     throw new Error("Invalid backtest archive object key");
   }
   return parts.join("/");
@@ -31,9 +32,14 @@ function storageRequest(path: string, options: RequestInit, signal?: AbortSignal
   });
 }
 
-async function readVerifiedObject(path: string, bytes: number, hash: string, signal?: AbortSignal, payload?: Buffer): Promise<void> {
-  const response = await storageRequest(path, { method: "GET" }, signal);
-  if (!response.ok || !response.body) {
+async function readVerifiedObject(path: string, bytes: number, hash: string, signal?: AbortSignal, payload?: Buffer,
+  range?: { offset: number; total: number }): Promise<void> {
+  const bounds = range && `${range.offset}-${range.offset + bytes - 1}`;
+  const response = await storageRequest(path, {
+    method: "GET", headers: bounds ? { Range: `bytes=${bounds}` } : undefined,
+  }, signal);
+  if (!response.body || (range ? response.status !== 206
+    || response.headers.get("content-range") !== `bytes ${bounds}/${range.total}` : !response.ok)) {
     await response.body?.cancel();
     throw new Error(`Backtest archive download failed (HTTP ${response.status})`);
   }
@@ -62,7 +68,20 @@ export async function downloadArchiveObject(key: string, bytes: number, hash: st
   return payload;
 }
 
+export async function downloadArchiveRange(
+  key: string, offset: number, bytes: number, total: number, hash: string, signal?: AbortSignal,
+): Promise<Buffer> {
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(bytes) || bytes < 1
+    || !Number.isSafeInteger(total) || total > MAX_PACK_BYTES || bytes > total - offset) {
+    throw new Error("Invalid backtest archive range");
+  }
+  const payload = Buffer.allocUnsafe(bytes);
+  await readVerifiedObject(`${BUCKET}/${objectPath(key)}`, bytes, hash, signal, payload, { offset, total });
+  return payload;
+}
+
 export async function uploadArchiveObject(key: string, bytes: Buffer, hash: string, signal: AbortSignal): Promise<void> {
+  if (!bytes.length || bytes.length > MAX_PACK_BYTES) throw new Error("Backtest archive exceeds its object limit");
   const path = `${BUCKET}/${objectPath(key)}`;
   const response = await storageRequest(path, {
     method: "POST", headers: { "Content-Type": "application/octet-stream", "x-upsert": "false" },
@@ -76,7 +95,9 @@ export async function uploadArchiveObject(key: string, bytes: Buffer, hash: stri
   if (response && !response.ok && response.status < 500 && ![400, 408, 409].includes(response.status)) {
     throw new Error(`Backtest archive upload failed (HTTP ${response.status})`);
   }
-  await readVerifiedObject(path, bytes.length, hash, signal);
+  // Packed history needs ranged reads. Verify Storage's range response before publishing its index.
+  const range = key.endsWith(".pack") ? { offset: 0, total: bytes.length } : undefined;
+  await readVerifiedObject(path, bytes.length, hash, signal, undefined, range);
 }
 
 async function isMissingObject(path: string, signal: AbortSignal): Promise<boolean> {

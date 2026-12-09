@@ -1,5 +1,5 @@
 import { journalHistoryStatus, invalidateJournalReadCache } from "../backtest/session/history/HistoryReadService";
-import type { JournalActivation } from "../backtest/session/history/DurableHistoryJournal";
+import type { ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
@@ -22,7 +22,7 @@ export class WorkflowRunRepository {
     status: "success" | "failed",
     message: string | null,
     result?: WorkflowExecutionResult,
-    journal?: JournalActivation,
+    journal?: ArchiveActivation,
   ): Promise<"success" | "failed" | "cancelled"> {
     const args = {
       ...owner, p_status: status, p_message: message,
@@ -212,7 +212,7 @@ export class WorkflowRunRepository {
         kind: "backtest" as const, id, reportId: report?.id ?? null, versionId: run?.workflow_version_id ?? null,
         status: run?.status ?? report?.status ?? "pending", startedAt: run?.started_at ?? report?.started_at ?? null,
         completedAt: run?.completed_at ?? report?.completed_at ?? null, graph: graph(snapshot), journal,
-        historyCleared: journal?.state === "cleared" || journal?.state === "clearing",
+        historyCleared: journal?.state === "cleared" || journal?.state === "clearing" || journal?.state === "expired",
       };
     };
     const liveScope = async (run: any) => ({

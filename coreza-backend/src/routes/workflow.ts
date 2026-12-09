@@ -148,7 +148,12 @@ const historyQuery = z.object({
   barFrom: z.string().datetime({ offset: true }).optional(), barTo: z.string().datetime({ offset: true }).optional(),
   hideWarmup: z.literal("1").optional(),
   afterTime: z.string().datetime({ offset: true }).optional(), afterId: z.string().uuid().optional(),
-}).strict().refine(value => Boolean(value.afterTime) === Boolean(value.afterId));
+  scanTime: z.string().datetime({ offset: true }).optional(),
+  scanIndex: z.coerce.number().int().min(0).max(2147483647).optional(),
+  scanThrough: z.coerce.number().int().min(0).max(2147483647).optional(),
+}).strict().refine(value => Boolean(value.afterTime) === Boolean(value.afterId)
+  && Boolean(value.scanTime) === (value.scanIndex !== undefined)
+  && Boolean(value.scanTime) === (value.scanThrough !== undefined));
 
 router.get("/:workflowId/backtest-history/:runId", async (req, res, next) => {
   const disconnected = new AbortController();
@@ -157,8 +162,8 @@ router.get("/:workflowId/backtest-history/:runId", async (req, res, next) => {
     const owner = { ...historyIds.parse(req.params), userId: requireUserId(req) };
     const query = historyQuery.parse(req.query);
     const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(30_000)]);
-    const rows = await listJournalHistory(owner, { ...query, ascending: query.ascending === "1", hideWarmup: query.hideWarmup === "1" }, signal);
-    res.set("Cache-Control", "private, no-store").json({ rows });
+    const page = await listJournalHistory(owner, { ...query, ascending: query.ascending === "1", hideWarmup: query.hideWarmup === "1" }, signal);
+    res.set("Cache-Control", "private, no-store").json(page);
   } catch (error) {
     if (!disconnected.signal.aborted) next(normalizeValidationError(error));
   }
@@ -170,7 +175,8 @@ router.get("/:workflowId/backtest-history/:runId/events/:eventId", async (req, r
   try {
     const { eventId, ...scope } = historyIds.extend({ eventId: z.string().uuid() }).parse(req.params);
     const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(30_000)]);
-    const event = await readJournalEvent({ ...scope, userId: requireUserId(req) }, eventId, signal);
+    const { sequence } = z.object({ sequence: z.coerce.number().int().min(0).max(2147483647).optional() }).strict().parse(req.query);
+    const event = await readJournalEvent({ ...scope, userId: requireUserId(req) }, eventId, signal, sequence);
     res.set("Cache-Control", "private, no-store").json({ event });
   } catch (error) {
     if (!disconnected.signal.aborted) next(normalizeValidationError(error));

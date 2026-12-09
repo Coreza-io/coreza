@@ -157,7 +157,7 @@ export class WorkflowLifecycleService {
         const logHistory = workflow.backtest_execution_history_enabled === true;
         let journal;
         try {
-          journal = reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, logHistory);
+          journal = reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, logHistory, controller.signal);
         } catch {
           throw createError("Backtest history journal cannot admit this run", 503);
         }
@@ -175,8 +175,9 @@ export class WorkflowLifecycleService {
             p_edges: workflow.edges, p_clusters: workflow.node_clusters, p_bar_history: logHistory,
           };
           const activation = journal
-            ? journalDb.rpc("open_direct_backtest_journal", {
+            ? journalDb.rpc("open_direct_backtest_archive_v2", {
               ...args, p_generation: journal.binding.generation, p_spool_id: journal.binding.spoolId,
+              p_direct: journal.transport === "direct", p_retention_days: journal.retentionDays,
             })
             : journalDb.rpc("open_direct_backtest", args);
           const { data, error } = await activation.abortSignal(AbortSignal.timeout(10_000));

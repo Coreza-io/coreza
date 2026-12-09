@@ -4,14 +4,13 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { MAX_HISTORY_ROW_BYTES, type BarRow, type EncodedHistoryRow, type HistorySink } from "./HistorySink";
 import {
-  checkRow, CREATE_FILE, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, replaceMetadata,
+  checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, replaceMetadata,
   segmentFooter, syncDirectory, writeFrames, type JournalBinding, type RunBinding,
 } from "./JournalFormat";
 import { journalManifest, privateDirectory, recoverJournalRun, type RecoveredJournal } from "./JournalRecovery";
 
 const MIB = 1024 * 1024;
 const OWNER = ".owner";
-const RPC_ROW_PREFIX = '{"p_rows":[';
 
 export interface SpoolOptions {
   directory: string;
@@ -24,6 +23,7 @@ export interface SpoolOptions {
   batchBytes?: number;
   syncMs?: number;
   segmentBytes?: number;
+  segmentRows?: number;
 }
 
 export class HistoryJournalSpool {
@@ -40,7 +40,7 @@ export class HistoryJournalSpool {
     options: SpoolOptions, onRecovered?: (run: RecoveredJournal) => void, onCorrupt?: (runId: string) => void,
   ): Promise<HistoryJournalSpool> {
     const config = {
-      maxActiveJournals: 2, batchRows: 256, batchBytes: MIB, syncMs: 250, segmentBytes: 4 * MIB,
+      maxActiveJournals: 2, batchRows: 256, batchBytes: MIB, syncMs: 250, segmentBytes: 4 * MIB, segmentRows: 512,
       ...options, directory: resolve(options.directory),
     };
     const limit = (value: number, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(value) && value > 0 && value <= max;
@@ -48,7 +48,7 @@ export class HistoryJournalSpool {
       || !limit(config.maxRunBytes, config.maxSpoolBytes) || !limit(config.minFreeBytes)
       || !limit(config.maxActiveJournals, 4) || !limit(config.batchRows, 256)
       || !limit(config.batchBytes, 2 * MIB) || !limit(config.segmentBytes, MAX_HISTORY_ROW_BYTES)
-      || config.batchBytes > config.segmentBytes || !limit(config.syncMs, 1000)) {
+      || !limit(config.segmentRows, 512) || config.batchBytes > config.segmentBytes || !limit(config.syncMs, 1000)) {
       throw new Error("Invalid backtest history journal spool configuration");
     }
     if (await realpath(config.directory) !== config.directory) throw new Error("Backtest spool path contains a symlink");
@@ -283,15 +283,7 @@ class DurableHistoryJournal implements HistorySink {
   }
 
   encodeRow(row: BarRow): EncodedHistoryRow {
-    // Use the DB encoder's nesting so the common deep-output fallback still applies.
-    const encoded = JSON.stringify({ p_rows: [row] });
-    const json = encoded.slice(RPC_ROW_PREFIX.length, -2);
-    if (json.length + 2 > MAX_HISTORY_ROW_BYTES
-      || (json.length * 3 + 2 > MAX_HISTORY_ROW_BYTES && Buffer.byteLength(json) + 2 > MAX_HISTORY_ROW_BYTES)) {
-      throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
-    }
-    const frame = Buffer.from(`${json}\n`);
-    return { frame, bytes: frame.length };
+    return encodeJournalRow(row);
   }
 
   enqueue(buildRow: () => EncodedHistoryRow & { row: BarRow }): Promise<void> {
@@ -381,7 +373,7 @@ class DurableHistoryJournal implements HistorySink {
       this.bufferedBytes += frame.length;
       this.metrics.peakBufferedRows = Math.max(this.metrics.peakBufferedRows, this.frames.length);
       this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.bufferedBytes);
-      if (segment.bytes >= this.options.segmentBytes) await this.seal(segment);
+      if (segment.bytes >= this.options.segmentBytes || segment.events >= this.options.segmentRows) await this.seal(segment);
       else if (this.frames.length >= this.options.batchRows || this.bufferedBytes >= this.options.batchBytes) await this.flush();
       if (this.segment && !this.drain && !this.timer) this.armSync(this.segment);
     } finally {

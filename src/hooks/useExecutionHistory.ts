@@ -79,6 +79,7 @@ export interface ExecutionResultPayload {
 }
 
 export interface ExecutionRun {
+  archive_sequence?: number;
   id: string;
   workflow_id: string;
   execution_id?: string | null;
@@ -233,7 +234,7 @@ const toSummary = (run: ExecutionSummary): ExecutionSummary => ({
   completed_at: run.completed_at, error_message: run.error_message, initiated_by: run.initiated_by,
   node_count: run.node_count, edge_count: run.edge_count,
   parent_run_id: run.parent_run_id, bar_symbol: run.bar_symbol, bar_time: run.bar_time, bar_index: run.bar_index,
-  execution_mode: run.execution_mode, bar_history: run.bar_history,
+  execution_mode: run.execution_mode, bar_history: run.bar_history, archive_sequence: run.archive_sequence,
 });
 
 type HistoryTime = "started_at" | "bar_time";
@@ -306,6 +307,7 @@ export function useExecutionHistory(
   const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
+  const selectedArchiveSequence = useRef<number>();
   const selection = useRef<string | null>(null);
   const detailRequest = useRef(0);
   const journalDetailRequest = useRef<AbortController>();
@@ -344,14 +346,21 @@ export function useExecutionHistory(
     const controller = new AbortController();
     journalPageRequests.current.add(controller);
     try {
-      const response = await apiClient.request(`${journalPath}?${query}`, { token: session?.access_token, signal: controller.signal });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
-      return body.rows;
+      let rows: ExecutionSummary[] = [];
+      for (;;) {
+        const response = await apiClient.request(`${journalPath}?${query}`, { token: session?.access_token, signal: controller.signal });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
+        rows = rows.concat(body.rows).sort(compare).slice(0, PAGE_SIZE);
+        if (!body.more) return rows;
+        query.set("scanTime", body.more.time);
+        query.set("scanIndex", String(body.more.index));
+        query.set("scanThrough", String(body.more.through));
+      }
     } finally {
       journalPageRequests.current.delete(controller);
     }
-  }, [journalPath, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token]);
+  }, [journalPath, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token, compare]);
 
   const loadDetail = useCallback((runId: string, force = false): Promise<void> => {
     if (!isCurrent() || !scope.enabled || !scope.owner || !scope.workflowId) return Promise.resolve();
@@ -367,7 +376,9 @@ export function useExecutionHistory(
           journalDetailRequest.current?.abort();
           const controller = new AbortController();
           journalDetailRequest.current = controller;
-          const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}`, {
+          const sequence = selectedArchiveSequence.current;
+          const locator = sequence === undefined ? "" : `?sequence=${sequence}`;
+          const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}${locator}`, {
             token: session?.access_token, signal: controller.signal,
           });
           const body = await response.json();
@@ -447,6 +458,7 @@ export function useExecutionHistory(
     if (run && selection.current === run.id && detailFlight.current?.id === run.id) return detailFlight.current.promise;
     journalDetailRequest.current?.abort();
     selection.current = run?.id ?? null;
+    selectedArchiveSequence.current = run?.archive_sequence;
     setSelectedExecutionId(run?.id ?? null);
     detailRequest.current += 1;
     detailFlight.current = null;

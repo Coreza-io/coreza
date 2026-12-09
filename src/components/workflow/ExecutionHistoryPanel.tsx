@@ -165,6 +165,7 @@ export function ExecutionHistoryPanel({
     missing: "Local history is unavailable",
     clearing: "Clearing history",
     cleared: "History cleared",
+    expired: "History expired",
   }[journal.state];
   const { dateFrom, dateTo, bars } = draft;
 
@@ -285,6 +286,11 @@ export function ExecutionHistoryPanel({
                 {journalLabel}
                 {["uploading", "retrying"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
                 {journal.expectedEvents !== null && ` · ${journal.archivedEvents.toLocaleString()} of ${journal.expectedEvents.toLocaleString()} events`}
+              </p>
+            )}
+            {journal?.expiresAt && (
+              <p className="text-xs text-muted-foreground">
+                Expires {formatInTimeZone(journal.expiresAt, timezone, "MMM d, yyyy HH:mm zzz")}
               </p>
             )}
           </div>

@@ -1,6 +1,7 @@
 import { createError } from "../../../middleware/errorHandler";
 import { checkRow, decodeJournalJson, journalObject } from "./JournalFormat";
 import { journalDb, journalRpc, type ArchiveEvent, type ArchiveRun, type ArchiveSegment } from "./JournalDatabase";
+import { invalidatePackedHistory, listPackedHistory, readPackedEvent, type RowOrder } from "./PackedHistoryRead";
 import { downloadArchiveObject } from "./JournalStorage";
 
 type HistoryOwner = { userId: string; workflowId: string; runId: string };
@@ -15,6 +16,9 @@ export type HistoryPage = {
   hideWarmup?: boolean;
   afterTime?: string;
   afterId?: string;
+  scanTime?: string;
+  scanIndex?: number;
+  scanThrough?: number;
 };
 
 async function journalRun({ userId, workflowId, runId }: HistoryOwner, signal?: AbortSignal): Promise<ArchiveRun> {
@@ -29,7 +33,8 @@ async function journalRun({ userId, workflowId, runId }: HistoryOwner, signal?: 
 
 export async function journalHistoryStatus(owner: HistoryOwner, executionTerminal: boolean) {
   const run = await journalRun(owner);
-  const state = run.discarded_at && run.local_removed ? "cleared"
+  const state = run.expired_at ? "expired"
+    : run.discarded_at && run.local_removed ? "cleared"
     : run.discarded_at ? "clearing"
     : run.capture_state === "capturing" ? (executionTerminal ? "incomplete" : "capturing")
     : run.local_missing ? "missing"
@@ -46,7 +51,7 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
     if (error) throw createError("Backtest history cleanup status is unavailable", 503);
     if (data?.length) return {
       state: "clearing" as const, captureState: run.capture_state, archivedEvents: 0, expectedEvents: null,
-      storageVerifiedAt: null, archivedAt: null,
+      storageVerifiedAt: null, archivedAt: null, storedBytes: 0, rawBytes: 0, archivedObjects: 0, expiresAt: null,
     };
   }
   return {
@@ -54,6 +59,10 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
     expectedEvents: run.discarded_at ? null : run.expected_events,
     storageVerifiedAt: run.discarded_at ? null : run.storage_verified_at,
     archivedAt: run.discarded_at ? null : run.archived_at,
+    expiresAt: run.discarded_at ? null : run.expires_at,
+    archivedObjects: run.discarded_at ? 0 : run.archived_objects,
+    storedBytes: run.discarded_at ? 0 : run.stored_archived_bytes,
+    rawBytes: run.discarded_at ? 0 : run.raw_archived_bytes,
   };
 }
 
@@ -72,7 +81,18 @@ function summary(event: ArchiveEvent, owner: HistoryOwner) {
 }
 
 export async function listJournalHistory(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
-  const rows = await journalRpc<object[] | null>("list_backtest_journal_history", {
+  const run = await journalRun(owner, signal);
+  if (run.discarded_at) return { rows: [] };
+  if (run.format_version === 2) {
+    const parent = options.scanTime || options.barSymbol || options.barFrom || options.barTo
+      ? [] : await listLegacyHistory(owner, options, signal);
+    return listPackedHistory(owner, run.generation, run.archived_segments, options, signal, parent);
+  }
+  return { rows: await listLegacyHistory(owner, options, signal) };
+}
+
+async function listLegacyHistory(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
+  const rows = await journalRpc<RowOrder[] | null>("list_backtest_journal_history", {
     ...scopeArgs(owner), p_status: options.status ?? null, p_ascending: options.ascending ?? false,
     p_date_from: options.dateFrom ?? null, p_date_to: options.dateTo ?? null,
     p_bar_symbol: options.barSymbol || null, p_bar_from: options.barFrom ?? null, p_bar_to: options.barTo ?? null,
@@ -95,6 +115,7 @@ function evict(key: string): void {
 }
 
 export function invalidateJournalReadCache(runId: string): void {
+  invalidatePackedHistory(runId);
   for (const key of cache.keys()) {
     if (key.split("/")[1] === runId) evict(key);
   }
@@ -126,10 +147,15 @@ function readSegment(segment: ArchiveSegment): Promise<Buffer> {
 
 let activeDetails = 0;
 
-export async function readJournalEvent(owner: HistoryOwner, eventId: string, signal: AbortSignal) {
+export async function readJournalEvent(owner: HistoryOwner, eventId: string, signal: AbortSignal, sequence?: number) {
   if (activeDetails >= 4) throw createError("Backtest history is busy. Try again shortly", 503);
   activeDetails++;
   try {
+    if (sequence !== undefined) {
+      const run = await journalRun(owner, signal);
+      if (run.discarded_at) throw createError("Backtest history event was not found", 404);
+      if (run.format_version === 2) return await readPackedEvent(owner, run.generation, eventId, sequence, signal);
+    }
     return await loadJournalEvent(owner, eventId, signal);
   } finally {
     activeDetails--;

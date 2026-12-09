@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabase } from "../../../config/supabase";
+import type { ArchiveDirectory } from "./ArchivePack";
 import type { Database } from "../../../types/supabase";
 
 export type ArchiveRun = {
@@ -8,16 +9,23 @@ export type ArchiveRun = {
   workflow_id: string;
   generation: string;
   spool_id: string;
+  format_version: 1 | 2;
+  transport: "journal" | "direct";
+  raw_archived_bytes: number;
+  stored_archived_bytes: number;
   capture_state: "capturing" | "complete" | "incomplete" | "failed";
   expected_events: number | null;
   expected_segments: number | null;
   archived_events: number;
   archived_segments: number;
+  archived_objects: number;
   archive_error: boolean;
   archive_retry_at: string | null;
   local_missing: boolean;
   storage_verified_at: string | null;
   archived_at: string | null;
+  expires_at: string | null;
+  expired_at: string | null;
   discarded_at: string | null;
   local_removed: boolean;
 };
@@ -32,6 +40,7 @@ export type ArchiveSegment = {
   object_hash: string;
   object_key: string;
   published: boolean;
+  directory: ArchiveDirectory | null;
   cleanup_after: string | null;
   cleaned_at: string | null;
 };
@@ -55,6 +64,8 @@ type JournalFunction =
   | "open_direct_backtest_journal" | "finish_direct_backtest_journal" | "reconcile_backtest_journal"
   | "claim_backtest_history_segment" | "publish_backtest_history_segment" | "backtest_journal_archive_progress"
   | "clear_backtest_journal" | "confirm_backtest_journal_cleanup"
+  | "open_direct_backtest_archive_v2" | "claim_backtest_history_pack" | "publish_backtest_history_pack"
+  | "expire_backtest_history_archives" | "recover_abandoned_direct_history" | "page_backtest_history_packs" | "locate_backtest_history_pack"
   | "list_backtest_journal_history" | "locate_backtest_journal_event" | "backtest_journal_is_readable";
 
 type SourceSchema = Database["public"];

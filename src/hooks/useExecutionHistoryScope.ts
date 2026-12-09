@@ -11,12 +11,16 @@ export interface ExecutionHistoryScope {
   status: string;
   historyCleared?: boolean;
   journal?: {
-    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "missing" | "clearing" | "cleared";
+    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "missing" | "clearing" | "cleared" | "expired";
     captureState: "capturing" | "complete" | "incomplete" | "failed";
     archivedEvents: number;
     expectedEvents: number | null;
     storageVerifiedAt: string | null;
     archivedAt: string | null;
+    expiresAt: string | null;
+    archivedObjects: number;
+    storedBytes: number;
+    rawBytes: number;
   };
   startedAt: string | null;
   completedAt: string | null;

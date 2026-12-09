@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { ARCHIVE_BLOCK_BYTES, ARCHIVE_BLOCK_ROWS, ArchivePackBuilder } from "./ArchivePack";
 import { publishArchivePack } from "./ArchivePublisher";
+import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import { checkRow, encodeJournalRow, JOURNAL_VERSION, segmentFooter, type JournalBinding, type RunBinding } from "./JournalFormat";
 import { journalManifest } from "./JournalRecovery";
 import type { BarRow, EncodedHistoryRow, HistorySink } from "./HistorySink";
@@ -10,7 +11,9 @@ const AGE_MS = 1000;
 const activeUsers = new Set<string>();
 
 export function reserveDirectHistoryArchive(binding: RunBinding, quota: number, maxRunBytes: number, ownerToken: string) {
-  if (activeUsers.size >= 2 || activeUsers.has(binding.userId)) throw new Error("Direct history archive admission limit reached");
+  if (activeUsers.size >= 2 || activeUsers.has(binding.userId)) {
+    throw new HistoryAdmissionError("HISTORY_CONCURRENCY_LIMIT", "Direct history capacity is busy. Retry after an active capture finishes.", 429);
+  }
   activeUsers.add(binding.userId);
   const identity: JournalBinding = Object.freeze({
     ...binding, version: JOURNAL_VERSION, generation: randomUUID(), spoolId: randomUUID(),

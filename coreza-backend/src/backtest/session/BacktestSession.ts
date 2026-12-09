@@ -1,4 +1,5 @@
 import type { HistorySinkFactory } from "./history/HistorySink";
+import { backtestHistoryReadiness } from "./history/HistoryArchiveWorker";
 import { randomUUID } from "crypto";
 import { NodeResultError, stringifyNodeResult } from "../../contracts/nodeResult";
 import { getRedisCache } from "../../config/redis";
@@ -545,7 +546,10 @@ export class BacktestSession {
       totalRuntimeMs: +elapsed.toFixed(1),
       initialization: this.initializationTiming,
       historyEnabled: !!history,
-      ...(history && { history }),
+      ...(history && { history, historyArchive: {
+        ...backtestHistoryReadiness(),
+        effectiveHistorySink: history.sinkMode === "journal" ? "journal_archive" : history.sinkMode,
+      } }),
       totalBars: this.totalBars,
       barsPerSec: elapsed > 0 ? +(completedStrategyTimestamps / (elapsed / 1000)).toFixed(0) : 0,
       symbolsPerSec: elapsed > 0 ? +(p.symbolExecutions / (elapsed / 1000)).toFixed(0) : 0,

@@ -19,6 +19,7 @@ RUN npm run build
 FROM node:20-bullseye-slim AS production
 ENV NODE_ENV=production
 WORKDIR /app
+RUN install -d -m 0700 /app/backtest-history
 
 # Install only production dependencies
 COPY coreza-backend/package*.json ./

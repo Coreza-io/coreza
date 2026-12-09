@@ -1,3 +1,5 @@
+import { reserveBacktestJournal } from "../backtest/session/history/HistoryArchiveWorker";
+import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { PortfolioManager } from "../simulation/PortfolioManager";
 import { randomUUID } from "crypto";
 import { supabase } from "../config/supabase";
@@ -152,6 +154,13 @@ export class WorkflowLifecycleService {
         const runId = randomUUID();
         const token = randomUUID();
         const controller = new AbortController();
+        const logHistory = workflow.backtest_execution_history_enabled === true;
+        let journal;
+        try {
+          journal = reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, logHistory, token);
+        } catch {
+          throw createError("Backtest history journal cannot admit this run", 503);
+        }
         const untrack = sessions.trackActivation(runId, () => controller.abort());
         const owner = { p_run_id: runId, p_workflow_id: workflow.id, p_user_id: userId, p_owner_token: token };
         let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -160,12 +169,21 @@ export class WorkflowLifecycleService {
         let executionError: unknown;
 
         try {
-          const { data: scope, error } = await supabase.rpc("open_direct_backtest", {
+          const args = {
             ...owner,
             p_revision: workflow.revision, p_name: workflow.name, p_nodes: workflow.nodes,
-            p_edges: workflow.edges, p_clusters: workflow.node_clusters,
-            p_bar_history: workflow.backtest_execution_history_enabled === true,
-          }).abortSignal(AbortSignal.timeout(10_000));
+            p_edges: workflow.edges, p_clusters: workflow.node_clusters, p_bar_history: logHistory,
+          };
+          const activation = journal
+            ? journalDb.rpc("open_direct_backtest_archive_v2", {
+              ...args, p_generation: journal.binding.generation, p_spool_id: journal.binding.spoolId,
+              p_direct: journal.transport === "direct", p_retention_days: journal.retentionDays,
+              p_quota: journal.quota, p_admission_bytes: journal.admissionBytes,
+            })
+            : journalDb.rpc("open_direct_backtest", args);
+          const { data, error } = await activation.abortSignal(AbortSignal.timeout(10_000));
+          const scope = data as { barHistory?: boolean } | null;
+          if (error?.code === "P1025") throw createError("Backtest history byte quota cannot admit this run", 429);
           if (error?.code === "23505") throw createError(error.message, 409);
           if (error || !scope) {
             logger.error({ runId, code: error?.code }, "Direct backtest activation could not be confirmed");
@@ -174,7 +192,7 @@ export class WorkflowLifecycleService {
           logger.info({ runId }, "Acquired direct backtest lease");
           heartbeat = setInterval(() => {
             if (renewal) return;
-            renewal = Promise.resolve(supabase.rpc("renew_direct_backtest", {
+            renewal = Promise.resolve(journalDb.rpc("renew_direct_backtest", {
               p_run_id: runId, p_owner_token: token,
             }).abortSignal(AbortSignal.timeout(5_000))).then(({ data, error }) => {
               if (error) {
@@ -197,7 +215,7 @@ export class WorkflowLifecycleService {
               workflow.nodes,
               workflow.edges,
               trigger.node,
-              { token, controller, barHistory: scope.barHistory === true },
+              { token, controller, barHistory: scope.barHistory === true, historySink: journal?.createSink },
             );
             const { control, ...initOutput } = output;
             const nodeResults = serializeNodeResults({ [trigger.node.id]: initOutput, ...control?.ownedNodeResults });
@@ -216,10 +234,16 @@ export class WorkflowLifecycleService {
           } catch (error) {
             executionError = error;
           }
+          await journal?.close();
+          if (journal && result?.success && !executionError && journal.seal?.state !== "complete") {
+            const message = "Backtest history capture could not be confirmed complete";
+            executionError = new Error(message);
+            result = { ...result, success: false, error: { code: "BACKTEST_HISTORY_INCOMPLETE", message, phase: "execute" } };
+          }
           const outcome = await this.runRepo.finishDirectBacktest(owner,
             result?.success && !executionError ? "success" : "failed",
             executionError instanceof Error ? executionError.message : result?.error?.message ?? null,
-            result,
+            result, journal,
           );
           if (outcome === "failed") {
             throw executionError ?? createError("Backtest stopped before completion", 409);
@@ -230,7 +254,7 @@ export class WorkflowLifecycleService {
           };
         } finally {
           clearInterval(heartbeat);
-          untrack();
+          try { await journal?.close(); } finally { untrack(); }
         }
       }
     }

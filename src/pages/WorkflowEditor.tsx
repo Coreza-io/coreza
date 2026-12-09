@@ -417,6 +417,7 @@ const WorkflowEditorContent = () => {
     loading: executionsLoading,
     loadingMore,
     hasMore,
+    continuingSearch,
     loadMore,
     selectedExecution,
     selectedExecutionId,
@@ -3054,6 +3055,7 @@ const WorkflowEditorContent = () => {
             loading={historyRun.loading || executionsLoading}
             getDuration={getDuration}
             hasMore={hasMore}
+            continuingSearch={continuingSearch}
             loadingMore={loadingMore}
             onLoadMore={loadMore}
             filters={historyFilters}

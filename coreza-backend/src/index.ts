@@ -19,6 +19,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import { supabase } from "./config/supabase";
+import { pauseBacktestHistoryArchive, startBacktestHistoryArchive, stopBacktestHistoryArchive } from "./backtest/session/history/HistoryArchiveWorker";
 import { errorHandler } from "./middleware/errorHandler";
 import { requestLogger } from "./middleware/requestLogger";
 import { metricsMiddleware } from "./middleware/metricsMiddleware";
@@ -207,7 +208,9 @@ async function startServer() {
       WorkflowCache.stopCleanupTimer();
       streamingCleanupService.stop();
       stopRecovery?.();
+      pauseBacktestHistoryArchive();
       await shutdownWorkflowQueue();
+      await stopBacktestHistoryArchive();
       if (!remainingMs()) forceShutdown();
       logger.info({ remainingMs: Math.round(remainingMs()) }, "Flushing sync workers and closing transports");
       closeActivationConnections();
@@ -273,6 +276,9 @@ async function startServer() {
 
     if (shuttingDown) return;
     stopRecovery = workflowRecoveryService.startDirectBacktestRecovery();
+    await startBacktestHistoryArchive().catch(error => {
+      logger.error({ err: error }, "Backtest history archive startup failed. Journal admissions are unavailable");
+    });
 
     // Initialize BullMQ job queue workers
     logger.info("Starting BullMQ workers...");

@@ -3,8 +3,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabase } from "../../config/supabase";
 import type { Database } from "../../types/supabase";
 import type { BacktestHistoryMetrics } from "./BacktestBarHistory";
+import { MAX_HISTORY_ROW_BYTES, type BarRow as Row, type HistorySink } from "./history/HistorySink";
 
-type Row = Database["public"]["Tables"]["workflow_runs"]["Insert"];
 type HistoryRpc = Database["public"]["Functions"]["write_backtest_history_batch"];
 type HistoryClient = SupabaseClient<{
   public: { Tables: {}; Views: {}; Functions: {
@@ -32,11 +32,10 @@ const batchProfiles = [
 const configuredProfile = process.env.BACKTEST_HISTORY_BATCH_PROFILE?.trim().toLowerCase();
 const batchProfile = batchProfiles.find(profile => profile.name === configuredProfile) ?? batchProfiles[0];
 const actualSizeAdmission = process.env.BACKTEST_HISTORY_ADMISSION === "actual";
-const MAX_ROW_BYTES = 8 * MIB;
 const MAX_ATTEMPTS = 3;
 // Round up per row to bound the number of small objects as well as encoded bytes.
 const CAPACITY_UNIT_BYTES = 8 * 1024;
-const ROW_RESERVATION = MAX_ROW_BYTES / CAPACITY_UNIT_BYTES;
+const ROW_RESERVATION = MAX_HISTORY_ROW_BYTES / CAPACITY_UNIT_BYTES;
 const MAX_CONCURRENT_WRITES = 2;
 
 class HistoryCapacity {
@@ -99,7 +98,7 @@ function retryableWrite(status: number, code?: string): boolean {
     || code === "40001" || code === "40P01" || code === "55P03";
 }
 
-export class BacktestHistoryWriter {
+export class BacktestHistoryWriter implements HistorySink {
   private readonly capacity = new HistoryCapacity(16 * MIB / CAPACITY_UNIT_BYTES);
   private readonly admission = new AbortController();
   private readonly pendingAdmissions = new Set<Promise<void>>();
@@ -131,7 +130,11 @@ export class BacktestHistoryWriter {
     return { ...this.owner, ...(this.leaseToken ? { p_owner_token: this.leaseToken } : {}), p_rows: rows };
   }
 
-  measureRowBytes(row: Row): number {
+  encodeRow(row: Row): { bytes: number } {
+    return { bytes: this.measureRowBytes(row) };
+  }
+
+  private measureRowBytes(row: Row): number {
     // Use the RPC's JSON nesting for the deep-output fallback. Count the row plus one separator.
     return Buffer.byteLength(JSON.stringify(this.rpcPayload([row]))) - this.rpcEnvelopeBytes - 1;
   }
@@ -170,7 +173,7 @@ export class BacktestHistoryWriter {
 
       const { row, bytes } = buildRow();
       // A standalone batch needs one more byte than the row plus its separator.
-      if (bytes + 1 > MAX_ROW_BYTES) {
+      if (bytes + 1 > MAX_HISTORY_ROW_BYTES) {
         const scope = row.scope_snapshot;
         throw new Error(`History row for run ${this.owner.p_run_id}, bar ${scope.backtestBarIndex}, symbol ${scope.backtestBarSymbol} requires ${bytes + 1} bytes (8 MiB limit)`);
       }

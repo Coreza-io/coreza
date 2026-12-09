@@ -1,3 +1,4 @@
+import type { HistorySinkFactory } from "./history/HistorySink";
 import { randomUUID } from "crypto";
 import { NodeResultError, stringifyNodeResult } from "../../contracts/nodeResult";
 import { getRedisCache } from "../../config/redis";
@@ -11,6 +12,7 @@ import { WorkflowRun } from "../../engine/workflowRun";
 import { toExecutionError, type ExecutionError } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
 import { BacktestBarHistory } from "./BacktestBarHistory";
+import { BacktestHistoryWriter } from "./BacktestHistoryWriter";
 import { compilePlan, runBar, CompiledPlan } from "../compiled";
 import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
@@ -175,9 +177,23 @@ export class BacktestSession {
     logBacktestExecutionHistory = false,
     entryFork?: BranchOrderEntry,
     private readonly leaseToken?: string,
+    private readonly historySink?: HistorySinkFactory,
   ) {
     if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, this.leaseToken);
+      // Archive activations start at the beginning of their aligned input. Count the
+      // source once, independently of either engine and of the producer's cursor.
+      let expectedSourceEvents: number | null = null;
+      if (historySink) {
+        expectedSourceEvents = 0;
+        for (const { symbols, bars: symbolBars } of bars) {
+          for (const symbol of symbols) if (symbolBars[symbol]) expectedSourceEvents++;
+        }
+      }
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, historySink ?? ((metrics, onFailure) =>
+        new BacktestHistoryWriter(
+          { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
+          metrics, onFailure, this.leaseToken,
+        )), this.abortController.signal, expectedSourceEvents);
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
@@ -680,6 +696,9 @@ export class BacktestSession {
       if (history) history.metrics.eligibleSymbolInvocations[phase]++;
       if (history && !history.failure) {
         await this.executeCapturedBar(history, symbolEvent, event.timestamp, phase === "warmup");
+        if (this.historySink && history.failure) throw history.failure;
+      } else if (this.historySink && history?.failure) {
+        throw history.failure;
       } else if (this.compiledPlan) {
         t0 = performance.now();
         this.reusableBarInput.data = symbolEvent;
@@ -889,7 +908,8 @@ export class BacktestSession {
     BacktestExecutor.getSimBrokerForBacktest(this.backtestId)?.completeManualEquitySnapshot();
     if (this.status === "finished") {
       this.setPhase("finished");
-      await this.barHistory?.close();
+      await this.barHistory?.close(Boolean(this.historySink && this.eventIndex === this.bars.length));
+      if (this.historySink && this.barHistory?.failure) throw this.barHistory.failure;
       await this.finalize();
       return;
     }
@@ -899,6 +919,7 @@ export class BacktestSession {
     const totalStart = performance.now();
     this.tryCompilePlan();
 
+    let captureComplete = false;
     this.stepping = true;
     try {
       const signal = this.abortController.signal;
@@ -955,6 +976,7 @@ export class BacktestSession {
       if (this.strategyStartTime !== undefined && !signal.aborted) {
         await this.scanWarmupConsolidators(Math.min(this.strategyStartTime, Date.now()));
       }
+      captureComplete = !signal.aborted && this.eventIndex === this.bars.length;
     } catch (error) {
       this.abortController.abort(error);
       throw error;
@@ -962,13 +984,14 @@ export class BacktestSession {
       this.status = "finished";
       this.setPhase("finished");
       try {
-        await this.barHistory?.close();
+        await this.barHistory?.close(Boolean(this.historySink && captureComplete));
       } finally {
         this.stepping = false;
       }
     }
 
     this.abortController.signal.throwIfAborted();
+    if (this.historySink && this.barHistory?.failure) throw this.barHistory.failure;
     await this.finalize();
   }
 

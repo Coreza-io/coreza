@@ -1,6 +1,6 @@
 # Backtest execution history — durable local journal and independent remote archival
 
-**Target branch:** dev. **Status:** proposed, not implemented. **Reviewed source baseline:** `dd07844024f598f02a82b9427d2698de8676e508` (merge #1022, batch timeout fallback).
+**Target branch:** dev. **Status:** Journal capture and direct upload are opt-in candidates with a shared packed archive. Deployment and measured rollout gates are pending. **Reviewed source baseline:** `dd07844024f598f02a82b9427d2698de8676e508` (merge #1022, batch timeout fallback).
 
 ## 1. Decision and scope
 
@@ -85,6 +85,18 @@ Suggested modules under backtest/session/history: HistorySink contract, DurableH
 - Local close is awaitable, idempotent, drains accepted writes and seals final segment; no close/write race. Shutdown deadline existing; bounded flush/close, leave recoverable partial state on forced exit. Startup recovery scans safely, checks manifests and locks, never restarts strategy automatically.
 - First PR: implementation with isolated tests + local harness using same real journal sink. Run identical SNPS/CDNS data/strategy through actual journal in controlled environment or injected test harness using real capture path; no temporary exporter dependency and no production UI/DB writer switch. If an end-to-end local-only test mode is needed, use explicit controlled test sink selection and disclose no remote bar history; do not advertise production available history. Test both VM and dynamic paths, logging OFF unchanged, large/unusual node results and concurrent runs. No DB migration/production flag until local proof.
 
+### Run the local measurement harness
+
+From `coreza-backend`, point the harness at the mounted filesystem you want to measure. Use Node 20 and a directory outside the repository.
+
+```sh
+npx tsx scripts/benchmark-backtest-history-journal.ts /path/to/volume
+```
+
+The harness uses synthetic two-symbol data with 21 warm-up timestamps and 7,488 strategy timestamps by default. It exercises the shared capture and journal sink and reports capture time, append and sync time, retained and allocated bytes, memory, and recovery counts. The optional arguments after the volume path set the strategy timestamp count and run quota in MiB. The harness retains its private spool for inspection and prints its path.
+
+A spool requires a private persistent volume on Linux with ext2/3/4, XFS or Btrfs and util-linux `flock`. The backend holds the stable `.owner/lock` inode open for the producer and uploader lifetime. Process exit releases the lock. Keep the inode and the persisted spool UUID in place across restarts. A regular legacy `.owner` file requires one-time maintenance with all previous processes stopped and exclusive access to the volume. Recovery verifies sealed segments and can publish a checksum-verified copy of the valid prefix from one interrupted segment as incomplete history. The original interrupted file stays private and charged to the spool until Clear or configured expiry. The database writer remains the default.
+
 Phase 1 acceptance: exact decoded event equality (node outputs, ordering/outcomes/timing/errors, original warm-up and event scope); independently compute expected symbol count from eligible source events (15,018 on fixture, including 42 warm-up), validate deterministic IDs and gaps, no missing/duplicate events; record runtime, local append/sync/drain latency, capture/serialization time, RSS/heap, bytes allocated vs encoded, disk I/O and queue wait; benchmark actual filesystem with fsync, not just OS cache speed. Fault injection including kill between sync/rename/manifest, torn records, disk full, cancellation, shutdown, concurrent writer and corrupted bytes. This is a go/no-go before storage implementation.
 
 ## 7. Phase 2 — independent history metadata and lifecycle
@@ -130,3 +142,24 @@ Rollout feature flag e.g. BACKTEST_HISTORY_SINK=database|journal, default databa
 | 5 | End-to-end parity, performance and operations | Measured targets, canary and rollback approval |
 
 The key architectural choice is **durable local persistence before financial completion; remote history archival independently afterwards**. This does not promise zero logging overhead, zero loss after host/volume destruction, or instant history visibility. No new orchestration framework is necessary. PR #1024 stays unmerged; existing database writer remains fallback and #1023 is optional. This document is the new implementation plan only.
+
+## Operator setup and rollout
+
+The two v2 candidates share a packed archive format. Each object contains independently compressed blocks of exact NDJSON records followed by a compact index with event summaries. The directory records byte offsets, raw and stored SHA-256 digests, time bounds, and contiguous sequence coverage. New archive runs keep one SQL row per object. The existing database writer and version 1 archive reader remain available.
+
+The starting codec is independent gzip at level 1, with raw fallback when compression expands a block. The builder limits blocks to 512 events or 4 MiB before framing and gives a supported larger record its own block. A pack has at most eight blocks, 32 MiB of raw payload, 12 MiB of stored blocks, and a separate 4 MiB index limit. Objects are capped at 16 MiB, which allows single immutable uploads through the existing Storage API. Publication requires a verified byte-range response as well as the object digest. Summary reads fetch only the index ranges and use a bounded continuation for sparse filters. Detail reads fetch one block range using the returned sequence and verify the deterministic event ID. Node 20 supports gzip without a new dependency. Zstandard and multipart uploads remain candidates for measurement.
+
+Apply `20261209090000_backtest_history_archive.sql` before trying either candidate. The default `BACKTEST_HISTORY_SINK=database` keeps new captures on the existing writer.
+
+- `direct_archive` uploads from bounded process memory and waits for verified object and metadata publication before successful capture completion. Set `BACKTEST_HISTORY_MAX_RUN_BYTES`. If the producer is lost, only its already published prefix remains available. Keep `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true` on an archive-capable backend when rolling back the direct candidate.
+- `journal_archive` (also accepted as `journal`) completes capture at the durable local seal and publishes independently. Startup accounts for retained files before the worker verifies and recovers interrupted runs. Remote expiry and deletion run on their own schedule. Configure a private persistent filesystem on one backend per spool. Compose mounts `/app/backtest-history`. Set `BACKTEST_HISTORY_SPOOL_DIR`, a stable `BACKTEST_HISTORY_SPOOL_ID`, `BACKTEST_HISTORY_MAX_SPOOL_BYTES`, `BACKTEST_HISTORY_MAX_RUN_BYTES`, and `BACKTEST_HISTORY_MIN_FREE_BYTES`. Keep the spool configured during rollback until its backlog is resolved.
+- Both candidates require `BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES`. Activation holds the smaller of the configured run byte limit and tenant quota. Pack claims convert the hold to actual object charges, and finalization releases unused capacity when the archive settles. Cleanup releases object charges after verified deletion. A quota-blocked journal retains its local data and retries at a lower frequency. Optionally set the approved `BACKTEST_HISTORY_RETENTION_DAYS` before new captures. Leaving it unset preserves existing retention. Reads and publication stop at the expiry deadline. The worker then tombstones the generation and queues fenced deletion, using the same cleanup path as Clear. Financial execution and its reports have their own retention.
+- Archive metrics track the independent aligned input count, producer and sink acceptance, locally sealed rows, and acknowledged remote publication. Journal publication runs independently of the session metrics. For direct archives, attempted upload bytes, actual verification download bytes, and published stored bytes are separate measurements. Stored bytes include the index, and transfer counts include retries.
+
+To compare raw, gzip 1, gzip 3 and gzip 6 against identical application capture bytes, point the local harness at a private, copied directory of sealed segments and provide its spool UUID.
+
+```sh
+npx tsx scripts/benchmark-backtest-history-pack.ts /path/to/copied-run <spool-uuid>
+```
+
+The harness reports storage bytes, pack count, encode and detail decode time, and sampled RSS. Compare both transports and the database baseline using the same strategy, graph, data, and financial configuration. Use the existing backtest benchmark log and compare the parent completion time with `journal.storageVerifiedAt` and `journal.archivedAt`. The current implementation leaves the rollout selection, measured capacity gates, reduced capture modes, pin policy, and dedicated BullMQ backtest scheduling open. Keep the database default until those rollout prerequisites are resolved.

@@ -81,8 +81,10 @@ export function useWorkflowActivation(scopeKey?: string) {
       );
 
       if (!res.ok) {
-        const errorText = await res.text();
-        throw new Error(errorText);
+        const error = await res.json().catch(() => null);
+        throw new Error(typeof error?.message === "string" && error.message
+          ? error.message
+          : `Workflow request failed (HTTP ${res.status}).`);
       }
 
       const result = await res.json();

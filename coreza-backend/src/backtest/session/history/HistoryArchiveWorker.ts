@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { ArchivePackBuilder } from "./ArchivePack";
-import { ArchiveQuotaError, publishArchivePack } from "./ArchivePublisher";
+import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
 import { historyDurabilityMode, resolveHistoryAdmission, type Admission, type ConfiguredMode } from "./HistoryArchiveConfig";
 import { reserveDirectHistoryArchive } from "./DirectHistoryArchive";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";

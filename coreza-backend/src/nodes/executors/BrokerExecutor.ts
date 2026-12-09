@@ -12,6 +12,8 @@ import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
 import axios from "axios";
 import { performance } from "perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
+import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataService";
 import { LOG } from "../../utils/logging";
 import { LIVE_TIMING_ENABLED, observeLive, observeEpoch, orderSubmitHttp, orderStage, liveSignalToSubmit, liveReceiptToSubmit, countLive, type LiveExecutionTiming } from "../../utils/liveTiming";
 import { historicalRowCount, safeToolError, toolInputFields, traceToolHttp, ToolExecutionTrace } from "../../utils/toolExecutionLog";
@@ -40,6 +42,7 @@ import {
 } from "../../brokers/capabilities";
 
 const RATE_LIMIT_DELAY_MS = 350; // ~170 requests/min, under 200 limit
+const TIMED_HTTP_METHODS = new Set(["request", "get", "delete", "head", "options", "post", "put", "patch", "postForm", "putForm", "patchForm"]);
 
 const disabledTradeTiming = {
   configure: (_broker: string, _operation: string) => {},
@@ -51,10 +54,10 @@ const disabledTradeTiming = {
 };
 
 // Keep timing local to one invocation; never log request bodies, credentials or responses.
-function createTradeTiming(enabled: boolean, liveTiming?: LiveExecutionTiming) {
-  if (!enabled) return disabledTradeTiming;
-  const started = enabled ? performance.now() : 0;
-  const measure = LIVE_TIMING_ENABLED;
+function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, historical?: HistoricalFetchMetrics) {
+  if (!enabled && !historical) return disabledTradeTiming;
+  const started = performance.now();
+  const measure = enabled && LIVE_TIMING_ENABLED;
   let metricBroker = "other";
   let metricOperation = "place_order";
   const phasesMs: Record<string, number> = {};
@@ -66,10 +69,12 @@ function createTradeTiming(enabled: boolean, liveTiming?: LiveExecutionTiming) {
   let httpRequestCount = 0;
   let httpFailureCount = 0;
   const mark = (next: string) => {
-    if (!enabled) return;
     const now = performance.now();
-    phasesMs[phase] = (phasesMs[phase] ?? 0) + now - phaseStarted;
-    if (measure) observeLive(orderStage, { stage: phase, outcome: "settled" }, (now - phaseStarted) / 1000);
+    const elapsed = now - phaseStarted;
+    if (enabled) phasesMs[phase] = (phasesMs[phase] ?? 0) + elapsed;
+    if (historical && phase === "credentials") historical.credentialMs += elapsed;
+    if (historical && phase === "authentication") historical.authenticationMs += elapsed;
+    if (measure) observeLive(orderStage, { stage: phase, outcome: "settled" }, elapsed / 1000);
     phase = next;
     phaseStarted = now;
   };
@@ -81,17 +86,32 @@ function createTradeTiming(enabled: boolean, liveTiming?: LiveExecutionTiming) {
     }
     let outcome = "success";
     httpRequestCount += 1;
+    if (historical) historical.httpRequests++;
     const submissionEpoch = firstSubmission ? Date.now() : 0;
     const begin = performance.now();
     try {
-      return await invoke();
+      const response = await invoke();
+      if (historical) {
+        const length = response?.headers?.["content-length"];
+        const bytes = Number(length);
+        if (length != null && Number.isSafeInteger(bytes) && bytes >= 0) {
+          historical.reportedResponseBytes += bytes;
+          historical.responsesWithReportedSize++;
+        }
+      }
+      return response;
     } catch (error) {
       outcome = "error";
       httpFailureCount += 1;
+      if (historical) {
+        historical.httpFailures++;
+        if (axios.isAxiosError(error) && error.response?.status === 429) historical.rateLimits++;
+      }
       throw error;
     } finally {
       const elapsedMs = performance.now() - begin;
       httpMs += elapsedMs;
+      if (historical) historical.httpMs += elapsedMs;
       // Observe after capturing the request interval so collector work is not HTTP latency.
       if (firstSubmission && liveTiming) {
         observeLive(liveSignalToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - liveTiming.executionStartedAt) / 1000);
@@ -100,8 +120,7 @@ function createTradeTiming(enabled: boolean, liveTiming?: LiveExecutionTiming) {
       if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome }, elapsedMs / 1000);
     }
   };
-  const methods = new Set(["request", "get", "delete", "head", "options", "post", "put", "patch", "postForm", "putForm", "patchForm"]);
-  const wrap = (client: typeof axios): typeof axios => !enabled ? client : new Proxy(client, {
+  const wrap = (client: typeof axios): typeof axios => new Proxy(client, {
     apply(target, receiver, args) {
       const config = typeof args[0] === "string" ? args[1] : args[0];
       return observe(() => Reflect.apply(target, receiver, args), config?.method ?? "get");
@@ -111,7 +130,7 @@ function createTradeTiming(enabled: boolean, liveTiming?: LiveExecutionTiming) {
       if (property === "create" && typeof value === "function") {
         return (...args: any[]) => wrap(Reflect.apply(value, target, args));
       }
-      return typeof property === "string" && methods.has(property) && typeof value === "function"
+      return typeof property === "string" && TIMED_HTTP_METHODS.has(property) && typeof value === "function"
         ? (...args: any[]) => observe(() => Reflect.apply(value, target, args), property === "request" ? args[0]?.method ?? "get" : property)
         : value;
     },
@@ -129,8 +148,8 @@ function createTradeTiming(enabled: boolean, liveTiming?: LiveExecutionTiming) {
       if (event.outcome === "hit") sources.credentials = event.source;
     } : undefined,
     finish: (fields: Record<string, unknown>) => {
-      if (!enabled) return;
       mark("finished");
+      if (!enabled) return;
       if (measure) countLive("order", String(fields.status));
       if (!LOG) return;
       const totalMs = performance.now() - started;
@@ -167,7 +186,9 @@ export class BrokerExecutor implements INodeExecutor {
     context?: any,
   ): Promise<NodeResult> {
     const orderOperation = ["place_order", "close_position"].includes(node.values?.operation);
-    const timing = createTradeTiming(orderOperation && (LOG || LIVE_TIMING_ENABLED), orderOperation ? context?.liveTiming : undefined);
+    const historical: HistoricalFetchMetrics | undefined = node.values?.operation === "get_candle"
+      ? context?.historicalFetch : undefined;
+    const timing = createBrokerTiming(orderOperation && (LOG || LIVE_TIMING_ENABLED), orderOperation ? context?.liveTiming : undefined, historical);
     let timingStatus = "error";
     const startTime = Date.now();
     let idempotencyKey: string | null = null;
@@ -441,6 +462,7 @@ export class BrokerExecutor implements INodeExecutor {
             request,
             readCancellation ? context?.abortSignal : undefined,
             config.toolContract?.supports(operation) ? context?.dataContext?.getStats()?.maxSizeBytes : undefined,
+            historical,
           );
         } else {
           // Single request (no pagination or disabled)
@@ -455,9 +477,9 @@ export class BrokerExecutor implements INodeExecutor {
             timeout: 30000,
           });
 
-          data = op.transformResult
-            ? op.transformResult(response.data, resolvedParams, response)
-            : response.data;
+          const transformStarted = historical ? performance.now() : 0;
+          data = op.transformResult ? op.transformResult(response.data, resolvedParams, response) : response.data;
+          if (historical) historical.transformationMs += performance.now() - transformStarted;
         }
       }
 
@@ -633,7 +655,7 @@ export class BrokerExecutor implements INodeExecutor {
       };
       return normalized;
     } finally {
-      if (orderOperation && (LOG || LIVE_TIMING_ENABLED)) timing.finish({
+      if (historical || (orderOperation && (LOG || LIVE_TIMING_ENABLED))) timing.finish({
         workflowId,
         nodeId: node.id,
         runId: context?.runId ?? context?.executionId,
@@ -739,9 +761,10 @@ export class BrokerExecutor implements INodeExecutor {
     request: typeof axios = axios,
     signal?: AbortSignal,
     maxBytes?: number,
+    historical?: HistoricalFetchMetrics,
   ): Promise<any> {
     type RequestParams = Record<string, any>;
-    let allData: Record<string, any[]> = {};
+    const allData: Record<string, any[]> = Object.create(null);
     let pageToken: string | null = null;
     let requestCount = 0;
     let receivedBytes = 0;
@@ -756,7 +779,15 @@ export class BrokerExecutor implements INodeExecutor {
 
       // Rate limit between requests (except first)
       if (requestCount > 0) {
-        await this.delay(RATE_LIMIT_DELAY_MS);
+        const started = historical ? performance.now() : 0;
+        try {
+          await delay(RATE_LIMIT_DELAY_MS, undefined, { signal });
+        } catch (error) {
+          signal?.throwIfAborted();
+          throw error;
+        } finally {
+          if (historical) historical.paginationWaitMs += performance.now() - started;
+        }
       }
 
       signal?.throwIfAborted();
@@ -789,11 +820,8 @@ export class BrokerExecutor implements INodeExecutor {
         if (typeof pageData === "object" && !Array.isArray(pageData)) {
           Object.entries(pageData).forEach(([symbol, value]) => {
             if (Array.isArray(value)) {
-              if (!allData[symbol]) {
-                allData[symbol] = [];
-              }
-
-              allData[symbol] = allData[symbol].concat(value);
+              const merged = allData[symbol] ??= [];
+              for (const row of value) merged.push(row);
             }
           });
         }
@@ -815,9 +843,9 @@ export class BrokerExecutor implements INodeExecutor {
     };
 
     // Transform and add pagination metadata
-    const transformed = op.transformResult
-      ? op.transformResult(mergedResponse, resolvedParams)
-      : mergedResponse;
+    const transformStarted = historical ? performance.now() : 0;
+    const transformed = op.transformResult ? op.transformResult(mergedResponse, resolvedParams) : mergedResponse;
+    if (historical) historical.transformationMs += performance.now() - transformStarted;
 
     return {
       ...transformed,

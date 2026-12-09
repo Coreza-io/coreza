@@ -1,6 +1,6 @@
 # Backtest performance optimization — after Windows SQLite journal
 
-**Status:** proposed implementation plan; documentation only. **Target:** dev. **Reviewed baseline:** `0961a2e97f8eb5597fa6478c2093f7e2b6723d98` (merged PR #1028, following #1027 Windows journal). This plan builds on [W2–W5 Windows journal implementation](backtest-history-windows-journal-w2-w5-implementation.md) and [archive completion/hardening](backtest-history-archive-pr1025-completion-and-hardening.md). Existing W5 correctness/fault/load gates are not superseded.
+**Status:** initial implementation with controlled acceptance pending. **Target:** dev. **Reviewed baseline:** `0961a2e97f8eb5597fa6478c2093f7e2b6723d98` (merged PR #1028, following #1027 Windows journal). This plan builds on [W2–W5 Windows journal implementation](backtest-history-windows-journal-w2-w5-implementation.md) and [archive completion/hardening](backtest-history-archive-pr1025-completion-and-hardening.md). Existing W5 correctness/fault/load gates are not superseded.
 
 ## 1. Evidence and priorities
 
@@ -131,4 +131,15 @@ Finish original W5 tests before expanding native journal rollout: actual Windows
 
 Proposed end targets for reference workload: warm initialization <=3s, execution 8–11s stretch goal (currently 13.447s), combined warm 11–14s stretch goal; initial cache-only target <=17s. Cold total target conditional on provider measurement; do not present warm result as cold performance. Actual archive availability measured independently; full remote coverage must eventually reach 15,018 under healthy services, no detailed child DB inserts for archive mode, no missing local durable events. Financial results must match controlled baseline (148.21% rounded, 1,838 reported trades, all actual report/order/equity values verified). No unsafe reduction in data, history detail or durability.
 
-**Decisions pending:** cache storage/license/TTL, provider-specific tuning, finalization migration and batch profile require evidence and approval. This commit creates the plan only; no runtime code, configuration, migrations, dependencies or database changes. Source paths reviewed at baseline; refresh dev before implementation.
+**Decisions pending:** cache storage/license/TTL, provider-specific tuning, finalization migration and batch profile require evidence and approval. Recheck the current dev branch before each subsequent implementation phase.
+
+
+## Initial implementation
+
+The initialization summary reports provider HTTP requests, failures, reported response bytes, credential and authorization time, pagination waits, response transformations and normalization. These durations are summed across requests and can overlap. Candle fetch wall time measures the critical path separately. Set `BACKTEST_BENCHMARK_DATASET_DIGEST=true` when comparing controlled runs to record the SHA-256 of the aligned input and the time spent hashing it.
+
+The candle path merges already sorted warm-up and strategy data and keeps the strategy candle when source timestamps match. Alpaca pagination appends each page into a single per-symbol buffer. History retains its observed snapshots and public result validation while assembling result and outcome maps together. Report freshness now shares the existing metrics update, and equity batches check cancellation before each write.
+
+The SQLite summary reports IPC submissions and confirmed commits separately. Failed submissions with unknown outcomes remain unconfirmed. The append duration includes worker and IPC time, and the reported explicit checkpoint time is part of the space check. Allocation and reusable space are samples of the spool before writes. The archive worker reports confirmed publication progress and local reclamation with the same run ID as the execution logs. It estimates backlog age when retention is configured and reports retrying uploads separately from admission readiness.
+
+Exact-range caching requires provider entitlement and retention rules. Cold request-policy changes, shared caching, larger persistence changes and SQLite batch-profile tuning require the planned measurements or approvals. Native durability, exact readback, financial parity, controlled benchmarks and production rollout are pending.

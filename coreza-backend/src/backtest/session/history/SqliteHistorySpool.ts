@@ -247,6 +247,7 @@ class SqliteHistorySink implements HistorySink {
   private bytes = 0;
   private runBytes = 0;
   private sequence = 0;
+  private firstAcceptedAt?: number;
   private failed = false;
   private storageFailed = false;
   private incomplete = false;
@@ -255,6 +256,11 @@ class SqliteHistorySink implements HistorySink {
   private tail = Promise.resolve();
   private initialized = false;
   private drain?: Promise<void>;
+  private readonly sqliteMetrics: NonNullable<BacktestHistoryMetrics["sqlite"]> = {
+    transferredBytes: 0, workerAppendMs: 0, appendIpcMs: 0, spaceCheckMs: 0, checkpointMs: 0,
+    peakSampledAllocatedBytes: 0, peakSampledDatabaseBytes: 0, peakSampledWalBytes: 0,
+    peakSampledSharedMemoryBytes: 0, peakSampledReusableBytes: 0,
+  };
 
   constructor(
     private readonly metrics: BacktestHistoryMetrics,
@@ -262,13 +268,14 @@ class SqliteHistorySink implements HistorySink {
     private readonly signal: AbortSignal,
     private readonly binding: JournalBinding,
     private readonly begin: () => Promise<void>,
-    private readonly append: (sequence: number, count: number, payload: Uint8Array<ArrayBuffer>) => Promise<{ bytes: number; commitMs: number }>,
-    private readonly writeSeal: (complete: boolean) => Promise<JournalSeal>,
+    private readonly append: (sequence: number, count: number, payload: Uint8Array<ArrayBuffer>) => Promise<ReturnType<SqliteHistoryStore["append"]>>,
+    private readonly writeSeal: (complete: boolean) => Promise<ReturnType<SqliteHistoryStore["seal"]>>,
     private readonly maxRunBytes: number,
     private readonly release: () => void,
   ) {
     this.sourceEvents = metrics.expectedSourceEvents;
     metrics.sinkMode = "journal";
+    metrics.sqlite = this.sqliteMetrics;
     metrics.batchProfile = { name: "journal", rows: SQLITE_BATCH_ROWS, bytes: BATCH_BYTES, ageMs: BATCH_AGE_MS };
     metrics.effectiveBatchProfile = "journal";
     metrics.admissionMode = "actual";
@@ -299,6 +306,7 @@ class SqliteHistorySink implements HistorySink {
       if (frame.length + MAX_METADATA_BYTES > this.maxRunBytes - this.runBytes - this.bytes) {
         throw new HistoryAdmissionError("HISTORY_SPOOL_FULL", "This SQLite history run reached its byte limit.", 429);
       }
+      this.firstAcceptedAt ??= performance.now();
       this.frames.push(frame);
       this.bytes += frame.length;
       this.sequence++;
@@ -327,13 +335,16 @@ class SqliteHistorySink implements HistorySink {
     this.drain = this.schedule(async () => {
       if (this.storageFailed) return;
       if (!this.initialized) await this.initialize();
+      if (this.frames.length) this.metrics.drainFlushes++;
       await this.flush();
       const full = complete && !this.failed && !this.incomplete && !this.signal.aborted;
       const exact = this.sequence === this.sourceEvents;
       if (full && !exact) this.onFailure(new Error("SQLite history capture did not reach the expected source event count"));
       const sealing = performance.now();
-      this.seal = await this.writeSeal(full && exact);
+      const result = await this.writeSeal(full && exact);
+      this.seal = result.manifest;
       this.metrics.journalSealMs = performance.now() - sealing;
+      this.recordSpaceSample(result);
     }).catch(() => {}).finally(() => {
       this.frames = [];
       this.metrics.finalDrainMs += performance.now() - started;
@@ -387,19 +398,43 @@ class SqliteHistorySink implements HistorySink {
     this.frames = [];
     this.bytes = 0;
     this.metrics.submittedRows += count;
+    this.metrics.batchAttempts++;
+    this.metrics.largestBatchRows = Math.max(this.metrics.largestBatchRows, count);
+    this.sqliteMetrics.transferredBytes += payload.buffer.byteLength;
     const started = performance.now();
     try {
       const result = await this.append(first, count, payload);
+      const acknowledgedAt = performance.now();
+      this.sqliteMetrics.workerAppendMs += result.workerMs;
+      this.sqliteMetrics.appendIpcMs += Math.max(0, acknowledgedAt - started - result.workerMs);
+      this.recordSpaceSample(result);
+      this.metrics.acknowledgedBatches++;
+      this.metrics.firstHistoryAcknowledgedMs ??= acknowledgedAt - this.firstAcceptedAt!;
       this.runBytes += result.bytes;
       this.metrics.archiveRawBytes += result.bytes;
       this.metrics.journalSyncMs += result.commitMs;
       this.metrics.locallyDurableRows += count;
       this.metrics.acknowledgedRows += count;
     } catch (error) {
+      // Submitted rows remain unconfirmed when the worker cannot return a commit acknowledgement.
+      this.metrics.failedBatches++;
       this.storageFailed = true;
       throw error;
     } finally {
-      this.metrics.journalAppendMs += performance.now() - started;
+      const elapsed = performance.now() - started;
+      this.metrics.journalAppendMs += elapsed;
+      this.metrics.observeBatchLatency(elapsed);
     }
+  }
+
+  private recordSpaceSample({ space, spaceCheckMs, checkpointMs }: ReturnType<SqliteHistoryStore["seal"]> | ReturnType<SqliteHistoryStore["append"]>) {
+    const metrics = this.sqliteMetrics;
+    metrics.spaceCheckMs += spaceCheckMs;
+    metrics.checkpointMs += checkpointMs;
+    metrics.peakSampledAllocatedBytes = Math.max(metrics.peakSampledAllocatedBytes, space.allocatedBytes);
+    metrics.peakSampledDatabaseBytes = Math.max(metrics.peakSampledDatabaseBytes, space.databaseBytes);
+    metrics.peakSampledWalBytes = Math.max(metrics.peakSampledWalBytes, space.walBytes);
+    metrics.peakSampledSharedMemoryBytes = Math.max(metrics.peakSampledSharedMemoryBytes, space.sharedMemoryBytes);
+    metrics.peakSampledReusableBytes = Math.max(metrics.peakSampledReusableBytes, space.reusableBytes);
   }
 }

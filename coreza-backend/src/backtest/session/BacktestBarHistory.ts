@@ -1,5 +1,5 @@
 import { readNodeResult, stringifyNodeResult, toPublicNodeResult } from "../../contracts/nodeResult";
-import { createNodeOutcomes, type NodeResultObserver, type WorkflowExecutionResult } from "../../engine/types";
+import type { NodeResultObserver, WorkflowExecutionResult } from "../../engine/types";
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
 import { historyBarId, type BarRow, type EncodedHistoryRow, type HistorySink, type HistorySinkFactory } from "./history/HistorySink";
@@ -30,6 +30,18 @@ export class BacktestHistoryMetrics {
   journalAppendMs = 0;
   journalSyncMs = 0;
   journalSealMs = 0;
+  sqlite?: {
+    transferredBytes: number;
+    workerAppendMs: number;
+    appendIpcMs: number;
+    spaceCheckMs: number;
+    checkpointMs: number;
+    peakSampledAllocatedBytes: number;
+    peakSampledDatabaseBytes: number;
+    peakSampledWalBytes: number;
+    peakSampledSharedMemoryBytes: number;
+    peakSampledReusableBytes: number;
+  };
   readonly alignedTimestamps = { warmup: 0, strategy: 0 };
   readonly eligibleSymbolInvocations = { warmup: 0, strategy: 0 };
   readonly capturedSymbolInvocations = { warmup: 0, strategy: 0 };
@@ -180,15 +192,18 @@ export class BacktestBarCapture {
   result(status: BarStatus, error?: WorkflowExecutionResult["error"]): WorkflowExecutionResult {
     // Each stored snapshot already passed through the public JSON encoder in observe.
     // Recheck the envelope after parsing without walking the payload again.
-    const nodeResults = Object.fromEntries(Object.entries(this.nodeResults).map(([id, snapshot]) => [
-      id, toPublicNodeResult(readNodeResult(snapshot)),
-    ]));
+    const nodeResults = { ...this.nodeResults };
+    const nodeOutcomes: NonNullable<WorkflowExecutionResult["nodeOutcomes"]> = Object.create(null);
+    for (const id of Object.keys(nodeResults)) {
+      nodeResults[id] = toPublicNodeResult(readNodeResult(nodeResults[id]));
+      nodeOutcomes[id] = "executed";
+    }
     return {
       success: status === "success",
       resultFinalized: true,
       nodeResults,
       executionOrder: this.executionOrder,
-      nodeOutcomes: createNodeOutcomes(Object.keys(this.nodeResults), this.nodeResults, "skipped"),
+      nodeOutcomes,
       timing: this.timing,
       error: toPublicWorkflowRunError(error),
     };

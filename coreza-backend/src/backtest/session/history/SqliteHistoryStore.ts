@@ -81,10 +81,16 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
   const Sqlite = require("better-sqlite3") as typeof Database;
   const db = new Sqlite(join(directory, WINDOWS_HISTORY_DATABASE), { timeout: 0 });
   const pragma = (sql: string) => db.pragma(sql, { simple: true });
+  let checkpointMs = 0;
   const checkpoint = () => {
-    const [result] = db.pragma("wal_checkpoint(TRUNCATE)") as [{ busy: number }];
-    if (result?.busy !== 0) {
-      throw new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The SQLite journal checkpoint could not finish.");
+    const started = performance.now();
+    try {
+      const [result] = db.pragma("wal_checkpoint(TRUNCATE)") as [{ busy: number }];
+      if (result?.busy !== 0) {
+        throw new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The SQLite journal checkpoint could not finish.");
+      }
+    } finally {
+      checkpointMs += performance.now() - started;
     }
   };
   try {
@@ -183,11 +189,11 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
     let space = footprint();
     const extra = (cleanup ? WRITE_RESERVE : 2 * (payload + Math.ceil(payload / PAGE_BYTES) * 128 + WRITE_RESERVE))
       + 4 * space.unit;
-    if (fits(space, extra)) return;
+    if (fits(space, extra)) return space;
     if (space.walBytes && (!space.checkpointBytes || fits(space, 0))) {
       checkpoint();
       space = footprint();
-      if (fits(space, extra)) return;
+      if (fits(space, extra)) return space;
     }
     if (!cleanup) {
       reclaimPages(space);
@@ -198,6 +204,13 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
     if (space.free < BigInt(minFreeBytes) + BigInt(growth)) {
       throw new HistoryAdmissionError("HISTORY_DISK_LOW", "The Windows history volume is below its configured free-space reserve.", 429);
     }
+    return space;
+  }
+
+  function sampleSpace(space: ReturnType<typeof footprint>) {
+    const { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes } = space;
+    return { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes,
+      reusableBytes: Number(pragma("freelist_count")) * PAGE_BYTES };
   }
 
   const runQuery = db.prepare<[string], Run>("SELECT * FROM runs WHERE runId = ?");
@@ -263,18 +276,15 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
   }
 
   return {
-    checkSpace,
-    usage() {
-      const { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes } = footprint();
-      return { databaseBytes, walBytes, sharedMemoryBytes, rollbackBytes, allocatedBytes,
-        reusableBytes: Number(pragma("freelist_count")) * PAGE_BYTES };
-    },
+    checkSpace() { checkSpace(); },
+    usage() { return sampleSpace(footprint()); },
     begin(id: JournalBinding, sourceEvents: number | null) {
       if (runQuery.get(id.runId)) throw new HistoryAdmissionError("HISTORY_CONCURRENCY_LIMIT", "This run already has a local journal.", 409);
       checkSpace();
       insertRun.run(id.runId, id.workflowId, id.userId, id.generation, sourceEvents);
     },
     append(runId: string, firstSequence: number, count: number, payload: Uint8Array) {
+      const workerStarted = performance.now();
       const run = requiredRun(runId);
       if (run.sealed || run.reclaiming || run.events !== firstSequence || count < 1 || count > SQLITE_BATCH_ROWS
         || (run.sourceEvents !== null && firstSequence + count > run.sourceEvents)) throw sqliteHistoryCorruption();
@@ -285,19 +295,28 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
       if (frames.length > MAX_HISTORY_ROW_BYTES || footer.length > MAX_METADATA_BYTES
         || bytes > payload.buffer.byteLength - payload.byteOffset) throw sqliteHistoryCorruption();
       if (bytes > maxRunBytes - run.bytes) throw spoolFull();
-      checkSpace(bytes);
+      const checkpointBefore = checkpointMs;
+      const spaceStarted = performance.now();
+      const space = sampleSpace(checkSpace(bytes));
+      const spaceCheckMs = performance.now() - spaceStarted;
       const raw = Buffer.from(payload.buffer, payload.byteOffset, bytes);
       footer.copy(raw, frames.length);
       const started = performance.now();
       commitBlock(run, count, raw);
-      return { bytes, commitMs: performance.now() - started };
+      const finished = performance.now();
+      return { bytes, commitMs: finished - started, workerMs: finished - workerStarted,
+        spaceCheckMs, checkpointMs: checkpointMs - checkpointBefore, space };
     },
     seal(runId: string, complete: boolean) {
       const run = requiredRun(runId);
       if (run.reclaiming || run.sealed || (complete && run.events !== run.sourceEvents)) throw sqliteHistoryCorruption();
-      checkSpace();
+      const checkpointBefore = checkpointMs;
+      const spaceStarted = performance.now();
+      const space = sampleSpace(checkSpace());
+      const spaceCheckMs = performance.now() - spaceStarted;
       writeSeal.run(complete ? "complete" : "incomplete", runId);
-      return journalManifest(binding(run), run.segments, run.events, complete, run.sourceEvents);
+      return { manifest: journalManifest(binding(run), run.segments, run.events, complete, run.sourceEvents),
+        spaceCheckMs, checkpointMs: checkpointMs - checkpointBefore, space };
     },
     list(after: string) { return findRuns.all(after); },
     run(runId: string) {

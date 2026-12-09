@@ -54,6 +54,39 @@ If local raw spooling, at five runs/day and 100% FULL, average 7.26 MB/s incomin
 
 ## 4. Target architecture and shared contracts
 
+### Visual architecture
+
+The diagram below reproduces the architecture from the supplied screenshot, with the HistoryReadService and UI completed from the plan. Candidate A and Candidate B are alternatives to benchmark, not two required production pipelines.
+
+```mermaid
+flowchart TD
+    FE["Coreza Frontend"] --> API["Coreza API<br/>Authentication · Admission · User quotas"]
+    API --> LIVE["Live Trading Service<br/>Orders, fills, OMS and broker connections<br/>Isolated from backtest workload"]
+    API --> Q["BullMQ<br/>Backtest scheduling"]
+    Q --> POOL["Backtest Worker Pool<br/>W1 · W2 · W3"]
+    POOL --> CAP["Shared History Capture &amp; Sink<br/>Preserve complete original node outputs"]
+    CAP --> A["Candidate A<br/>Direct compressed archive upload"]
+    CAP --> B["Candidate B<br/>Durable journal + independent uploader"]
+    A --> DEC{"Select based on benchmarks"}
+    B --> DEC
+    DEC --> FORMAT["Shared Archive Format<br/>Independent GZIP or Zstandard blocks"]
+    FORMAT --> OBJ["Object Storage<br/>Compressed child-run payloads"]
+    FORMAT --> SQL["PostgreSQL<br/>Parent runs and compact archive metadata"]
+    OBJ --> READ["HistoryReadService<br/>Indexed range retrieval · Authorization · Bounded cache"]
+    SQL --> READ
+    READ --> UI["Existing Execution History UI"]
+
+    classDef neutral fill:#29313a,stroke:#64748b,color:#fff;
+    classDef isolated fill:#133b30,stroke:#39866b,color:#fff;
+    classDef choice fill:#263650,stroke:#647fa8,color:#fff;
+    class FE,API,POOL,CAP,FORMAT,READ,UI neutral;
+    class LIVE isolated;
+    class A,B,DEC choice;
+```
+
+The visual flow is conceptual: both candidate transports use the common block/archive format; encoding happens before remote payload upload, and PostgreSQL publication is fenced and conditional on verified object durability. The live trading branch does not pass through the backtest history sink.
+
+
 ```text
 React frontend -> API / authorization / admission -> BullMQ backtest queue (future)
                                          |                     |

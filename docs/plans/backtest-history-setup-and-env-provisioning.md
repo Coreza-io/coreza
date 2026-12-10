@@ -2,6 +2,8 @@
 
 **Status:** implementation plan only. **Target:** dev. **Reviewed baseline:** `f5fd38907375bcaaf93fd6c199696bf8f6c4d2ed` (merged PR #1029). Related: [Windows journal W5 validation](backtest-history-windows-journal-w5-validation.md), [Windows implementation plan](backtest-history-windows-journal-w2-w5-implementation.md), [next performance optimization](backtest-next-performance-optimization.md), [setup guide](../SETUP.md).
 
+> **Journal-only cutover update:** The later [journal-only architecture plan](backtest-history-journal-only-cutover.md) supersedes this document's mode selection, database default, direct archive option and fallback-mode sections at the gated cutover. Keep S1 environment preservation, secure provisioning, stable spool identity, runtime validation and upgrade/recovery safeguards. Do not implement a new mode chooser for the journal-only target. Current runtime remains unchanged until the cutover and W5 gates pass.
+
 ## 1. Goal and scope
 
 A user installing Coreza through setup.exe or `node setup/setup.js` should not have to manually run PowerShell commands to create a native Windows history journal, adjust its ACLs, generate a spool UUID, or edit all journal environment values. The installer should provision and validate a secure local spool when the user explicitly selects journal mode, and preserve existing configuration and pending history on reruns and upgrades.

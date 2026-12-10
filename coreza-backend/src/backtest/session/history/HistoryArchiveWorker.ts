@@ -114,7 +114,10 @@ export async function startBacktestHistoryArchive(): Promise<void> {
     }
   }
 
-  if (spoolConfig || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
+  // Preserve maintenance for installations whose retired direct writer may
+  // have left a published prefix or unreleased archive reservations.
+  const legacyDirectCleanup = process.env.BACKTEST_HISTORY_SINK === "direct_archive";
+  if (spoolConfig || legacyDirectCleanup || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
     try {
       const { error } = await journalDb.from("backtest_history_archives").select("source_events,quota_blocked").limit(0)
         .abortSignal(AbortSignal.timeout(10_000));
@@ -254,6 +257,7 @@ class HistoryArchiveWorker {
   }
 
   private async sweepLocal(spool: LocalHistorySpool, signal: AbortSignal): Promise<void> {
+    if (spaceError && !signal.aborted) await checkAdmissionSpace(spool).catch(() => {});
     const runs = this.runs ??= spool.inactiveRuns(runId => {
       if (!signal.aborted) logger.warn({ runId }, "Acknowledged backtest journal cleanup will retry");
     });

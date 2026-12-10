@@ -138,23 +138,30 @@ export class HistoryJournalSpool implements LocalHistorySpool {
     try {
       for await (const entry of await opendir(config.directory)) {
         if (entry.name === OWNER) continue;
-        if (entry.isDirectory() && entry.name.endsWith(".acked") && journalUuid(entry.name.slice(0, -6))) {
+        const acknowledged = entry.name.endsWith(".acked");
+        const runId = acknowledged ? entry.name.slice(0, -6) : entry.name;
+        if (!entry.isDirectory() || !journalUuid(runId)) {
+          throw new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The journal root contains unexpected entries. Use the assigned journal directory.");
+        }
+        const directory = join(config.directory, entry.name);
+        if (!identified) {
+          // Never claim a populated volume or resume its reclaims without proof of identity.
+          if (acknowledged) {
+            throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "Restore the original volume UUID before resuming acknowledged journal cleanup.");
+          }
+          await privateDirectory(directory);
+          await readJournalBinding(directory, runId, config.spoolId).catch(() => {
+            throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "Verify the original UUID of the populated journal volume before opening it.");
+          });
+        }
+        if (acknowledged) {
           await spool.removeAcknowledged(entry.name);
           continue;
         }
-        if (!entry.isDirectory() || !journalUuid(entry.name)) {
-          throw new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The journal root contains unexpected entries. Use the assigned journal directory.");
-        }
         try {
-          const directory = join(config.directory, entry.name);
           // Establish the spool budget before the worker can stage recovery copies.
           const bytes = await journalDiskBytes(directory);
           spool.usedBytes += bytes;
-          if (!identified) {
-            await readJournalBinding(directory, entry.name, config.spoolId).catch(error => {
-              if (error.code !== "ENOENT") throw error;
-            });
-          }
         } catch (error) {
           if (!identified || !onCorrupt) throw error;
           spool.corrupt = true;
@@ -244,6 +251,9 @@ export class HistoryJournalSpool implements LocalHistorySpool {
   get corruption(): HistoryAdmissionError | undefined { return this.corrupt ? journalCorruption() : undefined; }
 
   async checkAdmissionSpace(): Promise<void> {
+    if (this.usedBytes >= this.options.maxSpoolBytes) {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_FULL", "The journal spool has reached its byte limit. Wait for archival or clear old history.", 429);
+    }
     await this.checkFreeSpace(2 * MAX_METADATA_BYTES);
   }
 

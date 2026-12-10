@@ -118,13 +118,17 @@ function renderEnv(contents, updates, caseInsensitive) {
   }
 
   const parsed = parseEnv(rendered, caseInsensitive);
-  if (Object.keys(parsed).length !== Object.keys(expected).length ||
-      Object.entries(expected).some(([key, value]) => parsed[key] !== value)) {
+  if (!sameAssignments(expected, parsed)) {
     throw new Error("An environment file did not round-trip through dotenv. Review its formatting before rerunning setup.");
   }
   if (normalize(contents) === rendered) return contents;
   if (contents.includes("\r\n")) return rendered.replace(/\n/g, "\r\n");
   return rendered;
+}
+
+function sameAssignments(expected, actual) {
+  return Object.keys(actual).length === Object.keys(expected).length &&
+    Object.entries(expected).every(([key, value]) => Object.hasOwn(actual, key) && actual[key] === value);
 }
 
 function renderServiceEnv(snapshot, template, updates) {
@@ -139,8 +143,14 @@ function renderBackendEnv(snapshot, template, updates, removeRetired) {
   if (removeRetired) {
     const contents = normalize(snapshot.contents).replace(assignment, (line, prefix, name, suffix) =>
       retiredHistoryKeys.includes(envKey(name, windows)) ? prefix + suffix : line);
+    const values = parseEnv(contents, windows);
+    const expected = { ...snapshot.values };
+    for (const key of retiredHistoryKeys) delete expected[key];
+    if (!sameAssignments(expected, values)) {
+      throw new Error("Could not preserve backend settings when removing retired history keys. Review .env formatting.");
+    }
     source = { contents: snapshot.contents.includes("\r\n") ? contents.replace(/\n/g, "\r\n") : contents,
-      values: parseEnv(contents, windows) };
+      values };
   }
   const rendered = renderServiceEnv(source, template, updates);
   if (removeRetired && retiredHistoryKeys.some(key => Object.hasOwn(parseEnv(rendered, windows), key))) {

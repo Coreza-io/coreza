@@ -60,7 +60,9 @@ runs and financial reports remain available independently of journal readiness.
 
 The journal-only cutover requires the [native W5 and rollout gates](plans/backtest-history-journal-only-cutover.md).
 Keep legacy archive recovery and readers until existing data has been reviewed
-under the cutover plan.
+under the cutover plan. During the drain, set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`
+on deployments recovering legacy direct archives without a local journal. Compose
+uses this setting from the root `.env`.
 
 ## Fresh Supabase project
 

@@ -25,6 +25,7 @@ WITH required_tables(name) AS (
     ('validate_reporting_scope()'), ('mirror_backtest_reporting()'),
     ('claim_reporting_activation(uuid,uuid,uuid,bigint)'),
     ('capture_workflow_version(uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean)'),
+    ('start_backtest_history_run(uuid,uuid,uuid)'),
     ('clear_backtest_execution_history(uuid,uuid,uuid)'),
     ('clear_live_execution_history(uuid,uuid,uuid)'),
     ('clear_backtest_execution_history_batch(uuid,uuid,uuid)'),
@@ -141,7 +142,9 @@ WITH required_tables(name) AS (
 ), archive_functions(signature) AS (
   VALUES ('open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer,bigint,bigint)'),
     ('finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb,integer)'),
-    ('recover_abandoned_direct_history()')
+    ('claim_backtest_history_pack(uuid,uuid,uuid,jsonb,uuid,bigint,uuid)'),
+    ('publish_backtest_history_pack(uuid,uuid,uuid,integer,uuid,timestamptz,uuid)'),
+    ('recover_abandoned_direct_history()'), ('expire_backtest_history_archives()')
 ), archive_missing(name) AS (
   SELECT 'table:public.' || name FROM (VALUES ('backtest_history_archives'),
     ('backtest_history_archive_usage'), ('backtest_history_archive_segments'), ('backtest_history_archive_events')) a(name)
@@ -149,6 +152,12 @@ WITH required_tables(name) AS (
   UNION ALL
   SELECT 'RPC:public.' || signature FROM archive_functions
   WHERE pg_catalog.to_regprocedure('public.' || signature) IS NULL
+  UNION ALL
+  SELECT 'RPC grants:public.' || a.signature FROM archive_functions a
+  JOIN pg_catalog.pg_proc p ON p.oid = pg_catalog.to_regprocedure('public.' || a.signature)
+  WHERE NOT pg_catalog.has_function_privilege('service_role',p.oid,'EXECUTE')
+    OR pg_catalog.has_function_privilege('authenticated',p.oid,'EXECUTE')
+    OR pg_catalog.has_function_privilege('anon',p.oid,'EXECUTE')
   UNION ALL
   SELECT 'private bucket:backtest-history'
   WHERE NOT EXISTS (SELECT 1 FROM storage.buckets WHERE id = 'backtest-history' AND public = false)

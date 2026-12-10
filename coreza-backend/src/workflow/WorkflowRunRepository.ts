@@ -351,8 +351,9 @@ export class WorkflowRunRepository {
     return 0;
   }
 
-  async cancelActiveRuns(workflowId: string) {
-    const { data, error } = await (supabase.from("workflow_runs") as any)
+  async cancelActiveRuns(workflowId: string): Promise<void> {
+    // A returned representation reapplies the JSON filter to the UPDATE's returned columns.
+    const { error } = await (supabase.from("workflow_runs") as any)
       .update({
         status: "cancelled",
         completed_at: new Date().toISOString(),
@@ -362,14 +363,11 @@ export class WorkflowRunRepository {
       .is("scope_snapshot->>backtestParentRunId", null)
       // Started backtests with history must drain before their terminal transition.
       .or(WITHOUT_STARTED_BAR_HISTORY)
-      .in("status", ["running", "queued"])
-      .select("id");
+      .in("status", ["running", "queued"]);
 
     if (error) {
       throw createError("Failed to cancel workflow runs", 500);
     }
-
-    return data?.length || 0;
   }
 
   async cancelActiveBacktests(workflowId: string) {

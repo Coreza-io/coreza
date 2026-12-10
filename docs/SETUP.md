@@ -34,7 +34,9 @@ runs and financial reports remain available independently of journal readiness.
 - For noninteractive native setup, set `COREZA_SETUP_HISTORY=auto` on Linux or
   `COREZA_SETUP_HISTORY=experimental` on Windows to approve provisioning and
   the starter limits of 2 GiB per spool, 512 MiB per run, a 256 MiB free-space
-  reserve and 4 GiB per account for remote archives. Use
+  reserve and 4 GiB per account for remote archives. Fresh native journal
+  provisioning also defaults to remote cleanup enabled and 7-day retention
+  for new archives. The benchmark dataset digest is disabled by default. Use
   `COREZA_SETUP_HISTORY_DIR` for a new dedicated absolute path under an existing
   trusted parent. Use `COREZA_SETUP_HISTORY=off` to skip local preflight and keep
   detailed history off. Native macOS can use a supported Linux container for
@@ -45,7 +47,9 @@ runs and financial reports remain available independently of journal readiness.
   Keep the original directory, UUID, limits and installer provisioning record
   during upgrades. Setup removes retired writer settings only after the journal
   preflight succeeds. Remove retired shell overrides before rerunning setup.
-  Leave retention unset unless a retention policy has been approved.
+  Existing explicit settings are preserved. For an existing or adopted spool,
+  unset retention remains unset; setup does not introduce an expiry policy
+  during an upgrade. To change retention, configure it explicitly.
 - For an existing Supabase project that lacks the archive schema, inspect its
   schema and migration ledger before applying the [archive migration](../supabase/migrations/20261209090000_backtest_history_archive.sql)
   through the existing-project procedure. Setup checks the archive contract when

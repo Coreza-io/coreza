@@ -173,6 +173,7 @@ export function readSegment(
 }
 
 const encodedBrand: unique symbol = Symbol("encoded history row");
+const nodeResultsPrefix = ',"nodeResults":{';
 export type EncodedHistoryRow = Readonly<{ [encodedBrand]: true; bytes: number }>;
 export type CapturedHistoryResult = Omit<WorkflowExecutionResult, "nodeResults"> & {
   nodeResults: Readonly<Record<string, JournalNodeSnapshot>>;
@@ -256,6 +257,7 @@ export function encodeCapturedJournalRow(
   }
 
   const timings = metrics?.serializationTimings;
+  let metadataRangeError = false;
   if (!useReference) {
     const started = timings ? performance.now() : 0;
     let envelope: ReturnType<typeof encodeJournalMetadata> = undefined;
@@ -263,6 +265,7 @@ export function encodeCapturedJournalRow(
       envelope = encodeJournalMetadata(fields, success, resultFinalized, resultFields, error_message);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
+      metadataRangeError = true;
     }
     if (timings) timings.metadataEncodingMs += performance.now() - started;
     if (envelope) {
@@ -279,11 +282,17 @@ export function encodeCapturedJournalRow(
     nodeResults: Object.fromEntries(entries.map(([id, snapshot]) => [id, materializeJournalNode(snapshot)])),
     ...resultFields,
   };
-  let json: string;
-  try {
-    json = journalRowJson({ ...fields, result: materialized, error_message });
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
+  let json: string | undefined;
+  // A RangeError while serializing the metadata at the original wrapper depth
+  // already counts as the first attempt. Retry only with the legacy projection.
+  if (!metadataRangeError) {
+    try {
+      json = journalRowJson({ ...fields, result: materialized, error_message });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
+  if (json === undefined) {
     if (metrics) metrics.referenceEncodingRangeErrorRetries++;
     // Preserve the legacy deep-output diagnostics and rejection behavior.
     json = journalRowJson({ ...fields, result: serializeWorkflowRunResult(materialized), error_message });
@@ -319,8 +328,10 @@ function encodeJournalMetadata(
   const tail = nested.slice(nestedPrefix.length, -2);
   const prefix = `${row.slice(0, -1)}${row.length > 2 ? "," : ""}"result":${result.slice(0, -1)}`;
   const suffix = `${tail ? "," + tail : ""}},"error_message":${JSON.stringify(errorMessage)}}`;
-  const metadata: unknown = JSON.parse(prefix + suffix);
-  return { prefix, suffix, metadata };
+  // Include the closing brace of the node map and the two-byte legacy bound.
+  const baseBytes = Buffer.byteLength(prefix) + nodeResultsPrefix.length + Buffer.byteLength(suffix) + 3;
+  if (baseBytes > MAX_HISTORY_ROW_BYTES) throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
+  return { prefix, suffix, baseBytes };
 }
 
 function spliceJournalNodes(
@@ -328,12 +339,9 @@ function spliceJournalNodes(
   timings?: BacktestHistoryMetrics["serializationTimings"],
 ): EncodedHistoryRow {
   const started = timings ? performance.now() : 0;
-  const { prefix, suffix, metadata } = envelope;
-  const nodeField = ',"nodeResults":{';
-  const parts = [prefix, nodeField];
-  // Include the node-map closing brace and two bytes for the legacy row bound.
-  let bytes = Buffer.byteLength(prefix) + nodeField.length + Buffer.byteLength(suffix) + 3;
-  if (bytes > MAX_HISTORY_ROW_BYTES) throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
+  const { prefix, suffix, baseBytes } = envelope;
+  const parts = [prefix, nodeResultsPrefix];
+  let bytes = baseBytes;
   for (const [id, snapshot] of entries) {
     const key = JSON.stringify(id);
     const separator = parts.length > 2 ? "," : "";
@@ -343,10 +351,14 @@ function spliceJournalNodes(
   }
   parts.push("}", suffix, "\n");
   const json = parts.join("");
+  const metadataStarted = timings ? performance.now() : 0;
+  // Parse only the metadata after the full row has passed the byte bound.
+  const metadata: unknown = JSON.parse(prefix + suffix);
   const bufferStarted = timings ? performance.now() : 0;
   const frame = Buffer.from(json);
   if (timings) {
-    timings.fragmentAssemblyMs += bufferStarted - started;
+    timings.fragmentAssemblyMs += metadataStarted - started;
+    timings.metadataEncodingMs += bufferStarted - metadataStarted;
     timings.utf8BufferMs += performance.now() - bufferStarted;
   }
   // Validate the actual serialized metadata separately from the checked snapshots.

@@ -15,7 +15,11 @@ import { performance } from "perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataService";
 import { LOG } from "../../utils/logging";
-import { LIVE_TIMING_ENABLED, observeLive, observeEpoch, orderSubmitHttp, orderStage, liveSignalToSubmit, liveReceiptToSubmit, countLive, type LiveExecutionTiming } from "../../utils/liveTiming";
+import {
+  LIVE_TIMING_ENABLED, observeLive, observeEpoch, orderSubmitHttp, orderStage, liveSignalToSubmit,
+  liveReceiptToSubmit, liveOrderDecision, liveOrderDecisionToSubmit, countLive, markLiveTrace,
+  type LiveExecutionTiming,
+} from "../../utils/liveTiming";
 import { historicalRowCount, safeToolError, toolInputFields, traceToolHttp, ToolExecutionTrace } from "../../utils/toolExecutionLog";
 import {
   getBrokerConfig,
@@ -49,6 +53,7 @@ const disabledTradeTiming = {
   mark: (_phase: string) => {},
   wrap: (client: typeof axios) => client,
   source: (_name: string, _source: unknown) => {},
+  orderDecision: () => {},
   credentialLookup: undefined,
   finish: (_fields: Record<string, unknown>) => {},
 };
@@ -68,6 +73,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
   let httpMs = 0;
   let httpRequestCount = 0;
   let httpFailureCount = 0;
+  let orderDecisionAt: number | undefined;
   const mark = (next: string) => {
     const now = performance.now();
     const elapsed = now - phaseStarted;
@@ -109,13 +115,19 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       }
       throw error;
     } finally {
-      const elapsedMs = performance.now() - begin;
+      const finishedAt = performance.now();
+      const elapsedMs = finishedAt - begin;
       httpMs += elapsedMs;
       if (historical) historical.httpMs += elapsedMs;
       // Observe after capturing the request interval so collector work is not HTTP latency.
       if (firstSubmission && liveTiming) {
+        markLiveTrace(liveTiming, "brokerDispatch", begin);
+        markLiveTrace(liveTiming, "brokerRequestSettled", finishedAt);
         observeLive(liveSignalToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - liveTiming.executionStartedAt) / 1000);
         observeEpoch(liveReceiptToSubmit, "receipt_to_submit", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, submissionEpoch, liveTiming.eventKind, "submitted");
+        if (orderDecisionAt !== undefined) {
+          observeLive(liveOrderDecisionToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - orderDecisionAt) / 1000);
+        }
       }
       if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome }, elapsedMs / 1000);
     }
@@ -142,6 +154,13 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     },
     mark,
     wrap,
+    orderDecision: () => {
+      if (!measure || !liveTiming) return;
+      orderDecisionAt = performance.now();
+      const decisionEpoch = Date.now();
+      markLiveTrace(liveTiming, "orderDecision", orderDecisionAt);
+      observeEpoch(liveOrderDecision, "receipt_to_order_decision", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, decisionEpoch, liveTiming.eventKind, "intent_selected");
+    },
     source: (name: string, source: unknown) => { if (enabled && LOG) sources[name] = source; },
     credentialLookup: enabled && LOG ? (event: CredentialLookupEvent) => {
       credentialLookups.push(event);
@@ -186,9 +205,11 @@ export class BrokerExecutor implements INodeExecutor {
     context?: any,
   ): Promise<NodeResult> {
     const orderOperation = ["place_order", "close_position"].includes(node.values?.operation);
+    const liveTiming: LiveExecutionTiming | undefined = orderOperation ? context?.liveTiming : undefined;
+    if (liveTiming) liveTiming.orderRequested = true;
     const historical: HistoricalFetchMetrics | undefined = node.values?.operation === "get_candle"
       ? context?.historicalFetch : undefined;
-    const timing = createBrokerTiming(orderOperation && (LOG || LIVE_TIMING_ENABLED), orderOperation ? context?.liveTiming : undefined, historical);
+    const timing = createBrokerTiming(orderOperation && (LOG || LIVE_TIMING_ENABLED), liveTiming, historical);
     let timingStatus = "error";
     const startTime = Date.now();
     let idempotencyKey: string | null = null;
@@ -323,7 +344,9 @@ export class BrokerExecutor implements INodeExecutor {
             }
           }
 
+          timing.orderDecision();
           await cacheOrderIntent(userId, workflowId, idempotencyKey, broker);
+          markLiveTrace(liveTiming, "intentCacheWritten");
         }
         resolvedParams._idempotencyKey = idempotencyKey;
       }
@@ -602,6 +625,7 @@ export class BrokerExecutor implements INodeExecutor {
       const unresolvedClientOrderId = error instanceof OrderSubmissionUnknownError
         ? error.clientOrderId : acknowledgedClientOrderId;
       if (unresolvedClientOrderId) {
+        timingStatus = "unknown";
         // Do not release the pending intent/owner for a possibly accepted order.
         return resultFailure(
           `Order submission requires reconciliation for client order ID ${unresolvedClientOrderId}. Check the exchange before submitting again.`,

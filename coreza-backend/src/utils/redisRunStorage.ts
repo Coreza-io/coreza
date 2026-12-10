@@ -97,7 +97,7 @@ export async function updateRunStatusInRedis(
   metadata?: {
     variableRevision?: string;
   },
-): Promise<void> {
+): Promise<boolean> {
 
   const updates: Record<string, string> = {
     status,
@@ -118,13 +118,16 @@ export async function updateRunStatusInRedis(
   }
 
   const runKey = RedisKeys.userRun(userId, runId);
+  let written = true;
   if (updates.completed_at) {
-    await RedisOps.pipeline().hset(runKey, updates).expire(runKey, RUN_TTL_SECONDS).exec();
+    const results = await RedisOps.pipeline().hset(runKey, updates).expire(runKey, RUN_TTL_SECONDS).exec();
+    written = results?.length === 2 && results.every(([error]) => !error) && results[1][1] === 1;
   } else {
     await RedisOps.hset(runKey, updates);
   }
 
   logger.debug({ runId, status }, "Updated run status in Redis");
+  return written;
 }
 
 /**

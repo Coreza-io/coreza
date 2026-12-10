@@ -9,7 +9,7 @@
  */
 
 import { getRedisCache } from "../config/redis";
-import { timingNow, observeStage, countLive } from "../utils/liveTiming";
+import { timingNow, observeStage, countLive, observeLive, liveIndicatorDirtyKeys } from "../utils/liveTiming";
 import { buildIndicatorKey } from "../utils/executionKey";
 export { buildIndicatorKey } from "../utils/executionKey";
 import {
@@ -224,6 +224,7 @@ export class IndicatorStateManager {
 
   async flushToRedis(): Promise<void> {
     this.lastFlushOutcome = "empty";
+    if (this.measureLive) observeLive(liveIndicatorDirtyKeys, {}, this.dirtyKeys.size);
     if (this.dirtyKeys.size === 0) return;
     this.lastFlushOutcome = "error";
 

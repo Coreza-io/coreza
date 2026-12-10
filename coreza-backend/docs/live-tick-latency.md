@@ -4,12 +4,12 @@ Set the existing `LOG_LEVEL=debug` in the API and market-stream service, then re
 both. This enables application logging and latency diagnostics together; there is
 no separate timing-enable setting. Metrics use the existing Prometheus scrape
 endpoints. Unset/non-debug log levels keep both logging and timing observations off;
-there are no telemetry network calls or per-tick tracing IDs. One correlation
-generation is allocated per gateway, alongside the existing sequence/domain.
+collection requires no additional network calls. One correlation generation is
+allocated per gateway, alongside the existing sequence/domain.
 
 ## Measurements
 
-All histogram units are seconds. Local elapsed times use `performance.now()`.
+Latency histogram units are seconds. Local elapsed times use `performance.now()`.
 The new metric families have sub-millisecond/millisecond buckets and bounded
 labels; existing metric names, bucket layouts and cumulative node timing remain
 unchanged. Do not interpret existing cumulative node averages as one tick's time.
@@ -24,12 +24,18 @@ unchanged. Do not interpret existing cumulative node averages as one tick's time
 | `coreza_live_receipt_to_decision_seconds` | Gateway receipt (bar eligibility for aggregated bars) to engine completion |
 | `coreza_live_receipt_to_submit_seconds` | Gateway receipt (bar eligibility for aggregated bars) to the first submission attempt |
 | `coreza_live_signal_to_submit_seconds` | Execution start to the first submission attempt |
+| `coreza_live_stream_to_read_seconds` | Estimated Redis stream append to the runner's batch receipt, with `new` and `reclaimed` samples |
+| `coreza_live_receipt_to_order_decision_seconds` | Gateway receipt (bar eligibility for aggregated bars) to the order node selecting an intent cache write after its idempotency lookup |
+| `coreza_live_order_decision_to_submit_seconds` | That selection to the first submission attempt when both occur in the same invocation |
+| `coreza_live_runner_by_order_path_seconds` | Runner cycle by provider, event kind, dynamic engine, disposition and observed order path |
+| `coreza_live_history_publish_delay_seconds` | Redis run completion timestamp to a successful SQL upsert response for stream runs |
+| `coreza_live_indicator_dirty_keys` | Count of dirty indicator keys at each flush attempt, including empty attempts |
 
 `coreza_live_stage_seconds` separates subscriber queue wait,
 XADD round trip, stream read, batch parsing/wait, run creation/admission, node work,
 result building, immediate indicator writes, indicator serialization/flush/write,
-outcome write and ACK. These stages can overlap/nest; do not sum them or their
-percentiles. Stream-read time includes idle blocking and error backoff, so it is
+outcome write, ACK and SQL upsert for batches containing stream runs. These stages
+can overlap or nest, so keep their percentiles separate. Stream-read time includes idle blocking and error backoff, so it is
 not an engine latency. Runner-cycle time excludes stream reads and batch parsing;
 include them when interpreting sustained throughput.
 
@@ -80,6 +86,12 @@ classification. Request sums and operation wall times remain distinct.
 HTTP/phase measurements also cover manual orders and child invocations without
 runner timing context. Signal/receipt-to-submit requires that context; distributed
 children do not automatically share their parent's first-submission observation.
+The order decision boundary measures the broker node's cache-write selection.
+The earlier strategy signal and any separate portfolio or risk decision have
+their own execution boundaries. The runner groups events as `submitted` when it
+observes a broker request, `order_node` when it observes an order node without a
+request, and `unobserved` when neither was visible in its context. The order
+counter's `unknown` disposition counts the broker's existing reconciliation result.
 
 `coreza_live_events_total` exposes delivery, append, runner, outcome-write, ACK
 and order dispositions. `coreza_live_ingress_queue_events` counts waiting live
@@ -90,12 +102,23 @@ Runner-cycle outcomes distinguish admission-command, outcome-write and ACK error
 from successful completion; execution outcomes remain the engine's own result.
 Queue/admission samples use captured execution-start timestamps and are emitted
 after execution settles, without counting collector work in those boundaries.
+Outcome writes report `command_error` for incomplete terminal Redis pipelines.
+Successful Redis command replies describe write completion. A durability guarantee
+requires a separately defined persistence and failover policy.
+
+Set `LIVE_TIMING_TRACE_SAMPLE_RATE` in the API to a fraction such as `0.01` to
+sample runner traces while debug logging is enabled. It defaults to `0`. Keep
+the logs private. Each trace includes activation, run and stream entry IDs,
+selected epoch times and monotonic stage offsets from runner start. It carries
+no order or event payload. The broker offsets record the first observed stamp
+for each stage, which may span different invocations in workflows with multiple
+order nodes. Use the same-invocation histogram for decision-to-submit latency.
 
 ## Clock estimates
 
 Cross-clock histograms remain unavailable until an operator sets
-`LIVE_TIMING_CLOCKS_VERIFIED=true` after checking gateway/runner epoch clocks and
-Redis time outside the event path. Record the uncertainty with the benchmark;
+`LIVE_TIMING_CLOCKS_VERIFIED=true` after checking gateway/runner and sync-worker
+epoch clocks and Redis time outside the event path. Record the uncertainty with the benchmark;
 invalidate this setting when clock health changes. No automatic clock-health
 verification is implied by the setting. Redis stream-ID time is a millisecond
 estimate and can be distorted by rollback/prior future IDs. Never use these

@@ -4,7 +4,9 @@ import { LOG } from "./logging";
 // Reuse the existing startup logging switch; no separate timing-enable setting.
 export const LIVE_TIMING_ENABLED = LOG;
 const clocksVerified = process.env.LIVE_TIMING_CLOCKS_VERIFIED === "true";
+const traceRate = Number(process.env.LIVE_TIMING_TRACE_SAMPLE_RATE ?? 0);
 const buckets = [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
+const queueAgeBuckets = [...buckets, 60, 120, 300, 900, 3600, 86400];
 export type LiveEventKind = "tick" | "bar" | "aggregated_bar" | "order" | "other";
 // Wire contract mirrored in market-stream-service/src/utils/liveTiming.ts.
 export interface LiveTimingEnvelope {
@@ -19,8 +21,30 @@ export interface LiveExecutionTiming {
   executionStartedAt: number;
   executionStartedEpoch: number;
   ingress?: LiveTimingEnvelope;
+  orderRequested?: boolean;
   submitted: boolean;
   outcome: string;
+  trace?: LiveTrace;
+}
+
+type LiveTraceStage = "admissionWriteSettled" | "executionStart" | "orderDecision" | "intentCacheWritten" |
+  "brokerDispatch" | "brokerRequestSettled" | "executionSettled" | "outcomeWriteSettled" | "ackSettled";
+interface LiveTrace {
+  runId?: string;
+  marks: Partial<Record<LiveTraceStage, number>>;
+}
+
+export function sampleLiveTrace(): LiveTrace | undefined {
+  if (LIVE_TIMING_ENABLED && traceRate > 0 && traceRate <= 1 && Math.random() < traceRate) return { marks: {} };
+}
+
+export function markLiveTrace(timing: LiveExecutionTiming | undefined, stage: LiveTraceStage, at?: number): void {
+  if (timing?.trace) timing.trace.marks[stage] ??= (at ?? timingNow()) - timing.startedAt;
+}
+
+export function liveProvider(orderingDomain: string): string {
+  const provider = orderingDomain.split(/[_:]/, 1)[0];
+  return ["alpaca", "binance", "dhan", "schwab"].includes(provider) ? provider : "other";
 }
 
 const barTypes = new Set(["bar", "kline", "daily_bar", "continuousKline"]);
@@ -44,6 +68,12 @@ export const liveRunnerCycle = histogram("coreza_live_runner_cycle_seconds", "Pe
 export const liveReceiptToDecision = histogram("coreza_live_receipt_to_decision_seconds", "Approximate Coreza receipt (bar eligibility for aggregated bars) to engine completion");
 export const liveReceiptToSubmit = histogram("coreza_live_receipt_to_submit_seconds", "Approximate Coreza receipt (bar eligibility for aggregated bars) to first submission request");
 export const liveSignalToSubmit = histogram("coreza_live_signal_to_submit_seconds", "Execution start to first submission request; nested within execution");
+export const liveOrderDecision = histogram("coreza_live_receipt_to_order_decision_seconds", "Approximate gateway receipt (bar eligibility for aggregated bars) to selection of an order intent cache write");
+export const liveOrderDecisionToSubmit = histogram("coreza_live_order_decision_to_submit_seconds", "Selection of an order intent cache write to the first submission request for the same invocation");
+export const liveStreamToRead = new client.Histogram({ name: "coreza_live_stream_to_read_seconds", help: "Approximate Redis stream append to runner read or reclaim; requires verified clocks", buckets: queueAgeBuckets, labelNames: ["event_kind", "outcome"] });
+export const liveRunnerByOrderPath = new client.Histogram({ name: "coreza_live_runner_by_order_path_seconds", help: "Runner cycle grouped by observed broker order path", buckets, labelNames: ["provider", "event_kind", "engine", "order_path", "outcome"] });
+const liveHistoryPublishDelay = new client.Histogram({ name: "coreza_live_history_publish_delay_seconds", help: "Approximate Redis run completion to successful SQL upsert response; requires verified clocks", buckets: queueAgeBuckets });
+export const liveIndicatorDirtyKeys = new client.Histogram({ name: "coreza_live_indicator_dirty_keys", help: "Dirty keys at the start of each live indicator flush attempt", buckets: [0, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000] });
 export const liveStage = new client.Histogram({ name: "coreza_live_stage_seconds", help: "Local monotonic stage wall time; stages can be nested", buckets, labelNames: ["stage", "outcome"] });
 export const liveEvents = new client.Counter({ name: "coreza_live_events_total", help: "Observed live event dispositions; not proof of lossless provider delivery", labelNames: ["stage", "outcome"] });
 const clockSamples = new client.Counter({ name: "coreza_live_clock_samples_total", help: "Cross-clock sample eligibility", labelNames: ["stage", "outcome"] });
@@ -51,9 +81,9 @@ export const orderSubmitHttp = new client.Histogram({ name: "coreza_order_submit
 export const orderStage = new client.Histogram({ name: "coreza_order_stage_seconds", help: "Exclusive broker preparation/post-response phases; HTTP samples are nested", buckets, labelNames: ["stage", "outcome"] });
 
 export const timingNow = () => LIVE_TIMING_ENABLED ? performance.now() : 0;
-export function observeLive(metric: client.Histogram<string>, labels: Record<string, string>, seconds: number): void {
+export function observeLive(metric: client.Histogram<string>, labels: Record<string, string>, value: number): void {
   if (!LIVE_TIMING_ENABLED) return;
-  try { if (Number.isFinite(seconds) && seconds >= 0) metric.observe(labels, seconds); } catch { /* Telemetry never changes execution. */ }
+  try { if (Number.isFinite(value) && value >= 0) metric.observe(labels, value); } catch { /* Telemetry never changes execution. */ }
 }
 export function countLive(stage: string, outcome: string): void {
   if (!LIVE_TIMING_ENABLED) return;
@@ -64,8 +94,14 @@ export function observeStage(stage: string, startedAt: number, outcome = "succes
   observeLive(liveStage, { stage, outcome }, (timingNow() - startedAt) / 1000);
 }
 export function observeEpoch(metric: client.Histogram<string>, stage: string, from: unknown, to: number, eventKind: LiveEventKind, outcome = "success"): void {
+  observeCrossClock(metric, stage, from, to, { event_kind: eventKind, outcome });
+}
+export function observeHistoryPublish(completedAt: string | undefined, publishedAt: number): void {
+  observeCrossClock(liveHistoryPublishDelay, "history_publish", completedAt ? Date.parse(completedAt) : undefined, publishedAt, {});
+}
+function observeCrossClock(metric: client.Histogram<string>, stage: string, from: unknown, to: number, labels: Record<string, string>): void {
   if (!LIVE_TIMING_ENABLED) return;
   const status = !clocksVerified ? "unverified" : typeof from !== "number" ? "missing" : !Number.isFinite(from) || !Number.isFinite(to) || to < from ? "invalid" : "approximate";
   try { clockSamples.inc({ stage, outcome: status }); } catch { /* Observer isolation. */ }
-  if (status === "approximate") observeLive(metric, { event_kind: eventKind, outcome }, (to - (from as number)) / 1000);
+  if (status === "approximate") observeLive(metric, labels, (to - (from as number)) / 1000);
 }

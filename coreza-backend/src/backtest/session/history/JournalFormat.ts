@@ -3,7 +3,10 @@ import { constants } from "node:fs";
 import { open, rename, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { validate as isUuid, v5 as uuidv5 } from "uuid";
-import { historyBarId, MAX_HISTORY_ROW_BYTES, type BarRow, type EncodedHistoryRow } from "./HistorySink";
+import type { WorkflowExecutionResult } from "../../../engine/types";
+import { serializeWorkflowRunResult } from "../../../utils/workflowRunResultContract";
+import { historyBarId, MAX_HISTORY_ROW_BYTES, type BarRow } from "./HistorySink";
+import { checkJournalNode, materializeJournalNode, type JournalNodeSnapshot } from "./JournalNodeSnapshot";
 
 export const JOURNAL_VERSION = 1;
 export const MAX_METADATA_BYTES = 4096;
@@ -36,8 +39,15 @@ export function decodeJournalJson(bytes: Buffer): unknown {
 }
 
 export function checkRow(row: unknown, binding: RunBinding, sequence: number): void {
+  if (!journalObject(row) || !journalObject(row.result) || !journalObject(row.result.nodeResults)) {
+    throw new Error(`Invalid backtest journal row at sequence ${sequence}`);
+  }
+  checkRowEnvelope(row, binding, sequence);
+}
+
+function checkRowEnvelope(row: unknown, binding: RunBinding, sequence: number): void {
   if (!journalObject(row) || !journalObject(row.scope_snapshot) || !journalObject(row.result)
-    || !journalObject(row.result.nodeResults) || !Array.isArray(row.result.executionOrder)
+    || !Array.isArray(row.result.executionOrder)
     || !journalObject(row.result.nodeOutcomes) || !journalObject(row.result.timing)
     || row.result.resultFinalized !== true || row.result.success !== (row.status === "success")
     || (row.status !== "success" && row.status !== "failed" && row.status !== "cancelled")
@@ -161,14 +171,133 @@ export function readSegment(
   return events;
 }
 
+const encodedBrand: unique symbol = Symbol("encoded history row");
+export type EncodedHistoryRow = Readonly<{ [encodedBrand]: true; bytes: number }>;
+export type CapturedHistoryResult = Omit<WorkflowExecutionResult, "nodeResults"> & {
+  nodeResults: Readonly<Record<string, JournalNodeSnapshot>>;
+};
+
+type BoundFrame = { frame: Buffer; binding: RunBinding; sequence: number; success: boolean };
+const frames = new WeakMap<EncodedHistoryRow, BoundFrame>();
+
+function bindFrame(frame: Buffer, row: unknown, captured: boolean): EncodedHistoryRow {
+  if (!journalObject(row) || !journalObject(row.result) || !journalObject(row.scope_snapshot)
+    || typeof row.workflow_id !== "string" || typeof row.initiated_by !== "string"
+    || typeof row.scope_snapshot.backtestParentRunId !== "string"
+    || typeof row.scope_snapshot.backtestBarSequence !== "number"
+    || !Number.isSafeInteger(row.scope_snapshot.backtestBarSequence) || row.scope_snapshot.backtestBarSequence < 0) {
+    throw new Error("Invalid backtest journal row metadata");
+  }
+  const binding = {
+    runId: row.scope_snapshot.backtestParentRunId, workflowId: row.workflow_id, userId: row.initiated_by,
+  };
+  const sequence = row.scope_snapshot.backtestBarSequence;
+  if (captured) checkRowEnvelope(row, binding, sequence);
+  else checkRow(row, binding, sequence);
+  const encoded: EncodedHistoryRow = Object.freeze({ [encodedBrand]: true as const, bytes: frame.length });
+  frames.set(encoded, { frame, binding, sequence, success: row.status === "success" });
+  return encoded;
+}
+
+export function takeJournalFrame(row: EncodedHistoryRow, binding: RunBinding, sequence: number): BoundFrame {
+  const bound = frames.get(row);
+  if (!bound || bound.sequence !== sequence || bound.binding.runId !== binding.runId
+    || bound.binding.workflowId !== binding.workflowId || bound.binding.userId !== binding.userId) {
+    throw new Error(`Invalid backtest journal row at sequence ${sequence}`);
+  }
+  frames.delete(row);
+  return bound;
+}
+
+function journalRowJson(row: BarRow): string {
+  // Keep the original wrapper depth for the native serializer's deep-output handling.
+  return JSON.stringify({ p_rows: [row] }).slice('{"p_rows":['.length, -2);
+}
+
 export function encodeJournalRow(row: BarRow): EncodedHistoryRow {
-  // Use the DB encoder's nesting so the common deep-output fallback still applies.
-  const encoded = JSON.stringify({ p_rows: [row] });
-  const json = encoded.slice('{"p_rows":['.length, -2);
+  return encodeMaterializedFrame(journalRowJson(row));
+}
+
+function encodeMaterializedFrame(json: string): EncodedHistoryRow {
   if (json.length + 2 > MAX_HISTORY_ROW_BYTES
     || (json.length * 3 + 2 > MAX_HISTORY_ROW_BYTES && Buffer.byteLength(json) + 2 > MAX_HISTORY_ROW_BYTES)) {
     throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
   }
-  const frame = Buffer.from(`${json}\n`);
-  return { frame, bytes: frame.length };
+  return bindFrame(Buffer.from(`${json}\n`), JSON.parse(json), false);
+}
+
+/** Admit exact bytes from a sealed benchmark fixture after validating the decoded row. */
+export function importJournalFrame(bytes: Buffer): EncodedHistoryRow {
+  if (bytes.length < 2 || bytes.length + 1 > MAX_HISTORY_ROW_BYTES || bytes.indexOf(10) !== bytes.length - 1) {
+    throw new Error("Invalid backtest journal frame");
+  }
+  const frame = Buffer.from(bytes);
+  return bindFrame(frame, decodeJournalJson(frame.subarray(0, -1)), false);
+}
+
+export function encodeCapturedJournalRow(
+  row: Omit<BarRow, "result">, result: CapturedHistoryResult,
+): EncodedHistoryRow {
+  const { error_message, ...fields } = row;
+  const { success, resultFinalized, nodeResults, ...resultFields } = result;
+  const entries = Object.entries(nodeResults);
+  let useReference = false;
+  for (const [, snapshot] of entries) {
+    checkJournalNode(snapshot);
+    useReference ||= snapshot.referenceEncoding;
+  }
+
+  let shell: string | undefined;
+  if (!useReference) {
+    try {
+      shell = journalRowJson({ ...fields, result: { success, resultFinalized, nodeResults: null, ...resultFields },
+        error_message } as BarRow);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
+  if (shell !== undefined) {
+    const encoded = spliceJournalNodes(shell, entries);
+    if (encoded) return encoded;
+  }
+
+  const materialized: WorkflowExecutionResult = {
+    ...result, nodeResults: Object.fromEntries(entries.map(([id, snapshot]) => [id, materializeJournalNode(snapshot)])),
+  };
+  let json: string;
+  try {
+    json = journalRowJson({ ...fields, result: materialized, error_message } as BarRow);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    // Preserve the legacy deep-output diagnostics and rejection behavior.
+    json = journalRowJson({ ...fields, result: serializeWorkflowRunResult(materialized), error_message } as BarRow);
+  }
+  return encodeMaterializedFrame(json);
+}
+
+function spliceJournalNodes(shell: string, entries: [string, JournalNodeSnapshot][]): EncodedHistoryRow | undefined {
+  const marker = ',"nodeResults":null,"executionOrder":';
+  const slot = shell.indexOf(marker);
+  if (slot < 0 || slot !== shell.lastIndexOf(marker)) return;
+  const metadata: unknown = JSON.parse(shell);
+  if (!journalObject(metadata) || !journalObject(metadata.result) || metadata.result.nodeResults !== null) return;
+
+  const offset = slot + ',"nodeResults":'.length;
+  const prefix = shell.slice(0, offset);
+  const suffix = shell.slice(offset + "null".length);
+  const parts = [prefix, "{"];
+  // Reserve two bytes for the braces and two for the legacy row size limit.
+  let bytes = Buffer.byteLength(prefix) + Buffer.byteLength(suffix) + 4;
+  if (bytes > MAX_HISTORY_ROW_BYTES) throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
+  for (const [id, snapshot] of entries) {
+    const key = JSON.stringify(id);
+    const separator = parts.length > 2 ? "," : "";
+    bytes += Buffer.byteLength(key) + separator.length + 1 + snapshot.bytes;
+    if (bytes > MAX_HISTORY_ROW_BYTES) throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
+    parts.push(separator, key, ":", snapshot.json);
+  }
+  parts.push("}", suffix, "\n");
+  // Validate the serialized metadata separately. The checked snapshot map is
+  // the sole source of the nodeResults encoded into the actual frame.
+  return bindFrame(Buffer.from(parts.join("")), metadata, true);
 }

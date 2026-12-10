@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { BacktestHistoryMetrics } from "../src/backtest/session/BacktestBarHistory";
 import { HistoryAdmissionError } from "../src/backtest/session/history/HistoryAdmissionError";
 import { historyBarId, type BarRow } from "../src/backtest/session/history/HistorySink";
-import { encodeJournalRow, readSegment, type RunBinding } from "../src/backtest/session/history/JournalFormat";
+import { encodeJournalRow, readSegment, takeJournalFrame, type RunBinding } from "../src/backtest/session/history/JournalFormat";
 import { SqliteHistorySpool } from "../src/backtest/session/history/SqliteHistorySpool";
 import type { SqliteHistoryOptions } from "../src/backtest/session/history/SqliteHistoryStore";
 import { WINDOWS_HISTORY_DATABASE } from "../src/backtest/session/history/WindowsHistoryDirectory";
@@ -44,7 +44,7 @@ async function capture(spool: SqliteHistorySpool, run: RunBinding, seal: boolean
   let failure: unknown;
   const sink = activation.createSink(metrics, error => { failure ??= error; }, new AbortController().signal);
   const row = makeRow(run, 0);
-  await sink.enqueue(() => ({ row, ...sink.encodeRow(row) }));
+  await sink.enqueue(() => encodeJournalRow(row));
   assert.equal(metrics.locallyDurableRows, 1);
   if (seal) {
     await sink.close(true);
@@ -109,7 +109,8 @@ async function main() {
           const raw = await spool.readSealedBlock(run.runId, index, signal);
           let offset = 0;
           sequence += readSegment(raw, local.binding, index, sequence, true, (_row, seq, end) => {
-            assert.ok(raw.subarray(offset, end).equals(encodeJournalRow(makeRow(run, seq)).frame!));
+            const expected = takeJournalFrame(encodeJournalRow(makeRow(run, seq)), run, seq);
+            assert.ok(raw.subarray(offset, end).equals(expected.frame));
             offset = end;
           });
         }

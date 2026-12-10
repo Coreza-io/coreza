@@ -1,8 +1,9 @@
-import { readNodeResult, stringifyNodeResult, toPublicNodeResult } from "../../contracts/nodeResult";
 import type { NodeResultObserver, WorkflowExecutionResult } from "../../engine/types";
-import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
+import { toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
-import { historyBarId, type BarRow, type EncodedHistoryRow, type HistorySink, type HistorySinkFactory } from "./history/HistorySink";
+import { historyBarId, type BarRow, type HistorySink, type HistorySinkFactory } from "./history/HistorySink";
+import { encodeCapturedJournalRow, type CapturedHistoryResult } from "./history/JournalFormat";
+import { captureJournalNode, type JournalNodeSnapshot } from "./history/JournalNodeSnapshot";
 import type { LocalHistorySpool } from "./history/LocalHistorySpool";
 
 const MAX_NODE_METRICS = 64;
@@ -94,8 +95,7 @@ export class BacktestHistoryMetrics {
   private readonly nodeSizes = new Map<string, { invocations: number; bytes: number }>();
   private readonly latencyBuckets = new Uint32Array(LATENCY_OVERFLOW_BUCKET + 1);
 
-  observeNode(nodeId: string, encoded: string): void {
-    const bytes = Buffer.byteLength(encoded);
+  observeNode(nodeId: string, bytes: number): void {
     this.observedNodeBytes += bytes;
     if (!this.largestNodeSnapshot || bytes > this.largestNodeSnapshot.bytes) {
       this.largestNodeSnapshot = { nodeId, bytes };
@@ -161,7 +161,7 @@ export class BacktestHistoryMetrics {
 
 export class BacktestBarCapture {
   readonly startedAt = new Date().toISOString();
-  private readonly nodeResults: WorkflowExecutionResult["nodeResults"] = Object.create(null);
+  private readonly nodeResults: Record<string, JournalNodeSnapshot> = Object.create(null);
   private readonly executionOrder: string[] = [];
   private readonly timing: NonNullable<WorkflowExecutionResult["timing"]> = Object.create(null);
 
@@ -172,31 +172,27 @@ export class BacktestBarCapture {
     this.metrics.observedNodeInvocations++;
     try {
       // Executors can mutate and return the same object on a later invocation.
-      const encoded = stringifyNodeResult(result);
-      this.nodeResults[nodeId] = JSON.parse(encoded);
+      const { snapshot, observedBytes } = captureJournalNode(result);
+      this.nodeResults[nodeId] = snapshot;
       this.executionOrder.push(nodeId);
       const totalMs = (this.timing[nodeId]?.totalMs ?? 0) + elapsedMs;
       const count = (this.timing[nodeId]?.count ?? 0) + 1;
       this.timing[nodeId] = { totalMs, count, avgMs: totalMs / count };
-      this.metrics.observeNode(nodeId, encoded);
+      this.metrics.observeNode(nodeId, observedBytes);
     } finally {
       this.metrics.observeMs += performance.now() - startedAt;
     }
   };
 
-  result(status: BarStatus, error?: WorkflowExecutionResult["error"]): WorkflowExecutionResult {
-    // Each stored snapshot already passed through the public JSON encoder in observe.
-    // Recheck the envelope after parsing without walking the payload again.
-    const nodeResults = { ...this.nodeResults };
+  result(status: BarStatus, error?: WorkflowExecutionResult["error"]): CapturedHistoryResult {
     const nodeOutcomes: NonNullable<WorkflowExecutionResult["nodeOutcomes"]> = Object.create(null);
-    for (const id of Object.keys(nodeResults)) {
-      nodeResults[id] = toPublicNodeResult(readNodeResult(nodeResults[id]));
+    for (const id of Object.keys(this.nodeResults)) {
       nodeOutcomes[id] = "executed";
     }
     return {
       success: status === "success",
       resultFinalized: true,
-      nodeResults,
+      nodeResults: this.nodeResults,
       executionOrder: this.executionOrder,
       nodeOutcomes,
       timing: this.timing,
@@ -261,25 +257,17 @@ export class BacktestBarHistory {
           started_at: capture.startedAt,
           completed_at: completedAt,
           status,
-          result: capture.result(status, error),
           error_message: error?.message ?? null,
-        } satisfies BarRow;
+        } satisfies Omit<BarRow, "result">;
+        const result = capture.result(status, error);
         this.metrics.resultBuildMs += performance.now() - buildStartedAt;
         const encodeStartedAt = performance.now();
-        let encoded: EncodedHistoryRow;
-        try {
-          encoded = this.writer.encodeRow(row);
-        } catch (serializationError) {
-          if (!(serializationError instanceof RangeError)) throw serializationError;
-          // The previous serializer can replace an over-deep node payload with a diagnostic.
-          row.result = serializeWorkflowRunResult(row.result);
-          encoded = this.writer.encodeRow(row);
-        }
+        const encoded = encodeCapturedJournalRow(row, result);
         this.metrics.rowEncodingMs += performance.now() - encodeStartedAt;
         this.metrics.producedRows++;
         this.metrics.encodedRowBytes += encoded.bytes - 1;
         this.metrics.largestRowBytes = Math.max(this.metrics.largestRowBytes, encoded.bytes - 1);
-        return { row, ...encoded };
+        return encoded;
       });
     } catch (error) {
       this.metrics.recordFailures++;

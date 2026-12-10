@@ -3,9 +3,9 @@ import { mkdtemp, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { BacktestBarHistory } from "../src/backtest/session/BacktestBarHistory";
 import { HistoryJournalSpool } from "../src/backtest/session/history/DurableHistoryJournal";
-import { MAX_HISTORY_ROW_BYTES, type BarRow, type HistorySink } from "../src/backtest/session/history/HistorySink";
-import { decodeJournalJson, JOURNAL_VERSION, journalObject, journalUuid, MAX_METADATA_BYTES, matchesMetadata,
-  readSegment, type JournalBinding } from "../src/backtest/session/history/JournalFormat";
+import { MAX_HISTORY_ROW_BYTES, type HistorySink } from "../src/backtest/session/history/HistorySink";
+import { decodeJournalJson, importJournalFrame, JOURNAL_VERSION, journalObject, journalUuid, MAX_METADATA_BYTES, matchesMetadata,
+  readSegment, type EncodedHistoryRow, type JournalBinding } from "../src/backtest/session/history/JournalFormat";
 import { journalManifest } from "../src/backtest/session/history/JournalRecovery";
 import { SqliteHistorySpool } from "../src/backtest/session/history/SqliteHistorySpool";
 import { resultSuccess } from "../src/contracts/nodeResult";
@@ -56,11 +56,10 @@ async function openFixture(directory: string) {
       let sequence = 0;
       for (let index = 0; index < segments; index++) {
         const block = await readFixtureFile(join(directory, `${index}.sealed`), MAX_HISTORY_ROW_BYTES + MAX_METADATA_BYTES);
-        const rows: { row: BarRow; frame: Buffer; bytes: number }[] = [];
+        const rows: EncodedHistoryRow[] = [];
         let offset = 0;
-        sequence += readSegment(block, binding, index, sequence, true, (row, _seq, end) => {
-          const frame = block.subarray(offset, end);
-          rows.push({ row: row as BarRow, frame, bytes: frame.length });
+        sequence += readSegment(block, binding, index, sequence, true, (_row, _seq, end) => {
+          rows.push(importJournalFrame(block.subarray(offset, end)));
           offset = end;
         });
         hash.update(block.subarray(0, offset));

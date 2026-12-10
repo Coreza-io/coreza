@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
-import type { BarRow, EncodedHistoryRow, HistorySink } from "./HistorySink";
-import { checkRow, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, type JournalBinding, type RunBinding } from "./JournalFormat";
+import type { HistorySink } from "./HistorySink";
+import { journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, takeJournalFrame,
+  type EncodedHistoryRow, type JournalBinding, type RunBinding } from "./JournalFormat";
 import { journalManifest, type RecoveredJournal } from "./JournalRecovery";
 import type { JournalActivation, JournalSeal, LocalHistorySpool, LocalRunInspection, ReclaimAuthorization } from "./LocalHistorySpool";
 import { SQLITE_BATCH_ROWS, sqliteHistoryCorruption, type SqliteHistoryOptions, type SqliteHistoryStore } from "./SqliteHistoryStore";
@@ -280,9 +281,7 @@ class SqliteHistorySink implements HistorySink {
     metrics.admissionMode = "actual";
   }
 
-  encodeRow(row: BarRow): EncodedHistoryRow { return encodeJournalRow(row); }
-
-  enqueue(buildRow: () => EncodedHistoryRow & { row: BarRow }): Promise<void> {
+  enqueue(buildRow: () => EncodedHistoryRow): Promise<void> {
     if (this.busy || this.drain) throw new Error("SQLite history cannot append a concurrent row or append after close");
     this.busy = true;
     const queued = performance.now();
@@ -293,9 +292,7 @@ class SqliteHistorySink implements HistorySink {
       if (this.sourceEvents !== null && this.sequence >= this.sourceEvents) {
         throw new Error("SQLite history exceeds the expected source event count");
       }
-      const { row, frame } = buildRow();
-      checkRow(row, this.binding, this.sequence);
-      if (!frame) throw new Error("Missing SQLite history frame");
+      const { frame, success } = takeJournalFrame(buildRow(), this.binding, this.sequence);
       this.metrics.peakPendingRowBytes = Math.max(this.metrics.peakPendingRowBytes, frame.length);
       if (frame.length > BATCH_BYTES) this.metrics.oversizedRows++;
       if (this.bytes && this.bytes + frame.length > BATCH_BYTES) {
@@ -309,7 +306,7 @@ class SqliteHistorySink implements HistorySink {
       this.frames.push(frame);
       this.bytes += frame.length;
       this.sequence++;
-      this.incomplete ||= row.status !== "success";
+      this.incomplete ||= !success;
       this.metrics.acceptedArchiveRows++;
       this.metrics.peakBufferedRows = Math.max(this.metrics.peakBufferedRows, this.frames.length);
       this.metrics.peakBufferedBytes = Math.max(this.metrics.peakBufferedBytes, this.bytes);

@@ -5,9 +5,10 @@ import { lstat, mkdir, open, opendir, realpath, rename, rm, statfs, type FileHan
 import { isAbsolute, join, resolve } from "node:path";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
-import { MAX_HISTORY_ROW_BYTES, type BarRow, type EncodedHistoryRow, type HistorySink } from "./HistorySink";
+import { MAX_HISTORY_ROW_BYTES, type HistorySink } from "./HistorySink";
 import {
-  checkRow, CREATE_FILE, encodeJournalRow, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, readJournalFile, replaceMetadata,
+  CREATE_FILE, journalUuid, JOURNAL_VERSION, MAX_METADATA_BYTES, readJournalFile, replaceMetadata, takeJournalFrame,
+  type EncodedHistoryRow,
   segmentFooter, SEGMENT_NAME, syncDirectory, writeFrames, type JournalBinding, type RunBinding,
 } from "./JournalFormat";
 import {
@@ -514,11 +515,7 @@ class DurableHistoryJournal implements HistorySink {
     metrics.admissionMode = "actual";
   }
 
-  encodeRow(row: BarRow): EncodedHistoryRow {
-    return encodeJournalRow(row);
-  }
-
-  enqueue(buildRow: () => EncodedHistoryRow & { row: BarRow }): Promise<void> {
+  enqueue(buildRow: () => EncodedHistoryRow): Promise<void> {
     if (this.drain || this.pendingRow) throw new Error("Backtest journal cannot admit a concurrent row or append after close");
     this.pendingRow = true;
     const queuedAt = performance.now();
@@ -526,10 +523,11 @@ class DurableHistoryJournal implements HistorySink {
       this.metrics.producerWaitMs += performance.now() - queuedAt;
       if (this.failed) throw new Error("Backtest history journal has failed");
       if (!this.initialized) await this.initialize();
-      const { row, frame } = buildRow();
-      checkRow(row, this.binding, this.nextSequence);
-      if (!frame) throw new Error("Backtest journal row has no encoded frame");
-      await this.accept(frame, row.status === "success");
+      if (this.metrics.expectedSourceEvents !== null && this.nextSequence >= this.metrics.expectedSourceEvents) {
+        throw new Error("Backtest history exceeds the expected source event count");
+      }
+      const { frame, success } = takeJournalFrame(buildRow(), this.binding, this.nextSequence);
+      await this.accept(frame, success);
     }).finally(() => { this.pendingRow = false; });
   }
 

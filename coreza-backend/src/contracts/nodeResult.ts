@@ -167,18 +167,29 @@ export function serializeNodeResult(result: NodeResult, options: { omitSeries?: 
   } catch { return resultFailure("Node output cannot be serialized", { details: { code: "OUTPUT_NOT_SERIALIZABLE" } }); }
 }
 /** Validate during JSON encoding, without a separate recursive payload pre-scan. */
-export function stringifyNodeResult(result: NodeResult): string {
+export function stringifyNodeResult(
+  result: NodeResult, observe?: (holder: object, key: string, value: unknown) => void,
+): string {
   try {
-    const json = JSON.stringify(toPublicNodeResult(result), function (this: Record<string, unknown>, key: string, value: unknown) {
-      // JSON calls toJSON before the replacer, so validate the original value too.
-      assertSerializableValue(this[key]);
-      return value;
-    });
+    const replacer = observe
+      ? function (this: Record<string, unknown>, key: string, value: unknown) {
+        assertSerializableValue(this[key]);
+        observe(this, key, value);
+        return value;
+      }
+      : validateJsonValue;
+    const json = JSON.stringify(toPublicNodeResult(result), replacer);
     if (json === undefined) throw new Error("Missing node output");
     return json;
   } catch {
     return JSON.stringify(resultFailure("Node output cannot be serialized", { details: { code: "OUTPUT_NOT_SERIALIZABLE" } }));
   }
+}
+
+function validateJsonValue(this: Record<string, unknown>, key: string, value: unknown): unknown {
+  // JSON calls toJSON before the replacer, so validate the original value too.
+  assertSerializableValue(this[key]);
+  return value;
 }
 export class NodeResultError extends Error {
   constructor(readonly result: NodeResult) { super(result.error ?? "Node execution failed"); this.name = "NodeResultError"; }

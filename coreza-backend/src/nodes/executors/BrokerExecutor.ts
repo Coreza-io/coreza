@@ -18,7 +18,8 @@ import { LOG } from "../../utils/logging";
 import {
   LIVE_TIMING_ENABLED, observeLive, observeEpoch, orderSubmitHttp, orderStage, liveSignalToSubmit,
   liveReceiptToSubmit, liveOrderDecision, liveOrderDecisionToSubmit, countLive,
-  type LiveExecutionTiming,
+  orderHttpByRole, countOrderHttp, orderPreSubmit,
+  type LiveExecutionTiming, type LiveBrokerRequestTrace,
 } from "../../utils/liveTiming";
 import { historicalRowCount, safeToolError, toolInputFields, traceToolHttp, ToolExecutionTrace } from "../../utils/toolExecutionLog";
 import {
@@ -26,6 +27,7 @@ import {
   OrderSubmissionUnknownError,
   BrokerOperation,
   PaginationConfig,
+  type BrokerHttpRole,
 } from "../../brokers";
 import CredentialManager from "../../utils/credentialManager";
 import type { CredentialLookupEvent } from "../../utils/credentialCache";
@@ -47,6 +49,18 @@ import {
 
 const RATE_LIMIT_DELAY_MS = 350; // ~170 requests/min, under 200 limit
 const TIMED_HTTP_METHODS = new Set(["request", "get", "delete", "head", "options", "post", "put", "patch", "postForm", "putForm", "patchForm"]);
+const SUBMISSION_HTTP_METHODS = new Set(["post", "put", "patch", "delete", "postform", "putform", "patchform"]);
+const slowOrderMs = Number(process.env.LIVE_TIMING_SLOW_ORDER_MS ?? 0);
+let lastSlowOrderAt = -Infinity;
+
+function brokerEnvironment(host: string): string {
+  switch (host) {
+    case "api.alpaca.markets": case "api.binance.com": case "fapi.binance.com": return "live";
+    case "paper-api.alpaca.markets": return "paper";
+    case "testnet.binance.vision": case "demo-fapi.binance.com": return "testnet";
+    default: return "unknown";
+  }
+}
 
 interface OrderRequestTiming {
   at: number;
@@ -56,8 +70,9 @@ interface OrderRequestTiming {
 
 const disabledTradeTiming = {
   configure: (_broker: string, _operation: string) => {},
+  setHost: (_host: string) => {},
   mark: (_phase: string) => {},
-  wrap: (client: typeof axios) => client,
+  wrap: (client: typeof axios, _role?: BrokerHttpRole) => client,
   source: (_name: string, _source: unknown) => {},
   orderDecision: () => {},
   orderIntentCached: () => {},
@@ -72,6 +87,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
   const measure = enabled && LIVE_TIMING_ENABLED;
   let metricBroker = "other";
   let metricOperation = "place_order";
+  let environment = "unknown";
   const phasesMs: Record<string, number> = {};
   const sources: Record<string, unknown> = {};
   const credentialLookups: CredentialLookupEvent[] = [];
@@ -83,6 +99,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
   let decision: { at: number; epoch: number } | undefined;
   let intentCachedAt: number | undefined;
   let firstRequest: OrderRequestTiming | undefined;
+  let preSubmitMs: number | undefined;
   const mark = (next: string) => {
     const now = performance.now();
     const elapsed = now - phaseStarted;
@@ -93,8 +110,10 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     phase = next;
     phaseStarted = now;
   };
-  const observe = async (invoke: () => any, method: string) => {
-    const submission = measure && phase === "brokerOperation" && ["post", "put", "patch", "delete", "postform", "putform", "patchform"].includes(method.toLowerCase());
+  const observe = async (invoke: () => any, method: string, taggedRole?: BrokerHttpRole) => {
+    const submission = measure && phase === "brokerOperation" &&
+      (taggedRole ? taggedRole === "order_submit" : SUBMISSION_HTTP_METHODS.has(method.toLowerCase()));
+    const role = taggedRole ?? (submission ? "order_submit" : "other");
     const firstSubmission = submission && !!liveTiming && !liveTiming.submitted;
     if (firstSubmission && liveTiming) {
       liveTiming.submitted = true;
@@ -104,10 +123,19 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     if (historical) historical.httpRequests++;
     const submissionEpoch = firstSubmission ? Date.now() : 0;
     const begin = performance.now();
+    const preSubmit = submission && preSubmitMs === undefined ? begin - phaseStarted : undefined;
+    if (preSubmit !== undefined) preSubmitMs = preSubmit;
     const requestTiming: OrderRequestTiming | undefined = submission && liveTiming && !firstRequest
       ? { at: begin, firstForEvent: firstSubmission }
       : undefined;
     if (requestTiming) firstRequest = requestTiming;
+    const traceRequests = liveTiming?.trace && (liveTiming.trace.brokerRequests ??= []);
+    const traceRequest: LiveBrokerRequestTrace | undefined =
+      traceRequests && traceRequests.length < 16 && liveTiming ? {
+        role, broker: metricBroker, operation: metricOperation, environment,
+        operationStartedMs: started - liveTiming.startedAt, requestOffsetMs: begin - started,
+      } : undefined;
+    if (traceRequest) traceRequests?.push(traceRequest);
     try {
       const response = await invoke();
       if (historical) {
@@ -133,26 +161,37 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       httpMs += elapsedMs;
       if (historical) historical.httpMs += elapsedMs;
       if (requestTiming) requestTiming.settledAt = finishedAt;
+      if (traceRequest) {
+        traceRequest.durationMs = elapsedMs;
+        traceRequest.outcome = outcome;
+      }
+      if (measure) {
+        const labels = { broker: metricBroker, operation: metricOperation, environment };
+        const requestLabels = { ...labels, role, outcome };
+        observeLive(orderHttpByRole, requestLabels, elapsedMs / 1000);
+        countOrderHttp(requestLabels);
+        if (preSubmit !== undefined) observeLive(orderPreSubmit, labels, preSubmit / 1000);
+      }
       // Observe after capturing the request interval so collector work is not HTTP latency.
       if (firstSubmission && liveTiming) {
         observeLive(liveSignalToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - liveTiming.executionStartedAt) / 1000);
-        observeEpoch(liveReceiptToSubmit, "receipt_to_submit", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, submissionEpoch, liveTiming.eventKind, "submitted");
+        observeEpoch(liveReceiptToSubmit, "receipt_to_submit", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, submissionEpoch, liveTiming.eventKind, "submitted", liveTiming.ingress?.clockVerified === true);
       }
       if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome }, elapsedMs / 1000);
     }
   };
-  const wrap = (client: typeof axios): typeof axios => new Proxy(client, {
+  const wrap = (client: typeof axios, role?: BrokerHttpRole): typeof axios => new Proxy(client, {
     apply(target, receiver, args) {
       const config = typeof args[0] === "string" ? args[1] : args[0];
-      return observe(() => Reflect.apply(target, receiver, args), config?.method ?? "get");
+      return observe(() => Reflect.apply(target, receiver, args), config?.method ?? "get", role);
     },
     get(target, property, receiver) {
       const value = Reflect.get(target, property, receiver);
       if (property === "create" && typeof value === "function") {
-        return (...args: any[]) => wrap(Reflect.apply(value, target, args));
+        return (...args: any[]) => wrap(Reflect.apply(value, target, args), role);
       }
       return typeof property === "string" && TIMED_HTTP_METHODS.has(property) && typeof value === "function"
-        ? (...args: any[]) => observe(() => Reflect.apply(value, target, args), property === "request" ? args[0]?.method ?? "get" : property)
+        ? (...args: any[]) => observe(() => Reflect.apply(value, target, args), property === "request" ? args[0]?.method ?? "get" : property, role)
         : value;
     },
   });
@@ -161,6 +200,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       metricBroker = ["alpaca", "binance", "dhan", "hyperliquid", "schwab"].includes(broker) ? broker : "other";
       metricOperation = operation === "close_position" ? "close_position" : "place_order";
     },
+    setHost: (host: string) => { if (measure) environment = brokerEnvironment(host); },
     mark,
     wrap,
     orderDecision: () => {
@@ -181,7 +221,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       if (measure) countLive("order", fields.status);
       if (measure && liveTiming) {
         if (decision) {
-          observeEpoch(liveOrderDecision, "receipt_to_order_decision", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, decision.epoch, liveTiming.eventKind, "intent_selected");
+          observeEpoch(liveOrderDecision, "receipt_to_order_decision", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, decision.epoch, liveTiming.eventKind, "intent_selected", liveTiming.ingress?.clockVerified === true);
           if (firstRequest) {
             observeLive(liveOrderDecisionToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (firstRequest.at - decision.at) / 1000);
           }
@@ -199,6 +239,13 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
         }
       }
       if (!LOG) return;
+      if (measure && slowOrderMs > 0 && totalMs >= slowOrderMs && performance.now() - lastSlowOrderAt >= 1000) {
+        lastSlowOrderAt = performance.now();
+        try {
+          console.info("[SLOW_ORDER_TIMING]", { broker: metricBroker, operation: metricOperation, environment,
+            outcome: fields.status, totalMs, preSubmitMs, httpMs, httpRequestCount });
+        } catch { /* Observer isolation. */ }
+      }
       const round = (ms: number) => +ms.toFixed(3);
       // HTTP is summed across requests, so it can exceed wall time for concurrent custom operations.
       // The residual below uses exclusive phase wall times rather than subtracting summed HTTP time.
@@ -420,6 +467,7 @@ export class BrokerExecutor implements INodeExecutor {
 
       apiKeyRequest = config.authType === "api_key";
       requestHost = new URL(baseUrl).hostname;
+      timing.setHost(requestHost);
       if (broker === "alpaca") {
         requestEnvironment = requestHost === "paper-api.alpaca.markets"
           ? "Paper Trading"
@@ -469,6 +517,7 @@ export class BrokerExecutor implements INodeExecutor {
           baseUrl,
           headers,
           request,
+          requestForRole: LIVE_TIMING_ENABLED && orderOperation ? role => timing.wrap(transport?.client ?? client, role) : undefined,
         });
         if (op.preRegisterOrderOwner) acknowledgedClientOrderId = preRegisteredClientOrderId;
       } else {

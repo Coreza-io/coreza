@@ -146,6 +146,7 @@ export class RunSyncService {
         execution_id?: string;
         variable_revision?: string;
         source?: string;
+        completedClockVerified: boolean;
       }> = [];
 
       for (let i = 0; i < parsedEntries.length; i++) {
@@ -171,6 +172,7 @@ export class RunSyncService {
           execution_id: data.execution_id,
           variable_revision: data.variable_revision,
           source: data.source,
+          completedClockVerified: data.completed_clock_verified === "1",
         });
       }
 
@@ -217,7 +219,7 @@ export class RunSyncService {
           const publishedAt = Date.now();
           observeStage("history_sql_upsert", publishStartedAt, published ? "success" : "error");
           if (published) {
-            for (const run of liveRuns) observeHistoryPublish(run.completed_at, publishedAt);
+            for (const run of liveRuns) observeHistoryPublish(run.completed_at, publishedAt, run.completedClockVerified);
           }
         }
       }

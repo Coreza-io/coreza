@@ -23,12 +23,15 @@ export class OrderSubmissionUnknownError extends Error {
   }
 }
 
+export type BrokerHttpRole = "instrument_metadata" | "account_balance" | "order_submit" | "reconciliation" | "other";
+
 export interface BrokerOperationExecuteContext {
   input: any;
   creds: any;
   baseUrl: string;
   headers: Record<string, string>;
   request: AxiosStatic;
+  requestForRole?: (role: BrokerHttpRole) => AxiosStatic;
 }
 
 export interface BrokerOperation {

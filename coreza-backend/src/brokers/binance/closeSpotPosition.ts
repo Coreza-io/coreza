@@ -17,7 +17,7 @@ const gcd = (a: bigint, b: bigint): bigint => {
 };
 
 /** Spot has balances, not position-close orders: sell only available base inventory. */
-export async function closeBinanceSpotPosition({ input, creds, baseUrl, headers, request }: BrokerOperationExecuteContext) {
+export async function closeBinanceSpotPosition({ input, creds, baseUrl, headers, request, requestForRole }: BrokerOperationExecuteContext) {
   const market = input.marketType ?? input.asset_type ?? input.assetType;
   if (market !== undefined && market !== "spot" && market !== "crypto") throw new Error("Close Position supports Binance Spot only");
   const symbol = typeof input.symbol === "string" ? input.symbol.trim().toUpperCase() : "";
@@ -32,7 +32,8 @@ export async function closeBinanceSpotPosition({ input, creds, baseUrl, headers,
   const environment = input.environment === "live" ? "live" : "testnet";
   const signed = (params: Record<string, unknown>) => signHmacSha256(params, creds.secret_key);
   const timestamp = () => getBinanceTimestamp(environment, "spot");
-  const { data: exchange } = await request.get(`${baseUrl}/api/v3/exchangeInfo`, { params: { symbol }, timeout: 15000 });
+  const { data: exchange } = await (requestForRole?.("instrument_metadata") ?? request)
+    .get(`${baseUrl}/api/v3/exchangeInfo`, { params: { symbol }, timeout: 15000 });
   const instrument = exchange.symbols?.find((item: any) => item.symbol === symbol);
   if (!instrument || instrument.status !== "TRADING" || instrument.isSpotTradingAllowed === false || !instrument.orderTypes?.includes("MARKET")) {
     throw new Error("This pair is not available for Spot market orders");
@@ -51,7 +52,7 @@ export async function closeBinanceSpotPosition({ input, creds, baseUrl, headers,
     }
     if (new Amount(filter.stepSize).gt(0)) steps.push(new Amount(filter.stepSize));
   }
-  const { data: account } = await request.get(`${baseUrl}/api/v3/account`, {
+  const { data: account } = await (requestForRole?.("account_balance") ?? request).get(`${baseUrl}/api/v3/account`, {
     headers, params: signed({ recvWindow: 60000, timestamp: timestamp() }), timeout: 15000,
   });
   if (account.canTrade === false) throw new Error("Trading is disabled for this Binance account");
@@ -74,7 +75,7 @@ export async function closeBinanceSpotPosition({ input, creds, baseUrl, headers,
   }
   // Submit once. Binance remains authoritative for notional and other dynamic filters.
   try {
-    const { data } = await request.post(`${baseUrl}/api/v3/order`, null, {
+    const { data } = await (requestForRole?.("order_submit") ?? request).post(`${baseUrl}/api/v3/order`, null, {
       headers, timeout: 15000,
       params: signed({ symbol, side: "SELL", type: "MARKET", quantity: quantity.toFixed(), newOrderRespType: "FULL",
         newClientOrderId: clientOrderId,

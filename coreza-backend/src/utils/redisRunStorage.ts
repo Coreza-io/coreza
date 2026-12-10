@@ -11,6 +11,7 @@
 import { RedisKeys } from "../infra/redisKeys";
 import { RedisOps } from "../infra/redisOps";
 import logger from "../utils/logger";
+import { liveClocksHealthy } from "./liveClockHealth";
 import {
   normalizeRedisRunResultUpdate,
   stringifyWorkflowRunResult,
@@ -96,6 +97,7 @@ export async function updateRunStatusInRedis(
   executionResult?: RedisRunResultUpdate,
   metadata?: {
     variableRevision?: string;
+    measureLiveClock?: boolean;
   },
 ): Promise<boolean> {
 
@@ -105,6 +107,7 @@ export async function updateRunStatusInRedis(
 
   if (status === "success" || status === "failed" || status === "cancelled") {
     updates.completed_at = new Date().toISOString();
+    if (metadata?.measureLiveClock) updates.completed_clock_verified = liveClocksHealthy() ? "1" : "0";
   }
 
   if (executionResult !== undefined) {

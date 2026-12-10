@@ -1,13 +1,14 @@
 import "./utils/logging";
 import express from 'express';
-import { register } from 'prom-client';
+import { Gauge, register } from 'prom-client';
 import logger from './utils/logger';
 import { MarketControlHandler } from './services/MarketControlHandler';
 import { MarketDataSubscriber } from './services/MarketDataSubscriber';
 import { RedisPubSubSubscriber } from './services/RedisPubSubSubscriber';
 import WorkflowCache from './services/WorkflowCache';
 import { RedisBuffer } from './services/RedisBuffer';
-import { getRedisQueue } from './config/redis';
+import { getRedisCache, getRedisQueue } from './config/redis';
+import { startLiveClockChecks } from './utils/liveClockHealth';
 import { redisPublishBreaker } from './utils/redisCircuitBreaker';
 import { runStartupValidation } from './utils/startupValidation';
 import { GATEWAY_CONFIGS } from './marketGateways';
@@ -16,6 +17,8 @@ import { GATEWAY_CONFIGS } from './marketGateways';
 let workflowCacheInstance: ReturnType<typeof WorkflowCache.getInstance> | null = null;
 
 const PORT = process.env.MARKET_STREAM_PORT || 8090;
+new Gauge({ name: 'coreza_process_start_time_seconds', help: 'Process start time in Unix seconds' })
+  .set(Math.floor(Date.now() / 1000 - process.uptime()));
 
 async function startMarketStreamService() {
   const app = express();
@@ -25,6 +28,7 @@ async function startMarketStreamService() {
   try {
     // Run startup validation (Redis, Supabase, env vars)
     await runStartupValidation();
+    startLiveClockChecks(getRedisCache);
 
 
     for (const [gatewayName, gatewayConfig] of Object.entries(GATEWAY_CONFIGS)) {

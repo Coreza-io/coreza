@@ -1159,6 +1159,7 @@ export class MarketDataSubscriber {
         event._timing?.barEligibleAt ?? event._timing?.gatewayReceivedAt,
         entryId,
         liveEventKind(event._timing?.eventKind ?? event.type),
+        event._timing?.clockVerified === true,
       );
       const payloadWithEntryId = {
         ...formattedPayload,

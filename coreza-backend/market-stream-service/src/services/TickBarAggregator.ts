@@ -1,4 +1,5 @@
 import { CorezaMarketEvent } from "../types/marketEvent";
+import { liveClocksHealthy } from "../utils/liveClockHealth";
 
 const ONE_MINUTE_MS = 60_000;
 const TIMEFRAME = "1m";
@@ -58,6 +59,7 @@ function cloneBarEvent(bucket: OpenBucket): CorezaMarketEvent {
       ...bucket.event._timing,
       eventKind: "aggregated_bar" as const,
       barEligibleAt: bucket.bucketStart + ONE_MINUTE_MS,
+      clockVerified: bucket.event._timing.clockVerified === true && liveClocksHealthy(),
     } }),
     type: "bar",
     timeframe: TIMEFRAME,

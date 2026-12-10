@@ -1,9 +1,10 @@
 import client from "prom-client";
 import { LOG } from "./logging";
+import { liveClocksHealthy } from "./liveClockHealth";
+import type { BrokerHttpRole } from "../brokers/types";
 
 // Reuse the existing startup logging switch; no separate timing-enable setting.
 export const LIVE_TIMING_ENABLED = LOG;
-const clocksVerified = process.env.LIVE_TIMING_CLOCKS_VERIFIED === "true";
 const traceRate = Number(process.env.LIVE_TIMING_TRACE_SAMPLE_RATE ?? 0);
 const buckets = [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
 const queueAgeBuckets = [...buckets, 60, 120, 300, 900, 3600, 86400];
@@ -13,6 +14,7 @@ export interface LiveTimingEnvelope {
   gatewayReceivedAt: number;
   eventKind: LiveEventKind;
   gatewayGeneration: string;
+  clockVerified?: boolean;
   barEligibleAt?: number;
 }
 export interface LiveExecutionTiming {
@@ -28,9 +30,21 @@ export interface LiveExecutionTiming {
 }
 
 type LiveTraceStage = "admissionWriteSettled" | "executionStart" | "executionSettled" | "outcomeWriteSettled" | "ackSettled";
+export interface LiveBrokerRequestTrace {
+  role: BrokerHttpRole;
+  broker: string;
+  environment: string;
+  operation: string;
+  operationStartedMs: number;
+  requestOffsetMs: number;
+  durationMs?: number;
+  outcome?: string;
+}
 interface LiveTrace {
   runId?: string;
+  ackOutcome?: "success" | "missing" | "error";
   marks: Partial<Record<LiveTraceStage, number>>;
+  brokerRequests?: LiveBrokerRequestTrace[];
   brokerOrder?: {
     decision?: number;
     intentCacheWritten?: number;
@@ -84,6 +98,10 @@ export const liveStage = new client.Histogram({ name: "coreza_live_stage_seconds
 export const liveEvents = new client.Counter({ name: "coreza_live_events_total", help: "Observed live event dispositions; not proof of lossless provider delivery", labelNames: ["stage", "outcome"] });
 const clockSamples = new client.Counter({ name: "coreza_live_clock_samples_total", help: "Cross-clock sample eligibility", labelNames: ["stage", "outcome"] });
 export const orderSubmitHttp = new client.Histogram({ name: "coreza_order_submit_http_seconds", help: "Each classified order submission HTTP attempt through response/error; excludes enrichment", buckets, labelNames: ["broker", "operation", "outcome"] });
+const brokerHttpLabels = ["broker", "operation", "environment", "role", "outcome"] as const;
+export const orderHttpByRole = new client.Histogram({ name: "coreza_order_http_role_seconds", help: "Order HTTP request duration by bounded request role", buckets, labelNames: brokerHttpLabels });
+const orderHttpRequests = new client.Counter({ name: "coreza_order_http_requests_total", help: "Settled order HTTP requests by bounded request role", labelNames: brokerHttpLabels });
+export const orderPreSubmit = new client.Histogram({ name: "coreza_order_pre_submit_seconds", help: "Time in brokerOperation before the first submission attempt per invocation", buckets, labelNames: ["broker", "operation", "environment"] });
 export const orderStage = new client.Histogram({ name: "coreza_order_stage_seconds", help: "Exclusive broker preparation/post-response phases; HTTP samples are nested", buckets, labelNames: ["stage", "outcome"] });
 
 export const timingNow = () => LIVE_TIMING_ENABLED ? performance.now() : 0;
@@ -95,19 +113,22 @@ export function countLive(stage: string, outcome: string): void {
   if (!LIVE_TIMING_ENABLED) return;
   try { liveEvents.inc({ stage, outcome }); } catch { /* Observer isolation. */ }
 }
+export function countOrderHttp(labels: Record<(typeof brokerHttpLabels)[number], string>): void {
+  try { orderHttpRequests.inc(labels); } catch { /* Observer isolation. */ }
+}
 export function observeStage(stage: string, startedAt: number, outcome = "success"): void {
   if (!LIVE_TIMING_ENABLED) return;
   observeLive(liveStage, { stage, outcome }, (timingNow() - startedAt) / 1000);
 }
-export function observeEpoch(metric: client.Histogram<string>, stage: string, from: unknown, to: number, eventKind: LiveEventKind, outcome = "success"): void {
-  observeCrossClock(metric, stage, from, to, { event_kind: eventKind, outcome });
+export function observeEpoch(metric: client.Histogram<string>, stage: string, from: unknown, to: number, eventKind: LiveEventKind, outcome = "success", sourceVerified = true): void {
+  observeCrossClock(metric, stage, from, to, { event_kind: eventKind, outcome }, sourceVerified);
 }
-export function observeHistoryPublish(completedAt: string | undefined, publishedAt: number): void {
-  observeCrossClock(liveHistoryPublishDelay, "history_publish", completedAt ? Date.parse(completedAt) : undefined, publishedAt, {});
+export function observeHistoryPublish(completedAt: string | undefined, publishedAt: number, sourceVerified: boolean): void {
+  observeCrossClock(liveHistoryPublishDelay, "history_publish", completedAt ? Date.parse(completedAt) : undefined, publishedAt, {}, sourceVerified);
 }
-function observeCrossClock(metric: client.Histogram<string>, stage: string, from: unknown, to: number, labels: Record<string, string>): void {
+function observeCrossClock(metric: client.Histogram<string>, stage: string, from: unknown, to: number, labels: Record<string, string>, sourceVerified = true): void {
   if (!LIVE_TIMING_ENABLED) return;
-  const status = !clocksVerified ? "unverified" : typeof from !== "number" ? "missing" : !Number.isFinite(from) || !Number.isFinite(to) || to < from ? "invalid" : "approximate";
+  const status = !liveClocksHealthy() ? "unverified" : typeof from !== "number" ? "missing" : !sourceVerified ? "unverified" : !Number.isFinite(from) || from <= 0 || !Number.isFinite(to) || to < from ? "invalid" : "approximate";
   try { clockSamples.inc({ stage, outcome: status }); } catch { /* Observer isolation. */ }
   if (status === "approximate") observeLive(metric, labels, (to - (from as number)) / 1000);
 }

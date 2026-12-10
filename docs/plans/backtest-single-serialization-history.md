@@ -2,6 +2,8 @@
 
 **Target:** dev. **Status:** implementation plan, not implemented. **Reviewed baseline:** `85478701676e3d3353aefaf43b896176d7b054a1` (merged PR #1034). This expands P2 in [backtest-next-performance-optimization.md](backtest-next-performance-optimization.md) for the journal-only architecture. It does not supersede the [journal-only cutover gates](backtest-history-journal-only-cutover.md) or native W5 requirements.
 
+**PR #1035 follow-up:** [Completion and hardening plan](backtest-single-serialization-pr1035-completion.md) specifies remediation and acceptance for the reviewed implementation. Read both plans; the original S0–S4 invariants still apply.
+
 ## 1. Objective and measured baseline
 
 Freeze each observed node output at invocation time, retain its validated public JSON representation, and assemble the existing journal row without reconstructing and serializing every nested payload again. Apply the same generic mechanism to compiled and dynamic backtests and both local journal backends. No change to trading logic, data fetch, report persistence, history scope, UI contract or archive format.

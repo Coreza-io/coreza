@@ -177,7 +177,7 @@ async function provisionHistory(backendRoot, existing, project, question, starti
 
   if (!record && !hasBinding) {
     const approved = requested || /^y(es)?$/i.test((await question(
-      "Provision a private journal with a 2 GiB spool, 512 MiB per run, 256 MiB free-space reserve and 4 GiB per-user archive quota? [y/N] ",
+      "Provision a private journal with a 2 GiB spool, 512 MiB per run, 256 MiB free-space reserve and 4 GiB per-user archive quota, remote cleanup enabled and 7-day history retention? [y/N] ",
     )).trim());
     if (!approved) return skip();
     const parent = windows ? process.env.LOCALAPPDATA : os.homedir();
@@ -190,11 +190,14 @@ async function provisionHistory(backendRoot, existing, project, question, starti
       throw new Error("Choose a new dedicated history directory outside the checkout, temporary files and cloud-sync folders.");
     }
     const spoolId = randomUUID();
+    history.BACKTEST_HISTORY_ARCHIVE_CLEANUP ??= "true";
+    history.BACKTEST_HISTORY_RETENTION_DAYS ??= "7";
     const proposed = { ...limits, ...history, [directoryKey]: directory, [idKey]: spoolId };
     assertHistoryOverrides(proposed, runtimeKeys);
     preflight(backendRoot, proposed, "--check-new");
     record = { version: 1, state: "pending", created: true, project, platform, directory, spoolId,
-      windowsExperimental: windows, limits: { ...limits, ...historyValues(history, Object.keys(limits)) } };
+      windowsExperimental: windows, limits: { ...limits, ...historyValues(history, Object.keys(limits)) },
+      policy: historyValues(history, ["BACKTEST_HISTORY_ARCHIVE_CLEANUP", "BACKTEST_HISTORY_RETENTION_DAYS"]) };
     try { saveRecord(recordFile, record, true); } catch (error) {
       if (error.code !== "EEXIST") throw error;
       record = readRecord(recordFile);
@@ -217,6 +220,13 @@ async function provisionHistory(backendRoot, existing, project, question, starti
     }
   }
 
+  // Preserve explicit values and the policy approved for an interrupted new installation.
+  // Do not impose a retention period on an existing or adopted spool.
+  history.BACKTEST_HISTORY_ARCHIVE_CLEANUP ??= record?.policy?.BACKTEST_HISTORY_ARCHIVE_CLEANUP ?? "true";
+  if (record?.policy && !Object.hasOwn(history, "BACKTEST_HISTORY_RETENTION_DAYS")) {
+    const retention = record.policy.BACKTEST_HISTORY_RETENTION_DAYS;
+    if (record.state === "pending" && retention !== undefined) history.BACKTEST_HISTORY_RETENTION_DAYS = retention;
+  }
   assertHistoryOverrides(history, runtimeKeys);
   const pendingCreation = record?.created === true && record.state === "pending";
   preflight(backendRoot, history, pendingCreation ? "--create" : record?.state === "complete" ? "--existing" : undefined);

@@ -2,6 +2,7 @@ import { promisify } from "node:util";
 import { gzip, gunzip } from "node:zlib";
 import { readSegment, type JournalBinding } from "./JournalFormat";
 import { archiveHash } from "./JournalStorage";
+import { isElapsedMs, readBacktestElapsedMs } from "./HistoryTiming";
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
@@ -16,8 +17,27 @@ export const PACK_BLOCKS = 8;
 // Sequence is implicit in index order. Keep UUIDs for the existing time/ID sort.
 export type ArchiveSummary = [
   id: string, status: "success" | "failed" | "cancelled", started: string, completed: string,
-  barTime: string, barIndex: number, symbol: string,
+  barTime: string, barIndex: number, symbol: string, elapsedMs?: number,
 ];
+
+/** Existing seven-slot V2 index entries remain valid; new entries may append a duration. */
+export function isArchiveSummary(row: unknown): row is ArchiveSummary {
+  return Array.isArray(row) && (row.length === 7 || (row.length === 8 && isElapsedMs(row[7])))
+    && typeof row[0] === "string" && typeof row[2] === "string" && typeof row[4] === "string";
+}
+
+export function archiveSummaryForRow(row: Record<string, unknown>): ArchiveSummary {
+  const scope = row.scope_snapshot as Record<string, unknown>;
+  // Caller must validate the row with readSegment/checkRow first.
+  const fields = [row.id, row.status, row.started_at, row.completed_at,
+    scope.backtestBarTime, scope.backtestBarIndex, scope.backtestBarSymbol] as ArchiveSummary;
+  fields[2] = new Date(fields[2]).toISOString();
+  fields[3] = new Date(fields[3]).toISOString();
+  fields[4] = new Date(fields[4]).toISOString();
+  const elapsedMs = readBacktestElapsedMs(scope);
+  if (elapsedMs !== undefined) fields.push(elapsedMs);
+  return fields;
+}
 
 export type ArchiveRange = {
   offset: number; bytes: number; rawBytes: number; hash: string; rawHash: string; codec: "raw" | "gzip";
@@ -76,15 +96,8 @@ export class ArchivePackBuilder {
     const first = this.first + this.count;
     const index = this.index + this.blockCount;
     const count = readSegment(raw, binding, index, first, true, row => {
-      const scope = row.scope_snapshot as Record<string, unknown>;
       // readSegment validates the row and its identity before visiting it.
-      const fields = [row.id, row.status, row.started_at, row.completed_at,
-        scope.backtestBarTime, scope.backtestBarIndex, scope.backtestBarSymbol] as ArchiveSummary;
-      // Normalize to the same fixed UTC representation used by range bounds and cursor ordering.
-      fields[2] = new Date(fields[2]).toISOString();
-      fields[3] = new Date(fields[3]).toISOString();
-      fields[4] = new Date(fields[4]).toISOString();
-      this.summaries.push(fields);
+      this.summaries.push(archiveSummaryForRow(row));
     });
     const part = await encodePart(raw, this.level);
     this.blocks.push({ ...part.range, offset: this.storedBytes, first, count });

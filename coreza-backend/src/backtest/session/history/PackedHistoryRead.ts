@@ -1,6 +1,7 @@
 import { createError } from "../../../middleware/errorHandler";
-import { decodeArchiveRange, locateArchiveRanges, PACK_INDEX_BYTES, type ArchiveDirectory, type ArchiveRange, type ArchiveSummary } from "./ArchivePack";
+import { decodeArchiveRange, locateArchiveRanges, isArchiveSummary, PACK_INDEX_BYTES, type ArchiveDirectory, type ArchiveRange, type ArchiveSummary } from "./ArchivePack";
 import { historyBarId, MAX_HISTORY_ROW_BYTES } from "./HistorySink";
+import { readBacktestElapsedMs } from "./HistoryTiming";
 import type { HistoryPage } from "./HistoryReadService";
 import { journalRpc } from "./JournalDatabase";
 import { checkRow, decodeJournalJson, journalObject, MAX_METADATA_BYTES, type RunBinding } from "./JournalFormat";
@@ -96,9 +97,9 @@ async function archiveReadable(owner: RunBinding, generation: string, signal: Ab
 }
 
 function summary(row: ArchiveSummary, sequence: number, owner: RunBinding) {
-  const [id, status, started_at, completed_at, bar_time, bar_index, bar_symbol] = row;
+  const [id, status, started_at, completed_at, bar_time, bar_index, bar_symbol, elapsed_ms] = row;
   return { id, status, started_at: canonicalTime(started_at), completed_at: canonicalTime(completed_at),
-    bar_time: canonicalTime(bar_time), bar_index, bar_symbol, archive_sequence: sequence,
+    bar_time: canonicalTime(bar_time), bar_index, bar_symbol, archive_sequence: sequence, elapsed_ms,
     workflow_id: owner.workflowId, initiated_by: owner.userId, parent_run_id: owner.runId,
     execution_id: null, error_message: null, node_count: null, edge_count: null, execution_mode: null, bar_history: null };
 }
@@ -152,9 +153,8 @@ export async function listPackedHistory(
       const index = decodeJournalJson(await readRange(pack, directory.index, PACK_INDEX_BYTES, signal));
       if (!Array.isArray(index) || index.length !== pack.event_count) throw new Error("Invalid backtest archive index");
       for (let offset = 0; offset < index.length; offset++) {
-        const row = index[offset] as ArchiveSummary;
-        if (!Array.isArray(row) || row.length !== 7 || typeof row[0] !== "string"
-          || typeof row[2] !== "string" || typeof row[4] !== "string") throw new Error("Invalid backtest archive index row");
+        const row: unknown = index[offset];
+        if (!isArchiveSummary(row)) throw new Error("Invalid backtest archive index row");
         const [id, status, started, , timestamp, barIndex, symbol] = row;
         if ((options.status && options.status !== "all" && status !== options.status)
           || (options.hideWarmup && barIndex < 0) || (options.barSymbol && symbol !== options.barSymbol)) continue;
@@ -221,6 +221,7 @@ export async function readPackedEvent(owner: RunBinding, generation: string, id:
   return {
     ...summary([id, row.status, row.started_at, row.completed_at, fields.backtestBarTime,
       fields.backtestBarIndex, fields.backtestBarSymbol] as ArchiveSummary, sequence, owner),
+    elapsed_ms: readBacktestElapsedMs(fields),
     result: row.result, error_message: row.error_message, nodes: null, edges: null, node_clusters: null,
   };
 }

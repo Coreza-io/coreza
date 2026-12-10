@@ -25,6 +25,7 @@ import "@xyflow/react/dist/style.css";
 import { format } from "date-fns";
 import { decodeControlResult } from "@/utils/controlResult";
 import { readNodeResult } from "@/utils/nodeResult";
+import { formatDurationMs, formatExecutionElapsed } from "@/utils/executionDuration";
 import { CheckCircle2, XCircle, Copy, Clock, Loader2, ChevronUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -280,18 +281,10 @@ export function ExecutionDetailView({
       totalMs += durationMs;
     }
     if (!measured || loading) return "—";
-    return totalMs < 1000 ? `${Number(totalMs.toFixed(2))}ms` : `${(totalMs / 1000).toFixed(1)}s`;
+    return formatDurationMs(totalMs);
   }, [execution.result?.timing, loading]);
 
-  const getDurationDisplay = () => {
-    if (!execution.completed_at || !execution.started_at) return "—";
-    const start = new Date(execution.started_at).getTime();
-    const end = new Date(execution.completed_at).getTime();
-    if (!Number.isFinite(start) || !Number.isFinite(end)) return "—";
-    const ms = Math.max(0, end - start);
-    if (ms < 1000) return `${ms}ms`;
-    return `${(ms / 1000).toFixed(1)}s`;
-  };
+  const getDurationDisplay = () => formatExecutionElapsed(execution);
 
   return (
     <div className="flex flex-col flex-1 h-full overflow-hidden">
@@ -310,7 +303,7 @@ export function ExecutionDetailView({
               </span>
               <span
                 className="text-muted-foreground text-sm"
-                title="Elapsed start-to-finish workflow time, including overhead and overlapping node execution."
+                title="Elapsed workflow time. Backtest timing includes capture during execution, but excludes subsequent row encoding, writer waiting and persistence. Older runs use millisecond wall-clock timestamps."
               >
                 · Elapsed: {getDurationDisplay()}
               </span>

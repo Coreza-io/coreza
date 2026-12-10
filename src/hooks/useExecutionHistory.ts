@@ -14,6 +14,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { apiClient } from "@/lib/apiClient";
 import type { ExecutionHistoryScope } from "./useExecutionHistoryScope";
 import { normalizePersistedNodeResult } from "@/utils/persistedNodeResult";
+import { formatExecutionElapsed, isMeasuredDuration } from "@/utils/executionDuration";
 
 const PAGE_SIZE = 20;
 const MAX_CACHED_EXECUTIONS = 200;
@@ -21,7 +22,7 @@ const BAR_PARENT = "scope_snapshot->>backtestParentRunId";
 const BAR_SYMBOL = "scope_snapshot->>backtestBarSymbol";
 const BAR_TIME = "scope_snapshot->>backtestBarTime";
 const BAR_INDEX = "scope_snapshot->backtestBarIndex";
-const SUMMARY_COLUMNS: string = `id,workflow_id,execution_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},bar_index:${BAR_INDEX},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory`;
+const SUMMARY_COLUMNS: string = `id,workflow_id,execution_id,status,started_at,completed_at,error_message,initiated_by,node_count,edge_count,parent_run_id:${BAR_PARENT},bar_symbol:${BAR_SYMBOL},bar_time:${BAR_TIME},bar_index:${BAR_INDEX},execution_mode:scope_snapshot->>executionMode,bar_history:scope_snapshot->barHistory,elapsed_ms:scope_snapshot->backtestElapsedMs`;
 export type ExecutionSummary = Omit<ExecutionRun, "result" | "nodes" | "edges" | "node_clusters">;
 
 export type ExecutionStatus =
@@ -80,6 +81,7 @@ export interface ExecutionResultPayload {
 
 export interface ExecutionRun {
   archive_sequence?: number;
+  elapsed_ms?: number | null;
   id: string;
   workflow_id: string;
   execution_id?: string | null;
@@ -119,7 +121,7 @@ function sameExecution(previous: ExecutionRun, next: ExecutionRun): boolean {
       equal((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1));
   };
   const fields: (keyof ExecutionRun)[] = [
-    "id", "workflow_id", "status", "started_at", "completed_at", "error_message",
+    "id", "workflow_id", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
     "result", "initiated_by", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
   ];
   return fields.every(field => equal(previous[field], next[field]));
@@ -226,6 +228,7 @@ function barMetadata(snapshot: unknown) {
     bar_index: typeof fields.backtestBarIndex === "number" ? fields.backtestBarIndex : null,
     execution_mode: typeof fields.executionMode === "string" ? fields.executionMode : null,
     bar_history: typeof fields.barHistory === "boolean" ? fields.barHistory : null,
+    elapsed_ms: isMeasuredDuration(fields.backtestElapsedMs) ? fields.backtestElapsedMs : null,
   };
 }
 
@@ -235,6 +238,7 @@ const toSummary = (run: ExecutionSummary): ExecutionSummary => ({
   node_count: run.node_count, edge_count: run.edge_count,
   parent_run_id: run.parent_run_id, bar_symbol: run.bar_symbol, bar_time: run.bar_time, bar_index: run.bar_index,
   execution_mode: run.execution_mode, bar_history: run.bar_history, archive_sequence: run.archive_sequence,
+  elapsed_ms: run.elapsed_ms,
 });
 
 type HistoryTime = "started_at" | "bar_time";
@@ -749,21 +753,7 @@ export function useExecutionHistory(
     return () => window.clearInterval(interval);
   }, [enabled, autoRefresh, workflowId, fetchExecutions]);
 
-  const getDuration = useCallback((execution: ExecutionSummary): string => {
-    if (!execution.completed_at || !execution.started_at) {
-      return "—";
-    }
-
-    const start = new Date(execution.started_at).getTime();
-    const end = new Date(execution.completed_at).getTime();
-    const durationMs = Math.max(0, end - start);
-
-    if (durationMs < 1000) {
-      return `${durationMs}ms`;
-    }
-
-    return `${(durationMs / 1000).toFixed(1)}s`;
-  }, []);
+  const getDuration = useCallback((execution: ExecutionSummary): string => formatExecutionElapsed(execution), []);
 
   const getNodeExecutions = useCallback(
     (execution: ExecutionRun): NodeExecutionLog[] => {
@@ -812,8 +802,8 @@ export function useExecutionHistory(
           startedAt: execution.started_at,
           completedAt: execution.completed_at ?? execution.started_at,
           durationMs:
-            typeof timing[nodeId]?.totalMs === "number"
-              ? Number(timing[nodeId].totalMs.toFixed(2))
+            isMeasuredDuration(timing[nodeId]?.totalMs)
+              ? timing[nodeId].totalMs
               : undefined,
           status: output.status === "error" ? "failed" : output.status === "skipped" ? "skipped" : "success",
           input: null,

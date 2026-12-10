@@ -5,6 +5,7 @@ import {
 // Keep splicing well below native JSON.stringify nesting limits, including
 // the additional row envelope. Deeper snapshots use the reference encoder.
 const SNAPSHOT_DEPTH_LIMIT = 64;
+const isRawJson = (JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON;
 
 const snapshots = new WeakSet<JournalNodeSnapshot>();
 export type JournalNodeSnapshot = Readonly<{
@@ -32,7 +33,9 @@ export function captureJournalNode(result: NodeResult) {
     while (parents.length && parents[parents.length - 1] !== holder) parents.pop();
     if (object) {
       parents.push(value);
-      referenceEncoding = parents.length > SNAPSHOT_DEPTH_LIMIT;
+      // Raw JSON can bypass JSON.stringify's number normalization. For
+      // example, a raw -0 must go through the previous parse-and-encode path.
+      referenceEncoding = parents.length > SNAPSHOT_DEPTH_LIMIT || isRawJson?.(value) === true;
     }
   });
 

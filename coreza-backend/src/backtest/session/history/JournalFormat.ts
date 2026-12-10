@@ -194,8 +194,13 @@ function bindFrame(frame: Buffer, row: unknown, captured: boolean): EncodedHisto
   const sequence = row.scope_snapshot.backtestBarSequence;
   if (captured) checkRowEnvelope(row, binding, sequence);
   else checkRow(row, binding, sequence);
+  return storeFrame(frame, binding, sequence, row.status === "success");
+}
+
+function storeFrame(frame: Buffer, binding: RunBinding, sequence: number, success: boolean): EncodedHistoryRow {
   const encoded: EncodedHistoryRow = Object.freeze({ [encodedBrand]: true as const, bytes: frame.length });
-  frames.set(encoded, { frame, binding, sequence, success: row.status === "success" });
+  const { runId, workflowId, userId } = binding;
+  frames.set(encoded, { frame, binding: { runId, workflowId, userId }, sequence, success });
   return encoded;
 }
 
@@ -226,13 +231,15 @@ function encodeMaterializedFrame(json: string): EncodedHistoryRow {
   return bindFrame(Buffer.from(`${json}\n`), JSON.parse(json), false);
 }
 
-/** Admit exact bytes from a sealed benchmark fixture after validating the decoded row. */
-export function importJournalFrame(bytes: Buffer): EncodedHistoryRow {
-  if (bytes.length < 2 || bytes.length + 1 > MAX_HISTORY_ROW_BYTES || bytes.indexOf(10) !== bytes.length - 1) {
-    throw new Error("Invalid backtest journal frame");
-  }
-  const frame = Buffer.from(bytes);
-  return bindFrame(frame, decodeJournalJson(frame.subarray(0, -1)), false);
+/** Reuse one sealed-segment validation when replaying exact benchmark frames. */
+export function readSealedReplayFrames(raw: Buffer, binding: JournalBinding, segment: number, firstSequence: number) {
+  const rows: EncodedHistoryRow[] = [];
+  let offset = 0;
+  readSegment(raw, binding, segment, firstSequence, true, (row, sequence, end) => {
+    rows.push(storeFrame(Buffer.from(raw.subarray(offset, end)), binding, sequence, row.status === "success"));
+    offset = end;
+  });
+  return { rows, bytes: offset };
 }
 
 export function encodeCapturedJournalRow(

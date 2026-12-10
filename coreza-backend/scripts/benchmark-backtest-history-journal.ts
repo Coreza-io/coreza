@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { BacktestBarHistory } from "../src/backtest/session/BacktestBarHistory";
 import { HistoryJournalSpool } from "../src/backtest/session/history/DurableHistoryJournal";
 import { MAX_HISTORY_ROW_BYTES, type HistorySink } from "../src/backtest/session/history/HistorySink";
-import { decodeJournalJson, importJournalFrame, JOURNAL_VERSION, journalObject, journalUuid, MAX_METADATA_BYTES, matchesMetadata,
-  readSegment, type EncodedHistoryRow, type JournalBinding } from "../src/backtest/session/history/JournalFormat";
+import { decodeJournalJson, JOURNAL_VERSION, journalObject, journalUuid, MAX_METADATA_BYTES, matchesMetadata,
+  readSealedReplayFrames, readSegment, type JournalBinding } from "../src/backtest/session/history/JournalFormat";
 import { journalManifest } from "../src/backtest/session/history/JournalRecovery";
 import { SqliteHistorySpool } from "../src/backtest/session/history/SqliteHistorySpool";
 import { resultSuccess } from "../src/contracts/nodeResult";
@@ -56,15 +56,11 @@ async function openFixture(directory: string) {
       let sequence = 0;
       for (let index = 0; index < segments; index++) {
         const block = await readFixtureFile(join(directory, `${index}.sealed`), MAX_HISTORY_ROW_BYTES + MAX_METADATA_BYTES);
-        const rows: EncodedHistoryRow[] = [];
-        let offset = 0;
-        sequence += readSegment(block, binding, index, sequence, true, (_row, _seq, end) => {
-          rows.push(importJournalFrame(block.subarray(offset, end)));
-          offset = end;
-        });
-        hash.update(block.subarray(0, offset));
+        const { rows, bytes } = readSealedReplayFrames(block, binding, index, sequence);
+        sequence += rows.length;
+        hash.update(block.subarray(0, bytes));
         for (const row of rows) await sink.enqueue(() => row);
-        await afterBlock(rows.length, offset);
+        await afterBlock(rows.length, bytes);
       }
       if (sequence !== events) throw new Error("History fixture did not reach sealed event coverage");
       return hash.digest("hex");

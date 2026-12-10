@@ -243,6 +243,7 @@ export class BacktestBarHistory {
       await this.writer.enqueue(() => {
         const buildStartedAt = performance.now();
         const sequence = this.sequence++;
+        const result = capture.result(status, error);
         const row = {
           id: historyBarId(this.parentRunId, sequence),
           workflow_id: this.workflowId,
@@ -259,7 +260,6 @@ export class BacktestBarHistory {
           status,
           error_message: error?.message ?? null,
         } satisfies Omit<BarRow, "result">;
-        const result = capture.result(status, error);
         this.metrics.resultBuildMs += performance.now() - buildStartedAt;
         const encodeStartedAt = performance.now();
         const encoded = encodeCapturedJournalRow(row, result);

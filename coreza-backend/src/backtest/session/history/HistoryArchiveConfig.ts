@@ -2,11 +2,6 @@ import { isAbsolute } from "node:path";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import { journalUuid } from "./JournalFormat";
 
-export const retiredHistoryKeys = [
-  "BACKTEST_HISTORY_SINK", "BACKTEST_HISTORY_UNSUPPORTED_FALLBACK",
-  "BACKTEST_HISTORY_BATCH_PROFILE", "BACKTEST_HISTORY_ADMISSION",
-] as const;
-
 function invalid(message: string) {
   return new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", message);
 }
@@ -40,8 +35,6 @@ export function resolveHistorySpool(platform: NodeJS.Platform, env: NodeJS.Proce
 }
 
 export function resolveHistoryAdmission(platform: NodeJS.Platform, env: NodeJS.ProcessEnv) {
-  const retired = retiredHistoryKeys.filter(key => env[key] !== undefined);
-  if (retired.length) throw invalid(`Retired backtest history settings: ${retired.join(", ")}. Rerun setup to upgrade the configuration.`);
   if (platform === "win32" && env.BACKTEST_HISTORY_WINDOWS_JOURNAL !== "experimental") {
     throw new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
       "Set BACKTEST_HISTORY_WINDOWS_JOURNAL=experimental to opt into Windows journal capture, or turn detailed history off.");

@@ -114,10 +114,8 @@ export async function startBacktestHistoryArchive(): Promise<void> {
     }
   }
 
-  // Preserve maintenance for installations whose retired direct writer may
-  // have left a published prefix or unreleased archive reservations.
-  const legacyDirectCleanup = process.env.BACKTEST_HISTORY_SINK === "direct_archive";
-  if (spoolConfig || legacyDirectCleanup || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
+  // Cleanup-only installations explicitly enable remote archive maintenance.
+  if (spoolConfig || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
     try {
       const { error } = await journalDb.from("backtest_history_archives").select("source_events,quota_blocked").limit(0)
         .abortSignal(AbortSignal.timeout(10_000));

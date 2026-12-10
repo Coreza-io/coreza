@@ -47,6 +47,10 @@ runs and financial reports remain available independently of journal readiness.
   Keep the original directory, UUID, limits and installer provisioning record
   during upgrades. Setup removes retired writer settings only after the journal
   preflight succeeds. Remove retired shell overrides before rerunning setup.
+  Existing journal installations can also start without rerunning setup: the
+  backend ignores obsolete journal-mode settings and logs a warning. Explicit
+  database or direct_archive sink selections still require a setup upgrade;
+  the retired writers and fallback are never restored.
   Existing explicit settings are preserved. For an existing or adopted spool,
   unset retention remains unset; setup does not introduce an expiry policy
   during an upgrade. To change retention, configure it explicitly.

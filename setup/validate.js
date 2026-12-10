@@ -48,7 +48,14 @@ class SetupValidator {
     if (!fs.existsSync("coreza-backend/.env")) {
       this.errors.push("Backend .env file missing");
     } else {
-      const backendEnv = fs.readFileSync("coreza-backend/.env", "utf8");
+      let backendEnv;
+      try {
+        const { readBackendEnv } = require("./backendEnv");
+        backendEnv = readBackendEnv("coreza-backend/.env").values;
+      } catch {
+        this.errors.push("Could not load coreza-backend/.env. Check that the file is readable and backend dependencies are installed.");
+        return;
+      }
       for (const v of [
         "SUPABASE_URL",
         "SUPABASE_PROJECT_ID",
@@ -58,7 +65,7 @@ class SetupValidator {
         "REDIS_QUEUE_URL",
         "REDIS_CACHE_URL",
       ]) {
-        if (!backendEnv.includes(`${v}=`)) {
+        if (!Object.hasOwn(backendEnv, v)) {
           this.errors.push(`${v} missing from coreza-backend/.env`);
         }
       }

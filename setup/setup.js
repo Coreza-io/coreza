@@ -182,9 +182,11 @@ class CorezaSetup {
     if (this.loadedExistingCredentials) return;
 
     const frontendEnv = this.parseEnvFile(path.join(this.projectRoot, ".env"));
-    const backendEnv = this.parseEnvFile(
+    const { readBackendEnv } = require("./backendEnv");
+    this.backendEnvSnapshot = readBackendEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
+    const backendEnv = this.backendEnvSnapshot.values;
     const setupLocal = this.parseEnvFile(
       path.join(this.projectRoot, ".env.setup.local"),
     );
@@ -277,9 +279,7 @@ class CorezaSetup {
 
     // 3. Secret key
     if (this.config.supabaseSecretKey) {
-      console.log(
-        `Using existing Secret Key: ${mask(this.config.supabaseSecretKey)}`,
-      );
+      console.log("Using existing Secret Key: ********");
     } else {
       this.config.supabaseSecretKey = (
         await question("Supabase Secret Key [backend only]: ")
@@ -294,9 +294,7 @@ class CorezaSetup {
 
     // 4. Access token
     if (this.config.supabaseAccessToken) {
-      console.log(
-        `Using existing Access Token: ${mask(this.config.supabaseAccessToken)}`,
-      );
+      console.log("Using existing Access Token: ********");
     } else {
       this.config.supabaseAccessToken = (
         await question("Supabase Access Token (sbp_...) [CLI setup only]: ")
@@ -354,29 +352,25 @@ VITE_WS_URL=ws://localhost:8081
 VITE_INACTIVITY_TIMEOUT=600000
 `;
 
-    // Keep backend defaults in one place so setup and manual installs agree.
-    const existingBackendEnv = this.parseEnvFile(
-      path.join(this.projectRoot, "coreza-backend", ".env"),
-    );
-    const backendValues = {
-      ...existingBackendEnv,
+    const { readBackendEnv, renderBackendEnv, publishBackendEnv } = require("./backendEnv");
+    const backendRoot = path.join(this.projectRoot, "coreza-backend");
+    const backendEnvFile = path.join(backendRoot, ".env");
+    const snapshot = this.backendEnvSnapshot ?? readBackendEnv(backendEnvFile);
+    const backendUpdates = {
       SUPABASE_URL: this.config.supabaseUrl,
       SUPABASE_PROJECT_ID: this.config.projectId,
       SUPABASE_PUBLISHABLE_KEY: this.config.supabasePublishableKey,
       SUPABASE_SECRET_KEY: this.config.supabaseSecretKey,
       COREZA_ENCRYPTION_KEY: this.config.encryptionKey,
-      // Retain installations using the legacy shared Redis URL.
-      REDIS_QUEUE_URL: existingBackendEnv.REDIS_QUEUE_URL || existingBackendEnv.REDIS_URL,
-      REDIS_CACHE_URL: existingBackendEnv.REDIS_CACHE_URL || existingBackendEnv.REDIS_URL,
     };
-    const backendTemplate = fs.readFileSync(
-      path.join(this.projectRoot, "coreza-backend", ".env.example"),
-      "utf8",
-    );
-    const backendEnv = backendTemplate.replace(
-      /^([A-Z][A-Z0-9_]*)=(.*)$/gm,
-      (_, key, defaultValue) => `${key}=${backendValues[key] || defaultValue}`,
-    );
+    // Retain installations using the legacy shared Redis URL.
+    for (const key of ["REDIS_QUEUE_URL", "REDIS_CACHE_URL"]) {
+      if (!snapshot.values[key] && snapshot.values.REDIS_URL) {
+        backendUpdates[key] = snapshot.values.REDIS_URL;
+      }
+    }
+    const backendTemplate = fs.readFileSync(path.join(backendRoot, ".env.example"), "utf8");
+    const backendEnv = renderBackendEnv(snapshot, backendTemplate, backendUpdates);
 
     const streamRoot = path.join(this.projectRoot, "coreza-backend", "market-stream-service");
     const existingStreamEnv = this.parseEnvFile(path.join(streamRoot, ".env"));
@@ -404,11 +398,8 @@ SUPABASE_ACCESS_TOKEN=${this.config.supabaseAccessToken}
 SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
 `;
 
+    publishBackendEnv(backendEnvFile, snapshot, backendEnv);
     fs.writeFileSync(path.join(this.projectRoot, ".env"), frontendEnv);
-    fs.writeFileSync(
-      path.join(this.projectRoot, "coreza-backend", ".env"),
-      backendEnv,
-    );
     fs.writeFileSync(
       path.join(
         this.projectRoot,
@@ -577,11 +568,10 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
       }
     }
 
-    if (fs.existsSync(path.join(this.projectRoot, "coreza-backend", ".env"))) {
-      const env = fs.readFileSync(
-        path.join(this.projectRoot, "coreza-backend", ".env"),
-        "utf8",
-      );
+    const backendEnvFile = path.join(this.projectRoot, "coreza-backend", ".env");
+    if (fs.existsSync(backendEnvFile)) {
+      const { readBackendEnv } = require("./backendEnv");
+      const { values } = readBackendEnv(backendEnvFile);
       for (const v of [
         "SUPABASE_URL",
         "SUPABASE_PROJECT_ID",
@@ -589,7 +579,7 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
         "SUPABASE_SECRET_KEY",
         "COREZA_ENCRYPTION_KEY",
       ]) {
-        if (!env.includes(`${v}=`)) errors.push(`Missing backend var: ${v}`);
+        if (!Object.hasOwn(values, v)) errors.push(`Missing backend var: ${v}`);
       }
     }
 

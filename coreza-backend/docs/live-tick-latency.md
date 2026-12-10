@@ -90,6 +90,8 @@ classification. Request sums and operation wall times remain distinct.
 Binance Spot close explicitly labels its exchange-info read `instrument_metadata`,
 account read `account_balance`, and submission `order_submit`. A failed preparation
 that never dispatches an order produces no pre-submit or submission sample.
+The Binance close preparation samples are published after the broker invocation
+settles, keeping the new histogram and counter updates out of its pre-submit interval.
 Sampled runner traces include up to 16 broker requests across invocations. Add
 `operationStartedMs` (relative to runner start) to `requestOffsetMs` (relative to
 broker invocation start) to locate a request on the runner timeline. Request
@@ -139,9 +141,12 @@ Each opted-in process probes its stream Redis on startup and every 30 seconds
 by default. `LIVE_TIMING_CLOCK_CHECK_MS` controls the interval and
 `LIVE_TIMING_CLOCK_EXPIRY_MS` controls the verification lifetime.
 The backend checks queue Redis and the market-stream service checks cache Redis.
+Each probe uses a dedicated connection to the configured stream Redis. A failed
+or timed-out request disconnects that probe so the next check can start fresh.
 `LIVE_TIMING_CLOCK_MAX_ERROR_MS` defaults to 5 ms and accepts 1–1000 ms. The probe
 requires absolute offset plus half the round-trip time and a 1 ms clock-resolution
-allowance to fit the bound. A timeout, disconnect, clock step, out-of-tolerance
+allowance to fit the bound. Local wall-clock drift consumes the remaining bound
+between checks. A timeout, disconnect, clock step, out-of-tolerance
 probe, or expiry after 90 seconds by default suspends cross-clock observations
 until a successful probe. Inspect `coreza_live_clock_probes_total` for outcomes.
 The local probe checks the process against Redis. Keep the common-reference
@@ -167,8 +172,9 @@ offered fixture IDs and map them to stream entry IDs from `XRANGE`. At the befor
 and drained after boundaries, capture `XPENDING` and `XINFO GROUPS`; use the
 group's last-delivered ID and `XRANGE` to record unread entries. Keep the fixture
 small enough to retain all IDs and enable trace sampling at `1.0` only for that
-isolated capture. The sampled runner trace records the read path and exact ACK
-result. Record publication status independently from SQL history.
+isolated capture. The sampled runner trace records the read path, terminal Redis
+write result, and exact ACK result. Use SQL history to distinguish confirmed
+publication from a run still awaiting publication.
 
 Save before and after Prometheus snapshots from both services along with the
 manifest. For example, use a fresh output directory for each capture and
@@ -194,10 +200,13 @@ these arrays, using empty arrays for observed empty stages.
   `unreadAfter`, `read`, `reclaimed`, `outcomes`, `invalid`, `duplicates`,
   `acked`, `published` and `awaitingPublication`.
 
-Record `acked` for successful ACK replies and use `outcomes` for terminal runner
-outcomes. Record duplicates, invalid events and pending publication only when
-there is evidence for the disposition. The helper reports unmatched IDs and
-exits nonzero for discrepancies. This accounts for evidence within the capture.
+Record `acked` for successful ACK replies and `outcomes` for recorded terminal
+outcomes (`outcomeRecorded: true`). Include each observation in those two arrays
+so the helper can detect repeats. Use `retired` and `deliveryFailed` for final
+dispositions without an append. Record duplicates, invalid events and pending
+publication only when there is evidence for the disposition. The helper reports
+unmatched IDs, repeats and conflicting dispositions and exits nonzero for discrepancies.
+This accounts for evidence within the capture.
 Durability and safe replay require the separate L1 validation.
 
 ## Scope and rollout

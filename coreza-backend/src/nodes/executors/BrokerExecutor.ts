@@ -15,6 +15,7 @@ import { performance } from "perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataService";
 import { LOG } from "../../utils/logging";
+import { liveClocksHealthy } from "../../utils/liveClockHealth";
 import {
   LIVE_TIMING_ENABLED, observeLive, observeEpoch, orderSubmitHttp, orderStage, liveSignalToSubmit,
   liveReceiptToSubmit, liveOrderDecision, liveOrderDecisionToSubmit, countLive,
@@ -96,10 +97,16 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
   let httpMs = 0;
   let httpRequestCount = 0;
   let httpFailureCount = 0;
-  let decision: { at: number; epoch: number } | undefined;
+  let decision: { at: number; epoch: number; clockVerified: boolean } | undefined;
   let intentCachedAt: number | undefined;
   let firstRequest: OrderRequestTiming | undefined;
   let preSubmitMs: number | undefined;
+  const preparationRequests: Array<{ role: BrokerHttpRole; outcome: string; elapsedMs: number }> = [];
+  const recordRequest = (role: BrokerHttpRole, outcome: string, elapsedMs: number) => {
+    const labels = { broker: metricBroker, operation: metricOperation, environment, role, outcome };
+    observeLive(orderHttpByRole, labels, elapsedMs / 1000);
+    countOrderHttp(labels);
+  };
   const mark = (next: string) => {
     const now = performance.now();
     const elapsed = now - phaseStarted;
@@ -122,6 +129,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     httpRequestCount += 1;
     if (historical) historical.httpRequests++;
     const submissionEpoch = firstSubmission ? Date.now() : 0;
+    const submissionClockVerified = firstSubmission && liveClocksHealthy();
     const begin = performance.now();
     const preSubmit = submission && preSubmitMs === undefined ? begin - phaseStarted : undefined;
     if (preSubmit !== undefined) preSubmitMs = preSubmit;
@@ -166,16 +174,20 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
         traceRequest.outcome = outcome;
       }
       if (measure) {
-        const labels = { broker: metricBroker, operation: metricOperation, environment };
-        const requestLabels = { ...labels, role, outcome };
-        observeLive(orderHttpByRole, requestLabels, elapsedMs / 1000);
-        countOrderHttp(requestLabels);
-        if (preSubmit !== undefined) observeLive(orderPreSubmit, labels, preSubmit / 1000);
+        // Keep histogram and counter updates out of the measured preparation path.
+        if (preSubmitMs === undefined && preparationRequests.length < 8) {
+          preparationRequests.push({ role, outcome, elapsedMs });
+        } else {
+          recordRequest(role, outcome, elapsedMs);
+        }
+        if (preSubmit !== undefined) {
+          observeLive(orderPreSubmit, { broker: metricBroker, operation: metricOperation, environment }, preSubmit / 1000);
+        }
       }
       // Observe after capturing the request interval so collector work is not HTTP latency.
       if (firstSubmission && liveTiming) {
         observeLive(liveSignalToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - liveTiming.executionStartedAt) / 1000);
-        observeEpoch(liveReceiptToSubmit, "receipt_to_submit", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, submissionEpoch, liveTiming.eventKind, "submitted", liveTiming.ingress?.clockVerified === true);
+        observeEpoch(liveReceiptToSubmit, "receipt_to_submit", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, submissionEpoch, liveTiming.eventKind, "submitted", submissionClockVerified && liveTiming.ingress?.clockVerified === true);
       }
       if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome }, elapsedMs / 1000);
     }
@@ -204,7 +216,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     mark,
     wrap,
     orderDecision: () => {
-      if (measure && liveTiming) decision = { at: performance.now(), epoch: Date.now() };
+      if (measure && liveTiming) decision = { at: performance.now(), epoch: Date.now(), clockVerified: liveClocksHealthy() };
     },
     orderIntentCached: () => {
       if (liveTiming?.trace) intentCachedAt = performance.now();
@@ -218,10 +230,13 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       const totalMs = enabled ? performance.now() - started : 0;
       mark("finished");
       if (!enabled) return;
-      if (measure) countLive("order", fields.status);
+      if (measure) {
+        for (const { role, outcome, elapsedMs } of preparationRequests) recordRequest(role, outcome, elapsedMs);
+        countLive("order", fields.status);
+      }
       if (measure && liveTiming) {
         if (decision) {
-          observeEpoch(liveOrderDecision, "receipt_to_order_decision", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, decision.epoch, liveTiming.eventKind, "intent_selected", liveTiming.ingress?.clockVerified === true);
+          observeEpoch(liveOrderDecision, "receipt_to_order_decision", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, decision.epoch, liveTiming.eventKind, "intent_selected", decision.clockVerified && liveTiming.ingress?.clockVerified === true);
           if (firstRequest) {
             observeLive(liveOrderDecisionToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (firstRequest.at - decision.at) / 1000);
           }

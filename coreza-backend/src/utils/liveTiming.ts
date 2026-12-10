@@ -22,6 +22,7 @@ export interface LiveExecutionTiming {
   startedAt: number;
   executionStartedAt: number;
   executionStartedEpoch: number;
+  executionStartClockVerified?: boolean;
   ingress?: LiveTimingEnvelope;
   orderRequested?: boolean;
   submitted: boolean;
@@ -43,6 +44,7 @@ export interface LiveBrokerRequestTrace {
 interface LiveTrace {
   runId?: string;
   ackOutcome?: "success" | "missing" | "error";
+  outcomeRecorded?: boolean;
   marks: Partial<Record<LiveTraceStage, number>>;
   brokerRequests?: LiveBrokerRequestTrace[];
   brokerOrder?: {
@@ -120,15 +122,15 @@ export function observeStage(stage: string, startedAt: number, outcome = "succes
   if (!LIVE_TIMING_ENABLED) return;
   observeLive(liveStage, { stage, outcome }, (timingNow() - startedAt) / 1000);
 }
-export function observeEpoch(metric: client.Histogram<string>, stage: string, from: unknown, to: number, eventKind: LiveEventKind, outcome = "success", sourceVerified = true): void {
-  observeCrossClock(metric, stage, from, to, { event_kind: eventKind, outcome }, sourceVerified);
+export function observeEpoch(metric: client.Histogram<string>, stage: string, from: unknown, to: number, eventKind: LiveEventKind, outcome = "success", timestampsVerified = true): void {
+  observeCrossClock(metric, stage, from, to, { event_kind: eventKind, outcome }, timestampsVerified);
 }
 export function observeHistoryPublish(completedAt: string | undefined, publishedAt: number, sourceVerified: boolean): void {
   observeCrossClock(liveHistoryPublishDelay, "history_publish", completedAt ? Date.parse(completedAt) : undefined, publishedAt, {}, sourceVerified);
 }
-function observeCrossClock(metric: client.Histogram<string>, stage: string, from: unknown, to: number, labels: Record<string, string>, sourceVerified = true): void {
+function observeCrossClock(metric: client.Histogram<string>, stage: string, from: unknown, to: number, labels: Record<string, string>, timestampsVerified: boolean): void {
   if (!LIVE_TIMING_ENABLED) return;
-  const status = !liveClocksHealthy() ? "unverified" : typeof from !== "number" ? "missing" : !sourceVerified ? "unverified" : !Number.isFinite(from) || from <= 0 || !Number.isFinite(to) || to < from ? "invalid" : "approximate";
+  const status = !liveClocksHealthy() ? "unverified" : typeof from !== "number" ? "missing" : !timestampsVerified ? "unverified" : !Number.isFinite(from) || from <= 0 || !Number.isFinite(to) || to < from ? "invalid" : "approximate";
   try { clockSamples.inc({ stage, outcome: status }); } catch { /* Observer isolation. */ }
   if (status === "approximate") observeLive(metric, labels, (to - (from as number)) / 1000);
 }

@@ -181,9 +181,9 @@ class CorezaSetup {
   loadExistingCredentials() {
     if (this.loadedExistingCredentials) return;
 
-    const frontendEnv = this.parseEnvFile(path.join(this.projectRoot, ".env"));
-    const { readBackendEnv } = require("./backendEnv");
-    this.backendEnvSnapshot = readBackendEnv(
+    const { readEnv } = require("./backendEnv");
+    const { values: frontendEnv } = readEnv(path.join(this.projectRoot, ".env"), false);
+    this.backendEnvSnapshot = readEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
@@ -337,25 +337,33 @@ class CorezaSetup {
   async setupEnvironmentFiles() {
     console.log("\n📝 Setting up environment files...");
 
-    const frontendEnv = `# === React App Config ===
+    const frontendTemplate = `# === React App Config ===
 # Format: http://host:port or https://host; backend HTTP base URL.
 VITE_BACKEND_URL=http://localhost:8000
 # Format: https://<project-ref>.supabase.co; your public Supabase project URL.
-VITE_SUPABASE_URL=${this.config.supabaseUrl}
+VITE_SUPABASE_URL=
 # Format: Supabase project reference from its URL/dashboard; public project identifier.
-VITE_SUPABASE_PROJECT_ID=${this.config.projectId}
+VITE_SUPABASE_PROJECT_ID=
 # Format: sb_publishable_... (or a legacy anon JWT); public key only, never a secret/service_role key.
-VITE_SUPABASE_PUBLISHABLE_KEY=${this.config.supabasePublishableKey}
+VITE_SUPABASE_PUBLISHABLE_KEY=
 # Format: ws://host:port or wss://host; backend WebSocket URL.
 VITE_WS_URL=ws://localhost:8081
 # Format: positive integer in milliseconds (600000 = 10 minutes); legacy setting, current frontend does not read it.
 VITE_INACTIVITY_TIMEOUT=600000
 `;
 
-    const { readBackendEnv, renderBackendEnv, publishBackendEnv } = require("./backendEnv");
+    const { readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv } = require("./backendEnv");
+    const frontendFile = path.join(this.projectRoot, ".env");
+    const { contents: existingFrontendEnv } = readEnv(frontendFile, false);
+    const frontendEnv = renderEnv(existingFrontendEnv || frontendTemplate, {
+      VITE_SUPABASE_URL: this.config.supabaseUrl,
+      VITE_SUPABASE_PROJECT_ID: this.config.projectId,
+      VITE_SUPABASE_PUBLISHABLE_KEY: this.config.supabasePublishableKey,
+    }, false);
+
     const backendRoot = path.join(this.projectRoot, "coreza-backend");
     const backendEnvFile = path.join(backendRoot, ".env");
-    const snapshot = this.backendEnvSnapshot ?? readBackendEnv(backendEnvFile);
+    const snapshot = this.backendEnvSnapshot ?? readEnv(backendEnvFile);
     const backendUpdates = {
       SUPABASE_URL: this.config.supabaseUrl,
       SUPABASE_PROJECT_ID: this.config.projectId,
@@ -372,20 +380,23 @@ VITE_INACTIVITY_TIMEOUT=600000
     const backendTemplate = fs.readFileSync(path.join(backendRoot, ".env.example"), "utf8");
     const backendEnv = renderBackendEnv(snapshot, backendTemplate, backendUpdates);
 
-    const streamRoot = path.join(this.projectRoot, "coreza-backend", "market-stream-service");
-    const existingStreamEnv = this.parseEnvFile(path.join(streamRoot, ".env"));
-    const streamValues = {
-      ...existingStreamEnv,
+    const streamRoot = path.join(backendRoot, "market-stream-service");
+    const streamFile = path.join(streamRoot, ".env");
+    const streamSnapshot = readEnv(streamFile);
+    const streamUpdates = {
       SUPABASE_URL: this.config.supabaseUrl,
       SUPABASE_SECRET_KEY: this.config.supabaseSecretKey,
       COREZA_ENCRYPTION_KEY: this.config.encryptionKey,
-      REDIS_QUEUE_URL: existingStreamEnv.REDIS_QUEUE_URL || existingStreamEnv.REDIS_URL,
-      REDIS_CACHE_URL: existingStreamEnv.REDIS_CACHE_URL || existingStreamEnv.REDIS_URL,
     };
-    const streamTemplate = fs.readFileSync(path.join(streamRoot, ".env.example"), "utf8");
-    const streamEnv = streamTemplate.replace(
-      /^([A-Z][A-Z0-9_]*)=(.*)$/gm,
-      (_, key, defaultValue) => `${key}=${streamValues[key] || defaultValue}`,
+    for (const key of ["REDIS_QUEUE_URL", "REDIS_CACHE_URL"]) {
+      if (!streamSnapshot.values[key] && streamSnapshot.values.REDIS_URL) {
+        streamUpdates[key] = streamSnapshot.values.REDIS_URL;
+      }
+    }
+    const streamEnv = renderServiceEnv(
+      streamSnapshot,
+      fs.readFileSync(path.join(streamRoot, ".env.example"), "utf8"),
+      streamUpdates,
     );
 
     const setupLocalEnv = `# Setup/CI-only — never commit
@@ -399,16 +410,8 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
 `;
 
     publishBackendEnv(backendEnvFile, snapshot, backendEnv);
-    fs.writeFileSync(path.join(this.projectRoot, ".env"), frontendEnv);
-    fs.writeFileSync(
-      path.join(
-        this.projectRoot,
-        "coreza-backend",
-        "market-stream-service",
-        ".env",
-      ),
-      streamEnv,
-    );
+    if (frontendEnv !== existingFrontendEnv) fs.writeFileSync(frontendFile, frontendEnv);
+    if (streamEnv !== streamSnapshot.contents) fs.writeFileSync(streamFile, streamEnv);
     fs.writeFileSync(
       path.join(this.projectRoot, ".env.setup.local"),
       setupLocalEnv,
@@ -557,21 +560,22 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
       }
     }
 
-    if (fs.existsSync(path.join(this.projectRoot, ".env"))) {
-      const env = fs.readFileSync(path.join(this.projectRoot, ".env"), "utf8");
+    const { readEnv } = require("./backendEnv");
+    const frontendFile = path.join(this.projectRoot, ".env");
+    if (fs.existsSync(frontendFile)) {
+      const { values } = readEnv(frontendFile, false);
       for (const v of [
         "VITE_SUPABASE_URL",
         "VITE_SUPABASE_PROJECT_ID",
         "VITE_SUPABASE_PUBLISHABLE_KEY",
       ]) {
-        if (!env.includes(`${v}=`)) errors.push(`Missing frontend var: ${v}`);
+        if (!Object.hasOwn(values, v)) errors.push(`Missing frontend var: ${v}`);
       }
     }
 
     const backendEnvFile = path.join(this.projectRoot, "coreza-backend", ".env");
     if (fs.existsSync(backendEnvFile)) {
-      const { readBackendEnv } = require("./backendEnv");
-      const { values } = readBackendEnv(backendEnvFile);
+      const { values } = readEnv(backendEnvFile);
       for (const v of [
         "SUPABASE_URL",
         "SUPABASE_PROJECT_ID",

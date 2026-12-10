@@ -2,11 +2,6 @@ import { isAbsolute } from "node:path";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import { journalUuid } from "./JournalFormat";
 
-export const retiredHistoryKeys = [
-  "BACKTEST_HISTORY_SINK", "BACKTEST_HISTORY_UNSUPPORTED_FALLBACK",
-  "BACKTEST_HISTORY_BATCH_PROFILE", "BACKTEST_HISTORY_ADMISSION",
-] as const;
-
 function invalid(message: string) {
   return new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", message);
 }
@@ -40,13 +35,6 @@ export function resolveHistorySpool(platform: NodeJS.Platform, env: NodeJS.Proce
 }
 
 export function resolveHistoryAdmission(platform: NodeJS.Platform, env: NodeJS.ProcessEnv) {
-  // Existing journal installations may still have the retired keys in their
-  // environment after pulling a new version. They cannot select a writer or fallback.
-  // Do not silently reinterpret an explicitly selected retired non-journal mode.
-  const previousSink = env.BACKTEST_HISTORY_SINK;
-  if (previousSink !== undefined && previousSink !== "journal_archive" && previousSink !== "journal") {
-    throw invalid("The configured BACKTEST_HISTORY_SINK is retired. Rerun setup to provision the local journal and upgrade the configuration.");
-  }
   if (platform === "win32" && env.BACKTEST_HISTORY_WINDOWS_JOURNAL !== "experimental") {
     throw new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
       "Set BACKTEST_HISTORY_WINDOWS_JOURNAL=experimental to opt into Windows journal capture, or turn detailed history off.");

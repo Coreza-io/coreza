@@ -26,21 +26,17 @@ test("Windows requires explicit opt-in and unsupported platforms reject FULL", (
   assert.equal(admission.spool.backend, "sqlite_wal");
 });
 
-test("Linux requires a valid journal binding and rejects retired non-journal sinks", () => {
+test("Linux requires a valid journal binding and retention", () => {
   const admission = resolveHistoryAdmission("linux", env);
   assert.equal(admission.spool.backend, "linux_file");
   assert.equal(admission.admissionBytes, 536870912);
   assert.equal(admission.retentionDays, null);
   expectCode(() => resolveHistoryAdmission("linux", {}), "HISTORY_SPOOL_INVALID_CONFIG");
-  expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_SINK: "database" }),
-    "HISTORY_SPOOL_INVALID_CONFIG");
-  expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_SINK: "direct_archive" }),
-    "HISTORY_SPOOL_INVALID_CONFIG");
   expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_RETENTION_DAYS: "7.5" }),
     "HISTORY_SPOOL_INVALID_CONFIG");
 });
 
-test("Existing journal settings do not block an otherwise valid journal installation", () => {
+test("Removed history settings cannot select a persistence mode or bypass validation", () => {
   const windows = {
     ...env, BACKTEST_HISTORY_WINDOWS_JOURNAL: "experimental", BACKTEST_HISTORY_SPOOL_DIR: "C:/CorezaHistory",
   };
@@ -52,8 +48,10 @@ test("Existing journal settings do not block an otherwise valid journal installa
   };
   assert.deepEqual(resolveHistoryAdmission("win32", { ...windows, ...retired }),
     resolveHistoryAdmission("win32", windows));
-  assert.deepEqual(resolveHistoryAdmission("linux", { ...env, ...retired, BACKTEST_HISTORY_SINK: "journal" }),
-    resolveHistoryAdmission("linux", env));
+  for (const sink of ["journal", "database", "direct_archive", "unknown"]) {
+    assert.deepEqual(resolveHistoryAdmission("linux", { ...env, ...retired, BACKTEST_HISTORY_SINK: sink }),
+      resolveHistoryAdmission("linux", env));
+  }
   expectCode(() => resolveHistoryAdmission("win32", { ...windows, ...retired, BACKTEST_HISTORY_SPOOL_ID: "" }),
     "HISTORY_SPOOL_INVALID_CONFIG");
   expectCode(() => resolveHistoryAdmission("win32", { ...windows, ...retired, BACKTEST_HISTORY_WINDOWS_JOURNAL: "" }),

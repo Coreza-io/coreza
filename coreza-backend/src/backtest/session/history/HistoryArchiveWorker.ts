@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { ArchivePackBuilder } from "./ArchivePack";
 import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
-import { resolveHistoryAdmission, resolveHistorySpool, retiredHistoryKeys, type HistoryAdmission } from "./HistoryArchiveConfig";
+import { resolveHistoryAdmission, resolveHistorySpool, type HistoryAdmission } from "./HistoryArchiveConfig";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import logger from "../../../utils/logger";
 import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
@@ -100,10 +100,6 @@ async function checkAdmissionSpace(spool: LocalHistorySpool) {
 export async function startBacktestHistoryArchive(): Promise<void> {
   try {
     admission = resolveHistoryAdmission(process.platform, process.env);
-    const retired = retiredHistoryKeys.filter(key => process.env[key] !== undefined);
-    if (retired.length) {
-      logger.warn({ keys: retired }, "Ignoring retired journal configuration keys. Remove them from the backend environment or rerun setup.");
-    }
   } catch (error) {
     admissionError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
   }
@@ -118,10 +114,8 @@ export async function startBacktestHistoryArchive(): Promise<void> {
     }
   }
 
-  // Preserve maintenance for installations whose retired direct writer may
-  // have left a published prefix or unreleased archive reservations.
-  const legacyDirectCleanup = process.env.BACKTEST_HISTORY_SINK === "direct_archive";
-  if (spoolConfig || legacyDirectCleanup || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
+  // Cleanup-only installations explicitly enable remote archive maintenance.
+  if (spoolConfig || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
     try {
       const { error } = await journalDb.from("backtest_history_archives").select("source_events,quota_blocked").limit(0)
         .abortSignal(AbortSignal.timeout(10_000));

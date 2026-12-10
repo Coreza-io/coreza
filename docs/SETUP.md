@@ -47,10 +47,12 @@ runs and financial reports remain available independently of journal readiness.
   Keep the original directory, UUID, limits and installer provisioning record
   during upgrades. Setup removes retired writer settings only after the journal
   preflight succeeds. Remove retired shell overrides before rerunning setup.
-  Existing journal installations can also start without rerunning setup: the
-  backend ignores obsolete journal-mode settings and logs a warning. Explicit
-  database or direct_archive sink selections still require a setup upgrade;
-  the retired writers and fallback are never restored.
+  Remove the four retired history settings from existing backend environment
+  files: `BACKTEST_HISTORY_SINK`, `BACKTEST_HISTORY_UNSUPPORTED_FALLBACK`,
+  `BACKTEST_HISTORY_BATCH_PROFILE` and `BACKTEST_HISTORY_ADMISSION`.
+  The runtime no longer reads these settings. A valid journal configuration is
+  required for detailed history regardless of any leftover values. For remote
+  cleanup without a local spool, explicitly set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`. 
   Existing explicit settings are preserved. For an existing or adopted spool,
   unset retention remains unset; setup does not introduce an expiry policy
   during an upgrade. To change retention, configure it explicitly.

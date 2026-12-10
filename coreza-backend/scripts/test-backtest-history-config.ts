@@ -26,16 +26,35 @@ test("Windows requires explicit opt-in and unsupported platforms reject FULL", (
   assert.equal(admission.spool.backend, "sqlite_wal");
 });
 
-test("Linux requires a valid journal binding and rejects retired settings", () => {
+test("Linux requires a valid journal binding and rejects retired sinks", () => {
   const admission = resolveHistoryAdmission("linux", env);
   assert.equal(admission.spool.backend, "linux_file");
   assert.equal(admission.admissionBytes, 536870912);
   assert.equal(admission.retentionDays, null);
   expectCode(() => resolveHistoryAdmission("linux", {}), "HISTORY_SPOOL_INVALID_CONFIG");
-  expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_SINK: "database" }),
-    "HISTORY_SPOOL_INVALID_CONFIG");
+  for (const sink of ["database", "direct_archive"]) {
+    expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_SINK: sink }),
+      "HISTORY_SPOOL_INVALID_CONFIG");
+  }
   expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_RETENTION_DAYS: "7.5" }),
     "HISTORY_SPOOL_INVALID_CONFIG");
+});
+
+test("A configured Windows journal accepts leftover settings without falling back", () => {
+  const legacyEnv = {
+    ...env,
+    BACKTEST_HISTORY_WINDOWS_JOURNAL: "experimental",
+    BACKTEST_HISTORY_SPOOL_DIR: "C:/CorezaHistory",
+    BACKTEST_HISTORY_SINK: "journal_archive",
+    BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "database",
+    BACKTEST_HISTORY_BATCH_PROFILE: "b",
+    BACKTEST_HISTORY_ADMISSION: "actual",
+  };
+  assert.equal(resolveHistoryAdmission("win32", legacyEnv).spool.backend, "sqlite_wal");
+  const alias = resolveHistoryAdmission("win32", { ...legacyEnv, BACKTEST_HISTORY_SINK: "journal" });
+  assert.equal(alias.spool.spoolId, env.BACKTEST_HISTORY_SPOOL_ID);
+  expectCode(() => resolveHistoryAdmission("win32", { ...legacyEnv, BACKTEST_HISTORY_WINDOWS_JOURNAL: "" }),
+    "HISTORY_PLATFORM_UNSUPPORTED");
 });
 
 // Microsoft documents the TrustedInstaller SID at:

@@ -40,8 +40,10 @@ export function resolveHistorySpool(platform: NodeJS.Platform, env: NodeJS.Proce
 }
 
 export function resolveHistoryAdmission(platform: NodeJS.Platform, env: NodeJS.ProcessEnv) {
-  const retired = retiredHistoryKeys.filter(key => env[key] !== undefined);
-  if (retired.length) throw invalid(`Retired backtest history settings: ${retired.join(", ")}. Rerun setup to upgrade the configuration.`);
+  const legacySink = env.BACKTEST_HISTORY_SINK;
+  if (legacySink !== undefined && legacySink !== "journal" && legacySink !== "journal_archive") {
+    throw invalid("BACKTEST_HISTORY_SINK selects a retired or invalid history mode. Stop the backend and run node setup/setup.js from the repository root to upgrade to the journal, or turn off Log backtest execution history for this workflow.");
+  }
   if (platform === "win32" && env.BACKTEST_HISTORY_WINDOWS_JOURNAL !== "experimental") {
     throw new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
       "Set BACKTEST_HISTORY_WINDOWS_JOURNAL=experimental to opt into Windows journal capture, or turn detailed history off.");

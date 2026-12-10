@@ -50,6 +50,11 @@ runs and financial reports remain available independently of journal readiness.
   Existing explicit settings are preserved. For an existing or adopted spool,
   unset retention remains unset; setup does not introduce an expiry policy
   during an upgrade. To change retention, configure it explicitly.
+- For an already configured journal, the backend accepts the old `journal` and
+  `journal_archive` sink labels and logs which retired settings to remove.
+  The old batch, admission, and fallback settings have no effect. Installations
+  configured for database or direct-archive history must complete the journal
+  upgrade before recording new detailed history.
 - For an existing Supabase project that lacks the archive schema, inspect its
   schema and migration ledger before applying the [archive migration](../supabase/migrations/20261209090000_backtest_history_archive.sql)
   through the existing-project procedure. Setup checks the archive contract when

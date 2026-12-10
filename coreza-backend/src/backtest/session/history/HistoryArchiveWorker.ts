@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { ArchivePackBuilder } from "./ArchivePack";
 import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
-import { resolveHistoryAdmission, resolveHistorySpool, type HistoryAdmission } from "./HistoryArchiveConfig";
+import { resolveHistoryAdmission, resolveHistorySpool, retiredHistoryKeys, type HistoryAdmission } from "./HistoryArchiveConfig";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import logger from "../../../utils/logger";
 import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
@@ -100,6 +100,10 @@ async function checkAdmissionSpace(spool: LocalHistorySpool) {
 export async function startBacktestHistoryArchive(): Promise<void> {
   try {
     admission = resolveHistoryAdmission(process.platform, process.env);
+    const retired = retiredHistoryKeys.filter(key => process.env[key] !== undefined);
+    if (retired.length) {
+      logger.warn({ retired }, "Retired settings have no effect on journal capture. Remove them from the backend .env and launch environment.");
+    }
   } catch (error) {
     admissionError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
   }

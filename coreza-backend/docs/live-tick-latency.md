@@ -24,20 +24,21 @@ unchanged. Do not interpret existing cumulative node averages as one tick's time
 | `coreza_live_receipt_to_decision_seconds` | Gateway receipt (bar eligibility for aggregated bars) to engine completion |
 | `coreza_live_receipt_to_submit_seconds` | Gateway receipt (bar eligibility for aggregated bars) to the first submission attempt |
 | `coreza_live_signal_to_submit_seconds` | Execution start to the first submission attempt |
-| `coreza_live_stream_to_read_seconds` | Estimated Redis stream append to the runner's batch receipt, with `new` and `reclaimed` samples |
+| `coreza_live_stream_to_read_seconds` | Estimated Redis stream append to batch receipt for entries the runner handles, with `new` and `reclaimed` samples |
 | `coreza_live_receipt_to_order_decision_seconds` | Gateway receipt (bar eligibility for aggregated bars) to the order node selecting an intent cache write after its idempotency lookup |
-| `coreza_live_order_decision_to_submit_seconds` | That selection to the first submission attempt when both occur in the same invocation |
+| `coreza_live_order_decision_to_submit_seconds` | That selection to the first submission attempt within each broker invocation |
 | `coreza_live_runner_by_order_path_seconds` | Runner cycle by provider, event kind, dynamic engine, disposition and observed order path |
-| `coreza_live_history_publish_delay_seconds` | Redis run completion timestamp to a successful SQL upsert response for stream runs |
+| `coreza_live_history_publish_delay_seconds` | Stored run `completed_at` timestamp, assigned before the terminal Redis write, to a successful SQL upsert response for stream runs |
 | `coreza_live_indicator_dirty_keys` | Count of dirty indicator keys at each flush attempt, including empty attempts |
 
 `coreza_live_stage_seconds` separates subscriber queue wait,
 XADD round trip, stream read, batch parsing/wait, run creation/admission, node work,
 result building, immediate indicator writes, indicator serialization/flush/write,
 outcome write, ACK and SQL upsert for batches containing stream runs. These stages
-can overlap or nest, so keep their percentiles separate. Stream-read time includes idle blocking and error backoff, so it is
-not an engine latency. Runner-cycle time excludes stream reads and batch parsing;
-include them when interpreting sustained throughput.
+can overlap or nest, so keep their percentiles separate. Stream-read time includes
+idle blocking and error backoff. Include stream reads and batch parsing alongside
+runner-cycle time when interpreting sustained throughput. A run can contribute
+another history-publish sample if the SQL upsert succeeds again after a cleanup retry.
 
 Live market delivery validates workflow existence and ownership at registration,
 not on each event. Re-registration refreshes that check; restart recovery also
@@ -110,9 +111,10 @@ Set `LIVE_TIMING_TRACE_SAMPLE_RATE` in the API to a fraction such as `0.01` to
 sample runner traces while debug logging is enabled. It defaults to `0`. Keep
 the logs private. Each trace includes activation, run and stream entry IDs,
 selected epoch times and monotonic stage offsets from runner start. It carries
-no order or event payload. The broker offsets record the first observed stamp
-for each stage, which may span different invocations in workflows with multiple
-order nodes. Use the same-invocation histogram for decision-to-submit latency.
+no order or event payload. `brokerOrder` contains offsets from a single invocation.
+It describes the first invocation that attempted a submission, or one observed
+cache-write decision when the event had no submission attempt. Compare
+epoch timestamps across processes only after verifying the clocks.
 
 ## Clock estimates
 

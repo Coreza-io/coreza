@@ -17,7 +17,7 @@ import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataServ
 import { LOG } from "../../utils/logging";
 import {
   LIVE_TIMING_ENABLED, observeLive, observeEpoch, orderSubmitHttp, orderStage, liveSignalToSubmit,
-  liveReceiptToSubmit, liveOrderDecision, liveOrderDecisionToSubmit, countLive, markLiveTrace,
+  liveReceiptToSubmit, liveOrderDecision, liveOrderDecisionToSubmit, countLive,
   type LiveExecutionTiming,
 } from "../../utils/liveTiming";
 import { historicalRowCount, safeToolError, toolInputFields, traceToolHttp, ToolExecutionTrace } from "../../utils/toolExecutionLog";
@@ -48,12 +48,19 @@ import {
 const RATE_LIMIT_DELAY_MS = 350; // ~170 requests/min, under 200 limit
 const TIMED_HTTP_METHODS = new Set(["request", "get", "delete", "head", "options", "post", "put", "patch", "postForm", "putForm", "patchForm"]);
 
+interface OrderRequestTiming {
+  at: number;
+  settledAt?: number;
+  firstForEvent: boolean;
+}
+
 const disabledTradeTiming = {
   configure: (_broker: string, _operation: string) => {},
   mark: (_phase: string) => {},
   wrap: (client: typeof axios) => client,
   source: (_name: string, _source: unknown) => {},
   orderDecision: () => {},
+  orderIntentCached: () => {},
   credentialLookup: undefined,
   finish: (_fields: Record<string, unknown>) => {},
 };
@@ -73,7 +80,9 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
   let httpMs = 0;
   let httpRequestCount = 0;
   let httpFailureCount = 0;
-  let orderDecisionAt: number | undefined;
+  let decision: { at: number; epoch: number } | undefined;
+  let intentCachedAt: number | undefined;
+  let firstRequest: OrderRequestTiming | undefined;
   const mark = (next: string) => {
     const now = performance.now();
     const elapsed = now - phaseStarted;
@@ -95,6 +104,10 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     if (historical) historical.httpRequests++;
     const submissionEpoch = firstSubmission ? Date.now() : 0;
     const begin = performance.now();
+    const requestTiming: OrderRequestTiming | undefined = submission && liveTiming && !firstRequest
+      ? { at: begin, firstForEvent: firstSubmission }
+      : undefined;
+    if (requestTiming) firstRequest = requestTiming;
     try {
       const response = await invoke();
       if (historical) {
@@ -119,15 +132,11 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       const elapsedMs = finishedAt - begin;
       httpMs += elapsedMs;
       if (historical) historical.httpMs += elapsedMs;
+      if (requestTiming) requestTiming.settledAt = finishedAt;
       // Observe after capturing the request interval so collector work is not HTTP latency.
       if (firstSubmission && liveTiming) {
-        markLiveTrace(liveTiming, "brokerDispatch", begin);
-        markLiveTrace(liveTiming, "brokerRequestSettled", finishedAt);
         observeLive(liveSignalToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - liveTiming.executionStartedAt) / 1000);
         observeEpoch(liveReceiptToSubmit, "receipt_to_submit", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, submissionEpoch, liveTiming.eventKind, "submitted");
-        if (orderDecisionAt !== undefined) {
-          observeLive(liveOrderDecisionToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - orderDecisionAt) / 1000);
-        }
       }
       if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome }, elapsedMs / 1000);
     }
@@ -155,23 +164,41 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     mark,
     wrap,
     orderDecision: () => {
-      if (!measure || !liveTiming) return;
-      orderDecisionAt = performance.now();
-      const decisionEpoch = Date.now();
-      markLiveTrace(liveTiming, "orderDecision", orderDecisionAt);
-      observeEpoch(liveOrderDecision, "receipt_to_order_decision", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, decisionEpoch, liveTiming.eventKind, "intent_selected");
+      if (measure && liveTiming) decision = { at: performance.now(), epoch: Date.now() };
+    },
+    orderIntentCached: () => {
+      if (liveTiming?.trace) intentCachedAt = performance.now();
     },
     source: (name: string, source: unknown) => { if (enabled && LOG) sources[name] = source; },
     credentialLookup: enabled && LOG ? (event: CredentialLookupEvent) => {
       credentialLookups.push(event);
       if (event.outcome === "hit") sources.credentials = event.source;
     } : undefined,
-    finish: (fields: Record<string, unknown>) => {
+    finish: (fields: Record<string, unknown> & { status: string }) => {
+      const totalMs = enabled ? performance.now() - started : 0;
       mark("finished");
       if (!enabled) return;
-      if (measure) countLive("order", String(fields.status));
+      if (measure) countLive("order", fields.status);
+      if (measure && liveTiming) {
+        if (decision) {
+          observeEpoch(liveOrderDecision, "receipt_to_order_decision", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, decision.epoch, liveTiming.eventKind, "intent_selected");
+          if (firstRequest) {
+            observeLive(liveOrderDecisionToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (firstRequest.at - decision.at) / 1000);
+          }
+        }
+        const trace = liveTiming.trace;
+        if (trace && (firstRequest?.firstForEvent || (decision && !liveTiming.submitted && !trace.brokerOrder))) {
+          const offset = (at?: number) => at === undefined ? undefined : at - liveTiming.startedAt;
+          trace.brokerOrder = {
+            decision: offset(decision?.at),
+            intentCacheWritten: offset(intentCachedAt),
+            requestStarted: offset(firstRequest?.at),
+            requestSettled: offset(firstRequest?.settledAt),
+            outcome: fields.status,
+          };
+        }
+      }
       if (!LOG) return;
-      const totalMs = performance.now() - started;
       const round = (ms: number) => +ms.toFixed(3);
       // HTTP is summed across requests, so it can exceed wall time for concurrent custom operations.
       // The residual below uses exclusive phase wall times rather than subtracting summed HTTP time.
@@ -205,7 +232,7 @@ export class BrokerExecutor implements INodeExecutor {
     context?: any,
   ): Promise<NodeResult> {
     const orderOperation = ["place_order", "close_position"].includes(node.values?.operation);
-    const liveTiming: LiveExecutionTiming | undefined = orderOperation ? context?.liveTiming : undefined;
+    const liveTiming: LiveExecutionTiming | undefined = LIVE_TIMING_ENABLED && orderOperation ? context?.liveTiming : undefined;
     if (liveTiming) liveTiming.orderRequested = true;
     const historical: HistoricalFetchMetrics | undefined = node.values?.operation === "get_candle"
       ? context?.historicalFetch : undefined;
@@ -346,7 +373,7 @@ export class BrokerExecutor implements INodeExecutor {
 
           timing.orderDecision();
           await cacheOrderIntent(userId, workflowId, idempotencyKey, broker);
-          markLiveTrace(liveTiming, "intentCacheWritten");
+          timing.orderIntentCached();
         }
         resolvedParams._idempotencyKey = idempotencyKey;
       }

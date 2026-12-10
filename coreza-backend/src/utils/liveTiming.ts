@@ -27,11 +27,17 @@ export interface LiveExecutionTiming {
   trace?: LiveTrace;
 }
 
-type LiveTraceStage = "admissionWriteSettled" | "executionStart" | "orderDecision" | "intentCacheWritten" |
-  "brokerDispatch" | "brokerRequestSettled" | "executionSettled" | "outcomeWriteSettled" | "ackSettled";
+type LiveTraceStage = "admissionWriteSettled" | "executionStart" | "executionSettled" | "outcomeWriteSettled" | "ackSettled";
 interface LiveTrace {
   runId?: string;
   marks: Partial<Record<LiveTraceStage, number>>;
+  brokerOrder?: {
+    decision?: number;
+    intentCacheWritten?: number;
+    requestStarted?: number;
+    requestSettled?: number;
+    outcome: string;
+  };
 }
 
 export function sampleLiveTrace(): LiveTrace | undefined {
@@ -69,7 +75,7 @@ export const liveReceiptToDecision = histogram("coreza_live_receipt_to_decision_
 export const liveReceiptToSubmit = histogram("coreza_live_receipt_to_submit_seconds", "Approximate Coreza receipt (bar eligibility for aggregated bars) to first submission request");
 export const liveSignalToSubmit = histogram("coreza_live_signal_to_submit_seconds", "Execution start to first submission request; nested within execution");
 export const liveOrderDecision = histogram("coreza_live_receipt_to_order_decision_seconds", "Approximate gateway receipt (bar eligibility for aggregated bars) to selection of an order intent cache write");
-export const liveOrderDecisionToSubmit = histogram("coreza_live_order_decision_to_submit_seconds", "Selection of an order intent cache write to the first submission request for the same invocation");
+export const liveOrderDecisionToSubmit = histogram("coreza_live_order_decision_to_submit_seconds", "Selection of an order intent cache write to the first submission request within each broker invocation");
 export const liveStreamToRead = new client.Histogram({ name: "coreza_live_stream_to_read_seconds", help: "Approximate Redis stream append to runner read or reclaim; requires verified clocks", buckets: queueAgeBuckets, labelNames: ["event_kind", "outcome"] });
 export const liveRunnerByOrderPath = new client.Histogram({ name: "coreza_live_runner_by_order_path_seconds", help: "Runner cycle grouped by observed broker order path", buckets, labelNames: ["provider", "event_kind", "engine", "order_path", "outcome"] });
 const liveHistoryPublishDelay = new client.Histogram({ name: "coreza_live_history_publish_delay_seconds", help: "Approximate Redis run completion to successful SQL upsert response; requires verified clocks", buckets: queueAgeBuckets });

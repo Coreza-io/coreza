@@ -274,6 +274,7 @@ export class WorkflowRunner {
               streamReadEpochMs: message.readTiming?.receivedEpoch,
               runnerStartedEpochMs: traceStartedEpoch,
               elapsedMs: timing.trace.marks,
+              brokerOrder: timing.trace.brokerOrder,
             });
           } catch { /* Observer isolation. */ }
         }
@@ -358,7 +359,7 @@ export class WorkflowRunner {
       }
       this.engine.preloadResults(preload);
     } catch (error) {
-      this.observeExecution(timing, messageId);
+      this.observeExecution(timing, messageId, admissionOutcome);
       throw error; // Preserve the existing pending-event behavior on preparation failure.
     }
 
@@ -375,7 +376,7 @@ export class WorkflowRunner {
         if (timing) timing.outcome = this.abortController.signal.aborted ? "cancelled" : "failed";
         throw error;
       } finally {
-        this.observeExecution(timing, messageId);
+        this.observeExecution(timing, messageId, admissionOutcome);
       }
 
       const recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
@@ -397,13 +398,13 @@ export class WorkflowRunner {
     if (timing?.outcome === "success" && admissionOutcome !== "success") timing.outcome = "admission_error";
   }
 
-  private observeExecution(timing: LiveExecutionTiming | undefined, messageId: string): void {
+  private observeExecution(timing: LiveExecutionTiming | undefined, messageId: string, admissionOutcome: string): void {
     if (!timing) return;
     const finishedAt = timingNow();
     const finishedEpoch = Date.now();
     markLiveTrace(timing, "executionSettled", finishedAt);
     observeLive(liveExecution, { event_kind: timing.eventKind, outcome: timing.outcome }, (finishedAt - timing.executionStartedAt) / 1000);
-    observeLive(liveStage, { stage: "runner_admission", outcome: "success" }, (timing.executionStartedAt - timing.startedAt) / 1000);
+    observeLive(liveStage, { stage: "runner_admission", outcome: admissionOutcome }, (timing.executionStartedAt - timing.startedAt) / 1000);
     observeEpoch(liveQueueDelay, "queue_delay", Number(messageId.split("-", 1)[0]), timing.executionStartedEpoch, timing.eventKind);
     observeEpoch(liveReceiptToDecision, "receipt_to_decision", timing.ingress?.barEligibleAt ?? timing.ingress?.gatewayReceivedAt, finishedEpoch, timing.eventKind, timing.outcome);
   }

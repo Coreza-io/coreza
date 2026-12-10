@@ -50,6 +50,21 @@ export class BacktestHistoryMetrics {
   observeMs = 0;
   resultBuildMs = 0;
   rowEncodingMs = 0;
+  snapshotFastPathCount = 0;
+  snapshotNormalizationCount = 0;
+  snapshotReferenceRequiredCount = 0;
+  encodedFastPathRows = 0;
+  referenceEncodingRows = 0;
+  readonly referenceEncodingReasonCounts = { deepOrRaw: 0, metadata: 0 };
+  referenceEncodingRangeErrorRetries = 0;
+  readonly serializationTimings?: {
+    nodeStringifyMs: number;
+    snapshotNormalizationMs: number;
+    metadataEncodingMs: number;
+    fragmentAssemblyMs: number;
+    utf8BufferMs: number;
+    referenceEncodingMs: number;
+  };
   // Record time includes admission waits. The writer runs concurrently with the producer.
   recordMs = 0;
   producerWaitMs = 0;
@@ -94,6 +109,15 @@ export class BacktestHistoryMetrics {
   largestNodeSnapshot: { nodeId: string; bytes: number } | null = null;
   private readonly nodeSizes = new Map<string, { invocations: number; bytes: number }>();
   private readonly latencyBuckets = new Uint32Array(LATENCY_OVERFLOW_BUCKET + 1);
+
+  constructor(profileSerialization = false) {
+    if (profileSerialization) {
+      this.serializationTimings = {
+        nodeStringifyMs: 0, snapshotNormalizationMs: 0, metadataEncodingMs: 0,
+        fragmentAssemblyMs: 0, utf8BufferMs: 0, referenceEncodingMs: 0,
+      };
+    }
+  }
 
   observeNode(nodeId: string, bytes: number): void {
     this.observedNodeBytes += bytes;
@@ -142,6 +166,8 @@ export class BacktestHistoryMetrics {
     return {
       ...totals,
       durabilityMode: "local_seal" as const,
+      snapshotFailures: this.observedNodeInvocations - this.snapshotFastPathCount
+        - this.snapshotNormalizationCount - this.snapshotReferenceRequiredCount,
       missingDurableRows: this.expectedSourceEvents === null ? null : Math.max(0,
         this.expectedSourceEvents - this.locallyDurableRows),
       writerServiceMs: this.writeAttemptMs + this.retryDelayMs,
@@ -172,7 +198,7 @@ export class BacktestBarCapture {
     this.metrics.observedNodeInvocations++;
     try {
       // Executors can mutate and return the same object on a later invocation.
-      const { snapshot, observedBytes } = captureJournalNode(result);
+      const { snapshot, observedBytes } = captureJournalNode(result, this.metrics);
       this.nodeResults[nodeId] = snapshot;
       this.executionOrder.push(nodeId);
       const totalMs = (this.timing[nodeId]?.totalMs ?? 0) + elapsedMs;
@@ -202,7 +228,7 @@ export class BacktestBarCapture {
 }
 
 export class BacktestBarHistory {
-  readonly metrics = new BacktestHistoryMetrics();
+  readonly metrics: BacktestHistoryMetrics;
   private sequence = 0;
   private readonly writer: HistorySink;
   private writeError?: Error;
@@ -218,7 +244,9 @@ export class BacktestBarHistory {
     createSink: HistorySinkFactory,
     signal: AbortSignal,
     expectedSourceEvents: number,
+    profileSerialization = false,
   ) {
+    this.metrics = new BacktestHistoryMetrics(profileSerialization);
     this.metrics.expectedSourceEvents = expectedSourceEvents;
     this.writer = createSink(this.metrics, error => this.recordFailure(error), signal);
     this.metrics.sampleProcessMemory();
@@ -262,7 +290,7 @@ export class BacktestBarHistory {
         } satisfies Omit<BarRow, "result">;
         this.metrics.resultBuildMs += performance.now() - buildStartedAt;
         const encodeStartedAt = performance.now();
-        const encoded = encodeCapturedJournalRow(row, result);
+        const encoded = encodeCapturedJournalRow(row, result, this.metrics);
         this.metrics.rowEncodingMs += performance.now() - encodeStartedAt;
         this.metrics.producedRows++;
         this.metrics.encodedRowBytes += encoded.bytes - 1;

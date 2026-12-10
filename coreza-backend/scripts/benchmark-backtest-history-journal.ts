@@ -69,12 +69,15 @@ async function openFixture(directory: string) {
 }
 
 async function main() {
-  const [, , root, timestampsArg = "7488", maxRunMiBArg = "512", fixturePath] = process.argv;
+  const args = process.argv.slice(2);
+  const profileSerialization = args.includes("--profile-serialization");
+  const [root, timestampsArg = "7488", maxRunMiBArg = "512", fixturePath] =
+    args.filter(arg => arg !== "--profile-serialization");
   const timestamps = Number(timestampsArg);
   const maxRunBytes = Number(maxRunMiBArg) * MIB;
   if (!root || !Number.isSafeInteger(timestamps) || timestamps < 1 || timestamps > 1_000_000
     || !Number.isSafeInteger(maxRunBytes) || maxRunBytes < MIB) {
-    throw new Error("Usage: tsx scripts/benchmark-backtest-history-journal.ts <local-volume-directory> [strategy timestamps] [run quota MiB] [private sealed fixture directory]");
+    throw new Error("Usage: tsx scripts/benchmark-backtest-history-journal.ts <local-volume-directory> [strategy timestamps] [run quota MiB] [private sealed fixture directory] [--profile-serialization]");
   }
   const directory = await mkdtemp(join(await realpath(root), "backtest-journal-"));
   const options = { directory, spoolId: randomUUID(), maxRunBytes, maxSpoolBytes: maxRunBytes, minFreeBytes: 64 * MIB };
@@ -99,7 +102,7 @@ async function main() {
     sink = activation.createSink(metrics, onFailure, signal);
     if ("measurements" in sink) journalMetrics = sink.measurements as typeof journalMetrics;
     return sink;
-  }, signal, expectedEvents);
+  }, signal, expectedEvents, profileSerialization && !fixture);
   let peakSqliteAllocatedBytes = 0;
   let sqliteUsage: Awaited<ReturnType<SqliteHistorySpool["usage"]>> | undefined;
   const windows = new Map(SYMBOLS.map(symbol => [symbol, [] as Array<Record<string, number | string>>]));

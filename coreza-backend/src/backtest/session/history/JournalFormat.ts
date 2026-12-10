@@ -4,6 +4,7 @@ import { open, rename, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { validate as isUuid, v5 as uuidv5 } from "uuid";
 import type { WorkflowExecutionResult } from "../../../engine/types";
+import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { serializeWorkflowRunResult } from "../../../utils/workflowRunResultContract";
 import { historyBarId, MAX_HISTORY_ROW_BYTES, type BarRow } from "./HistorySink";
 import { checkJournalNode, materializeJournalNode, type JournalNodeSnapshot } from "./JournalNodeSnapshot";
@@ -214,7 +215,7 @@ export function takeJournalFrame(row: EncodedHistoryRow, binding: RunBinding, se
   return bound;
 }
 
-function journalRowJson(row: BarRow): string {
+function journalRowJson(row: object): string {
   // Keep the original wrapper depth for the native serializer's deep-output handling.
   return JSON.stringify({ p_rows: [row] }).slice('{"p_rows":['.length, -2);
 }
@@ -243,7 +244,7 @@ export function readSealedReplayFrames(raw: Buffer, binding: JournalBinding, seg
 }
 
 export function encodeCapturedJournalRow(
-  row: Omit<BarRow, "result">, result: CapturedHistoryResult,
+  row: Omit<BarRow, "result">, result: CapturedHistoryResult, metrics?: BacktestHistoryMetrics,
 ): EncodedHistoryRow {
   const { error_message, ...fields } = row;
   const { success, resultFinalized, nodeResults, ...resultFields } = result;
@@ -254,47 +255,84 @@ export function encodeCapturedJournalRow(
     useReference ||= snapshot.referenceEncoding;
   }
 
-  let shell: string | undefined;
+  const timings = metrics?.serializationTimings;
   if (!useReference) {
+    const started = timings ? performance.now() : 0;
+    let envelope: ReturnType<typeof encodeJournalMetadata> = undefined;
     try {
-      shell = journalRowJson({ ...fields, result: { success, resultFinalized, nodeResults: null, ...resultFields },
-        error_message } as BarRow);
+      envelope = encodeJournalMetadata(fields, success, resultFinalized, resultFields, error_message);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
     }
-  }
-  if (shell !== undefined) {
-    const encoded = spliceJournalNodes(shell, entries);
-    if (encoded) return encoded;
+    if (timings) timings.metadataEncodingMs += performance.now() - started;
+    if (envelope) {
+      const encoded = spliceJournalNodes(envelope, entries, timings);
+      if (metrics) metrics.encodedFastPathRows++;
+      return encoded;
+    }
   }
 
+  const referenceStarted = timings ? performance.now() : 0;
   const materialized: WorkflowExecutionResult = {
-    ...result, nodeResults: Object.fromEntries(entries.map(([id, snapshot]) => [id, materializeJournalNode(snapshot)])),
+    success,
+    resultFinalized,
+    nodeResults: Object.fromEntries(entries.map(([id, snapshot]) => [id, materializeJournalNode(snapshot)])),
+    ...resultFields,
   };
   let json: string;
   try {
-    json = journalRowJson({ ...fields, result: materialized, error_message } as BarRow);
+    json = journalRowJson({ ...fields, result: materialized, error_message });
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
+    if (metrics) metrics.referenceEncodingRangeErrorRetries++;
     // Preserve the legacy deep-output diagnostics and rejection behavior.
-    json = journalRowJson({ ...fields, result: serializeWorkflowRunResult(materialized), error_message } as BarRow);
+    json = journalRowJson({ ...fields, result: serializeWorkflowRunResult(materialized), error_message });
   }
-  return encodeMaterializedFrame(json);
+  const encoded = encodeMaterializedFrame(json);
+  if (timings) timings.referenceEncodingMs += performance.now() - referenceStarted;
+  if (metrics) {
+    metrics.referenceEncodingRows++;
+    metrics.referenceEncodingReasonCounts[useReference ? "deepOrRaw" : "metadata"]++;
+  }
+  return encoded;
 }
 
-function spliceJournalNodes(shell: string, entries: [string, JournalNodeSnapshot][]): EncodedHistoryRow | undefined {
-  const marker = ',"nodeResults":null,"executionOrder":';
-  const slot = shell.indexOf(marker);
-  if (slot < 0 || slot !== shell.lastIndexOf(marker)) return;
-  const metadata: unknown = JSON.parse(shell);
-  if (!journalObject(metadata) || !journalObject(metadata.result) || metadata.result.nodeResults !== null) return;
+function encodeJournalMetadata(
+  fields: Omit<BarRow, "result" | "error_message">, success: boolean, resultFinalized: boolean,
+  resultFields: Omit<CapturedHistoryResult, "success" | "resultFinalized" | "nodeResults">,
+  errorMessage: BarRow["error_message"],
+) {
+  if (typeof success !== "boolean" || resultFinalized !== true
+    || (errorMessage !== null && typeof errorMessage !== "string")
+    || Object.hasOwn(fields, "toJSON") || Object.hasOwn(fields, "result") || Object.hasOwn(resultFields, "toJSON")) {
+    return;
+  }
 
-  const offset = slot + ',"nodeResults":'.length;
-  const prefix = shell.slice(0, offset);
-  const suffix = shell.slice(offset + "null".length);
-  const parts = [prefix, "{"];
-  // Reserve two bytes for the braces and two for the legacy row size limit.
-  let bytes = Buffer.byteLength(prefix) + Buffer.byteLength(suffix) + 4;
+  const row = journalRowJson(fields);
+  const result = JSON.stringify({ success, resultFinalized });
+  // Keep nested result metadata at its original depth and serialize it once.
+  const nested = journalRowJson({ result: resultFields });
+  const nestedPrefix = '{"result":{';
+  if (!row.startsWith("{") || !row.endsWith("}") || !nested.startsWith(nestedPrefix) || !nested.endsWith("}}")) {
+    throw new Error("Invalid backtest journal metadata envelope");
+  }
+  const tail = nested.slice(nestedPrefix.length, -2);
+  const prefix = `${row.slice(0, -1)}${row.length > 2 ? "," : ""}"result":${result.slice(0, -1)}`;
+  const suffix = `${tail ? "," + tail : ""}},"error_message":${JSON.stringify(errorMessage)}}`;
+  const metadata: unknown = JSON.parse(prefix + suffix);
+  return { prefix, suffix, metadata };
+}
+
+function spliceJournalNodes(
+  envelope: NonNullable<ReturnType<typeof encodeJournalMetadata>>, entries: [string, JournalNodeSnapshot][],
+  timings?: BacktestHistoryMetrics["serializationTimings"],
+): EncodedHistoryRow {
+  const started = timings ? performance.now() : 0;
+  const { prefix, suffix, metadata } = envelope;
+  const nodeField = ',"nodeResults":{';
+  const parts = [prefix, nodeField];
+  // Include the node-map closing brace and two bytes for the legacy row bound.
+  let bytes = Buffer.byteLength(prefix) + nodeField.length + Buffer.byteLength(suffix) + 3;
   if (bytes > MAX_HISTORY_ROW_BYTES) throw new Error("Backtest journal row exceeds the 8 MiB history envelope");
   for (const [id, snapshot] of entries) {
     const key = JSON.stringify(id);
@@ -304,7 +342,13 @@ function spliceJournalNodes(shell: string, entries: [string, JournalNodeSnapshot
     parts.push(separator, key, ":", snapshot.json);
   }
   parts.push("}", suffix, "\n");
-  // Validate the serialized metadata separately. The checked snapshot map is
-  // the sole source of the nodeResults encoded into the actual frame.
-  return bindFrame(Buffer.from(parts.join("")), metadata, true);
+  const json = parts.join("");
+  const bufferStarted = timings ? performance.now() : 0;
+  const frame = Buffer.from(json);
+  if (timings) {
+    timings.fragmentAssemblyMs += bufferStarted - started;
+    timings.utf8BufferMs += performance.now() - bufferStarted;
+  }
+  // Validate the actual serialized metadata separately from the checked snapshots.
+  return bindFrame(frame, metadata, true);
 }

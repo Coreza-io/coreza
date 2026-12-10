@@ -1,6 +1,7 @@
 import {
   isNodeResult, readNodeResult, stringifyNodeResult, toPublicNodeResult, type NodeResult,
 } from "../../../contracts/nodeResult";
+import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
 
 // Keep splicing well below native JSON.stringify nesting limits, including
 // the additional row envelope. Deeper snapshots use the reference encoder.
@@ -14,12 +15,14 @@ export type JournalNodeSnapshot = Readonly<{
   referenceEncoding: boolean;
 }>;
 
-export function captureJournalNode(result: NodeResult) {
+export function captureJournalNode(result: NodeResult, metrics?: BacktestHistoryMetrics) {
   const parents: object[] = [];
   const envelope: Record<string, unknown> = Object.create(null);
   let root: object | undefined;
   let rootSeen = false;
   let referenceEncoding = false;
+  const timings = metrics?.serializationTimings;
+  const stringifyStarted = timings ? performance.now() : 0;
   const observed = stringifyNodeResult(result, (holder, key, value) => {
     const object = typeof value === "object" && value !== null;
     if (!rootSeen) {
@@ -38,18 +41,27 @@ export function captureJournalNode(result: NodeResult) {
       referenceEncoding = parents.length > SNAPSHOT_DEPTH_LIMIT || isRawJson?.(value) === true;
     }
   });
+  if (timings) timings.nodeStringifyMs += performance.now() - stringifyStarted;
 
   const observedBytes = Buffer.byteLength(observed);
   // The previous capture path normalized the parsed envelope again. Preserve
   // that behavior for unusual envelopes and diagnostics with public details.
   const canonical = isNodeResult(envelope) && !Object.hasOwn(envelope, "details") && !Object.hasOwn(envelope, "control");
-  const json = referenceEncoding || canonical
-    ? observed
-    : JSON.stringify(toPublicNodeResult(readNodeResult(JSON.parse(observed))));
+  let json = observed;
+  if (!referenceEncoding && !canonical) {
+    const normalizationStarted = timings ? performance.now() : 0;
+    json = JSON.stringify(toPublicNodeResult(readNodeResult(JSON.parse(observed))));
+    if (timings) timings.snapshotNormalizationMs += performance.now() - normalizationStarted;
+  }
   const snapshot: JournalNodeSnapshot = Object.freeze({
     json, bytes: json === observed ? observedBytes : Buffer.byteLength(json), referenceEncoding,
   });
   snapshots.add(snapshot);
+  if (metrics) {
+    if (referenceEncoding) metrics.snapshotReferenceRequiredCount++;
+    else if (canonical) metrics.snapshotFastPathCount++;
+    else metrics.snapshotNormalizationCount++;
+  }
   return { snapshot, observedBytes };
 }
 

@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createError } from "../../../middleware/errorHandler";
 import { checkRow, decodeJournalJson, journalObject } from "./JournalFormat";
+import { readBacktestElapsedMs } from "./HistoryTiming";
 import { journalDb, journalRpc, type ArchiveEvent, type ArchiveRun, type ArchiveSegment } from "./JournalDatabase";
 import { invalidatePackedHistory, listPackedHistory, readPackedEvent, type PackCursor, type RowOrder } from "./PackedHistoryRead";
 import { downloadArchiveObject } from "./JournalStorage";
@@ -246,5 +247,5 @@ async function loadJournalEvent(owner: HistoryOwner, eventId: string, signal: Ab
     invalidateJournalReadCache(owner.runId);
     throw createError("Backtest history event was not found", 404);
   }
-  return { ...summary(event, owner), result: row.result, error_message: row.error_message, nodes: null, edges: null, node_clusters: null };
+  return { ...summary(event, owner), elapsed_ms: readBacktestElapsedMs(row.scope_snapshot), result: row.result, error_message: row.error_message, nodes: null, edges: null, node_clusters: null };
 }

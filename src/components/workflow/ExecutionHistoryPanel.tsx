@@ -266,7 +266,7 @@ export function ExecutionHistoryPanel({
         </div>
         <div
           className="text-xs text-muted-foreground mt-1"
-          title="Elapsed start-to-finish workflow time. The selected run shows recorded node time separately."
+          title="Elapsed workflow time, excluding subsequent backtest history persistence. Older runs use millisecond wall-clock timestamps; selected runs show recorded node time separately."
         >
           {getStatusLabel(execution.status)} · Elapsed: {getDuration(execution)}
         </div>

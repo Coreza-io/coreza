@@ -28,6 +28,7 @@ import {
 } from "@/components/workflow/EdgeManager";
 import { useResolvedTheme } from "@/hooks/useResolvedTheme";
 import { useNodeExpansion } from "@/hooks/useNodeExpansion";
+import { formatDurationMs } from "@/utils/executionDuration";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -548,11 +549,7 @@ const NodeWrapper: React.FC<NodeWrapperProps> = ({
                   className="absolute top-1 right-1 z-10 text-[10px] text-muted-foreground bg-muted/50 px-1.5 py-0.5 rounded"
                   title="Total node execution time in this run, including repeated invocations."
                 >
-                  {executionDuration < 1
-                    ? `${executionDuration.toFixed(2)}ms`
-                    : executionDuration < 1000
-                      ? `${Math.round(executionDuration)}ms`
-                      : `${(executionDuration / 1000).toFixed(1)}s`}
+                  {formatDurationMs(executionDuration)}
                 </div>
               )}
             {/* Delete button - appears on hover when selected (NOT in readOnly mode) */}

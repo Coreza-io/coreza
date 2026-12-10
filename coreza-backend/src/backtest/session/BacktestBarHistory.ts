@@ -161,6 +161,7 @@ export class BacktestHistoryMetrics {
 
 export class BacktestBarCapture {
   readonly startedAt = new Date().toISOString();
+  readonly startedMonotonicMs = performance.now();
   private readonly nodeResults: WorkflowExecutionResult["nodeResults"] = Object.create(null);
   private readonly executionOrder: string[] = [];
   private readonly timing: NonNullable<WorkflowExecutionResult["timing"]> = Object.create(null);
@@ -244,6 +245,8 @@ export class BacktestBarHistory {
     const startedAt = performance.now();
     try {
       const completedAt = new Date().toISOString();
+      // Stop before writer admission/backpressure, matching the execution timestamp boundary.
+      const elapsedMs = startedAt - capture.startedMonotonicMs;
       await this.writer.enqueue(() => {
         const buildStartedAt = performance.now();
         const sequence = this.sequence++;
@@ -257,6 +260,7 @@ export class BacktestBarHistory {
             backtestBarIndex: barIndex,
             backtestBarSymbol: symbol.toUpperCase(),
             backtestBarTime: barTime,
+            backtestElapsedMs: elapsedMs,
           },
           started_at: capture.startedAt,
           completed_at: completedAt,

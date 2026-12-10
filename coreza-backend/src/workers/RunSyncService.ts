@@ -13,6 +13,7 @@ import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
+import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
 
 /**
  * RunSyncService - Periodically syncs workflow runs from Redis to Supabase
@@ -144,6 +145,7 @@ export class RunSyncService {
         edge_count?: string;
         execution_id?: string;
         variable_revision?: string;
+        source?: string;
       }> = [];
 
       for (let i = 0; i < parsedEntries.length; i++) {
@@ -168,6 +170,7 @@ export class RunSyncService {
           edge_count: data.edge_count,
           execution_id: data.execution_id,
           variable_revision: data.variable_revision,
+          source: data.source,
         });
       }
 
@@ -202,9 +205,22 @@ export class RunSyncService {
       }));
 
       // Batch upsert to Supabase
-      const { error } = await supabase
-        .from("workflow_runs")
-        .upsert(runsToInsert, { onConflict: "id" });
+      const liveRuns = LIVE_TIMING_ENABLED ? completedRuns.filter(run => run.source === "stream") : [];
+      const publishStartedAt = liveRuns.length ? timingNow() : 0;
+      let published = false;
+      let error;
+      try {
+        ({ error } = await supabase.from("workflow_runs").upsert(runsToInsert, { onConflict: "id" }));
+        published = !error;
+      } finally {
+        if (liveRuns.length) {
+          const publishedAt = Date.now();
+          observeStage("history_sql_upsert", publishStartedAt, published ? "success" : "error");
+          if (published) {
+            for (const run of liveRuns) observeHistoryPublish(run.completed_at, publishedAt);
+          }
+        }
+      }
 
       if (error) {
         logger.error(

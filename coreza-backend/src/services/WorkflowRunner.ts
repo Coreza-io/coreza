@@ -15,7 +15,12 @@ import {
 } from "../utils/redisRunStorage";
 import { WorkflowExecutionResult } from "../engine/types";
 import { RedisKeys } from "../infra/redisKeys";
-import { LIVE_TIMING_ENABLED, timingNow, liveEventKind, observeStage, observeLive, observeEpoch, countLive, liveStage, liveQueueDelay, liveExecution, liveRunnerCycle, liveReceiptToDecision, type LiveTimingEnvelope, type LiveExecutionTiming } from "../utils/liveTiming";
+import {
+  LIVE_TIMING_ENABLED, timingNow, liveEventKind, liveProvider, observeStage, observeLive, observeEpoch,
+  countLive, liveStage, liveQueueDelay, liveExecution, liveRunnerCycle, liveReceiptToDecision,
+  liveStreamToRead, liveRunnerByOrderPath, sampleLiveTrace, markLiveTrace,
+  type LiveTimingEnvelope, type LiveExecutionTiming,
+} from "../utils/liveTiming";
 
 const STRATEGY_GROUP = "strategy-group";
 const AUTOCLAIM_IDLE_MS = 60_000; // 60s idle threshold for reclaiming
@@ -31,8 +36,18 @@ interface StreamEventEnvelope {
   symbol?: string;
 }
 
+interface StreamReadTiming {
+  receivedAt: number;
+  receivedEpoch: number;
+  path: "new" | "reclaimed";
+}
+
+function captureStreamRead(path: StreamReadTiming["path"]): StreamReadTiming | undefined {
+  if (LIVE_TIMING_ENABLED) return { receivedAt: timingNow(), receivedEpoch: Date.now(), path };
+}
+
 interface StreamMessageWithSequence {
-  batchReceivedAt?: number;
+  readTiming?: StreamReadTiming;
   messageId: string;
   fields: string[];
   payload:
@@ -155,7 +170,7 @@ export class WorkflowRunner {
       const messages = claimed?.[1];
       if (!messages?.length) return;
 
-      const parsed = this.parseAndSortMessages(messages);
+      const parsed = this.parseAndSortMessages(messages, captureStreamRead("reclaimed"));
 
       for (const item of parsed) {
         if (!this.running) break;
@@ -173,7 +188,7 @@ export class WorkflowRunner {
   private async pollLoop(): Promise<void> {
     while (this.running) {
       let results: [string, [string, string[]][]][] | null = null;
-      let batchReceivedAt = 0;
+      let readTiming: StreamReadTiming | undefined;
       const readStartedAt = timingNow();
       let readOutcome = "error";
 
@@ -190,7 +205,7 @@ export class WorkflowRunner {
           this.streamKey,
           ">",
         )) as [string, [string, string[]][]][] | null;
-        batchReceivedAt = timingNow();
+        if (results?.length) readTiming = captureStreamRead("new");
         readOutcome = results?.length ? "data" : "idle";
       } catch (err) {
         if (!this.running) break;
@@ -207,7 +222,7 @@ export class WorkflowRunner {
       if (!results?.length) continue;
 
       for (const [, messages] of results) {
-        const parsed = this.parseAndSortMessages(messages, batchReceivedAt);
+        const parsed = this.parseAndSortMessages(messages, readTiming);
 
         for (const item of parsed) {
           if (!this.running) break;
@@ -224,16 +239,45 @@ export class WorkflowRunner {
     const timing: LiveExecutionTiming | undefined = LIVE_TIMING_ENABLED ? {
       eventKind: liveEventKind(ingress?.eventKind ?? (message.payload.status === "valid" ? (message.payload.envelope.data as any)?.type : undefined)),
       startedAt: timingNow(), executionStartedAt: 0, executionStartedEpoch: 0, ingress, submitted: false, outcome: "error",
+      trace: sampleLiveTrace(),
     } : undefined;
-    if (timing && message.batchReceivedAt !== undefined) observeStage("consumer_batch_wait", message.batchReceivedAt);
+    const traceStartedEpoch = timing?.trace ? Date.now() : undefined;
+    if (timing && message.readTiming) observeStage("consumer_batch_wait", message.readTiming.receivedAt);
     try {
       const task = this.executeMessage(message, timing);
       this.activeMessage = task;
       try { await task; } finally { if (this.activeMessage === task) this.activeMessage = undefined; }
     } finally {
       if (timing) {
-        observeLive(liveRunnerCycle, { event_kind: timing.eventKind, outcome: timing.outcome }, (timingNow() - timing.startedAt) / 1000);
+        const seconds = (timingNow() - timing.startedAt) / 1000;
+        const labels = { event_kind: timing.eventKind, outcome: timing.outcome };
+        const provider = liveProvider(message.orderingDomain);
+        const orderPath = timing.submitted ? "submitted" : timing.orderRequested ? "order_node" : "unobserved";
+        observeLive(liveRunnerCycle, labels, seconds);
+        observeLive(liveRunnerByOrderPath, { ...labels, provider, engine: "dynamic", order_path: orderPath }, seconds);
+        if (message.readTiming) {
+          observeEpoch(liveStreamToRead, "stream_to_read", Number(message.messageId.split("-", 1)[0]), message.readTiming.receivedEpoch, timing.eventKind, message.readTiming.path);
+        }
         countLive("runner", timing.outcome);
+        if (timing.trace) {
+          try {
+            console.debug("[LIVE_EVENT_TIMING]", {
+              activationId: this.executionId,
+              runId: timing.trace.runId,
+              streamEntryId: message.messageId,
+              provider,
+              eventKind: timing.eventKind,
+              orderPath,
+              outcome: timing.outcome,
+              gatewayReceivedEpochMs: typeof ingress?.gatewayReceivedAt === "number" ? ingress.gatewayReceivedAt : undefined,
+              barEligibleEpochMs: typeof ingress?.barEligibleAt === "number" ? ingress.barEligibleAt : undefined,
+              streamReadEpochMs: message.readTiming?.receivedEpoch,
+              runnerStartedEpochMs: traceStartedEpoch,
+              elapsedMs: timing.trace.marks,
+              brokerOrder: timing.trace.brokerOrder,
+            });
+          } catch { /* Observer isolation. */ }
+        }
       }
     }
   }
@@ -242,7 +286,7 @@ export class WorkflowRunner {
     // Phase 1: Missing payload — permanent failure
     if (payload.status === "missing") {
       if (timing) timing.outcome = "missing";
-      if (!(await this.ack(messageId)) && timing) timing.outcome = "ack_error";
+      if (!(await this.ack(messageId, timing)) && timing) timing.outcome = "ack_error";
       return;
     }
 
@@ -253,13 +297,14 @@ export class WorkflowRunner {
         "[WorkflowRunner] Invalid JSON, discarding message:",
         messageId,
       );
-      if (!(await this.ack(messageId)) && timing) timing.outcome = "ack_error";
+      if (!(await this.ack(messageId, timing)) && timing) timing.outcome = "ack_error";
       return;
     }
     const envelope = payload.envelope;
 
     // Phase 3: Create run record — transient failure, do NOT ack
     const runId = randomUUID();
+    if (timing?.trace) timing.trace.runId = runId;
     const admissionStartedAt = timingNow();
     let admissionOutcome = "error";
     try {
@@ -286,6 +331,7 @@ export class WorkflowRunner {
       );
       return; // No ack — message stays pending for reclaim
     } finally {
+      markLiveTrace(timing, "admissionWriteSettled");
       observeStage("run_create", admissionStartedAt, admissionOutcome);
       countLive("run_create", admissionOutcome);
     }
@@ -294,6 +340,7 @@ export class WorkflowRunner {
     if (timing) {
       timing.executionStartedEpoch = Date.now();
       timing.executionStartedAt = timingNow();
+      markLiveTrace(timing, "executionStart", timing.executionStartedAt);
     }
     try {
       this.engine.resetForNextBar(true);
@@ -312,7 +359,7 @@ export class WorkflowRunner {
       }
       this.engine.preloadResults(preload);
     } catch (error) {
-      this.observeExecution(timing, messageId);
+      this.observeExecution(timing, messageId, admissionOutcome);
       throw error; // Preserve the existing pending-event behavior on preparation failure.
     }
 
@@ -329,7 +376,7 @@ export class WorkflowRunner {
         if (timing) timing.outcome = this.abortController.signal.aborted ? "cancelled" : "failed";
         throw error;
       } finally {
-        this.observeExecution(timing, messageId);
+        this.observeExecution(timing, messageId, admissionOutcome);
       }
 
       const recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
@@ -343,26 +390,28 @@ export class WorkflowRunner {
       if (!(await this.recordFailure(runId, error)) && timing) timing.outcome = "outcome_error";
     }
 
+    markLiveTrace(timing, "outcomeWriteSettled");
     // Phase 6: Ack
-    if (!(await this.ack(messageId)) && timing) {
+    if (!(await this.ack(messageId, timing)) && timing) {
       timing.outcome = timing.outcome === "outcome_error" ? "outcome_and_ack_error" : "ack_error";
     }
     if (timing?.outcome === "success" && admissionOutcome !== "success") timing.outcome = "admission_error";
   }
 
-  private observeExecution(timing: LiveExecutionTiming | undefined, messageId: string): void {
+  private observeExecution(timing: LiveExecutionTiming | undefined, messageId: string, admissionOutcome: string): void {
     if (!timing) return;
     const finishedAt = timingNow();
     const finishedEpoch = Date.now();
+    markLiveTrace(timing, "executionSettled", finishedAt);
     observeLive(liveExecution, { event_kind: timing.eventKind, outcome: timing.outcome }, (finishedAt - timing.executionStartedAt) / 1000);
-    observeLive(liveStage, { stage: "runner_admission", outcome: "success" }, (timing.executionStartedAt - timing.startedAt) / 1000);
+    observeLive(liveStage, { stage: "runner_admission", outcome: admissionOutcome }, (timing.executionStartedAt - timing.startedAt) / 1000);
     observeEpoch(liveQueueDelay, "queue_delay", Number(messageId.split("-", 1)[0]), timing.executionStartedEpoch, timing.eventKind);
     observeEpoch(liveReceiptToDecision, "receipt_to_decision", timing.ingress?.barEligibleAt ?? timing.ingress?.gatewayReceivedAt, finishedEpoch, timing.eventKind, timing.outcome);
   }
 
   private parseAndSortMessages(
     messages: [string, string[]][],
-    batchReceivedAt = timingNow(),
+    readTiming?: StreamReadTiming,
   ): StreamMessageWithSequence[] {
     const parseStartedAt = timingNow();
     // Secondary ordering safety only:
@@ -402,7 +451,7 @@ export class WorkflowRunner {
         }
       }
 
-      return { messageId, fields, payload, seq, orderingDomain, index, batchReceivedAt };
+      return { messageId, fields, payload, seq, orderingDomain, index, readTiming };
     });
 
     parsed.sort((a, b) => {
@@ -437,7 +486,7 @@ export class WorkflowRunner {
     const startedAt = timingNow();
     let outcome = "error";
     try {
-      await updateRunStatusInRedis(
+      const written = await updateRunStatusInRedis(
         this.userId,
         runId,
         "success",
@@ -446,7 +495,7 @@ export class WorkflowRunner {
           variableRevision: this.engine.variableRevision,
         },
       );
-      outcome = "success";
+      outcome = written ? "success" : "command_error";
     } catch (err) {
       console.warn(
         "[WorkflowRunner] recordSuccess failed:",
@@ -473,7 +522,7 @@ export class WorkflowRunner {
           ? executionResult.error?.code === "CANCELLED"
           : this.abortController.signal.aborted
       );
-      await updateRunStatusInRedis(
+      const written = await updateRunStatusInRedis(
         this.userId,
         runId,
         cancelled ? "cancelled" : "failed",
@@ -485,7 +534,7 @@ export class WorkflowRunner {
           variableRevision: this.engine.variableRevision,
         },
       );
-      outcome = "success";
+      outcome = written ? "success" : "command_error";
     } catch (err) {
       console.warn(
         "[WorkflowRunner] recordFailure failed:",
@@ -499,7 +548,7 @@ export class WorkflowRunner {
     return outcome === "success";
   }
 
-  private async ack(messageId: string): Promise<boolean> {
+  private async ack(messageId: string, timing?: LiveExecutionTiming): Promise<boolean> {
     const startedAt = timingNow();
     let outcome = "error";
     try {
@@ -517,6 +566,7 @@ export class WorkflowRunner {
         (err as Error).message,
       );
     } finally {
+      markLiveTrace(timing, "ackSettled");
       observeStage("ack", startedAt, outcome);
       countLive("ack", outcome);
     }

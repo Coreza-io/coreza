@@ -9,7 +9,6 @@
  */
 
 import { ExecutionMode } from "../../engine/types";
-import type { NodeResult } from "../../nodes/types";
 import type { EntryActivation, ExecutionScope } from "../../workflow/clusterExecution";
 
 export interface WorkflowJobData {
@@ -108,14 +107,6 @@ export interface IWorkflowJobQueue {
     edges: any[],
     executionId?: string
   ): Promise<void>;
-  startBacktest(
-    runId: string,
-    workflowId: string,
-    userId: string,
-    nodes: any[],
-    edges: any[],
-    backtestInitNode: any
-  ): Promise<NodeResult>;
   stopWorkflowRunner(workflowId: string): Promise<void>;
   /** Cancel all queued/running jobs for a workflow and return count of cancelled jobs */
   cancelWorkflowJobs(userId: string, workflowId: string): Promise<number>;

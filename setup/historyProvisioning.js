@@ -1,0 +1,239 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { randomUUID } = require("node:crypto");
+const { spawnSync } = require("node:child_process");
+const { openPrivateTemp, retiredHistoryKeys } = require("./backendEnv");
+
+const directoryKey = "BACKTEST_HISTORY_SPOOL_DIR";
+const idKey = "BACKTEST_HISTORY_SPOOL_ID";
+const windowsKey = "BACKTEST_HISTORY_WINDOWS_JOURNAL";
+const limits = {
+  BACKTEST_HISTORY_MAX_SPOOL_BYTES: "2147483648",
+  BACKTEST_HISTORY_MAX_RUN_BYTES: "536870912",
+  BACKTEST_HISTORY_MIN_FREE_BYTES: "268435456",
+  BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES: "4294967296",
+};
+const runtimeKeys = [...Object.keys(limits), directoryKey, idKey, windowsKey,
+  "BACKTEST_HISTORY_ARCHIVE_CLEANUP", "BACKTEST_HISTORY_RETENTION_DAYS"];
+
+function historyValues(existing, keys = runtimeKeys) {
+  return Object.fromEntries(keys.filter(key => Object.hasOwn(existing, key)).map(key => [key, existing[key]]));
+}
+
+function assertHistoryOverrides(history, keys) {
+  for (const key of keys) {
+    if (process.env[key] !== undefined && process.env[key] !== history[key]) {
+      throw new Error(`Process environment conflicts with the persisted history setting ${key}.`);
+    }
+  }
+}
+
+function validateConfiguredHistory(backendRoot, existing, offline) {
+  if (!offline && !existing[directoryKey] && !existing[idKey]) return false;
+  const keys = [...runtimeKeys, ...retiredHistoryKeys];
+  const history = historyValues(existing, keys);
+  assertHistoryOverrides(history, keys);
+  preflight(backendRoot, history, offline ? "--existing" : "--configuration-only");
+  return true;
+}
+
+function isWithin(directory, parent) {
+  const relative = path.relative(parent, directory);
+  return relative === "" || (!relative.startsWith(".." + path.sep) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+function saveRecord(file, record, createOnly) {
+  const temporary = file + "." + randomUUID() + ".tmp";
+  const fd = openPrivateTemp(temporary);
+  try {
+    try {
+      fs.writeFileSync(fd, JSON.stringify(record) + "\n");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (createOnly) fs.linkSync(temporary, file);
+    else fs.renameSync(temporary, file);
+    if (process.platform === "linux") {
+      const parent = fs.openSync(path.dirname(file), "r");
+      try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+    }
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function readRecord(file) {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 4096 ||
+        (process.getuid && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()))) {
+      throw new Error("The history provisioning record must be a private file owned by the installer account.");
+    }
+    const record = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      throw new SyntaxError("Invalid history provisioning record");
+    }
+    return record;
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    if (error instanceof SyntaxError) throw new Error("The history provisioning record is invalid. Verify the original spool identity before retrying.");
+    throw error;
+  }
+}
+
+function preflight(backendRoot, history, option) {
+  let tsx;
+  try { tsx = require.resolve("tsx/cjs", { paths: [backendRoot] }); } catch {
+    throw new Error("Install the backend development dependencies to run local journal preflight.");
+  }
+  // The process with the timeout also owns the journal lock.
+  const child = spawnSync(process.execPath, ["--require", tsx, path.join(backendRoot, "scripts/provision-backtest-history.ts"),
+    ...(option ? [option] : [])], {
+    cwd: backendRoot,
+    env: {
+      ...history,
+      PATH: process.env.PATH,
+      TEMP: process.env.TEMP,
+      TMPDIR: process.env.TMPDIR,
+      SystemRoot: process.env.SystemRoot,
+    },
+    timeout: 45_000,
+    maxBuffer: 16 * 1024,
+    windowsHide: true,
+    encoding: "utf8",
+  });
+  if (child.status === 0) return;
+  let detail;
+  try { detail = JSON.parse(child.stderr); } catch { /* Only surface typed errors from the preflight. */ }
+  throw new Error(
+    detail?.code && detail?.message
+      ? `${detail.code}: ${detail.message} Stop any running backend before retrying setup.`
+      : "Could not preflight the history journal. Verify the backend's Node runtime, directory and native dependencies.",
+  );
+}
+
+async function provisionHistory(backendRoot, existing, project, question, startingFromTty) {
+  const platform = process.platform;
+  const windows = platform === "win32";
+  const requested = process.env.COREZA_SETUP_HISTORY;
+  if (requested && !["auto", "experimental", "off"].includes(requested)) {
+    throw new Error("Set COREZA_SETUP_HISTORY to auto, experimental or off.");
+  }
+  const skip = () => {
+    console.log("Backtest journal preflight skipped. Keep detailed backtest history off until a journal is ready.");
+    return undefined;
+  };
+  if (requested === "off") return skip();
+  const recordFile = path.join(backendRoot, ".backtest-history-provisioning.json");
+  let record = readRecord(recordFile);
+  const hasBinding = Boolean(record || Object.hasOwn(existing, directoryKey) || Object.hasOwn(existing, idKey));
+  if (platform !== "linux" && !windows) {
+    if (requested || hasBinding) throw new Error("Native history requires Linux or Windows. Use a supported Linux container or rerun with COREZA_SETUP_HISTORY=off.");
+    return skip();
+  }
+
+  const history = historyValues(existing);
+
+  if (!hasBinding && !requested && !startingFromTty) return skip();
+  for (const key of retiredHistoryKeys) {
+    if (process.env[key] !== undefined) {
+      throw new Error(`Remove retired ${key} from the installer process environment before provisioning.`);
+    }
+  }
+
+  if (record?.windowsExperimental && !Object.hasOwn(history, windowsKey)) history[windowsKey] = "experimental";
+  if (windows && history[windowsKey] !== "experimental") {
+    const confirmed = requested === "experimental" || (startingFromTty &&
+      /^y(es)?$/i.test((await question("Enable experimental Windows backtest history? [y/N] ")).trim()));
+    if (!confirmed) {
+      if (requested && !startingFromTty) {
+        throw new Error("Set COREZA_SETUP_HISTORY=experimental to provision a Windows journal noninteractively.");
+      }
+      return skip();
+    }
+    history[windowsKey] = "experimental";
+  }
+
+  if (hasBinding && !record) {
+    if (!history[directoryKey] || !history[idKey] || !(existing.SUPABASE_URL || existing.SUPABASE_PROJECT_ID)) {
+      throw new Error("Verify the original backend project, spool path and UUID before rerunning setup.");
+    }
+    const confirmed = process.env.COREZA_SETUP_ADOPT_HISTORY === project || (startingFromTty &&
+      /^y(es)?$/i.test((await question(`Verify and adopt the configured history spool for project ${project}? [y/N] `)).trim()));
+    if (!confirmed) throw new Error("Confirm the original spool's project before adopting it, or rerun with COREZA_SETUP_HISTORY=off.");
+  }
+
+  const projectUrl = `https://${project}.supabase.co`;
+  if (hasBinding && ((existing.SUPABASE_URL && existing.SUPABASE_URL.replace(/\/$/, "") !== projectUrl) ||
+      (existing.SUPABASE_PROJECT_ID && existing.SUPABASE_PROJECT_ID !== project))) {
+    throw new Error("The retained history spool belongs to a different backend project.");
+  }
+  if ((process.env.SUPABASE_URL !== undefined && process.env.SUPABASE_URL.replace(/\/$/, "") !== projectUrl) ||
+      (process.env.SUPABASE_PROJECT_ID !== undefined && process.env.SUPABASE_PROJECT_ID !== project)) {
+    throw new Error("Backend project overrides conflict with the project selected for history provisioning.");
+  }
+
+  if (!record && !hasBinding) {
+    const approved = requested || /^y(es)?$/i.test((await question(
+      "Provision a private journal with a 2 GiB spool, 512 MiB per run, 256 MiB free-space reserve and 4 GiB per-user archive quota? [y/N] ",
+    )).trim());
+    if (!approved) return skip();
+    const parent = windows ? process.env.LOCALAPPDATA : os.homedir();
+    const candidate = process.env.COREZA_SETUP_HISTORY_DIR || (parent && path.join(parent, "CorezaBacktestHistory"));
+    if (!candidate || !path.isAbsolute(candidate)) throw new Error("Set COREZA_SETUP_HISTORY_DIR to a dedicated absolute local directory.");
+    const directory = path.resolve(candidate);
+    const prohibited = [path.dirname(backendRoot), os.tmpdir()];
+    if (windows) prohibited.push(...[process.env.OneDrive, process.env.OneDriveConsumer, process.env.OneDriveCommercial].filter(Boolean));
+    if (prohibited.some(root => isWithin(directory, root)) || fs.existsSync(directory)) {
+      throw new Error("Choose a new dedicated history directory outside the checkout, temporary files and cloud-sync folders.");
+    }
+    const spoolId = randomUUID();
+    const proposed = { ...limits, ...history, [directoryKey]: directory, [idKey]: spoolId };
+    assertHistoryOverrides(proposed, runtimeKeys);
+    preflight(backendRoot, proposed, "--check-new");
+    record = { version: 1, state: "pending", created: true, project, platform, directory, spoolId,
+      windowsExperimental: windows, limits: { ...limits, ...historyValues(history, Object.keys(limits)) } };
+    try { saveRecord(recordFile, record, true); } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      record = readRecord(recordFile);
+    }
+  }
+
+  if (record) {
+    if (record.version !== 1 || !["pending", "complete"].includes(record.state) ||
+        record.project !== project || record.platform !== platform ||
+        typeof record.directory !== "string" || typeof record.spoolId !== "string" ||
+        (Object.hasOwn(history, directoryKey) && history[directoryKey] !== record.directory) ||
+        (Object.hasOwn(history, idKey) && history[idKey] !== record.spoolId) ||
+        (process.env.COREZA_SETUP_HISTORY_DIR && path.resolve(process.env.COREZA_SETUP_HISTORY_DIR) !== record.directory)) {
+      throw new Error("The history provisioning record does not match this project, platform or spool identity.");
+    }
+    history[directoryKey] = record.directory;
+    history[idKey] = record.spoolId;
+    if (record.created) {
+      for (const key of Object.keys(limits)) history[key] ??= record.limits?.[key];
+    }
+  }
+
+  assertHistoryOverrides(history, runtimeKeys);
+  const pendingCreation = record?.created === true && record.state === "pending";
+  preflight(backendRoot, history, pendingCreation ? "--create" : record?.state === "complete" ? "--existing" : undefined);
+  if (!record) {
+    record = { version: 1, state: "pending", created: false, project, platform,
+      directory: history[directoryKey], spoolId: history[idKey] };
+    saveRecord(recordFile, record, true);
+  }
+
+  return {
+    history,
+    complete() {
+      if (record.state !== "complete") saveRecord(recordFile, { ...record, state: "complete" }, false);
+      console.log(`✅ Local ${windows ? "SQLite" : "Linux"} backtest journal verified at ${history[directoryKey]}. Check /health after starting the backend.`);
+      console.log(`   Spool ${history.BACKTEST_HISTORY_MAX_SPOOL_BYTES} bytes, run ${history.BACKTEST_HISTORY_MAX_RUN_BYTES} bytes, free-space reserve ${history.BACKTEST_HISTORY_MIN_FREE_BYTES} bytes, archive quota ${history.BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES} bytes per user.`);
+    },
+  };
+}
+
+module.exports = { provisionHistory, validateConfiguredHistory };

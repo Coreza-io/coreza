@@ -1,4 +1,4 @@
-import type { HistorySinkFactory } from "./history/HistorySink";
+import type { BacktestHistoryCapture } from "./history/HistorySink";
 import { WorkflowEdge, WorkflowNode } from "../../nodes/types";
 import { BacktestSession, MultiBarEvent } from "./BacktestSession";
 import type { IndicatorInitialization } from "./BacktestSession";
@@ -66,10 +66,9 @@ export class BacktestSessionManager {
     persistResults = true,
     parentRunId?: string,
     strategyStartTime?: number,
-    logBacktestExecutionHistory?: boolean,
+    history?: BacktestHistoryCapture,
     entryFork?: BranchOrderEntry,
     leaseToken?: string,
-    historySink?: HistorySinkFactory,
   ): BacktestSession {
     if (this.shuttingDown) throw new Error("Backtests cannot start during server shutdown");
     const scopeKey = `${userId}:${workflowId}:${nodeId}:${persistResults ? "database" : runId}`;
@@ -98,10 +97,9 @@ export class BacktestSessionManager {
       persistResults,
       parentRunId,
       strategyStartTime,
-      logBacktestExecutionHistory,
+      history,
       entryFork,
       leaseToken,
-      historySink,
     );
 
     this.sessions.set(backtestId, session);

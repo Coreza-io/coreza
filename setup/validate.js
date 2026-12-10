@@ -13,6 +13,21 @@ class SetupValidator {
     console.log("🔍 Validating Coreza setup...\n");
 
     this.checkEnvironmentFiles();
+    const backendRoot = path.resolve("coreza-backend");
+    const backendEnv = path.join(backendRoot, ".env");
+    if (fs.existsSync(backendEnv)) {
+      try {
+        const { readEnv } = require("./backendEnv");
+        const { validateConfiguredHistory } = require("./historyProvisioning");
+        const offline = process.argv.includes("--offline-history");
+        if (validateConfiguredHistory(backendRoot, readEnv(backendEnv).values, offline)) {
+          console.log(offline ? "✅ Local journal opened and closed offline" : "✅ Journal configuration checked");
+        }
+      } catch (error) {
+        this.errors.push(error.message);
+      }
+    }
+
     this.checkSetupLocalFile();
     this.checkSupabaseConfig();
     this.checkDatabaseSchema();
@@ -28,28 +43,13 @@ class SetupValidator {
   checkEnvironmentFiles() {
     console.log("📝 Checking environment files...");
 
-    // Frontend .env
-    if (!fs.existsSync(".env")) {
-      this.errors.push("Frontend .env file missing");
-    } else {
-      const frontendEnv = fs.readFileSync(".env", "utf8");
-      for (const v of [
+    const files = [
+      [".env", false, [
         "VITE_SUPABASE_URL",
         "VITE_SUPABASE_PROJECT_ID",
         "VITE_SUPABASE_PUBLISHABLE_KEY",
-      ]) {
-        if (!frontendEnv.includes(`${v}=`)) {
-          this.errors.push(`${v} missing from .env`);
-        }
-      }
-    }
-
-    // Backend .env
-    if (!fs.existsSync("coreza-backend/.env")) {
-      this.errors.push("Backend .env file missing");
-    } else {
-      const backendEnv = fs.readFileSync("coreza-backend/.env", "utf8");
-      for (const v of [
+      ]],
+      ["coreza-backend/.env", process.platform === "win32", [
         "SUPABASE_URL",
         "SUPABASE_PROJECT_ID",
         "SUPABASE_PUBLISHABLE_KEY",
@@ -57,10 +57,21 @@ class SetupValidator {
         "COREZA_ENCRYPTION_KEY",
         "REDIS_QUEUE_URL",
         "REDIS_CACHE_URL",
-      ]) {
-        if (!backendEnv.includes(`${v}=`)) {
-          this.errors.push(`${v} missing from coreza-backend/.env`);
+      ]],
+    ];
+    for (const [file, caseInsensitive, keys] of files) {
+      if (!fs.existsSync(file)) {
+        this.errors.push(`${file} file missing`);
+        continue;
+      }
+      try {
+        const { readEnv } = require("./backendEnv");
+        const { values } = readEnv(file, caseInsensitive);
+        for (const key of keys) {
+          if (!Object.hasOwn(values, key)) this.errors.push(`${key} missing from ${file}`);
         }
+      } catch {
+        this.errors.push(`Could not load ${file}. Check that the file is readable and backend dependencies are installed.`);
       }
     }
 

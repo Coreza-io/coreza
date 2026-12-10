@@ -1,4 +1,4 @@
-import type { HistorySinkFactory } from "./session/history/HistorySink";
+import type { BacktestHistoryCapture } from "./session/history/HistorySink";
 import { createHash, randomUUID } from "crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { aggregateDailyEquity } from "../reporting/equityOhlc";
@@ -79,9 +79,8 @@ interface BacktestInitContext {
   resolveNodeParameters?: (node: WorkflowNode, input: NodeInput) => NodeInput;
   abortSignal?: AbortSignal;
   persistence?: "memory" | "database";
-  logBacktestExecutionHistory?: boolean;
   leaseToken?: string;
-  historySink?: HistorySinkFactory;
+  history?: BacktestHistoryCapture;
 }
 
 function extractStrategySubgraph(
@@ -309,6 +308,10 @@ export class BacktestExecutor implements INodeExecutor {
         : context?.workflowSessionId || randomUUID());
       if (!context || !userId || !workflowId) {
         return createErrorOutput("User ID and Workflow ID required for backtest");
+      }
+
+      if (persistBacktest && (!context.leaseToken || !context.runId || !context.history)) {
+        return createErrorOutput("Persistent backtests require an owner lease and an explicit history setting.");
       }
 
       const config: Partial<SimBrokerConfig> = {
@@ -637,10 +640,9 @@ export class BacktestExecutor implements INodeExecutor {
         persistBacktest,
         context.runId,
         startTime,
-        context.logBacktestExecutionHistory,
+        context.history,
         { node, edges: entryEdges },
         context.leaseToken,
-        context.historySink,
       );
       await session.initialize();
       if (context.abortSignal?.aborted) throw new Error("Workflow cancelled by user");

@@ -10,11 +10,12 @@ export const WINDOWS_HISTORY_FILES = ["", "-wal", "-shm", "-journal"].map(suffix
 // This startup-only probe uses the OS security descriptor for the spool and its files.
 // The path is a literal environment value and never becomes part of the script.
 // TrustedInstaller's well-known service SID must match the Windows system-directory owner.
-const probe = String.raw`
+const securityChecks = String.raw`
 $ErrorActionPreference = 'Stop'
-$root = Get-Item -LiteralPath $env:COREZA_HISTORY_PROBE_DIRECTORY -Force
-$drive = [IO.DriveInfo]::new($root.Root.FullName)
-if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { exit 2 }
+function Assert-Drive($item) {
+  $drive = [IO.DriveInfo]::new($item.Root.FullName)
+  if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { exit 2 }
+}
 $trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544',
   'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $sid = [Security.Principal.SecurityIdentifier]
@@ -31,6 +32,10 @@ function Assert-Safe($item, [bool]$private) {
         ($rule.FileSystemRights -band $replacement))) { exit 3 }
   }
 }
+`;
+const probe = securityChecks + String.raw`
+$root = Get-Item -LiteralPath $env:COREZA_HISTORY_PROBE_DIRECTORY -Force
+Assert-Drive $root
 Assert-Safe $root $true
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $inheritedByFiles = [Security.AccessControl.InheritanceFlags]::ObjectInherit
@@ -46,12 +51,40 @@ for ($parent = $root.Parent; $null -ne $parent; $parent = $parent.Parent) { Asse
 Get-ChildItem -LiteralPath $root.FullName -Force | ForEach-Object { Assert-Safe $_ $true }
 `;
 
+const checkParent = securityChecks + String.raw`
+$directory = [IO.DirectoryInfo]::new($env:COREZA_HISTORY_PROBE_DIRECTORY)
+$parent = Get-Item -LiteralPath $directory.Parent.FullName -Force
+Assert-Drive $parent
+for (; $null -ne $parent; $parent = $parent.Parent) { Assert-Safe $parent $false }
+if (Test-Path -LiteralPath $directory.FullName) { exit 3 }
+`;
+const create = checkParent + String.raw`
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl.SetOwner($identity)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+  $identity, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+$directory.Create($acl)
+`;
+
+const unsafe = () => new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH",
+  "Use a private Windows journal directory owned by the backend account, with trusted permissions and no junctions or links.");
+
+export async function checkWindowsHistoryParent(directory: string, provision = false): Promise<void> {
+  if (process.platform !== "win32" || !/^[a-z]:[\\/]/i.test(directory) || win32.resolve(directory) !== directory) {
+    throw unsafe();
+  }
+  const parent = win32.dirname(directory);
+  const canonical = await realpath(parent).catch(() => { throw unsafe(); });
+  if (win32.resolve(canonical).toLowerCase() !== parent.toLowerCase()) throw unsafe();
+  await runProbe(provision ? create : checkParent, directory);
+}
+
 export async function checkWindowsHistoryDirectory(directory: string): Promise<string> {
   if (process.platform !== "win32" || !/^[a-z]:[\\/]/i.test(directory)) {
     throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Use an absolute drive path for the Windows journal spool.");
   }
-  const unsafe = () => new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH",
-    "Use an existing private Windows journal directory owned by the backend account, with trusted permissions and no junctions or links.");
   const canonical = await realpath(directory).catch(() => { throw unsafe(); });
   if (win32.resolve(directory).toLowerCase() !== win32.resolve(canonical).toLowerCase()) throw unsafe();
   let main = false;
@@ -69,16 +102,20 @@ export async function checkWindowsHistoryDirectory(directory: string): Promise<s
   if (sidecar && !main) {
     throw new HistoryAdmissionError("HISTORY_SPOOL_CORRUPT", "The SQLite journal has sidecar files without its main database.");
   }
+  await runProbe(probe, canonical);
+  return canonical;
+}
+
+async function runProbe(script: string, directory: string): Promise<void> {
   const powershell = win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   await promisify(execFile)(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(probe, "utf16le").toString("base64")], {
+    Buffer.from(script, "utf16le").toString("base64")], {
     windowsHide: true, timeout: 10_000, maxBuffer: 64 * 1024,
-    env: { ...process.env, COREZA_HISTORY_PROBE_DIRECTORY: canonical },
+    env: { SystemRoot: process.env.SystemRoot ?? "C:\\Windows", COREZA_HISTORY_PROBE_DIRECTORY: directory },
   }).catch(error => {
     if (error.code === 2) {
       throw new HistoryAdmissionError("HISTORY_FILESYSTEM_UNSUPPORTED", "Use a local fixed NTFS drive for the Windows journal.");
     }
     throw unsafe();
   });
-  return canonical;
 }

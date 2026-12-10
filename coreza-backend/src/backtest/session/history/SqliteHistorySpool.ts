@@ -274,7 +274,6 @@ class SqliteHistorySink implements HistorySink {
     private readonly release: () => void,
   ) {
     this.sourceEvents = metrics.expectedSourceEvents;
-    metrics.sinkMode = "journal";
     metrics.sqlite = this.sqliteMetrics;
     metrics.batchProfile = { name: "journal", rows: SQLITE_BATCH_ROWS, bytes: BATCH_BYTES, ageMs: BATCH_AGE_MS };
     metrics.effectiveBatchProfile = "journal";

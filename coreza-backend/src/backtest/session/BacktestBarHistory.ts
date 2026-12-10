@@ -3,7 +3,6 @@ import type { NodeResultObserver, WorkflowExecutionResult } from "../../engine/t
 import { serializeWorkflowRunResult, toPublicWorkflowRunError } from "../../utils/workflowRunResultContract";
 
 import { historyBarId, type BarRow, type EncodedHistoryRow, type HistorySink, type HistorySinkFactory } from "./history/HistorySink";
-import { historyDurabilityMode } from "./history/HistoryArchiveConfig";
 import type { LocalHistorySpool } from "./history/LocalHistorySpool";
 
 const MAX_NODE_METRICS = 64;
@@ -12,7 +11,7 @@ const LATENCY_OVERFLOW_BUCKET = 17; // Buckets 0–16 have upper limits of 2^buc
 type BarStatus = "success" | "failed" | "cancelled";
 
 export class BacktestHistoryMetrics {
-  sinkMode: "database" | "journal" | "direct_archive" = "database";
+  readonly sinkMode = "journal";
   journalBackend: LocalHistorySpool["backend"] | null = null;
   expectedSourceEvents: number | null = null;
   acceptedArchiveRows = 0;
@@ -55,7 +54,6 @@ export class BacktestHistoryMetrics {
   producerWaitMs = 0;
   finalDrainMs = 0;
   writeAttemptMs = 0;
-  writerPermitWaitMs = 0;
   retryDelayMs = 0;
   producedRows = 0;
   submittedRows = 0;
@@ -67,7 +65,6 @@ export class BacktestHistoryMetrics {
   oversizedRows = 0;
   batchProfile: { name: string; rows: number; bytes: number; ageMs: number } | null = null;
   effectiveBatchProfile: string | null = null;
-  batchTimeoutFallbacks = 0;
   admissionMode: "actual" | "reserved" = "reserved";
   peakPendingRowBytes = 0;
   peakWriterPayloadBytes = 0;
@@ -82,8 +79,6 @@ export class BacktestHistoryMetrics {
   byteLimitFlushes = 0;
   drainFlushes = 0;
   batchAttempts = 0;
-  requestBytes = 0;
-  largestRequestBytes = 0;
   largestBatchRows = 0;
   firstHistoryAcknowledgedMs: number | null = null;
   acknowledgedBatches = 0;
@@ -146,9 +141,9 @@ export class BacktestHistoryMetrics {
     const { nodeSizes, latencyBuckets, ...totals } = this;
     return {
       ...totals,
-      durabilityMode: historyDurabilityMode(this.sinkMode === "journal" ? "journal_archive" : this.sinkMode),
+      durabilityMode: "local_seal" as const,
       missingDurableRows: this.expectedSourceEvents === null ? null : Math.max(0,
-        this.expectedSourceEvents - (this.sinkMode === "journal" ? this.locallyDurableRows : this.remotelyPublishedRows)),
+        this.expectedSourceEvents - this.locallyDurableRows),
       writerServiceMs: this.writeAttemptMs + this.retryDelayMs,
       unconfirmedRows: this.submittedRows - this.acknowledgedRows - this.confirmedRejectedRows,
       producedButUnsubmittedRows: this.producedRows - this.submittedRows,
@@ -226,7 +221,7 @@ export class BacktestBarHistory {
     private readonly userId: string,
     createSink: HistorySinkFactory,
     signal: AbortSignal,
-    expectedSourceEvents: number | null,
+    expectedSourceEvents: number,
   ) {
     this.metrics.expectedSourceEvents = expectedSourceEvents;
     this.writer = createSink(this.metrics, error => this.recordFailure(error), signal);

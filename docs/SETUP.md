@@ -21,6 +21,49 @@ Broker OAuth callback URL variables are no longer generated. New installs keep
 logs silent and clock verification disabled; enable `LOG_LEVEL=debug` for logs
 and set `LIVE_TIMING_CLOCKS_VERIFIED=true` only after checking service clocks.
 
+## Detailed backtest history
+
+Enable **Log backtest execution history** in a workflow to record detailed
+history. The backend requires a ready local journal for those runs. History-off
+runs and financial reports remain available independently of journal readiness.
+
+- On supported Linux filesystems, native setup offers to create a private spool
+  and records its UUID before opening it. Windows uses a local fixed NTFS spool
+  and requires explicit experimental opt-in. Setup runs under the backend's
+  account and uses the same directory and spool checks as the backend.
+- For noninteractive native setup, set `COREZA_SETUP_HISTORY=auto` on Linux or
+  `COREZA_SETUP_HISTORY=experimental` on Windows to approve provisioning and
+  the starter limits of 2 GiB per spool, 512 MiB per run, a 256 MiB free-space
+  reserve and 4 GiB per account for remote archives. Use
+  `COREZA_SETUP_HISTORY_DIR` for a new dedicated absolute path under an existing
+  trusted parent. Use `COREZA_SETUP_HISTORY=off` to skip local preflight and keep
+  detailed history off. Native macOS can use a supported Linux container for
+  detailed history.
+- Stop the backend before setup or `node setup/validate.js --offline-history`.
+  To adopt an existing manually configured spool, confirm its original project
+  interactively or set `COREZA_SETUP_ADOPT_HISTORY` to that project reference.
+  Keep the original directory, UUID, limits and installer provisioning record
+  during upgrades. Setup removes retired writer settings only after the journal
+  preflight succeeds. Remove retired shell overrides before rerunning setup.
+  Leave retention unset unless a retention policy has been approved.
+- For an existing Supabase project that lacks the archive schema, inspect its
+  schema and migration ledger before applying the [archive migration](../supabase/migrations/20261209090000_backtest_history_archive.sql)
+  through the existing-project procedure. Setup checks the archive contract when
+  provisioning history. After startup, check `backtestHistory` in `/health` for
+  journal readiness, local recovery and remote cleanup. Local preflight verifies
+  the spool and leaves remote publication to the running backend.
+- Docker Compose reads the journal UUID and limits from the root `.env` and maps
+  the persistent volume to `/app/backtest-history`. Use a supported local Linux
+  filesystem, one writer and one stable UUID per volume. Verify the mount and
+  backend account permissions inside the container. Keep the volume on redeploy.
+  `docker compose down -v` deletes the volume and any history pending upload.
+
+The journal-only cutover requires the [native W5 and rollout gates](plans/backtest-history-journal-only-cutover.md).
+Keep legacy archive recovery and readers until existing data has been reviewed
+under the cutover plan. During the drain, set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`
+on deployments recovering legacy direct archives without a local journal. Compose
+uses this setting from the root `.env`.
+
 ## Fresh Supabase project
 
 Setup inspects the selected project through the Supabase Management API's
@@ -32,12 +75,12 @@ does not drop or modify the helper, permit other public objects, or bypass
 the migration-history check. If the inspection fails or returns an unknown
 format, setup stops before attempting schema changes.
 
-For an empty project, setup stages only `setup/database-schema.sql` as
-`00000000000000_coreza_initial_schema.sql` in a temporary workspace with the
-project's generated Supabase configuration. It rechecks that the project is empty
-before pushing that single bootstrap, then checks the database contract in
-`setup/database-contract.sql`. The temporary workspace is removed afterward;
-repository migration files are never deleted, regenerated or replayed.
+For an empty project, setup stages `setup/database-schema.sql` as
+`00000000000000_coreza_initial_schema.sql` and the current backtest history archive
+migration in a temporary workspace. It rechecks that the project is empty before
+pushing those two files and checks the resulting contract in
+`setup/database-contract.sql`. Existing installations use the read-only contract
+check.
 
 `node_executions` is no longer created or required by setup; existing copies are
 left in place. Per-node SQL history endpoints retain their empty response shape.

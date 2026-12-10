@@ -1,56 +1,59 @@
+import { isAbsolute } from "node:path";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
+import { journalUuid } from "./JournalFormat";
 
-export type ArchiveMode = "journal_archive" | "direct_archive";
-export type ConfiguredMode = ArchiveMode | "database" | "journal";
-export type EffectiveMode = ArchiveMode | "database";
-export type Admission = ({ mode: "database" } | {
-  mode: ArchiveMode; quota: number; maxRunBytes: number; admissionBytes: number; retentionDays: number | null;
-}) & { fallbackReason: "HISTORY_PLATFORM_UNSUPPORTED" | null };
+export const retiredHistoryKeys = [
+  "BACKTEST_HISTORY_SINK", "BACKTEST_HISTORY_UNSUPPORTED_FALLBACK",
+  "BACKTEST_HISTORY_BATCH_PROFILE", "BACKTEST_HISTORY_ADMISSION",
+] as const;
 
-export function historyDurabilityMode(mode: EffectiveMode) {
-  return mode === "journal_archive" ? "local_seal"
-    : mode === "direct_archive" ? "remote_publication" : "database";
+function invalid(message: string) {
+  return new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", message);
 }
 
-export function resolveHistoryAdmission(
-  mode: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv,
-): Admission {
-  if (mode !== "database" && mode !== "journal" && mode !== "journal_archive" && mode !== "direct_archive") {
-    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SINK to database, direct_archive, or journal_archive.");
+function byteLimit(env: NodeJS.ProcessEnv, key: string) {
+  const value = Number(env[key]);
+  if (!Number.isSafeInteger(value) || value < 1) throw invalid(`Set a positive byte limit in ${key}.`);
+  return value;
+}
+
+export function resolveHistorySpool(platform: NodeJS.Platform, env: NodeJS.ProcessEnv) {
+  if (platform !== "linux" && platform !== "win32") {
+    throw new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
+      "Detailed backtest history requires Windows or Linux. Use a supported Linux container or turn detailed history off.");
   }
-  const fallback = env.BACKTEST_HISTORY_UNSUPPORTED_FALLBACK ?? "none";
-  if (fallback !== "none" && fallback !== "database") {
-    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_UNSUPPORTED_FALLBACK to none or database.");
+
+  const directory = env.BACKTEST_HISTORY_SPOOL_DIR;
+  if (!directory || (platform === "win32" ? !/^[a-z]:[\\/]/i.test(directory) : !isAbsolute(directory))) {
+    throw invalid("Set BACKTEST_HISTORY_SPOOL_DIR to an absolute private persistent directory.");
   }
-  if (mode === "database") return { mode, fallbackReason: null };
-  const windowsJournal = env.BACKTEST_HISTORY_WINDOWS_JOURNAL;
-  if (mode !== "direct_archive" && platform === "win32" && windowsJournal && windowsJournal !== "experimental") {
-    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_WINDOWS_JOURNAL to experimental or leave it unset.");
+  const spoolId = env.BACKTEST_HISTORY_SPOOL_ID;
+  if (!journalUuid(spoolId)) throw invalid("Set BACKTEST_HISTORY_SPOOL_ID to the original spool UUID.");
+  const maxSpoolBytes = byteLimit(env, "BACKTEST_HISTORY_MAX_SPOOL_BYTES");
+  const maxRunBytes = byteLimit(env, "BACKTEST_HISTORY_MAX_RUN_BYTES");
+  const minFreeBytes = byteLimit(env, "BACKTEST_HISTORY_MIN_FREE_BYTES");
+  if (maxRunBytes > maxSpoolBytes || (platform === "win32" && maxSpoolBytes < 1024 * 1024)) {
+    throw invalid("Set a valid spool capacity and a per-run limit within that capacity.");
   }
-  const nativeWindows = platform === "win32" && windowsJournal === "experimental";
-  if (mode !== "direct_archive" && platform !== "linux" && !nativeWindows) {
-    if (fallback !== "database") {
-      throw new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
-        platform === "win32"
-          ? "Set BACKTEST_HISTORY_WINDOWS_JOURNAL=experimental to opt into Windows journal capture, or select direct_archive or database."
-          : "Journal history is unavailable on this platform. Select direct_archive or database.");
-    }
-    return { mode: "database", fallbackReason: "HISTORY_PLATFORM_UNSUPPORTED" };
+  const backend = platform === "win32" ? "sqlite_wal" as const : "linux_file" as const;
+  return { directory, spoolId, maxSpoolBytes, maxRunBytes, minFreeBytes, backend };
+}
+
+export function resolveHistoryAdmission(platform: NodeJS.Platform, env: NodeJS.ProcessEnv) {
+  const retired = retiredHistoryKeys.filter(key => env[key] !== undefined);
+  if (retired.length) throw invalid(`Retired backtest history settings: ${retired.join(", ")}. Rerun setup to upgrade the configuration.`);
+  if (platform === "win32" && env.BACKTEST_HISTORY_WINDOWS_JOURNAL !== "experimental") {
+    throw new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
+      "Set BACKTEST_HISTORY_WINDOWS_JOURNAL=experimental to opt into Windows journal capture, or turn detailed history off.");
   }
-  const byteLimit = (variable: string) => {
-    const bytes = Number(env[variable]);
-    if (!Number.isSafeInteger(bytes) || bytes < 1) {
-      throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", `Set a positive byte limit in ${variable}`);
-    }
-    return bytes;
-  };
-  const quota = byteLimit("BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
-  const maxRunBytes = byteLimit("BACKTEST_HISTORY_MAX_RUN_BYTES");
+  const spool = resolveHistorySpool(platform, env);
+  const quota = byteLimit(env, "BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
   const configuredRetention = env.BACKTEST_HISTORY_RETENTION_DAYS;
   const retentionDays = configuredRetention ? Number(configuredRetention) : null;
   if (retentionDays !== null && (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650)) {
-    throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_RETENTION_DAYS to a whole number from 1 to 3650.");
+    throw invalid("Set BACKTEST_HISTORY_RETENTION_DAYS to a whole number from 1 to 3650.");
   }
-  return { mode: mode === "journal" ? "journal_archive" : mode, quota, maxRunBytes,
-    admissionBytes: Math.min(quota, maxRunBytes), retentionDays, fallbackReason: null };
+  return { spool, quota, admissionBytes: Math.min(quota, spool.maxRunBytes), retentionDays };
 }
+
+export type HistoryAdmission = ReturnType<typeof resolveHistoryAdmission>;

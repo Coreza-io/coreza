@@ -175,11 +175,7 @@ export class IndicatorsExecutor implements INodeExecutor {
           !state ||
           !isIndicatorStateCompatible(state, indicatorType, processedParams)
         ) {
-          return createErrorOutput("Indicator state not warmed for sync execution", {
-              nodeId: node.id,
-              nodeName: node.name,
-              category: this.category,
-            });
+          return this.executeAsync(node, input, context, processedParams);
         }
 
         const latestBar = barsData[barsData.length - 1];
@@ -196,13 +192,14 @@ export class IndicatorsExecutor implements INodeExecutor {
       }
     }
 
-    return this.executeAsync(node, input, context);
+    return this.executeAsync(node, input, context, processedParams);
   }
 
   private async executeAsync(
     node: WorkflowNode,
     input: NodeInput,
     context?: any,
+    indicatorInput?: Record<string, any>,
   ): Promise<NodeResult> {
     const startTime = Date.now();
     try {
@@ -224,14 +221,16 @@ export class IndicatorsExecutor implements INodeExecutor {
         return this.executeRollingWindowNode(node, resolvedParams, context);
       }
 
-      const resolvedParams = context?.resolveNodeParameters
-        ? context.resolveNodeParameters(node, input)
-        : { ...node.values, ...input };
-
       // Get DataContext if available (from AI Agent execution)
       const dataContext = context?.dataContext as DataContext | undefined;
 
-      const processedParams = this.resolveIndicatorInput(resolvedParams, indicatorType, context);
+      const processedParams = indicatorInput ?? this.resolveIndicatorInput(
+        context?.resolveNodeParameters
+          ? context.resolveNodeParameters(node, input)
+          : { ...node.values, ...input },
+        indicatorType,
+        context,
+      );
       const candleData = processedParams.candle_data;
 
       if (dataContext && this.canUseState(processedParams)) {

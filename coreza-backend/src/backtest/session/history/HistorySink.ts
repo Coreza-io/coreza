@@ -24,3 +24,5 @@ export interface HistorySink {
 export type HistorySinkFactory = (
   metrics: BacktestHistoryMetrics, onFailure: (error: unknown) => void, signal: AbortSignal,
 ) => HistorySink;
+
+export type BacktestHistoryCapture = { mode: "off" } | { mode: "journal"; createSink: HistorySinkFactory };

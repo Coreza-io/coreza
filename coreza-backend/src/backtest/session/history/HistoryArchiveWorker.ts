@@ -1,19 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { opendir } from "node:fs/promises";
 import { BacktestHistoryMetrics } from "../BacktestBarHistory";
 import { ArchivePackBuilder } from "./ArchivePack";
 import { ArchiveQuotaError, historyByteLimit, publishArchivePack } from "./ArchivePublisher";
-import { historyDurabilityMode, resolveHistoryAdmission, type Admission, type ConfiguredMode } from "./HistoryArchiveConfig";
-import { reserveDirectHistoryArchive } from "./DirectHistoryArchive";
+import { resolveHistoryAdmission, resolveHistorySpool, type HistoryAdmission } from "./HistoryArchiveConfig";
 import { HistoryAdmissionError } from "./HistoryAdmissionError";
 import logger from "../../../utils/logger";
-import { HistoryJournalSpool } from "./DurableHistoryJournal";
 import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
 import { journalSegmentId, readSegment, type JournalBinding, type RunBinding } from "./JournalFormat";
 import { archiveHash, removeArchiveObject, uploadArchiveObject } from "./JournalStorage";
 import { matchesArchiveIdentity, type ArchiveRunIdentity, type JournalActivation, type LocalHistorySpool } from "./LocalHistorySpool";
-import { SqliteHistorySpool } from "./SqliteHistorySpool";
-import { WINDOWS_HISTORY_FILES } from "./WindowsHistoryDirectory";
+import { openHistorySpool } from "./openHistorySpool";
 
 const terminal = ["success", "failed", "cancelled"];
 const SCAN_INTERVAL_MS = 5000;
@@ -35,37 +31,37 @@ type Sweep = {
 };
 let worker: HistoryArchiveWorker | undefined;
 
-export type ArchiveActivation = (JournalActivation & { transport: "journal" } | ReturnType<typeof reserveDirectHistoryArchive>)
+export type ArchiveActivation = JournalActivation
   & { retentionDays: number | null; quota: number; admissionBytes: number };
 
-let configuredMode: ConfiguredMode | null = null;
-let admission: Admission | undefined;
+let admission: HistoryAdmission | undefined;
 let admissionError: HistoryAdmissionError | undefined;
 let maintenanceError: HistoryAdmissionError | undefined;
 let spoolError: HistoryAdmissionError | undefined;
+let spaceError: HistoryAdmissionError | undefined;
 let stopping = false;
 
 const backendUnavailable = () => new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "Backtest history is unavailable. Check archive readiness in /health.");
 const reason = (error: HistoryAdmissionError | undefined) => error ? { code: error.code, message: error.message } : null;
 
 function historyFault(): HistoryAdmissionError | undefined {
-  return admissionError ?? (admission?.mode === "journal_archive" ? worker?.spool?.corruption : undefined);
+  return admissionError ?? worker?.spool?.corruption;
 }
 
 export function backtestHistoryReadiness() {
-  const fault = historyFault();
-  const ready = admission && (admission.mode === "database" || worker);
+  const fault = historyFault() ?? spaceError;
+  const ready = admission && worker?.spool;
   const readiness = stopping ? "stopping" : fault ? "unavailable" : ready ? "ready" : "starting";
-  const effectiveHistorySink = readiness === "ready" ? admission?.mode ?? null : null;
+  const effectiveHistorySink = readiness === "ready" ? "journal_archive" as const : null;
   const cleanupFault = maintenanceError ?? worker?.cleanupFault;
   const recoveryFault = worker?.spool?.corruption ?? worker?.packedUploadFault ?? worker?.localSweepFault ?? worker?.runArchiveFault;
   return {
-    configuredHistorySink: configuredMode,
+    configuredHistorySink: "journal_archive" as const,
     effectiveHistorySink,
     platform: process.platform,
-    journalBackend: effectiveHistorySink === "journal_archive" ? worker?.spool?.backend ?? null : null,
-    durabilityMode: effectiveHistorySink ? historyDurabilityMode(effectiveHistorySink) : null,
-    fallbackReason: admission?.fallbackReason ?? null,
+    journalBackend: worker?.spool?.backend ?? null,
+    durabilityMode: effectiveHistorySink ? "local_seal" as const : null,
+    fallbackReason: null,
     readiness,
     reason: reason(fault),
     remoteCleanup: stopping ? "inactive" : maintenanceError ? "unavailable" : worker?.cleanupReadiness ?? "inactive",
@@ -77,68 +73,48 @@ export function backtestHistoryReadiness() {
 }
 
 export async function reserveBacktestJournal(
-  binding: RunBinding, ownerToken: string,
-): Promise<ArchiveActivation | undefined> {
+  binding: RunBinding,
+): Promise<ArchiveActivation> {
   if (stopping) throw backendUnavailable();
   const fault = historyFault();
   if (fault) throw fault;
-  if (!admission) throw backendUnavailable();
-  if (admission.mode === "database") return;
-  if (!worker) throw backendUnavailable();
-  const { mode, quota, maxRunBytes, admissionBytes, retentionDays } = admission;
-  if (mode === "direct_archive") {
-    return Object.assign(reserveDirectHistoryArchive(binding, quota, maxRunBytes, ownerToken), { quota, admissionBytes, retentionDays });
-  }
-  const spool = worker.spool;
-  if (!spool) throw backendUnavailable();
-  await spool.checkAdmissionSpace();
+  const spool = worker?.spool;
+  if (!admission || !spool) throw backendUnavailable();
+  const { quota, admissionBytes, retentionDays } = admission;
+  await checkAdmissionSpace(spool);
   if (stopping) throw backendUnavailable();
-  // Preserve the spool's live seal getter.
-  return Object.assign(spool.reserveJournal(binding), { quota, admissionBytes, transport: "journal" as const, retentionDays });
+  // Preserve the spool's live seal and source-count getters.
+  return Object.assign(spool.reserveJournal(binding), { quota, admissionBytes, retentionDays });
+}
+
+async function checkAdmissionSpace(spool: LocalHistorySpool) {
+  try {
+    await spool.checkAdmissionSpace();
+    spaceError = undefined;
+  } catch (error) {
+    spaceError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
+    throw spaceError;
+  }
 }
 
 export async function startBacktestHistoryArchive(): Promise<void> {
-  const configured = process.env.BACKTEST_HISTORY_SINK ?? "database";
-  const directory = process.env.BACKTEST_HISTORY_SPOOL_DIR;
-  const windows = process.platform === "win32";
-  let localDirectory = process.platform === "linux" ? directory : undefined;
   try {
-    if (configured !== "database" && configured !== "journal" && configured !== "journal_archive" && configured !== "direct_archive") {
-      throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SINK to database, direct_archive, or journal_archive.");
-    }
-    configuredMode = configured;
-    admission = resolveHistoryAdmission(configured, process.platform, process.env);
-    if (admission.mode === "journal_archive") {
-      if (!directory) {
-        throw new HistoryAdmissionError("HISTORY_SPOOL_INVALID_CONFIG", "Set BACKTEST_HISTORY_SPOOL_DIR to a private persistent directory.");
-      }
-      localDirectory = directory;
-    }
+    admission = resolveHistoryAdmission(process.platform, process.env);
   } catch (error) {
     admissionError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
   }
 
-  if (directory && !localDirectory) {
-    if (windows && /^[a-z]:[\\/]/i.test(directory)) {
-      // Recovery remains enabled for an existing native spool after disabling new Windows captures.
-      try {
-        for await (const { name } of await opendir(directory)) {
-          if (WINDOWS_HISTORY_FILES.includes(name.toLowerCase())) {
-            localDirectory = directory;
-            break;
-          }
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") spoolError = backendUnavailable();
-      }
-    }
-    if (!localDirectory) {
-      spoolError ??= new HistoryAdmissionError("HISTORY_PLATFORM_UNSUPPORTED",
-        "No compatible local journal could be opened for recovery. Use the spool's original backend and directory.");
+  let spoolConfig = admission?.spool;
+  if (!spoolConfig && (process.env.BACKTEST_HISTORY_SPOOL_DIR || process.env.BACKTEST_HISTORY_SPOOL_ID)) {
+    // Keep a previously bound spool recoverable even if new capture is disabled.
+    try {
+      spoolConfig = resolveHistorySpool(process.platform, process.env);
+    } catch (error) {
+      spoolError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
     }
   }
-  const needsArchive = !admissionError && admission && admission.mode !== "database";
-  if (needsArchive || localDirectory || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
+
+  if (spoolConfig || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
     try {
       const { error } = await journalDb.from("backtest_history_archives").select("source_events,quota_blocked").limit(0)
         .abortSignal(AbortSignal.timeout(10_000));
@@ -147,25 +123,18 @@ export async function startBacktestHistoryArchive(): Promise<void> {
         throw new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE", "Confirm that the archive migration is applied and the database is reachable.");
       }
       let spool: LocalHistorySpool | undefined;
-      if (localDirectory && !stopping) {
+      if (spoolConfig && !stopping) {
         try {
-          const options = {
-            directory: localDirectory,
-            spoolId: process.env.BACKTEST_HISTORY_SPOOL_ID ?? "",
-            maxSpoolBytes: Number(process.env.BACKTEST_HISTORY_MAX_SPOOL_BYTES),
-            maxRunBytes: Number(process.env.BACKTEST_HISTORY_MAX_RUN_BYTES),
-            minFreeBytes: Number(process.env.BACKTEST_HISTORY_MIN_FREE_BYTES),
-          };
-          spool = windows ? await SqliteHistorySpool.open(options)
-            : await HistoryJournalSpool.open(options, runId => {
-              logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused");
-            });
+          spool = await openHistorySpool({ ...spoolConfig, initialize: Boolean(admission) }, runId => {
+            logger.error({ runId }, "Corrupt journal retained. New journal admissions are paused");
+          });
         } catch (error) {
-          spoolError = error instanceof HistoryAdmissionError ? error
-            : new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The local journal spool could not open. Check directory permissions and volume availability.");
-          if (admission?.mode === "journal_archive") admissionError ??= spoolError;
+          const fault = error instanceof HistoryAdmissionError ? error : backendUnavailable();
+          if (!spool) spoolError = fault;
+          if (admission) admissionError = fault;
         }
       }
+      if (!stopping && admission && spool) await checkAdmissionSpace(spool).catch(() => {});
       if (stopping) {
         await spool?.close();
         return;
@@ -174,13 +143,13 @@ export async function startBacktestHistoryArchive(): Promise<void> {
       worker.start();
     } catch (error) {
       maintenanceError = error instanceof HistoryAdmissionError ? error : backendUnavailable();
-      if (localDirectory) spoolError ??= maintenanceError;
-      if (needsArchive) admissionError ??= maintenanceError;
+      if (spoolConfig) spoolError ??= maintenanceError;
+      if (admission) admissionError ??= maintenanceError;
     }
   }
 
   const status = backtestHistoryReadiness();
-  if (status.reason || status.remoteCleanupReason || status.spoolRecoveryReason || status.fallbackReason) {
+  if (status.reason || status.remoteCleanupReason || status.spoolRecoveryReason) {
     logger.warn(status, "Backtest history readiness requires attention");
   } else {
     logger.info(status, "Backtest history is ready");

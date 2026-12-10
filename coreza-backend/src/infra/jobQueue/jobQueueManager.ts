@@ -1,4 +1,4 @@
-import type { HistorySinkFactory } from "../../backtest/session/history/HistorySink";
+import type { BacktestHistoryCapture } from "../../backtest/session/history/HistorySink";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -321,29 +321,16 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     nodes: any[],
     edges: any[],
     backtestInitNode: any,
-    abortSignal?: AbortSignal,
-    lease?: { token: string; barHistory: boolean; historySink?: HistorySinkFactory },
+    abortSignal: AbortSignal,
+    lease: { token: string; history: BacktestHistoryCapture },
   ): Promise<NodeResult> {
-    if (abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
-    let barHistory = lease?.barHistory;
-    if (!lease) {
-      const { data: scope, error } = await (supabase as any).rpc("start_backtest_history_run", {
-        p_user_id: userId, p_workflow_id: workflowId, p_run_id: runId,
-      });
-      if (error) throw new Error(`Failed to start backtest run: ${error.message}`);
-      if (!scope || abortSignal?.aborted) throw new Error("Backtest run cancelled before startup");
-      barHistory = scope.barHistory;
-    }
-
+    abortSignal.throwIfAborted();
     const backtestExecutor = new BacktestExecutor();
     // Activation can be cancelled from another process. The producer still owns the drain.
-    const remoteCancellation = lease || barHistory === true ? new AbortController() : undefined;
-    const signal = remoteCancellation?.signal ?? abortSignal;
-    const relayCancellation = () => remoteCancellation?.abort(abortSignal?.reason);
-    if (remoteCancellation) {
-      abortSignal?.addEventListener("abort", relayCancellation, { once: true });
-      if (abortSignal?.aborted) relayCancellation();
-    }
+    const remoteCancellation = new AbortController();
+    const signal = remoteCancellation.signal;
+    const relayCancellation = () => remoteCancellation.abort(abortSignal.reason);
+    abortSignal.addEventListener("abort", relayCancellation, { once: true });
     let finished = false;
     const pollStats = { queries: 0, errors: 0, elapsedMs: 0 };
     let pollRequest: Promise<void> | undefined;
@@ -358,7 +345,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
           .abortSignal(controller.signal).maybeSingle()
           .overrideTypes<{ status: string }, { merge: false }>();
         if (error && !finished) pollStats.errors++;
-        if (!finished && !error && data?.status !== "running") remoteCancellation?.abort();
+        if (!finished && !error && data?.status !== "running") remoteCancellation.abort();
       } catch {
         if (!finished) pollStats.errors++;
       } finally {
@@ -366,25 +353,26 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
         pollStats.elapsedMs += performance.now() - startedAt;
       }
     };
-    const cancellationPoll = remoteCancellation && setInterval(() => {
-      if (pollRequest || signal?.aborted) return;
+    const cancellationPoll = setInterval(() => {
+      if (pollRequest || signal.aborted) return;
       pollController = new AbortController();
       pollRequest = checkCancellation(pollController).finally(() => {
         pollRequest = undefined;
         pollController = undefined;
       });
     }, 1000);
-    cancellationPoll?.unref();
+    cancellationPoll.unref();
     try {
       const resolver = new ParameterResolver([backtestInitNode]);
-      const createHistorySink = lease?.historySink;
-      const historySink: HistorySinkFactory | undefined = createHistorySink && ((metrics, onFailure, sessionSignal) =>
-        createHistorySink(metrics, onFailure, signal ? AbortSignal.any([signal, sessionSignal]) : sessionSignal));
+      const capture = lease.history;
+      const history: BacktestHistoryCapture = capture.mode === "journal"
+        ? { mode: "journal", createSink: (metrics, onFailure, sessionSignal) =>
+          capture.createSink(metrics, onFailure, AbortSignal.any([signal, sessionSignal])) }
+        : capture;
       const context = {
         userId, workflowId, runId, nodes, edges, abortSignal: signal, persistence: "database" as const,
-        logBacktestExecutionHistory: typeof barHistory === "boolean" ? barHistory : undefined,
-        leaseToken: lease?.token,
-        historySink,
+        leaseToken: lease.token,
+        history,
         resolveNodeParameters: (node: WorkflowNode, input: unknown) => resolver.resolve(node, input, () => ({})),
       };
       const result = await backtestExecutor.execute(backtestInitNode, backtestInitNode?.values || {}, context);
@@ -392,12 +380,10 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     } finally {
       finished = true;
       clearInterval(cancellationPoll);
-      abortSignal?.removeEventListener("abort", relayCancellation);
-      if (remoteCancellation) {
-        pollController?.abort();
-        await pollRequest;
-        console.log(`[BacktestCancellationPoll] Run ${runId}`, pollStats);
-      }
+      abortSignal.removeEventListener("abort", relayCancellation);
+      pollController?.abort();
+      await pollRequest;
+      console.log(`[BacktestCancellationPoll] Run ${runId}`, pollStats);
     }
   }
 

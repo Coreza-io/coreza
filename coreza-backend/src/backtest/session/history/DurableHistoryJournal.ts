@@ -24,13 +24,25 @@ const OWNER = ".owner";
 // Linux ext2/3/4, XFS and Btrfs on a local persistent volume.
 const LOCAL_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e]);
 
-async function lockSpool(directory: string, spoolId: string) {
+export async function checkLinuxHistoryFilesystem(directory: string): Promise<void> {
   const fsType = (await statfs(directory)).type >>> 0;
   if (process.platform !== "linux" || !LOCAL_FILESYSTEMS.has(fsType)) {
     throw new HistoryAdmissionError("HISTORY_FILESYSTEM_UNSUPPORTED", "Use a local Linux journal volume formatted as ext2/3/4, XFS, or Btrfs.");
   }
+}
+
+async function lockSpool(directory: string, spoolId: string, initialize: boolean) {
+  await checkLinuxHistoryFilesystem(directory);
   const owner = join(directory, OWNER);
-  await mkdir(owner, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
+  if (initialize) {
+    await mkdir(owner, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
+  } else {
+    await privateDirectory(owner);
+    const originalId = await readJournalFile(join(owner, "spool-id"), MAX_METADATA_BYTES);
+    if (originalId.toString() !== spoolId) {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "Use the BACKTEST_HISTORY_SPOOL_ID already assigned to this volume.");
+    }
+  }
   // A regular .owner file belongs to the previous protocol and requires exclusive maintenance.
   if (!(await lstat(owner)).isDirectory()) {
     throw new HistoryAdmissionError("HISTORY_SPOOL_LOCKED", "The journal uses a legacy owner marker. Follow the exclusive spool maintenance procedure.", 409);
@@ -62,7 +74,7 @@ async function lockSpool(directory: string, spoolId: string) {
       if (error.code !== "ENOENT") throw error;
       return undefined;
     });
-    if (volumeId && volumeId.toString() !== spoolId) {
+    if ((!volumeId && !initialize) || (volumeId && volumeId.toString() !== spoolId)) {
       throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "Use the BACKTEST_HISTORY_SPOOL_ID already assigned to this volume.");
     }
     // Commit an ID for an existing volume only after all run bindings have been checked.
@@ -100,7 +112,7 @@ export class HistoryJournalSpool implements LocalHistorySpool {
   private constructor(private readonly options: Readonly<Required<SpoolOptions>>, private readonly lock: FileHandle) {}
 
   static async open(
-    options: SpoolOptions, onCorrupt?: (runId: string) => void,
+    options: SpoolOptions & { initialize?: boolean }, onCorrupt?: (runId: string) => void,
   ): Promise<HistoryJournalSpool> {
     const config = {
       maxActiveJournals: 2, batchRows: 256, batchBytes: MIB, syncMs: 250, segmentBytes: 4 * MIB, segmentRows: 512,
@@ -121,7 +133,7 @@ export class HistoryJournalSpool implements LocalHistorySpool {
       throw new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH", "Use a canonical journal directory without symbolic links.");
     }
     await privateDirectory(config.directory);
-    const { lock, identified } = await lockSpool(config.directory, config.spoolId);
+    const { lock, identified } = await lockSpool(config.directory, config.spoolId, options.initialize !== false);
     const spool = new HistoryJournalSpool(config, lock);
     try {
       for await (const entry of await opendir(config.directory)) {
@@ -487,7 +499,6 @@ class DurableHistoryJournal implements HistorySink {
     private readonly signal?: AbortSignal,
   ) {
     this.directory = join(options.directory, binding.runId);
-    metrics.sinkMode = "journal";
     metrics.batchProfile = { name: "journal", rows: options.batchRows, bytes: options.batchBytes, ageMs: options.syncMs };
     metrics.effectiveBatchProfile = "journal";
     metrics.admissionMode = "actual";

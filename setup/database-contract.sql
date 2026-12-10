@@ -25,12 +25,9 @@ WITH required_tables(name) AS (
     ('validate_reporting_scope()'), ('mirror_backtest_reporting()'),
     ('claim_reporting_activation(uuid,uuid,uuid,bigint)'),
     ('capture_workflow_version(uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean)'),
-    ('start_backtest_history_run(uuid,uuid,uuid)'),
     ('clear_backtest_execution_history(uuid,uuid,uuid)'),
     ('clear_live_execution_history(uuid,uuid,uuid)'),
     ('clear_backtest_execution_history_batch(uuid,uuid,uuid)'),
-    ('write_backtest_history_batch(uuid,uuid,uuid,jsonb)'),
-    ('write_leased_backtest_history_batch(uuid,uuid,uuid,uuid,jsonb)'),
     ('require_direct_backtest_owner(uuid,boolean)'),
     ('open_direct_backtest(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean)'),
     ('renew_direct_backtest(uuid,uuid)'),
@@ -141,6 +138,20 @@ WITH required_tables(name) AS (
   SELECT 'Realtime:public.' || r.name FROM (VALUES ('workflows'),('live_strategies'),('trades'),('portfolio')) r(name)
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_publication_tables p
       WHERE p.pubname='supabase_realtime' AND p.schemaname='public' AND p.tablename=r.name)
+), archive_functions(signature) AS (
+  VALUES ('open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer,bigint,bigint)'),
+    ('finish_direct_backtest_journal(uuid,uuid,uuid,uuid,text,text,jsonb,uuid,jsonb,integer)'),
+    ('recover_abandoned_direct_history()')
+), archive_missing(name) AS (
+  SELECT 'table:public.' || name FROM (VALUES ('backtest_history_archives'),
+    ('backtest_history_archive_usage'), ('backtest_history_archive_segments'), ('backtest_history_archive_events')) a(name)
+  WHERE pg_catalog.to_regclass('public.' || name) IS NULL
+  UNION ALL
+  SELECT 'RPC:public.' || signature FROM archive_functions
+  WHERE pg_catalog.to_regprocedure('public.' || signature) IS NULL
+  UNION ALL
+  SELECT 'private bucket:backtest-history'
+  WHERE NOT EXISTS (SELECT 1 FROM storage.buckets WHERE id = 'backtest-history' AND public = false)
 )
 SELECT (
   (SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -155,4 +166,5 @@ SELECT (
       AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e'))
 )::integer AS public_objects,
   pg_catalog.to_regclass('supabase_migrations.schema_migrations') IS NOT NULL AS history_present,
-  COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM missing),'[]'::jsonb) AS missing;
+  COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM missing),'[]'::jsonb) AS missing,
+  COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM archive_missing),'[]'::jsonb) AS archive_missing;

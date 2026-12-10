@@ -3,73 +3,39 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { historyDurabilityMode, resolveHistoryAdmission } from "../src/backtest/session/history/HistoryArchiveConfig";
+import { resolveHistoryAdmission } from "../src/backtest/session/history/HistoryArchiveConfig";
 import { HistoryAdmissionError } from "../src/backtest/session/history/HistoryAdmissionError";
 
 const env = {
+  BACKTEST_HISTORY_MAX_SPOOL_BYTES: "2147483648",
   BACKTEST_HISTORY_MAX_RUN_BYTES: "536870912",
+  BACKTEST_HISTORY_MIN_FREE_BYTES: "268435456",
   BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES: "4294967296",
-  BACKTEST_HISTORY_RETENTION_DAYS: "7",
+  BACKTEST_HISTORY_SPOOL_ID: "12345678-abcd-4abc-8abc-123456789abc",
   BACKTEST_HISTORY_SPOOL_DIR: "/app/backtest-history",
 };
 const expectCode = (fn: () => unknown, code: string) =>
   assert.throws(fn, (error: unknown) => error instanceof HistoryAdmissionError && error.code === code);
 
-test("Windows still requires explicit opt-in, and unsupported platforms never silently fall back", () => {
-  for (const platform of ["win32", "darwin"] as const) {
-    for (const mode of ["journal", "journal_archive"]) {
-      expectCode(() => resolveHistoryAdmission(mode, platform, env), "HISTORY_PLATFORM_UNSUPPORTED");
-      assert.deepEqual(resolveHistoryAdmission(mode, platform, { ...env, BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "database" }),
-        { mode: "database", fallbackReason: "HISTORY_PLATFORM_UNSUPPORTED" });
-    }
-  }
+test("Windows requires explicit opt-in and unsupported platforms reject FULL", () => {
+  expectCode(() => resolveHistoryAdmission("win32", env), "HISTORY_PLATFORM_UNSUPPORTED");
+  expectCode(() => resolveHistoryAdmission("darwin", env), "HISTORY_PLATFORM_UNSUPPORTED");
+  const admission = resolveHistoryAdmission("win32", {
+    ...env, BACKTEST_HISTORY_WINDOWS_JOURNAL: "experimental", BACKTEST_HISTORY_SPOOL_DIR: "C:/CorezaHistory",
+  });
+  assert.equal(admission.spool.backend, "sqlite_wal");
 });
 
-test("native Windows selects SQLite journal capture with explicit opt-in", () => {
-  const experimental = { ...env, BACKTEST_HISTORY_WINDOWS_JOURNAL: "experimental", BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "database" };
-  for (const mode of ["journal", "journal_archive"]) {
-    const admission = resolveHistoryAdmission(mode, "win32", experimental);
-    assert.equal(admission.mode, "journal_archive");
-    assert.equal(admission.fallbackReason, null);
-  }
-  expectCode(() => resolveHistoryAdmission("journal_archive", "win32", { ...experimental, BACKTEST_HISTORY_MAX_RUN_BYTES: "0" }),
+test("Linux requires a valid journal binding and rejects retired settings", () => {
+  const admission = resolveHistoryAdmission("linux", env);
+  assert.equal(admission.spool.backend, "linux_file");
+  assert.equal(admission.admissionBytes, 536870912);
+  assert.equal(admission.retentionDays, null);
+  expectCode(() => resolveHistoryAdmission("linux", {}), "HISTORY_SPOOL_INVALID_CONFIG");
+  expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_SINK: "database" }),
     "HISTORY_SPOOL_INVALID_CONFIG");
-});
-
-test("direct archive selection is independent of old spool variables", () => {
-  for (const platform of ["win32", "darwin", "linux"] as const) {
-    const admission = resolveHistoryAdmission("direct_archive", platform, env);
-    assert.equal(admission.mode, "direct_archive");
-    assert.equal(admission.fallbackReason, null);
-    assert.ok("admissionBytes" in admission);
-    assert.equal(admission.admissionBytes, 536870912);
-    assert.equal(admission.retentionDays, 7);
-  }
-});
-
-test("Linux journal alias resolves to journal without fallback", () => {
-  for (const mode of ["journal", "journal_archive"]) {
-    const admission = resolveHistoryAdmission(mode, "linux", env);
-    assert.equal(admission.mode, "journal_archive");
-    assert.equal(admission.fallbackReason, null);
-  }
-});
-
-test("database mode does not require archive limits", () => {
-  assert.deepEqual(resolveHistoryAdmission("database", "win32", {}), { mode: "database", fallbackReason: null });
-});
-
-test("invalid archive config is rejected rather than falling back", () => {
-  expectCode(() => resolveHistoryAdmission("unknown", "win32", env), "HISTORY_SPOOL_INVALID_CONFIG");
-  expectCode(() => resolveHistoryAdmission("direct_archive", "win32", { ...env, BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "yes" }), "HISTORY_SPOOL_INVALID_CONFIG");
-  expectCode(() => resolveHistoryAdmission("direct_archive", "win32", { ...env, BACKTEST_HISTORY_MAX_RUN_BYTES: "0" }), "HISTORY_SPOOL_INVALID_CONFIG");
-  expectCode(() => resolveHistoryAdmission("journal_archive", "linux", { ...env, BACKTEST_HISTORY_RETENTION_DAYS: "7.5", BACKTEST_HISTORY_UNSUPPORTED_FALLBACK: "database" }), "HISTORY_SPOOL_INVALID_CONFIG");
-});
-
-test("durability labels identify actual sink rather than process readiness", () => {
-  assert.equal(historyDurabilityMode("database"), "database");
-  assert.equal(historyDurabilityMode("journal_archive"), "local_seal");
-  assert.equal(historyDurabilityMode("direct_archive"), "remote_publication");
+  expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_RETENTION_DAYS: "7.5" }),
+    "HISTORY_SPOOL_INVALID_CONFIG");
 });
 
 // Microsoft documents the TrustedInstaller SID at:

@@ -6,10 +6,13 @@ const { createRequire } = require("node:module");
 const backendRoot = path.resolve(__dirname, "../coreza-backend");
 const backendRequire = createRequire(path.join(backendRoot, "package.json"));
 const { parse } = backendRequire("dotenv");
+const retiredHistoryKeys = [
+  "BACKTEST_HISTORY_SINK", "BACKTEST_HISTORY_UNSUPPORTED_FALLBACK",
+  "BACKTEST_HISTORY_BATCH_PROFILE", "BACKTEST_HISTORY_ADMISSION",
+];
 const historyKeys = [
-  "BACKTEST_HISTORY_SINK",
+  ...retiredHistoryKeys,
   "BACKTEST_HISTORY_WINDOWS_JOURNAL",
-  "BACKTEST_HISTORY_UNSUPPORTED_FALLBACK",
   "BACKTEST_HISTORY_SPOOL_DIR",
   "BACKTEST_HISTORY_SPOOL_ID",
   "BACKTEST_HISTORY_MAX_SPOOL_BYTES",
@@ -18,8 +21,6 @@ const historyKeys = [
   "BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES",
   "BACKTEST_HISTORY_ARCHIVE_CLEANUP",
   "BACKTEST_HISTORY_RETENTION_DAYS",
-  "BACKTEST_HISTORY_BATCH_PROFILE",
-  "BACKTEST_HISTORY_ADMISSION",
   "BACKTEST_BENCHMARK_DATASET_DIGEST",
 ];
 
@@ -83,58 +84,22 @@ function validateHistory(contents, previous, rendered) {
     seen.set(key, value);
   }
 
-  const effective = {};
   for (const key of historyKeys) {
     const override = process.env[key];
     if (Object.hasOwn(rendered, key) && override !== undefined && override !== rendered[key]) {
       throw new Error(`Process environment conflicts with the backend .env value for ${key}. Resolve it before rerunning setup.`);
     }
-    effective[key] = override ?? rendered[key];
   }
 
-  const mode = effective.BACKTEST_HISTORY_SINK ?? "database";
-  const directory = effective.BACKTEST_HISTORY_SPOOL_DIR;
-  const spoolId = effective.BACKTEST_HISTORY_SPOOL_ID;
-  if (directory || spoolId) {
-    if (!previous.SUPABASE_URL && !previous.SUPABASE_PROJECT_ID) {
-      throw new Error("The retained history spool has no backend project setting. Verify its original project before rerunning setup.");
-    }
+  if (rendered.BACKTEST_HISTORY_SPOOL_DIR || rendered.BACKTEST_HISTORY_SPOOL_ID) {
     for (const key of ["SUPABASE_URL", "SUPABASE_PROJECT_ID"]) {
       const oldValue = previous[key]?.replace(/\/$/, "");
       const override = process.env[key]?.replace(/\/$/, "");
-      if ((oldValue && oldValue !== rendered[key]) || (override !== undefined && override !== rendered[key])) {
+      const newValue = rendered[key]?.replace(/\/$/, "");
+      if ((oldValue && oldValue !== newValue) || (newValue && override !== undefined && override !== newValue)) {
         throw new Error("Backend project settings conflict with the retained history spool. Verify its original project before rerunning setup.");
       }
     }
-  }
-
-  if (mode === "database" && effective.BACKTEST_HISTORY_UNSUPPORTED_FALLBACK === undefined && !directory && !spoolId) return;
-
-  const historyRoot = path.join(backendRoot, "src/backtest/session/history");
-  const { require: loadTs } = backendRequire("tsx/cjs/api");
-  const { resolveHistoryAdmission } = loadTs(path.join(historyRoot, "HistoryArchiveConfig.ts"), __filename);
-  const admission = resolveHistoryAdmission(mode, process.platform, effective);
-  // Validate the persisted settings as well, since standalone launch may have
-  // a different environment from the installer.
-  resolveHistoryAdmission(rendered.BACKTEST_HISTORY_SINK ?? "database", process.platform, rendered);
-  if (admission.mode !== "journal_archive" && !directory && !spoolId) return;
-
-  const { journalUuid } = loadTs(path.join(historyRoot, "JournalFormat.ts"), __filename);
-  const absoluteDirectory = windows ? /^[a-z]:[\\/]/i.test(directory ?? "") : Boolean(directory && path.isAbsolute(directory));
-  if (!absoluteDirectory || !journalUuid(spoolId) ||
-      directory !== rendered.BACKTEST_HISTORY_SPOOL_DIR || spoolId !== rendered.BACKTEST_HISTORY_SPOOL_ID) {
-    throw new Error("Set the original absolute BACKTEST_HISTORY_SPOOL_DIR and BACKTEST_HISTORY_SPOOL_ID in backend .env before rerunning setup.");
-  }
-  const maxSpool = Number(rendered.BACKTEST_HISTORY_MAX_SPOOL_BYTES);
-  const maxRun = Number(rendered.BACKTEST_HISTORY_MAX_RUN_BYTES);
-  const minFree = Number(rendered.BACKTEST_HISTORY_MIN_FREE_BYTES);
-  const archiveQuota = Number(rendered.BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES);
-  if (![maxSpool, maxRun, minFree].every((limit) => Number.isSafeInteger(limit) && limit > 0)
-    || maxRun > maxSpool || (windows && maxSpool < 1024 * 1024)) {
-    throw new Error("Set valid backend history spool, run and free-space byte limits before rerunning setup.");
-  }
-  if (!Number.isSafeInteger(archiveQuota) || archiveQuota < 1) {
-    throw new Error("Set BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES in backend .env so the retained spool can recover pending history.");
   }
 }
 
@@ -169,8 +134,18 @@ function renderServiceEnv(snapshot, template, updates) {
   return renderEnv(snapshot.contents || template, { ...missingDefaults, ...updates }, windows);
 }
 
-function renderBackendEnv(snapshot, template, updates) {
-  const rendered = renderServiceEnv(snapshot, template, updates);
+function renderBackendEnv(snapshot, template, updates, removeRetired) {
+  let source = snapshot;
+  if (removeRetired) {
+    const contents = normalize(snapshot.contents).replace(assignment, (line, prefix, name, suffix) =>
+      retiredHistoryKeys.includes(envKey(name, windows)) ? prefix + suffix : line);
+    source = { contents: snapshot.contents.includes("\r\n") ? contents.replace(/\n/g, "\r\n") : contents,
+      values: parseEnv(contents, windows) };
+  }
+  const rendered = renderServiceEnv(source, template, updates);
+  if (removeRetired && retiredHistoryKeys.some(key => Object.hasOwn(parseEnv(rendered, windows), key))) {
+    throw new Error("Could not remove retired history settings from backend .env. Review its formatting.");
+  }
   validateHistory(snapshot.contents, snapshot.values, parseEnv(rendered, windows));
   return rendered;
 }
@@ -245,4 +220,7 @@ function publishBackendEnv(file, snapshot, rendered) {
   }
 }
 
-module.exports = { readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv };
+module.exports = {
+  readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv, validateHistory,
+  openPrivateTemp, retiredHistoryKeys,
+};

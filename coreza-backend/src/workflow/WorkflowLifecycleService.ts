@@ -167,7 +167,7 @@ export class WorkflowLifecycleService {
 
         try {
           if (logHistory) {
-            journal = await reserveBacktestJournal({ runId, workflowId: workflow.id, userId }, token);
+            journal = await reserveBacktestJournal({ runId, workflowId: workflow.id, userId });
             if (controller.signal.aborted) throw createError("Backtests cannot start during server shutdown", 503);
           }
           const args = {
@@ -178,7 +178,7 @@ export class WorkflowLifecycleService {
           const activation = journal
             ? journalDb.rpc("open_direct_backtest_archive_v2", {
               ...args, p_generation: journal.binding.generation, p_spool_id: journal.binding.spoolId,
-              p_direct: journal.transport === "direct", p_retention_days: journal.retentionDays,
+              p_direct: false, p_retention_days: journal.retentionDays,
               p_quota: journal.quota, p_admission_bytes: journal.admissionBytes,
             })
             : journalDb.rpc("open_direct_backtest", args);
@@ -214,6 +214,9 @@ export class WorkflowLifecycleService {
           heartbeat.unref();
 
           try {
+            if (scope.barHistory !== logHistory) {
+              throw new Error("Backtest history setting changed during activation. Retry the run.");
+            }
             const output = await this.backtest.startBacktest(
               runId,
               workflow.id,
@@ -221,7 +224,7 @@ export class WorkflowLifecycleService {
               workflow.nodes,
               workflow.edges,
               trigger.node,
-              { token, controller, barHistory: scope.barHistory === true, historySink: journal?.createSink },
+              { token, controller, history: journal ? { mode: "journal", createSink: journal.createSink } : { mode: "off" } },
             );
             const { control, ...initOutput } = output;
             const nodeResults = serializeNodeResults({ [trigger.node.id]: initOutput, ...control?.ownedNodeResults });
@@ -241,7 +244,8 @@ export class WorkflowLifecycleService {
             executionError = error;
           }
           await journal?.close();
-          if (journal && result?.success && !executionError && journal.seal?.state !== "complete") {
+          if (journal && result?.success && !executionError &&
+              (journal.sourceEvents === null || journal.seal?.state !== "complete" || journal.seal.events !== journal.sourceEvents)) {
             const message = "Backtest history capture could not be confirmed complete";
             executionError = new Error(message);
             result = { ...result, success: false, error: { code: "BACKTEST_HISTORY_INCOMPLETE", message, phase: "execute" } };

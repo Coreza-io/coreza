@@ -32,7 +32,7 @@ export type ReclaimAuthorization = ArchiveRunIdentity & (
 
 export interface LocalHistorySpool {
   readonly spoolId: string;
-  readonly backend: "linux_file" | "windows_file" | "sqlite_wal";
+  readonly backend: "linux_file" | "sqlite_wal";
   readonly corruption: HistoryAdmissionError | undefined;
   checkAdmissionSpace(): Promise<void>;
   reserveJournal(binding: RunBinding): JournalActivation;

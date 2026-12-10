@@ -1,6 +1,5 @@
-import type { HistorySinkFactory } from "./history/HistorySink";
+import type { BacktestHistoryCapture } from "./history/HistorySink";
 import { backtestHistoryReadiness } from "./history/HistoryArchiveWorker";
-import { historyDurabilityMode } from "./history/HistoryArchiveConfig";
 import { randomUUID } from "crypto";
 import { NodeResultError, stringifyNodeResult } from "../../contracts/nodeResult";
 import { getRedisCache } from "../../config/redis";
@@ -14,7 +13,6 @@ import { WorkflowRun } from "../../engine/workflowRun";
 import { toExecutionError, type ExecutionError } from "../../engine/types";
 import type { MultiBarExecutionContext } from "../../engine/types/executionContext";
 import { BacktestBarHistory } from "./BacktestBarHistory";
-import { BacktestHistoryWriter } from "./BacktestHistoryWriter";
 import { compilePlan, runBar, CompiledPlan } from "../compiled";
 import { resolveCategory } from "../compiled/adapters";
 import { getNodeExecutor } from "../../nodes/registry";
@@ -176,26 +174,21 @@ export class BacktestSession {
     public readonly persistResults = true,
     parentRunId?: string,
     private readonly strategyStartTime?: number,
-    logBacktestExecutionHistory = false,
+    history?: BacktestHistoryCapture,
     entryFork?: BranchOrderEntry,
     private readonly leaseToken?: string,
-    private readonly historySink?: HistorySinkFactory,
   ) {
-    if (persistResults && parentRunId && logBacktestExecutionHistory) {
-      // Archive activations start at the beginning of their aligned input. Count the
-      // source once, independently of either engine and of the producer's cursor.
-      let expectedSourceEvents: number | null = null;
-      if (historySink) {
-        expectedSourceEvents = 0;
-        for (const { symbols, bars: symbolBars } of bars) {
-          for (const symbol of symbols) if (symbolBars[symbol]) expectedSourceEvents++;
-        }
+    if (persistResults && (!parentRunId || !leaseToken || !history)) {
+      throw new Error("Persistent backtests require an owner lease and an explicit history setting.");
+    }
+    if (persistResults && parentRunId && history?.mode === "journal") {
+      // Count independently of either engine and of the history producer.
+      let expectedSourceEvents = 0;
+      for (const { symbols, bars: symbolBars } of bars) {
+        for (const symbol of symbols) if (symbolBars[symbol]) expectedSourceEvents++;
       }
-      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId, historySink ?? ((metrics, onFailure) =>
-        new BacktestHistoryWriter(
-          { p_run_id: parentRunId, p_workflow_id: workflowId, p_user_id: userId },
-          metrics, onFailure, this.leaseToken,
-        )), this.abortController.signal, expectedSourceEvents);
+      this.barHistory = new BacktestBarHistory(parentRunId, workflowId, userId,
+        history.createSink, this.abortController.signal, expectedSourceEvents);
     }
     this.totalBars = bars.filter((event) => !event.isWarmingUp).length;
     this.stateManager = stateManager;
@@ -541,7 +534,6 @@ export class BacktestSession {
     );
     const percent = (ms: number) => `${(elapsed > 0 ? ms / elapsed * 100 : 0).toFixed(1)}%`;
     const timing = this.run.getNodeTiming();
-    const actualHistorySink = history?.sinkMode === "journal" ? "journal_archive" : history?.sinkMode;
     console.log(`[BacktestBenchmark] Mode: ${p.mode}`, {
       backtestId: this.backtestId,
       executionId: this.executionId,
@@ -551,8 +543,8 @@ export class BacktestSession {
       historyEnabled: !!history,
       ...(history && { history, historyArchive: {
         ...backtestHistoryReadiness(),
-        effectiveHistorySink: actualHistorySink,
-        durabilityMode: actualHistorySink ? historyDurabilityMode(actualHistorySink) : null,
+        effectiveHistorySink: "journal_archive",
+        durabilityMode: "local_seal",
         journalBackend: history.journalBackend,
       } }),
       totalBars: this.totalBars,
@@ -703,11 +695,10 @@ export class BacktestSession {
 
       this.abortController.signal.throwIfAborted();
       if (history) history.metrics.eligibleSymbolInvocations[phase]++;
-      if (history && !history.failure) {
+      if (history) {
+        if (history.failure) throw history.failure;
         await this.executeCapturedBar(history, symbolEvent, event.timestamp, phase === "warmup");
-        if (this.historySink && history.failure) throw history.failure;
-      } else if (this.historySink && history?.failure) {
-        throw history.failure;
+        if (history.failure) throw history.failure;
       } else if (this.compiledPlan) {
         t0 = performance.now();
         this.reusableBarInput.data = symbolEvent;
@@ -917,8 +908,8 @@ export class BacktestSession {
     BacktestExecutor.getSimBrokerForBacktest(this.backtestId)?.completeManualEquitySnapshot();
     if (this.status === "finished") {
       this.setPhase("finished");
-      await this.barHistory?.close(Boolean(this.historySink && this.eventIndex === this.bars.length));
-      if (this.historySink && this.barHistory?.failure) throw this.barHistory.failure;
+      await this.barHistory?.close(this.eventIndex === this.bars.length);
+      if (this.barHistory?.failure) throw this.barHistory.failure;
       await this.finalize();
       return;
     }
@@ -993,14 +984,14 @@ export class BacktestSession {
       this.status = "finished";
       this.setPhase("finished");
       try {
-        await this.barHistory?.close(Boolean(this.historySink && captureComplete));
+        await this.barHistory?.close(captureComplete);
       } finally {
         this.stepping = false;
       }
     }
 
     this.abortController.signal.throwIfAborted();
-    if (this.historySink && this.barHistory?.failure) throw this.barHistory.failure;
+    if (this.barHistory?.failure) throw this.barHistory.failure;
     await this.finalize();
   }
 

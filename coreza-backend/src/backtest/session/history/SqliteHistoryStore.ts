@@ -15,6 +15,7 @@ export interface SqliteHistoryOptions {
   maxSpoolBytes: number;
   maxRunBytes: number;
   minFreeBytes: number;
+  initialize?: boolean;
 }
 
 export const SQLITE_BATCH_ROWS = 256;
@@ -79,7 +80,7 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
 
   // Load the native binding only inside the SQLite worker.
   const Sqlite = require("better-sqlite3") as typeof Database;
-  const db = new Sqlite(join(directory, WINDOWS_HISTORY_DATABASE), { timeout: 0 });
+  const db = new Sqlite(join(directory, WINDOWS_HISTORY_DATABASE), { timeout: 0, fileMustExist: options.initialize === false });
   const pragma = (sql: string) => db.pragma(sql, { simple: true });
   let checkpointMs = 0;
   const checkpoint = () => {
@@ -99,6 +100,9 @@ export function openSqliteHistoryStore(options: SqliteHistoryOptions) {
     db.pragma("synchronous = FULL");
     const application = pragma("application_id");
     const fresh = application === 0 && !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+    if (fresh && options.initialize === false) {
+      throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "The existing SQLite file has no verified spool UUID.");
+    }
     if (!fresh && (application !== SQLITE_APPLICATION_ID || pragma("user_version") !== SQLITE_SPOOL_VERSION)) {
       throw new HistoryAdmissionError("HISTORY_SPOOL_ID_MISMATCH", "Use the original SQLite spool directory and backend version.");
     }

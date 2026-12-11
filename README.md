@@ -148,18 +148,20 @@ If you prefer manual setup or the automated setup fails:
 
 ### Supabase setup (for `node setup/setup.js`)
 
-Run `node setup/setup.js --wizard` in a terminal. On a fresh setup,
-choose **Supabase CLI browser login** and approve the setup token's broad account
-access. Click **Sign in to Supabase** in the wizard, authorize the login, then
-paste the verification code into the wizard and continue. If the optional
-interactive bridge is unavailable, choose **Supabase CLI terminal login (fallback)**.
+Run `node setup/setup.js --wizard` in a terminal. The wizard directly uses
+**Supabase CLI browser login**; approve the setup token's broad account access.
+Click **Sign in to Supabase** in the wizard, authorize the login, then paste the
+verification code into the wizard and continue. If the optional interactive
+bridge is unavailable, rerun with `COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal`
+as described in the setup guide.
 Select an existing project or approve a new project after reviewing costs. Save
 the database password in your password manager.
 
 The wizard removes the temporary local CLI token. After setup, revoke the named
 token in [Supabase access tokens](https://supabase.com/dashboard/account/tokens).
-The wizard also offers manual PAT and custom OAuth. Terminal and headless
-setup are covered in the [setup guide](docs/SETUP.md).
+Manual PAT and custom OAuth remain available through explicit authentication
+configuration, not a wizard dropdown. Terminal and headless setup are covered
+in the [setup guide](docs/SETUP.md).
 
 Advanced setup uses the credentials and runtime values below.
 

@@ -321,3 +321,48 @@ test("automatic service launch uses distinct service folders and an allowlisted 
     assert.ok(spec.args[3].includes('"npm run dev"'));
   }
 });
+
+
+test("wizard defaults directly to CLI consent even with saved alternative credentials", async () => {
+  const CorezaSetup = require("../setup");
+  const keys = ["COREZA_SETUP_SUPABASE_AUTH_MODE", "SUPABASE_ACCESS_TOKEN"];
+  const previous = keys.map(key => process.env[key]);
+  try {
+    keys.forEach(key => delete process.env[key]);
+    for (const saved of ["cli", "pat", "oauth", undefined]) {
+      const setup = new CorezaSetup();
+      setup.setupLocalSnapshot = { values: { SUPABASE_SETUP_AUTH_MODE: saved } };
+      if (saved === "pat") setup.config.supabaseAccessToken = "sbp_example";
+      const prompts = [];
+      setup.ui = { signal: new AbortController().signal, progress() {},
+        ask: async (label, options) => { prompts.push(options.kind); return false; } };
+      setup.prepareBrowserLoginBridge = async () => assert.fail("Declining must not start native bridge installation");
+      await assert.rejects(setup.configureAuthentication("", project), /sign-in declined/);
+      assert.equal(setup.authMode, "cli");
+      assert.deepEqual(prompts, ["consent"]);
+    }
+    const setup = new CorezaSetup();
+    setup.setupLocalSnapshot = { values: {} };
+    setup.ui = { signal: new AbortController().signal, progress() {},
+      ask: async (_label, options) => { assert.equal(options.kind, "consent"); return true; } };
+    let attempts = 0;
+    setup.prepareBrowserLoginBridge = async () => { attempts++; throw new Error("Synthetic bridge failure"); };
+    await assert.rejects(setup.configureAuthentication("", project), /COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal/);
+    assert.equal(attempts, 1);
+
+    for (const mode of ["pat", "oauth"]) {
+      process.env.COREZA_SETUP_SUPABASE_AUTH_MODE = mode;
+      const advanced = new CorezaSetup();
+      advanced.setupLocalSnapshot = { values: {} };
+      advanced.ui = { ask: async () => assert.fail("Unexpected method selector") };
+      let called = 0;
+      advanced.collectPersonalAccessToken = async () => { assert.equal(mode, "pat"); called++; };
+      advanced.configureOAuth = async () => { assert.equal(mode, "oauth"); called++; };
+      await advanced.configureAuthentication("", project);
+      assert.equal(advanced.authMode, mode);
+      assert.equal(called, 1);
+    }
+  } finally {
+    keys.forEach((key, i) => previous[i] === undefined ? delete process.env[key] : process.env[key] = previous[i]);
+  }
+});

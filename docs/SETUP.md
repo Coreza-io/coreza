@@ -9,9 +9,11 @@ one is configured.
 
 ### Connect Supabase in your browser
 
-On a fresh install, the wizard defaults to **Supabase CLI browser login**.
-Approve creating a temporary PAT with broad account access, subject to your
-Supabase roles. Use a scoped manual PAT if it can perform the required operations.
+The wizard directly starts the **Supabase CLI browser login** flow without an
+authentication-method dropdown. Approve creating a temporary PAT with broad
+account access, subject to your Supabase roles. Declining stops setup without
+starting CLI authentication. Use an explicitly selected scoped manual PAT if it
+can perform the required operations.
 
 Click **Sign in to Supabase** in the wizard, authorize the login in the new tab,
 and paste the verification code into the masked wizard field. Click **Verify and
@@ -19,8 +21,9 @@ continue**. The official pinned CLI still performs authentication and stores the
 PAT in its isolated home; the optional setup-only node-pty 1.1.0 bridge supplies
 its interactive terminal. The browser receives only the validated official login
 URL and never receives the PAT. Login has a five-minute limit. If the bridge is
-unavailable, choose **Supabase CLI terminal login (fallback)**, open the link
-printed in the terminal and paste the code there. Manual PAT remains available.
+unavailable, stop and rerun with `COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal`,
+open the link printed in the terminal and paste the code there. Manual PAT
+remains available through explicit configuration.
 Windows/macOS/Linux native bridge behaviour requires live validation; optional
 native dependency installation failure does not disable terminal/PAT/OAuth setup.
 
@@ -35,7 +38,7 @@ resumed before setup offers any new target.
 
 The CLI login uses POSIX owner-only files on Linux/macOS and a protected
 current-user ACL under local AppData on Windows. On an unsupported terminal
-or when the private directory cannot be verified, choose manual PAT. The
+or when the private directory cannot be verified, use explicit manual PAT mode. The
 CLI login flow still needs live validation on Windows, macOS and Linux.
 Windows detailed history uses experimental fixed NTFS support. On Intel and
 Apple Silicon macOS, keep detailed history off or use a supported Linux
@@ -47,13 +50,29 @@ and `flock`.
 Set `COREZA_SETUP_SUPABASE_AUTH_MODE=cli`, `cli-terminal`, `pat` or `oauth` to select an
 authentication mode explicitly. A `SUPABASE_ACCESS_TOKEN` supplied in the shell
 or `--replace-supabase-token` selects PAT and conflicts with an explicit CLI or
-OAuth mode. Without a mode or supplied PAT, the wizard prioritizes a saved
-PAT or OAuth grant and lets you choose. A fresh wizard offers CLI first.
-Terminal setup uses a supplied or saved PAT or a saved OAuth grant. CLI browser
-login needs `--wizard` and an interactive terminal.
+OAuth mode. Without an explicit mode or supplied PAT, the wizard uses browser
+CLI login, including when a saved PAT or OAuth grant exists. Saved credentials
+are not automatically selected or deleted. Terminal setup retains its existing
+supplied/saved PAT or saved OAuth precedence. Browser CLI login requires
+`--wizard`; terminal CLI login also requires an interactive terminal.
+
+Advanced authentication modes are not displayed in the normal wizard. To use
+one, set the environment variable before starting setup. For example, in
+PowerShell (set the value to `pat` or `oauth` for those modes):
+
+```powershell
+$env:COREZA_SETUP_SUPABASE_AUTH_MODE = "cli-terminal"
+node setup/setup.js --wizard
+Remove-Item Env:COREZA_SETUP_SUPABASE_AUTH_MODE
+```
+
+In a POSIX shell use `COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal node setup/setup.js --wizard`.
+A failed browser login stops setup with fallback instructions rather than
+showing the old method selector or repeatedly retrying. Preserve the existing
+provisioning records when restarting.
 
 Custom OAuth uses the organization and projects covered by the authorized
-grant. Select **Custom OAuth app (advanced)** in the wizard and follow the
+grant. Set `COREZA_SETUP_SUPABASE_AUTH_MODE=oauth` before running the wizard and follow the
 [OAuth broker instructions](../services/supabase-oauth-broker/README.md) to
 configure the local app or a trusted hosted HTTPS broker.
 
@@ -453,7 +472,7 @@ and OS/version; do not share PATs, passwords or connection strings.
 
 The optional native bridge is prepared only after approving browser login. If the
 expected login prompt does not appear within 90 seconds, the installer stops the
-owned CLI process and offers terminal login when cleanup is confirmed. The
+owned CLI process and reports how to rerun with explicit terminal login when cleanup is confirmed. The
 five-minute overall authentication limit still applies. All pinned CLI invocations
 use npm-level `--yes`; this does not authorize a Supabase mutation.
 

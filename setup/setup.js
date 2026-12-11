@@ -436,71 +436,54 @@ class CorezaSetup {
       throw new Error("A supplied PAT or --replace-supabase-token requires PAT authentication.");
     }
     const saved = this.setupLocalSnapshot.values.SUPABASE_SETUP_AUTH_MODE;
-    const preferred = this.config.supabaseAccessToken ? "pat" : saved === "oauth" ? "oauth" : "cli";
-    let mode = explicit ?? (forcePat ? "pat" : this.ui ? undefined : preferred === "oauth" ? "oauth" : "pat");
-    const options = [
-      { value: "cli", label: "Supabase CLI browser login (recommended)" },
-      { value: "cli-terminal", label: "Supabase CLI terminal login (fallback)" },
-      { value: "pat", label: "Enter or reuse a personal access token" },
-      { value: "oauth", label: "Custom OAuth app (advanced)" },
-    ];
-    const orderedOptions = [options.find(option => option.value === preferred),
-      ...options.filter(option => option.value !== preferred)];
-    while (true) {
-      if (!mode) {
-        mode = await this.ui.ask("Choose how to connect to Supabase.", { kind: "select", options: orderedOptions });
+    // The wizard always defaults to browser CLI, not a saved PAT or OAuth
+    // grant. Explicit overrides and terminal/headless precedence stay intact.
+    const mode = explicit ?? (forcePat ? "pat" : this.ui ? "cli"
+      : !this.config.supabaseAccessToken && saved === "oauth" ? "oauth" : "pat");
+    this.authMode = mode === "cli-terminal" ? "cli" : mode;
+    if (mode === "cli" || mode === "cli-terminal") {
+      if (!this.ui) throw new Error("CLI browser login requires --wizard. Use PAT for headless setup.");
+      const browserLogin = mode === "cli";
+      this.ui.progress(1, "Connect your Supabase account to continue.");
+      const consent = await this.ui.ask(
+        "Supabase CLI creates a setup token with broad access to your account, subject to your Supabase permissions. Approve Supabase sign-in?",
+        { kind: "consent" },
+      );
+      if (consent !== true) throw new Error("Supabase sign-in declined. Setup stopped without starting CLI authentication.");
+      try {
+        if (browserLogin) await this.prepareBrowserLoginBridge();
+        const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
+          token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
+            this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
+            console.log(`After setup or failed sign-in, revoke ${name} at ${TOKEN_DASHBOARD} if created.`);
+            this.ui.progress(1, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
+          }, browserLogin ? {
+            requestCode: async (url, attempt) => {
+              this.ui.progress(1, attempt === 1 ? "Open Supabase in a new tab, authorize sign-in, then copy the verification code here." : "Supabase could not verify the previous code. Check the code and try again.");
+              return this.ui.ask("Enter your Supabase verification code", { kind: "verification", url });
+            },
+            dismissPrompt: () => this.ui.dismissPrompt(),
+            progress: message => this.ui.progress(1, message),
+          } : undefined);
+        this.config.supabaseAccessToken = login.token;
+        this.verifiedOrganizations = login.organizations;
+      } catch (error) {
+        // Preserve cleanup errors and abort reasons. Do not silently switch
+        // to a different account or authorization flow, or loop on failures.
+        if (error.cliCleanupFailed) throw error;
+        this.ui.signal.throwIfAborted();
+        const fallback = " To retry, rerun setup. For terminal login, set COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal before running --wizard; for manual PAT, set it to pat.";
+        throw new Error(error.message + fallback, { cause: error });
       }
-      this.authMode = mode === "cli-terminal" ? "cli" : mode;
-      if (mode === "cli" || mode === "cli-terminal") {
-        if (!this.ui) throw new Error("CLI browser login requires --wizard. Use PAT for headless setup.");
-        const browserLogin = mode === "cli";
-        const consent = await this.ui.ask(
-          "Supabase CLI creates a setup token with broad access to your account, subject to your Supabase permissions. You can choose a scoped manual PAT instead. Approve browser sign-in?",
-          { kind: "consent" },
-        );
-        if (consent !== true) {
-          mode = undefined;
-          continue;
-        }
-        try {
-          if (browserLogin) await this.prepareBrowserLoginBridge();
-          const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
-            token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
-              this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
-              console.log(`After setup or failed sign-in, revoke ${name} at ${TOKEN_DASHBOARD} if created.`);
-              this.ui.progress(1, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
-            }, browserLogin ? {
-              requestCode: async (url, attempt) => {
-                this.ui.progress(1, attempt === 1 ? "Open Supabase in a new tab, authorize sign-in, then copy the verification code here." : "Supabase could not verify the previous code. Check the code and try again.");
-                return this.ui.ask("Enter your Supabase verification code", { kind: "verification", url });
-              },
-              dismissPrompt: () => this.ui.dismissPrompt(),
-              progress: message => this.ui.progress(1, message),
-            } : undefined);
-          this.config.supabaseAccessToken = login.token;
-          this.verifiedOrganizations = login.organizations;
-          break;
-        } catch (error) {
-          if (error.cliCleanupFailed) throw error;
-          this.ui.signal.throwIfAborted();
-          console.error(error.message);
-          this.ui.progress(1, error.message);
-          mode = undefined;
-        }
-      } else if (mode === "oauth") {
-        delete this.config.supabaseAccessToken;
-        await this.configureOAuth(retention, project);
-        break;
-      } else if (mode === "pat") {
-        console.log(retention);
-        await this.collectPersonalAccessToken();
-        if (this.ui && !project) {
-          this.verifiedOrganizations = await createSupabaseManagement(this.config.supabaseAccessToken,
-            { signal: this.ui.signal }).listOrganizations();
-        }
-        break;
-      } else {
-        throw new Error("Choose CLI login, manual PAT or custom OAuth.");
+    } else if (mode === "oauth") {
+      delete this.config.supabaseAccessToken;
+      await this.configureOAuth(retention, project);
+    } else if (mode === "pat") {
+      console.log(retention);
+      await this.collectPersonalAccessToken();
+      if (this.ui && !project) {
+        this.verifiedOrganizations = await createSupabaseManagement(this.config.supabaseAccessToken,
+          { signal: this.ui.signal }).listOrganizations();
       }
     }
   }

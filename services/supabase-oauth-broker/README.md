@@ -6,9 +6,9 @@ processes do not use it. It holds the OAuth client secret, exchanges and refresh
 tokens, and hands them back to the local installer. It never receives the database
 password or project runtime keys.
 
-The setup wizard defaults to the official Supabase CLI browser sign-in for new
-installs. Choose **Custom OAuth app (advanced)** to use this broker, or set
-`COREZA_SETUP_SUPABASE_AUTH_MODE=oauth` before launching the wizard.
+The setup wizard defaults directly to the official Supabase CLI browser sign-in.
+To use this broker, explicitly set `COREZA_SETUP_SUPABASE_AUTH_MODE=oauth`
+before launching the wizard. The normal wizard does not display an authentication-method selector.
 See the [setup guide](../../docs/SETUP.md) for CLI login and manual PAT setup.
 
 ## Single-user local setup

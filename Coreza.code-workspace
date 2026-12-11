@@ -1,0 +1,190 @@
+{
+  "folders": [
+    {
+      "path": "."
+    }
+  ],
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "Coreza Frontend",
+        "type": "process",
+        "command": "node",
+        "args": [
+          "${workspaceFolder}/setup/launch-services.js",
+          "--service",
+          "frontend"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}"
+        },
+        "isBackground": true,
+        "problemMatcher": [],
+        "presentation": {
+          "reveal": "always",
+          "focus": false,
+          "panel": "dedicated",
+          "clear": true,
+          "showReuseMessage": false
+        },
+        "runOptions": {
+          "instanceLimit": 1
+        }
+      },
+      {
+        "label": "Coreza Backend",
+        "type": "process",
+        "command": "node",
+        "args": [
+          "${workspaceFolder}/setup/launch-services.js",
+          "--service",
+          "backend"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}"
+        },
+        "isBackground": true,
+        "problemMatcher": [],
+        "presentation": {
+          "reveal": "always",
+          "focus": false,
+          "panel": "dedicated",
+          "clear": true,
+          "showReuseMessage": false
+        },
+        "runOptions": {
+          "instanceLimit": 1
+        }
+      },
+      {
+        "label": "Coreza Market Stream",
+        "type": "process",
+        "command": "node",
+        "args": [
+          "${workspaceFolder}/setup/launch-services.js",
+          "--service",
+          "market-stream"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}"
+        },
+        "isBackground": true,
+        "problemMatcher": [],
+        "presentation": {
+          "reveal": "always",
+          "focus": false,
+          "panel": "dedicated",
+          "clear": true,
+          "showReuseMessage": false
+        },
+        "runOptions": {
+          "instanceLimit": 1
+        }
+      },
+      {
+        "label": "Coreza: Start all services",
+        "dependsOn": [
+          "Coreza Frontend",
+          "Coreza Backend",
+          "Coreza Market Stream"
+        ],
+        "dependsOrder": "parallel",
+        "problemMatcher": []
+      },
+      {
+        "label": "Coreza Frontend (requested startup)",
+        "type": "process",
+        "command": "node",
+        "args": [
+          "${workspaceFolder}/setup/launch-services.js",
+          "--requested-service",
+          "frontend"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}"
+        },
+        "isBackground": true,
+        "problemMatcher": [],
+        "presentation": {
+          "reveal": "always",
+          "focus": false,
+          "panel": "dedicated",
+          "clear": true,
+          "showReuseMessage": false
+        },
+        "runOptions": {
+          "instanceLimit": 1
+        },
+        "hide": true
+      },
+      {
+        "label": "Coreza Backend (requested startup)",
+        "type": "process",
+        "command": "node",
+        "args": [
+          "${workspaceFolder}/setup/launch-services.js",
+          "--requested-service",
+          "backend"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}"
+        },
+        "isBackground": true,
+        "problemMatcher": [],
+        "presentation": {
+          "reveal": "always",
+          "focus": false,
+          "panel": "dedicated",
+          "clear": true,
+          "showReuseMessage": false
+        },
+        "runOptions": {
+          "instanceLimit": 1
+        },
+        "hide": true
+      },
+      {
+        "label": "Coreza Market Stream (requested startup)",
+        "type": "process",
+        "command": "node",
+        "args": [
+          "${workspaceFolder}/setup/launch-services.js",
+          "--requested-service",
+          "market-stream"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}"
+        },
+        "isBackground": true,
+        "problemMatcher": [],
+        "presentation": {
+          "reveal": "always",
+          "focus": false,
+          "panel": "dedicated",
+          "clear": true,
+          "showReuseMessage": false
+        },
+        "runOptions": {
+          "instanceLimit": 1
+        },
+        "hide": true
+      },
+      {
+        "label": "Coreza: Start requested services",
+        "dependsOn": [
+          "Coreza Frontend (requested startup)",
+          "Coreza Backend (requested startup)",
+          "Coreza Market Stream (requested startup)"
+        ],
+        "dependsOrder": "parallel",
+        "runOptions": {
+          "runOn": "folderOpen",
+          "instanceLimit": 1
+        },
+        "problemMatcher": [],
+        "hide": true
+      }
+    ]
+  }
+}

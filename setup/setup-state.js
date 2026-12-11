@@ -87,8 +87,8 @@ function acquireSetupLock(root) {
   };
 }
 
-function requiresArchiveContract(values) {
-  const setting = key => process.env[key] ?? values[key];
+function requiresArchiveContract(values, env = process.env) {
+  const setting = key => env[key] ?? values[key];
   return Boolean(setting("BACKTEST_HISTORY_SPOOL_DIR") || setting("BACKTEST_HISTORY_SPOOL_ID") ||
     setting("BACKTEST_HISTORY_ARCHIVE_CLEANUP") === "true");
 }
@@ -99,7 +99,7 @@ function readFrontendOverrides(root) {
     readRuntimeEnv(path.join(root, file), false).values));
 }
 
-function validateRuntimeEnvs(root, readValues, version = 2) {
+function validateRuntimeEnvs(root, readValues, version = 2, env = process.env) {
   const services = [
     [".env", "VITE_", ["SUPABASE_URL", "SUPABASE_PROJECT_ID", "SUPABASE_PUBLISHABLE_KEY"], false],
     ["coreza-backend/.env", "", ["SUPABASE_URL", "SUPABASE_PROJECT_ID", "SUPABASE_PUBLISHABLE_KEY", "SUPABASE_SECRET_KEY", "COREZA_ENCRYPTION_KEY"], true],
@@ -112,7 +112,7 @@ function validateRuntimeEnvs(root, readValues, version = 2) {
   for (const [file, prefix, fields, needsRedis] of services) {
     const values = readValues(file);
     if (prefix && ["VITE_SUPABASE_SECRET_KEY", "VITE_COREZA_ENCRYPTION_KEY"].some(key =>
-      Object.hasOwn(values, key) || Object.hasOwn(frontendOverrides, key) || Object.hasOwn(process.env, key))) {
+      Object.hasOwn(values, key) || Object.hasOwn(frontendOverrides, key) || Object.hasOwn(env, key))) {
       throw new Error("Remove backend-only credentials from Vite environment variables before continuing.");
     }
     for (const field of fields) {
@@ -122,7 +122,7 @@ function validateRuntimeEnvs(root, readValues, version = 2) {
         throw new Error(`A Vite environment file overrides ${key} from .env. ${maintenance}`);
       }
       if (field !== "SUPABASE_URL" && field !== "SUPABASE_PROJECT_ID" &&
-          process.env[key] !== undefined && process.env[key] !== values[key]) {
+          env[key] !== undefined && env[key] !== values[key]) {
         throw new Error(`The process environment conflicts with ${key} in ${file}.`);
       }
       if (["SUPABASE_SECRET_KEY", "SUPABASE_PUBLISHABLE_KEY", "COREZA_ENCRYPTION_KEY"].includes(field)) {
@@ -134,15 +134,15 @@ function validateRuntimeEnvs(root, readValues, version = 2) {
       binding.push(values[key]);
     }
     if (file === "coreza-backend/.env") {
-      binding.push(requiresArchiveContract(values));
+      binding.push(requiresArchiveContract(values, env));
       if (version === 2) {
         for (const key of ["BACKTEST_HISTORY_SPOOL_DIR", "BACKTEST_HISTORY_SPOOL_ID"]) {
-          binding.push(process.env[key] ?? values[key] ?? null);
+          binding.push(env[key] ?? values[key] ?? null);
         }
       }
     }
     if (needsRedis) {
-      const effective = key => (process.env[key] ?? values[key])?.trim();
+      const effective = key => (env[key] ?? values[key])?.trim();
       if ((!effective("REDIS_QUEUE_URL") || !effective("REDIS_CACHE_URL")) && !effective("REDIS_URL")) {
         throw new Error(`Redis queue or cache connection settings are missing in ${file}. ${maintenance}`);
       }
@@ -155,7 +155,7 @@ function validateRuntimeEnvs(root, readValues, version = 2) {
     }
     project = urlRef;
     for (const suffix of ["SUPABASE_URL", "SUPABASE_PROJECT_ID"]) {
-      const override = process.env[prefix + suffix];
+      const override = env[prefix + suffix];
       const ref = suffix === "SUPABASE_URL" ? hostedRuntimeRef : projectRef;
       if (override !== undefined && ref(override) !== project) {
         throw new Error("A process environment setting points to a different Supabase project.");
@@ -172,10 +172,10 @@ function hostedRuntimeRef(url) {
   return projectRef(url);
 }
 
-function runtimeBinding(root, version = 2) {
+function runtimeBinding(root, version = 2, env = process.env) {
   const { readRuntimeEnv } = require("./backendEnv");
   const { project, binding } = validateRuntimeEnvs(root, file =>
-    readRuntimeEnv(path.join(root, file), file === ".env" ? false : undefined).values, version);
+    readRuntimeEnv(path.join(root, file), file === ".env" ? false : undefined).values, version, env);
   const configPath = path.join(root, "supabase", "config.toml");
   const config = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
   const configProject = /^project_id\s*=\s*"([a-z0-9]{20})"\s*(?:#.*)?$/m.exec(config.split(/^\[/m, 1)[0])?.[1];
@@ -186,7 +186,7 @@ function runtimeBinding(root, version = 2) {
   return { project, contract: contractDigest(root), binding };
 }
 
-function validateStartup(root) {
+function validateStartup(root, env = process.env) {
   if (fs.existsSync(path.join(root, lockName))) {
     throw new Error(`Setup is in progress or was interrupted. ${maintenance}`);
   }
@@ -194,7 +194,7 @@ function validateStartup(root) {
   if (state?.phase !== "complete") {
     throw new Error(`Installation has not been verified or publication is incomplete. ${maintenance}`);
   }
-  const actual = runtimeBinding(root, state.version);
+  const actual = runtimeBinding(root, state.version, env);
   if (state.project !== actual.project || state.contract !== actual.contract || state.binding !== actual.binding) {
     throw new Error(`The installed database contract or runtime binding has changed. ${maintenance}`);
   }

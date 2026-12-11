@@ -78,7 +78,7 @@ function renderPrompt(prompt) {
   const decline = prompt.kind === "consent" ? document.createElement("button") : undefined;
   if (decline) {
     decline.className = "secondary";
-    decline.textContent = "Choose another method";
+    decline.textContent = "Cancel sign-in";
     form.append(" ", decline);
   }
   form.onsubmit = async event => {

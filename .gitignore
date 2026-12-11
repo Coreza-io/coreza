@@ -56,3 +56,10 @@ frontend/dist/
 .coreza-setup.lock
 .env.coreza-setup-stage*
 .coreza-supabase-provisioning.json*
+
+# One-shot VS Code service launch requests
+.coreza-vscode-start-*
+
+# Installer-managed service launch records (never commit)
+.coreza-service-request-*
+.coreza-service-lock-*

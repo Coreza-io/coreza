@@ -9,9 +9,11 @@ one is configured.
 
 ### Connect Supabase in your browser
 
-On a fresh install, the wizard defaults to **Supabase CLI browser login**.
-Approve creating a temporary PAT with broad account access, subject to your
-Supabase roles. Use a scoped manual PAT if it can perform the required operations.
+The wizard directly starts the **Supabase CLI browser login** flow without an
+authentication-method dropdown. Approve creating a temporary PAT with broad
+account access, subject to your Supabase roles. Declining stops setup without
+starting CLI authentication. Use an explicitly selected scoped manual PAT if it
+can perform the required operations.
 
 Click **Sign in to Supabase** in the wizard, authorize the login in the new tab,
 and paste the verification code into the masked wizard field. Click **Verify and
@@ -19,8 +21,9 @@ continue**. The official pinned CLI still performs authentication and stores the
 PAT in its isolated home; the optional setup-only node-pty 1.1.0 bridge supplies
 its interactive terminal. The browser receives only the validated official login
 URL and never receives the PAT. Login has a five-minute limit. If the bridge is
-unavailable, choose **Supabase CLI terminal login (fallback)**, open the link
-printed in the terminal and paste the code there. Manual PAT remains available.
+unavailable, stop and rerun with `COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal`,
+open the link printed in the terminal and paste the code there. Manual PAT
+remains available through explicit configuration.
 Windows/macOS/Linux native bridge behaviour requires live validation; optional
 native dependency installation failure does not disable terminal/PAT/OAuth setup.
 
@@ -35,7 +38,7 @@ resumed before setup offers any new target.
 
 The CLI login uses POSIX owner-only files on Linux/macOS and a protected
 current-user ACL under local AppData on Windows. On an unsupported terminal
-or when the private directory cannot be verified, choose manual PAT. The
+or when the private directory cannot be verified, use explicit manual PAT mode. The
 CLI login flow still needs live validation on Windows, macOS and Linux.
 Windows detailed history uses experimental fixed NTFS support. On Intel and
 Apple Silicon macOS, keep detailed history off or use a supported Linux
@@ -47,13 +50,29 @@ and `flock`.
 Set `COREZA_SETUP_SUPABASE_AUTH_MODE=cli`, `cli-terminal`, `pat` or `oauth` to select an
 authentication mode explicitly. A `SUPABASE_ACCESS_TOKEN` supplied in the shell
 or `--replace-supabase-token` selects PAT and conflicts with an explicit CLI or
-OAuth mode. Without a mode or supplied PAT, the wizard prioritizes a saved
-PAT or OAuth grant and lets you choose. A fresh wizard offers CLI first.
-Terminal setup uses a supplied or saved PAT or a saved OAuth grant. CLI browser
-login needs `--wizard` and an interactive terminal.
+OAuth mode. Without an explicit mode or supplied PAT, the wizard uses browser
+CLI login, including when a saved PAT or OAuth grant exists. Saved credentials
+are not automatically selected or deleted. Terminal setup retains its existing
+supplied/saved PAT or saved OAuth precedence. Browser CLI login requires
+`--wizard`; terminal CLI login also requires an interactive terminal.
+
+Advanced authentication modes are not displayed in the normal wizard. To use
+one, set the environment variable before starting setup. For example, in
+PowerShell (set the value to `pat` or `oauth` for those modes):
+
+```powershell
+$env:COREZA_SETUP_SUPABASE_AUTH_MODE = "cli-terminal"
+node setup/setup.js --wizard
+Remove-Item Env:COREZA_SETUP_SUPABASE_AUTH_MODE
+```
+
+In a POSIX shell use `COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal node setup/setup.js --wizard`.
+A failed browser login stops setup with fallback instructions rather than
+showing the old method selector or repeatedly retrying. Preserve the existing
+provisioning records when restarting.
 
 Custom OAuth uses the organization and projects covered by the authorized
-grant. Select **Custom OAuth app (advanced)** in the wizard and follow the
+grant. Set `COREZA_SETUP_SUPABASE_AUTH_MODE=oauth` before running the wizard and follow the
 [OAuth broker instructions](../services/supabase-oauth-broker/README.md) to
 configure the local app or a trusted hosted HTTPS broker.
 
@@ -453,12 +472,18 @@ and OS/version; do not share PATs, passwords or connection strings.
 
 The optional native bridge is prepared only after approving browser login. If the
 expected login prompt does not appear within 90 seconds, the installer stops the
-owned CLI process and offers terminal login when cleanup is confirmed. The
+owned CLI process and reports how to rerun with explicit terminal login when cleanup is confirmed. The
 five-minute overall authentication limit still applies. All pinned CLI invocations
 use npm-level `--yes`; this does not authorize a Supabase mutation.
 
 ## Automatic launch after wizard setup
 
-After verified installation and setup-lock release, the browser wizard requests three separate service terminals, using each service's existing `npm run dev` script. Windows uses labeled cmd windows; macOS uses Terminal; Linux requires a supported desktop terminal emulator. Only terminal launch is confirmed, not service readiness. Check logs before using the frontend (default http://localhost:8080). Occupied configured ports or a missing terminal prevent automatic launch; installation remains complete. Use `node setup/setup.js --start-services` to start an already verified installation, or start missing services manually after checking open terminals. `--wizard --no-start` skips service launch; ordinary terminal/headless setup and `setup.exe --setup-only` remain setup-only. The wizard automatically closes its local server after successful completion and attempts to close its tab; browser policy may leave a completed tab open. The Node installer exits without killing an existing PowerShell/IDE terminal. Revoke the named setup PATs using the terminal message or the Supabase access tokens dashboard. No setup-only credentials are passed to automatically launched service terminals.
+After verified installation and setup-lock release, the wizard detects the calling terminal. If run inside VS Code (TERM_PROGRAM=vscode), it opens the dedicated Coreza.code-workspace with three named integrated-terminal tasks. VS Code must trust the workspace and allow automatic tasks; if blocked, run **Tasks: Run Task → Coreza: Start all services** while setup waits. The installer does not change editor permissions or overwrite .vscode/tasks.json. From ordinary PowerShell/CMD, the wizard opens three separate CMD windows on Windows. On macOS and Linux outside VS Code, it uses Terminal or a supported desktop terminal emulator. No VS Code installation is required for external-terminal startup.
+
+Before launching, setup validates against the same allowlisted environment passed to npm and checks the saved Redis queue/cache endpoints using authenticated PING (including configured TLS/Sentinel). Put required runtime overrides in the appropriate published service .env files; setup-only credentials are never inherited by the services. Occupied ports prevent a new batch. Manual and automatic tasks share exclusive per-service startup locks, retained throughout the npm process lifetime. Ctrl+C requests shutdown of the owned service tree. A confirmed stop and free service ports release its lock; POSIX runners forward shutdown signals to an isolated process group and Windows uses an identity-checked tree stop on interruption. POSIX service terminals display logs but do not forward interactive stdin shortcuts. If a runner or child shutdown is uncertain, stop the service and all descendants, verify its ports are free, and only then remove that exact .coreza-service-lock-<service> file. Locks coordinate installer-managed launches in this checkout, not unrelated direct npm commands. Do not automatically clear stale locks or terminate unrelated processes.
+
+Each launch batch has one-shot, expiring requests. Setup waits up to 120 seconds for acknowledgements from all three owned service runners, the frontend Vite page/client, backend /health with closed Redis circuit breakers, backend WebSocket TCP port and market-stream /health. It rechecks Redis and service health before requesting the default browser to open the frontend, and checks the OS launcher exit status (not whether the browser actually rendered the page). If any check fails, automatic browser launch is skipped, the installation remains complete and setup reports the missing checks. Cancellation or timeout invalidates the launch batch, clears unconsumed requests, and prevents claimed automatic requests from starting after their preflight if invalidation has already occurred. It does not kill services already launched or guarantee cancellation of an in-flight spawn. Check the terminals and start only missing services; after a failed monitor, open the frontend manually when all services are ready. No readiness probe guarantees broker connectivity, trading readiness or later availability.
+
+Use node setup/setup.js --start-services for an already verified installation; --wizard --no-start skips service launch. Ordinary terminal/headless installation and setup.exe --setup-only remain setup-only; the legacy standalone setup.exe start-only launcher is unchanged. On verified startup, the wizard closes its local server and attempts to close its tab; browser policy may leave it open. The original PowerShell/IDE terminal is not killed. Revoke named setup PATs using the terminal message or Supabase access tokens dashboard.
 
 Fresh wizard installs use the recommended history quota and retention defaults without asking for confirmation on supported Linux and Windows systems (Windows remains experimental and still requires preflight). Set `COREZA_SETUP_HISTORY=off` before setup to disable history provisioning. Existing bindings, explicit history settings, unsupported-platform behaviour and adoption confirmation remain unchanged. The defaults are disk/archive limits, not RAM allocations.

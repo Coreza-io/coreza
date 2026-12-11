@@ -129,9 +129,11 @@ class CorezaSetup {
       // A launcher failure does not undo a successful database installation.
       if (outcome?.success && this.ui && !this.options.noStart && !this.ui.signal.aborted) {
         try {
-          this.ui.progress(4, "Opening the three Coreza service terminals…");
-          const started = await require("./launch-services").launchServices(this.projectRoot);
-          outcome.message += ` Three service terminal launches requested. Check their logs, then open http://localhost:${started.frontendPort}.`;
+          this.ui.progress(4, "Preparing Coreza services…");
+          const started = await require("./launch-services").launchServices(this.projectRoot, {
+            signal: this.ui.signal, progress: message => this.ui.progress(4, message),
+          });
+          outcome.message += ` All three services passed startup checks. Frontend browser launch requested at http://localhost:${started.frontendPort}.`;
         } catch (error) {
           outcome.message += ` Automatic launch incomplete: ${error.message} Setup remains installed. See the terminal for manual startup instructions.`;
           outcome.launchFailed = true;
@@ -436,71 +438,54 @@ class CorezaSetup {
       throw new Error("A supplied PAT or --replace-supabase-token requires PAT authentication.");
     }
     const saved = this.setupLocalSnapshot.values.SUPABASE_SETUP_AUTH_MODE;
-    const preferred = this.config.supabaseAccessToken ? "pat" : saved === "oauth" ? "oauth" : "cli";
-    let mode = explicit ?? (forcePat ? "pat" : this.ui ? undefined : preferred === "oauth" ? "oauth" : "pat");
-    const options = [
-      { value: "cli", label: "Supabase CLI browser login (recommended)" },
-      { value: "cli-terminal", label: "Supabase CLI terminal login (fallback)" },
-      { value: "pat", label: "Enter or reuse a personal access token" },
-      { value: "oauth", label: "Custom OAuth app (advanced)" },
-    ];
-    const orderedOptions = [options.find(option => option.value === preferred),
-      ...options.filter(option => option.value !== preferred)];
-    while (true) {
-      if (!mode) {
-        mode = await this.ui.ask("Choose how to connect to Supabase.", { kind: "select", options: orderedOptions });
+    // The wizard always defaults to browser CLI, not a saved PAT or OAuth
+    // grant. Explicit overrides and terminal/headless precedence stay intact.
+    const mode = explicit ?? (forcePat ? "pat" : this.ui ? "cli"
+      : !this.config.supabaseAccessToken && saved === "oauth" ? "oauth" : "pat");
+    this.authMode = mode === "cli-terminal" ? "cli" : mode;
+    if (mode === "cli" || mode === "cli-terminal") {
+      if (!this.ui) throw new Error("CLI browser login requires --wizard. Use PAT for headless setup.");
+      const browserLogin = mode === "cli";
+      this.ui.progress(1, "Connect your Supabase account to continue.");
+      const consent = await this.ui.ask(
+        "Supabase CLI creates a setup token with broad access to your account, subject to your Supabase permissions. Approve Supabase sign-in?",
+        { kind: "consent" },
+      );
+      if (consent !== true) throw new Error("Supabase sign-in declined. Setup stopped without starting CLI authentication.");
+      try {
+        if (browserLogin) await this.prepareBrowserLoginBridge();
+        const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
+          token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
+            this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
+            console.log(`After setup or failed sign-in, revoke ${name} at ${TOKEN_DASHBOARD} if created.`);
+            this.ui.progress(1, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
+          }, browserLogin ? {
+            requestCode: async (url, attempt) => {
+              this.ui.progress(1, attempt === 1 ? "Open Supabase in a new tab, authorize sign-in, then copy the verification code here." : "Supabase could not verify the previous code. Check the code and try again.");
+              return this.ui.ask("Enter your Supabase verification code", { kind: "verification", url });
+            },
+            dismissPrompt: () => this.ui.dismissPrompt(),
+            progress: message => this.ui.progress(1, message),
+          } : undefined);
+        this.config.supabaseAccessToken = login.token;
+        this.verifiedOrganizations = login.organizations;
+      } catch (error) {
+        // Preserve cleanup errors and abort reasons. Do not silently switch
+        // to a different account or authorization flow, or loop on failures.
+        if (error.cliCleanupFailed) throw error;
+        this.ui.signal.throwIfAborted();
+        const fallback = " To retry, rerun setup. For terminal login, set COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal before running --wizard; for manual PAT, set it to pat.";
+        throw new Error(error.message + fallback, { cause: error });
       }
-      this.authMode = mode === "cli-terminal" ? "cli" : mode;
-      if (mode === "cli" || mode === "cli-terminal") {
-        if (!this.ui) throw new Error("CLI browser login requires --wizard. Use PAT for headless setup.");
-        const browserLogin = mode === "cli";
-        const consent = await this.ui.ask(
-          "Supabase CLI creates a setup token with broad access to your account, subject to your Supabase permissions. You can choose a scoped manual PAT instead. Approve browser sign-in?",
-          { kind: "consent" },
-        );
-        if (consent !== true) {
-          mode = undefined;
-          continue;
-        }
-        try {
-          if (browserLogin) await this.prepareBrowserLoginBridge();
-          const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
-            token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
-              this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
-              console.log(`After setup or failed sign-in, revoke ${name} at ${TOKEN_DASHBOARD} if created.`);
-              this.ui.progress(1, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
-            }, browserLogin ? {
-              requestCode: async (url, attempt) => {
-                this.ui.progress(1, attempt === 1 ? "Open Supabase in a new tab, authorize sign-in, then copy the verification code here." : "Supabase could not verify the previous code. Check the code and try again.");
-                return this.ui.ask("Enter your Supabase verification code", { kind: "verification", url });
-              },
-              dismissPrompt: () => this.ui.dismissPrompt(),
-              progress: message => this.ui.progress(1, message),
-            } : undefined);
-          this.config.supabaseAccessToken = login.token;
-          this.verifiedOrganizations = login.organizations;
-          break;
-        } catch (error) {
-          if (error.cliCleanupFailed) throw error;
-          this.ui.signal.throwIfAborted();
-          console.error(error.message);
-          this.ui.progress(1, error.message);
-          mode = undefined;
-        }
-      } else if (mode === "oauth") {
-        delete this.config.supabaseAccessToken;
-        await this.configureOAuth(retention, project);
-        break;
-      } else if (mode === "pat") {
-        console.log(retention);
-        await this.collectPersonalAccessToken();
-        if (this.ui && !project) {
-          this.verifiedOrganizations = await createSupabaseManagement(this.config.supabaseAccessToken,
-            { signal: this.ui.signal }).listOrganizations();
-        }
-        break;
-      } else {
-        throw new Error("Choose CLI login, manual PAT or custom OAuth.");
+    } else if (mode === "oauth") {
+      delete this.config.supabaseAccessToken;
+      await this.configureOAuth(retention, project);
+    } else if (mode === "pat") {
+      console.log(retention);
+      await this.collectPersonalAccessToken();
+      if (this.ui && !project) {
+        this.verifiedOrganizations = await createSupabaseManagement(this.config.supabaseAccessToken,
+          { signal: this.ui.signal }).listOrganizations();
       }
     }
   }
@@ -1141,7 +1126,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       "3. Start market-stream-service: cd coreza-backend/market-stream-service && npm run dev",
     );
     console.log("4. Open http://localhost:8080 to access the platform (or the configured Vite port)");
-    console.log("To launch the three service terminals after setup: node setup/setup.js --start-services");
+    console.log("To start all three services and open the frontend: node setup/setup.js --start-services");
 
     console.log("\n🔐 Security Notes:");
     console.log(
@@ -1187,7 +1172,7 @@ VITE_INACTIVITY_TIMEOUT=600000
   startRedisInstances(binaryPath) {
     console.log("🚀 Starting Redis in background...");
     this.startRedis(binaryPath, 6379);
-    console.log("✅ Redis started on port 6379");
+    console.log("Redis startup requested on port 6379; connectivity will be checked before service launch.");
   }
 
   startRedis(binaryPath, port) {
@@ -1198,8 +1183,9 @@ VITE_INACTIVITY_TIMEOUT=600000
       shell: true,
       env: this.npmEnv,
     });
+    redis.on("error", () => console.warn("Could not launch local Redis. Verify the configured Redis endpoints."));
     redis.unref();
-    console.log(`✅ Redis server started on port ${port} (detached)`);
+    console.log(`Redis server launch requested on port ${port} (detached)`);
   }
 }
 
@@ -1213,8 +1199,9 @@ if (require.main === module) {
     });
   } else if (args.length === 1 && args[0] === "--start-services") {
     const setup = new CorezaSetup();
-    Promise.resolve().then(() => validateStartup(setup.projectRoot)).then(() => setup.checkAndStartRedis()).then(() => require("./launch-services").launchServices(setup.projectRoot)).then(result => {
-      console.log(`Check service terminals, then open http://localhost:${result.frontendPort}.`);
+    const launcher = require("./launch-services");
+    Promise.resolve().then(() => validateStartup(setup.projectRoot, launcher.launchEnvironment())).then(() => setup.checkAndStartRedis()).then(() => launcher.launchServices(setup.projectRoot, { progress: console.log })).then(result => {
+      console.log(`All three services passed startup checks. Frontend browser launch requested at http://localhost:${result.frontendPort}.`);
     }).catch(error => { console.error(`Startup failed: ${error.message}`); process.exitCode = 1; });
   } else if (args.every(arg => ["--wizard", "--no-start", "--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {
     new CorezaSetup({ wizard: args.includes("--wizard"), noStart: args.includes("--no-start"), replaceToken: args.includes("--replace-supabase-token"), replacePassword: args.includes("--replace-supabase-password") }).run();

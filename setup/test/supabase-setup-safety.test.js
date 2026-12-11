@@ -307,17 +307,127 @@ test("browser PTY forwards only submitted codes, handles CLI retry and dismisses
 
 
 test("automatic service launch uses distinct service folders and an allowlisted environment", () => {
-  const { services, launchEnvironment, windowsLaunchSpec } = require("../launch-services");
+  const { services, launchEnvironment } = require("../launch-services");
   assert.deepEqual(services.map(service => service.directory), [".", "coreza-backend", "coreza-backend/market-stream-service"]);
   assert.deepEqual(launchEnvironment({
     PATH: "/bin", HOME: "/home/user", SUPABASE_ACCESS_TOKEN: "sbp_example",
     SUPABASE_DB_PASSWORD: "secret", SUPABASE_SECRET_KEY: "secret",
     COREZA_ENCRYPTION_KEY: "secret", VITE_SUPABASE_SECRET_KEY: "secret", NPM_TOKEN: "secret",
   }), { PATH: "/bin", HOME: "/home/user" });
+  const workspace = JSON.parse(fs.readFileSync(path.join(__dirname, "../../Coreza.code-workspace"), "utf8"));
+  const tasks = workspace.tasks.tasks;
+  assert.deepEqual(tasks.find(task => task.label === "Coreza: Start all services").dependsOn, services.map(service => service.title));
+  const automatic = tasks.find(task => task.runOptions?.runOn === "folderOpen");
+  assert.equal(automatic.dependsOn.length, 3);
   for (const service of services) {
-    const spec = windowsLaunchSpec(service, "C:\\Windows");
-    assert.deepEqual(spec.args.slice(0, 3), ["/d", "/s", "/c"]);
-    assert.ok(spec.args[3].includes('start "' + service.title + '"'));
-    assert.ok(spec.args[3].includes('"npm run dev"'));
+    const manual = tasks.find(task => task.label === service.title);
+    assert.deepEqual(manual.args.slice(-2), ["--service", service.id]);
+    assert.equal(manual.presentation.panel, "dedicated");
+    const requested = tasks.find(task => task.label === service.title + " (requested startup)");
+    assert.deepEqual(requested.args.slice(-2), ["--requested-service", service.id]);
   }
+});
+
+
+test("wizard defaults directly to CLI consent even with saved alternative credentials", async () => {
+  const CorezaSetup = require("../setup");
+  const keys = ["COREZA_SETUP_SUPABASE_AUTH_MODE", "SUPABASE_ACCESS_TOKEN"];
+  const previous = keys.map(key => process.env[key]);
+  try {
+    keys.forEach(key => delete process.env[key]);
+    for (const saved of ["cli", "pat", "oauth", undefined]) {
+      const setup = new CorezaSetup();
+      setup.setupLocalSnapshot = { values: { SUPABASE_SETUP_AUTH_MODE: saved } };
+      if (saved === "pat") setup.config.supabaseAccessToken = "sbp_example";
+      const prompts = [];
+      setup.ui = { signal: new AbortController().signal, progress() {},
+        ask: async (label, options) => { prompts.push(options.kind); return false; } };
+      setup.prepareBrowserLoginBridge = async () => assert.fail("Declining must not start native bridge installation");
+      await assert.rejects(setup.configureAuthentication("", project), /sign-in declined/);
+      assert.equal(setup.authMode, "cli");
+      assert.deepEqual(prompts, ["consent"]);
+    }
+    const setup = new CorezaSetup();
+    setup.setupLocalSnapshot = { values: {} };
+    setup.ui = { signal: new AbortController().signal, progress() {},
+      ask: async (_label, options) => { assert.equal(options.kind, "consent"); return true; } };
+    let attempts = 0;
+    setup.prepareBrowserLoginBridge = async () => { attempts++; throw new Error("Synthetic bridge failure"); };
+    await assert.rejects(setup.configureAuthentication("", project), /COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal/);
+    assert.equal(attempts, 1);
+
+    for (const mode of ["pat", "oauth"]) {
+      process.env.COREZA_SETUP_SUPABASE_AUTH_MODE = mode;
+      const advanced = new CorezaSetup();
+      advanced.setupLocalSnapshot = { values: {} };
+      advanced.ui = { ask: async () => assert.fail("Unexpected method selector") };
+      let called = 0;
+      advanced.collectPersonalAccessToken = async () => { assert.equal(mode, "pat"); called++; };
+      advanced.configureOAuth = async () => { assert.equal(mode, "oauth"); called++; };
+      await advanced.configureAuthentication("", project);
+      assert.equal(advanced.authMode, mode);
+      assert.equal(called, 1);
+    }
+  } finally {
+    keys.forEach((key, i) => previous[i] === undefined ? delete process.env[key] : process.env[key] = previous[i]);
+  }
+});
+
+
+test("launch requests are per-service, one-shot and expire", t => {
+  const { queueRequests, consumeRequest, clearRequests, requestActive } = require("../service-startup");
+  const { services } = require("../launch-services");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-service-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  assert.equal(consumeRequest(root, "frontend", now), null);
+  const first = queueRequests(root, now);
+  assert.throws(() => queueRequests(root, now), /pending/);
+  for (const service of services) {
+    assert.deepEqual(consumeRequest(root, service.id, now + 1000), first);
+    assert.equal(consumeRequest(root, service.id, now + 1000), null);
+  }
+  clearRequests(root, first);
+  const second = queueRequests(root, now);
+  assert.equal(consumeRequest(root, "backend", now + 11 * 60_000), null);
+  const claimed = consumeRequest(root, "frontend", now);
+  assert.deepEqual(claimed, second);
+  assert.equal(requestActive(root, claimed, now), true);
+  clearRequests(root, second);
+  assert.equal(requestActive(root, claimed, now), false);
+  assert.equal(consumeRequest(root, "frontend", now), null);
+});
+
+test("manual and automatic startup share a service lock and acknowledgement", t => {
+  const { acquireServiceLock, acknowledged } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-service-lock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const lock = acquireServiceLock(root, "backend");
+  assert.throws(() => acquireServiceLock(root, "backend"), /startup lock/);
+  const batch = randomUUID();
+  assert.equal(acknowledged(root, "backend", batch), false);
+  lock.started(process.pid, batch);
+  assert.equal(acknowledged(root, "backend", batch), true);
+  assert.equal(acknowledged(root, "backend", randomUUID()), false);
+  lock.release();
+  acquireServiceLock(root, "backend").release();
+});
+
+test("terminal detection selects integrated tasks only when invoked in VS Code", () => {
+  const { startupMode, windowsLaunchSpec, services } = require("../launch-services");
+  assert.equal(startupMode({ TERM_PROGRAM: "vscode" }), "vscode");
+  assert.equal(startupMode({ TERM_PROGRAM: "Windows_Terminal" }), "external");
+  assert.equal(startupMode({}), "external");
+  for (const service of services) assert.ok(windowsLaunchSpec(service).args[3].includes("--requested-service " + service.id));
+});
+
+test("Redis readiness uses dedicated and fallback URLs, TLS and Sentinel settings", () => {
+  const { redisOptions } = require("../service-startup");
+  const [queue, options] = redisOptions({ REDIS_QUEUE_URL: "redis://localhost:6380 --tls", REDIS_URL: "redis://localhost:6379" }, "queue");
+  assert.equal(queue, "redis://localhost:6380");
+  assert.equal(options.tls.rejectUnauthorized, true);
+  assert.equal(redisOptions({ REDIS_URL: "redis://localhost:6379" }, "cache")[0], "redis://localhost:6379");
+  const [sentinel] = redisOptions({ REDIS_SENTINEL_HOSTS: "localhost:26379", REDIS_SENTINEL_MASTER_QUEUE: "queue" }, "queue");
+  assert.equal(sentinel.name, "queue");
+  assert.deepEqual(sentinel.sentinels, [{ host: "localhost", port: 26379 }]);
 });

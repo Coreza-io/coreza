@@ -2,6 +2,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
 const { spawn, spawnSync } = require("node:child_process");
+const { processIdentity, groupStopped } = require("./supabase-cli-home");
+const { stopTree, waitForGroup } = require("./setup-child-process");
+const { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, verifyRedis, waitForServices, acknowledged, serviceReadiness } = require("./service-startup");
 
 const services = [
   { id: "frontend", title: "Coreza Frontend", directory: "." },
@@ -17,7 +20,6 @@ function launchEnvironment(source = process.env) {
     /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|TEMP|TMP|TMPDIR|LANG|LC_ALL|LC_CTYPE|TERM|COLORTERM|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|NODE_EXTRA_CA_CERTS|NODE_USE_SYSTEM_CA|SSL_CERT_FILE|SSL_CERT_DIR|PROGRAMFILES(?:\(X86\))?|PROGRAMDATA|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|SHELL|USER|LOGNAME)$/i.test(key)));
 }
 
-const quoteShell = value => "'" + value.replace(/'/g, "'\\''") + "'";
 function servicePorts(root) {
   const { readEnv } = require("./backendEnv");
   const backend = readEnv(path.join(root, "coreza-backend", ".env")).values;
@@ -53,99 +55,249 @@ async function ensureFreePort(name, port) {
   }
 }
 
-function windowsLaunchSpec(service, root = process.env.SystemRoot ?? "C:\\Windows") {
-  // The command contains only fixed service titles and npm command. Checkout
-  // paths travel via spawn.cwd, never through cmd.exe string interpolation.
-  return {
-    executable: path.join(root, "System32", "cmd.exe"),
-    args: ["/d", "/s", "/c", '"start "' + service.title + '" cmd.exe /d /k "npm run dev""'],
-  };
+const WORKSPACE = "Coreza.code-workspace";
+function resolveCode(env = process.env, platform = process.platform) {
+  const candidates = [];
+  const directories = (env.PATH || env.Path || "").split(path.delimiter).filter(p => path.isAbsolute(p));
+  if (platform === "win32") {
+    // Use the native executable rather than code.cmd to avoid command-shell
+    // interpolation of checkout paths or opening an external CMD window.
+    for (const directory of directories) {
+      candidates.push(path.join(directory, "Code.exe"), path.resolve(directory, "..", "Code.exe"));
+    }
+    for (const directory of [env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "Programs"), env.ProgramFiles, env["ProgramFiles(x86)"]].filter(Boolean)) {
+      candidates.push(path.join(directory, "Microsoft VS Code", "Code.exe"));
+    }
+  } else {
+    for (const directory of directories) candidates.push(path.join(directory, "code"));
+    if (platform === "darwin") candidates.push("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code");
+  }
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch { /* next */ }
+  }
+  throw new Error("VS Code was not found. Install VS Code or add it to PATH, then run --start-services again. No external terminals were opened.");
 }
 
-function runShort(executable, args, options) {
-  const result = spawnSync(executable, args, { ...options, stdio: "ignore", timeout: 10_000 });
-  if (result.error || result.status !== 0) throw new Error("Terminal launch request failed.");
-}
-
-function spawnTerminal(executable, args, options) {
+function openWorkspace(executable, root, env) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { ...options, detached: true, stdio: "ignore" });
-    child.once("error", () => reject(new Error("Terminal launcher is unavailable.")));
+    const child = spawn(executable, ["--new-window", path.join(root, WORKSPACE)], {
+      cwd: root, env, detached: true, stdio: "ignore", windowsHide: true,
+    });
+    child.once("error", () => reject(new Error("Could not launch VS Code. Open Coreza.code-workspace manually.")));
     child.once("spawn", () => { child.unref(); resolve(); });
   });
 }
 
+function startupMode(env = process.env) {
+  // Select based on the actual calling terminal, not merely whether Code is installed.
+  return env.TERM_PROGRAM?.toLowerCase() === "vscode" ? "vscode" : "external";
+}
+function windowsLaunchSpec(service, systemRoot = process.env.SystemRoot ?? "C:\\Windows") {
+  return {
+    executable: path.join(systemRoot, "System32", "cmd.exe"),
+    args: ["/d", "/s", "/c", '"start "' + service.title + '" cmd.exe /d /k "node setup/launch-services.js --requested-service ' + service.id + '""'],
+  };
+}
+function shortLaunch(executable, args, options) {
+  const result = spawnSync(executable, args, { ...options, stdio: "ignore", timeout: 10_000 });
+  if (result.error || result.status !== 0) throw new Error("Terminal or browser launch request failed.");
+}
+function detachedLaunch(executable, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, { ...options, detached: true, stdio: "ignore", windowsHide: true });
+    child.once("error", () => reject(new Error("Could not open terminal or browser.")));
+    child.once("spawn", () => { child.unref(); resolve(); });
+  });
+}
 function linuxTerminal(env) {
-  // Detect one supported desktop terminal before starting any service.
-  const candidates = [
-    ["x-terminal-emulator", ["-e"]],
-    ["gnome-terminal", ["--"]],
-    ["konsole", ["-e"]],
-    ["xterm", ["-hold", "-e"]],
-    ["xfce4-terminal", ["-x"]],
-  ];
+  const candidates = [["x-terminal-emulator", ["-e"]], ["gnome-terminal", ["--"]], ["konsole", ["-e"]], ["xterm", ["-hold", "-e"]], ["xfce4-terminal", ["-x"]]];
   for (const [name, args] of candidates) {
     for (const directory of (env.PATH || "").split(path.delimiter).filter(p => path.isAbsolute(p))) {
       const executable = path.join(directory, name);
       try { fs.accessSync(executable, fs.constants.X_OK); if (fs.statSync(executable).isFile()) return { executable, args }; } catch { /* next */ }
     }
   }
-  throw new Error("No supported desktop terminal found. Start the services manually or install a supported terminal emulator.");
+  throw new Error("No supported Linux desktop terminal found. Run the services manually.");
+}
+const quoteShell = value => "'" + value.replace(/'/g, "'\\''") + "'";
+async function externalTerminals(root, env, signal) {
+  const linux = process.platform === "linux" ? linuxTerminal(env) : undefined;
+  for (const service of services) {
+    signal?.throwIfAborted();
+    if (process.platform === "win32") {
+      const { executable, args } = windowsLaunchSpec(service);
+      shortLaunch(executable, args, { cwd: root, env, windowsVerbatimArguments: true, windowsHide: true });
+    } else if (process.platform === "darwin") {
+      const command = [process.execPath, __filename, "--requested-service", service.id].map(quoteShell).join(" ");
+      shortLaunch("/usr/bin/osascript", ["-e", "on run argv", "-e", 'tell application "Terminal" to do script (item 1 of argv)', "-e", "end run", command], { cwd: root, env });
+    } else if (linux) {
+      await detachedLaunch(linux.executable, [...linux.args, process.execPath, __filename, "--requested-service", service.id], { cwd: root, env });
+    } else throw new Error("External terminal startup is unsupported on this platform.");
+    console.log("Terminal requested: " + service.title);
+  }
+}
+async function openFrontend(port, root, env) {
+  const url = "http://localhost:" + port;
+  if (process.platform === "win32") {
+    const executable = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "rundll32.exe");
+    shortLaunch(executable, ["url.dll,FileProtocolHandler", url], { cwd: root, env, windowsHide: true });
+  } else {
+    shortLaunch(process.platform === "darwin" ? "/usr/bin/open" : "xdg-open", [url], { cwd: root, env });
+  }
 }
 
-async function launchServices(root) {
+async function launchServices(root, { signal, progress = () => {} } = {}) {
   const { validateStartup } = require("./setup-state");
-  validateStartup(root);
   const env = launchEnvironment();
+  validateStartup(root, env);
+  signal?.throwIfAborted();
   const ports = servicePorts(root);
   for (const [name, port] of ports) await ensureFreePort(name, port);
-  const platform = process.platform;
-  if (!["win32", "darwin", "linux"].includes(platform)) throw new Error("Automatic terminal launch is unsupported on this platform.");
-  const linux = platform === "linux" ? linuxTerminal(env) : undefined;
-  const launched = [];
-  for (const service of services) {
-    const cwd = path.resolve(root, service.directory);
-    try {
-      if (platform === "win32") {
-        const { executable, args } = windowsLaunchSpec(service);
-        runShort(executable, args, { cwd, env, windowsVerbatimArguments: true, windowsHide: true });
-      } else if (platform === "darwin") {
-        // AppleScript receives the command as an argument, not source.
-        // The child runner also strips shell-inherited setup credentials.
-        const command = [process.execPath, __filename, "--service", service.id].map(quoteShell).join(" ");
-        runShort("/usr/bin/osascript", ["-e", "on run argv", "-e", 'tell application "Terminal" to do script (item 1 of argv)', "-e", "end run", command], { cwd, env });
-      } else {
-        await spawnTerminal(linux.executable, [...linux.args, process.execPath, __filename, "--service", service.id], { cwd, env });
-      }
-      launched.push(service.title);
-      console.log("  → " + service.title + " terminal launch requested");
-    } catch {
-      // A failed/ambiguous launcher may have opened a console. Never retry
-      // automatically or kill unrelated processes, and preserve installation.
-      throw new Error("Could not confirm launch of " + service.title + ". Previously requested: " + (launched.join(", ") || "none") + ". Check open terminals and start only missing services.");
-    }
+  const mode = startupMode();
+  const executable = mode === "vscode" ? resolveCode() : undefined;
+  if (mode === "vscode" && !fs.statSync(path.join(root, WORKSPACE)).isFile()) throw new Error("Coreza VS Code workspace is missing.");
+  progress("Checking configured Redis queue and cache connections…");
+  await verifyRedis(root, signal);
+  signal?.throwIfAborted();
+  const request = queueRequests(root);
+  try {
+    if (mode === "vscode") {
+      await openWorkspace(executable, root, env);
+      const instruction = "If VS Code asks, allow automatic tasks in the trusted Coreza workspace, or run Tasks: Run Task → Coreza: Start all services.";
+      console.log(instruction);
+      progress(instruction);
+    } else await externalTerminals(root, env, signal);
+    await waitForServices(root, ports, request.batch, { signal, progress: message => {
+      progress(message + (mode === "vscode" ? " If tasks have not started, run Coreza: Start all services in the trusted VS Code workspace." : ""));
+    } });
+    signal?.throwIfAborted();
+    // Recheck the actual saved Redis endpoints after all services acknowledge startup.
+    await verifyRedis(root, signal);
+    const finalHealth = await serviceReadiness(ports);
+    const missing = services.filter(service => !finalHealth[service.id] || !acknowledged(root, service.id, request.batch));
+    if (missing.length) throw new Error("Service readiness changed before opening the browser: " + missing.map(service => service.title).join(", ") + ".");
+    signal?.throwIfAborted();
+    await openFrontend(ports[0][1], root, env);
+    return { mode, frontendPort: ports[0][1], ready: true };
+  } finally {
+    // Do not replay an expired/cancelled/failed request on a later workspace open.
+    // Already running services are not killed on a monitor failure.
+    clearRequests(root, request);
   }
-  return { launched, frontendPort: ports[0][1] };
 }
 
-// POSIX terminals may inherit additional shell environment. Start npm using
-// the restricted environment again, and keep its output visible.
-function runService(id) {
+async function runService(id, requested) {
   const service = services.find(item => item.id === id);
   if (!service) throw new Error("Unknown Coreza service.");
   const root = path.resolve(__dirname, "..");
-  const child = spawn("npm", ["run", "dev"], { cwd: path.resolve(root, service.directory), env: launchEnvironment(), stdio: "inherit" });
-  console.log("Starting " + service.title);
-  child.once("error", () => { console.error("Could not start npm for " + service.title); process.exitCode = 1; });
-  child.once("close", code => { process.exitCode = code ?? 1; });
+  const env = launchEnvironment();
+  // Automatic tasks without a request must not start anything.
+  const lock = acquireServiceLock(root, id);
+  let child;
+  let release = true;
+  let selected = [];
+  try {
+    const pending = consumeRequest(root, id);
+    if (requested && !pending) {
+      console.log("No current Coreza launch request. Use Coreza: Start all services to start manually.");
+      return;
+    }
+    require("./setup-state").validateStartup(root, env);
+    const ports = servicePorts(root);
+    selected = id === "frontend" ? ports.slice(0, 1) : id === "backend" ? ports.slice(1, 3) : ports.slice(3);
+    if (id !== "frontend") await verifyRedis(root, undefined, [id]);
+    for (const [name, port] of selected) await ensureFreePort(name, port);
+    // A claimed request can be cancelled while Redis/ports are checked. Do
+    // not turn a cancelled automatic request into a standalone launch.
+    if (pending && !requestActive(root, pending)) {
+      console.log("The startup request was cancelled or expired before launch. Run the service task again to start explicitly.");
+      return;
+    }
+    const windows = process.platform === "win32";
+    const command = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe") : "npm";
+    const npmArgs = id === "frontend" ? ["run", "dev", "--", "--strictPort"] : ["run", "dev"];
+    const args = windows ? ["/d", "/s", "/c", '"npm.cmd ' + npmArgs.join(" ") + '"'] : npmArgs;
+    child = spawn(command, args, { cwd: path.resolve(root, service.directory), env,
+      // POSIX owns a separate service process group, with logs in the visible
+      // terminal. Ctrl+C is forwarded by the runner. No job-control stdin.
+      stdio: windows ? "inherit" : ["ignore", "inherit", "inherit"],
+      detached: !windows, windowsVerbatimArguments: windows, windowsHide: true });
+    release = false;
+    const result = await new Promise(resolve => {
+      let interruption = false;
+      let spawnFailed = false;
+      let stopConfirmed = false;
+      let identity;
+      let timer;
+      let settled = false;
+      const finish = (code, signal, closed) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.removeListener("SIGINT", interrupt);
+        process.removeListener("SIGTERM", interrupt);
+        resolve({ code, signal, closed, interruption, spawnFailed, stopConfirmed });
+      };
+      const interrupt = () => {
+        if (interruption || settled) return;
+        interruption = true;
+        if (child.pid) {
+          if (windows) {
+            // Windows has no POSIX process groups. Only target the recorded,
+            // identity-checked process tree. An uncertain result retains lock.
+            stopConfirmed = stopTree(child.pid, identity);
+          } else {
+            try { process.kill(-child.pid, "SIGTERM"); }
+            catch (error) { if (error.code === "ESRCH") stopConfirmed = true; }
+          }
+        }
+        timer = setTimeout(() => {
+          if (!windows && child.pid && !groupStopped(child.pid)) {
+            try { process.kill(-child.pid, "SIGKILL"); } catch { /* verify below */ }
+          }
+          // Do not hang forever on a failed or ambiguous shutdown.
+          child.unref();
+          finish(null, "interrupted", false);
+        }, 10_000);
+      };
+      process.on("SIGINT", interrupt);
+      process.on("SIGTERM", interrupt);
+      child.once("error", () => { spawnFailed = !child.pid; });
+      child.once("spawn", () => {
+        if (windows) identity = processIdentity(child.pid);
+        try { lock.started(child.pid, pending?.batch); console.log("Starting " + service.title); }
+        catch { console.error("Could not acknowledge service startup; stopping owned process."); interrupt(); }
+      });
+      child.once("close", (code, signal) => finish(code, signal, true));
+    });
+    if (result.spawnFailed) release = true;
+    else if (result.closed) {
+      // Normal POSIX shutdown (including Ctrl+C) can safely release once the
+      // entire owned process group is gone. Windows interrupted shutdown
+      // additionally requires a successful identity-checked tree stop.
+      const stopped = windows
+        ? (result.interruption ? result.stopConfirmed : result.code !== null && !result.signal)
+        : await waitForGroup(child.pid);
+      if (stopped) {
+        try { for (const [name, port] of selected) await ensureFreePort(name, port); release = true; }
+        catch { /* retain */ }
+      }
+    }
+    process.exitCode = result.code ?? 1;
+  } finally {
+    if (release) lock.release();
+    else console.error("Service lock retained. Confirm this service and all descendants have stopped before removing .coreza-service-lock-" + id + ".");
+  }
 }
 
 if (require.main === module) {
-  if (process.platform === "win32" || process.argv.length !== 4 || process.argv[2] !== "--service") {
+  const [mode, id, ...extra] = process.argv.slice(2);
+  if (extra.length || !["--service", "--requested-service"].includes(mode)) {
     console.error("Use node setup/setup.js --start-services to launch Coreza.");
     process.exitCode = 1;
-  } else {
-    try { runService(process.argv[3]); } catch (error) { console.error(error.message); process.exitCode = 1; }
-  }
+  } else runService(id, mode === "--requested-service").catch(error => { console.error(error.message); process.exitCode = 1; });
 }
-module.exports = { launchServices, launchEnvironment, windowsLaunchSpec, services };
+module.exports = { launchServices, launchEnvironment, services, startupMode, windowsLaunchSpec, resolveCode };

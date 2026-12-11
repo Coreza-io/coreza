@@ -148,18 +148,20 @@ If you prefer manual setup or the automated setup fails:
 
 ### Supabase setup (for `node setup/setup.js`)
 
-Run `node setup/setup.js --wizard` in a terminal. On a fresh setup,
-choose **Supabase CLI browser login** and approve the setup token's broad account
-access. Click **Sign in to Supabase** in the wizard, authorize the login, then
-paste the verification code into the wizard and continue. If the optional
-interactive bridge is unavailable, choose **Supabase CLI terminal login (fallback)**.
+Run `node setup/setup.js --wizard` in a terminal. The wizard directly uses
+**Supabase CLI browser login**; approve the setup token's broad account access.
+Click **Sign in to Supabase** in the wizard, authorize the login, then paste the
+verification code into the wizard and continue. If the optional interactive
+bridge is unavailable, rerun with `COREZA_SETUP_SUPABASE_AUTH_MODE=cli-terminal`
+as described in the setup guide.
 Select an existing project or approve a new project after reviewing costs. Save
 the database password in your password manager.
 
 The wizard removes the temporary local CLI token. After setup, revoke the named
 token in [Supabase access tokens](https://supabase.com/dashboard/account/tokens).
-The wizard also offers manual PAT and custom OAuth. Terminal and headless
-setup are covered in the [setup guide](docs/SETUP.md).
+Manual PAT and custom OAuth remain available through explicit authentication
+configuration, not a wizard dropdown. Terminal and headless setup are covered
+in the [setup guide](docs/SETUP.md).
 
 Advanced setup uses the credentials and runtime values below.
 
@@ -251,4 +253,4 @@ Always backtest and paper-trade strategies extensively before connecting to any 
 
 Happy trading! 🚀
 
-After a successful browser-wizard installation, Coreza requests three separate service terminals automatically and exits the setup session. To skip automatic startup, run `node setup/setup.js --wizard --no-start`. To launch a verified existing installation without provisioning again, run `node setup/setup.js --start-services`. The original shell may remain open; a browser may prevent programmatic tab closure. Check service logs and revoke the named temporary setup token.
+After a successful browser-wizard installation, Coreza starts three service terminals. Inside VS Code it opens `Coreza.code-workspace` with named integrated-terminal tasks; from ordinary PowerShell/CMD it opens separate CMD windows (native desktop terminals on macOS/Linux). If VS Code blocks automatic tasks, run **Tasks: Run Task → Coreza: Start all services**. Setup checks Redis, service startup acknowledgements and health before automatically opening the frontend. If readiness fails, check the terminals; installation remains complete. To skip startup, run `node setup/setup.js --wizard --no-start`. To start a verified installation, run `node setup/setup.js --start-services`. Check service logs and revoke the named temporary setup token.

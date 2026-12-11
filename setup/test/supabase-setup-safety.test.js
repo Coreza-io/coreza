@@ -374,17 +374,55 @@ test("wizard defaults directly to CLI consent even with saved alternative creden
 });
 
 
-test("VS Code automatic startup requests are per-service, one-shot and expire", t => {
-  const { queueRequests, consumeRequest, services } = require("../launch-services");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-vscode-"));
+test("launch requests are per-service, one-shot and expire", t => {
+  const { queueRequests, consumeRequest, clearRequests } = require("../service-startup");
+  const { services } = require("../launch-services");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-service-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const now = Date.now();
-  assert.equal(consumeRequest(root, "frontend", now), false);
-  queueRequests(root, now);
+  assert.equal(consumeRequest(root, "frontend", now), null);
+  const first = queueRequests(root, now);
+  assert.throws(() => queueRequests(root, now), /pending/);
   for (const service of services) {
-    assert.equal(consumeRequest(root, service.id, now + 1000), true);
-    assert.equal(consumeRequest(root, service.id, now + 1000), false);
+    assert.deepEqual(consumeRequest(root, service.id, now + 1000), first);
+    assert.equal(consumeRequest(root, service.id, now + 1000), null);
   }
-  queueRequests(root, now);
-  assert.equal(consumeRequest(root, "backend", now + 11 * 60_000), false);
+  const second = queueRequests(root, now);
+  assert.equal(consumeRequest(root, "backend", now + 11 * 60_000), null);
+  clearRequests(root, second);
+  assert.equal(consumeRequest(root, "frontend", now), null);
+});
+
+test("manual and automatic startup share a service lock and acknowledgement", t => {
+  const { acquireServiceLock, acknowledged } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-service-lock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const lock = acquireServiceLock(root, "backend");
+  assert.throws(() => acquireServiceLock(root, "backend"), /startup lock/);
+  const batch = randomUUID();
+  assert.equal(acknowledged(root, "backend", batch), false);
+  lock.started(process.pid, batch);
+  assert.equal(acknowledged(root, "backend", batch), true);
+  assert.equal(acknowledged(root, "backend", randomUUID()), false);
+  lock.release();
+  acquireServiceLock(root, "backend").release();
+});
+
+test("terminal detection selects integrated tasks only when invoked in VS Code", () => {
+  const { startupMode, windowsLaunchSpec, services } = require("../launch-services");
+  assert.equal(startupMode({ TERM_PROGRAM: "vscode" }), "vscode");
+  assert.equal(startupMode({ TERM_PROGRAM: "Windows_Terminal" }), "external");
+  assert.equal(startupMode({}), "external");
+  for (const service of services) assert.ok(windowsLaunchSpec(service).args[3].includes("--requested-service " + service.id));
+});
+
+test("Redis readiness uses dedicated and fallback URLs, TLS and Sentinel settings", () => {
+  const { redisOptions } = require("../service-startup");
+  const [queue, options] = redisOptions({ REDIS_QUEUE_URL: "redis://localhost:6380 --tls", REDIS_URL: "redis://localhost:6379" }, "queue");
+  assert.equal(queue, "redis://localhost:6380");
+  assert.equal(options.tls.rejectUnauthorized, true);
+  assert.equal(redisOptions({ REDIS_URL: "redis://localhost:6379" }, "cache")[0], "redis://localhost:6379");
+  const [sentinel] = redisOptions({ REDIS_SENTINEL_HOSTS: "localhost:26379", REDIS_SENTINEL_MASTER_QUEUE: "queue" }, "queue");
+  assert.equal(sentinel.name, "queue");
+  assert.deepEqual(sentinel.sentinels, [{ host: "localhost", port: 26379 }]);
 });

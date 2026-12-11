@@ -129,9 +129,11 @@ class CorezaSetup {
       // A launcher failure does not undo a successful database installation.
       if (outcome?.success && this.ui && !this.options.noStart && !this.ui.signal.aborted) {
         try {
-          this.ui.progress(4, "Opening the Coreza VS Code workspace…");
-          const started = await require("./launch-services").launchServices(this.projectRoot);
-          outcome.message += ` VS Code workspace launch requested. If automatic tasks are disabled, run Coreza: Start all services from Tasks: Run Task. Check the three integrated terminals, then open http://localhost:${started.frontendPort}.`;
+          this.ui.progress(4, "Preparing Coreza services…");
+          const started = await require("./launch-services").launchServices(this.projectRoot, {
+            signal: this.ui.signal, progress: message => this.ui.progress(4, message),
+          });
+          outcome.message += ` All three services passed startup checks. Frontend browser launch requested at http://localhost:${started.frontendPort}.`;
         } catch (error) {
           outcome.message += ` Automatic launch incomplete: ${error.message} Setup remains installed. See the terminal for manual startup instructions.`;
           outcome.launchFailed = true;
@@ -1124,7 +1126,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       "3. Start market-stream-service: cd coreza-backend/market-stream-service && npm run dev",
     );
     console.log("4. Open http://localhost:8080 to access the platform (or the configured Vite port)");
-    console.log("To open the three integrated terminals in VS Code: node setup/setup.js --start-services");
+    console.log("To start all three services and open the frontend: node setup/setup.js --start-services");
 
     console.log("\n🔐 Security Notes:");
     console.log(
@@ -1170,7 +1172,7 @@ VITE_INACTIVITY_TIMEOUT=600000
   startRedisInstances(binaryPath) {
     console.log("🚀 Starting Redis in background...");
     this.startRedis(binaryPath, 6379);
-    console.log("✅ Redis started on port 6379");
+    console.log("Redis startup requested on port 6379; connectivity will be checked before service launch.");
   }
 
   startRedis(binaryPath, port) {
@@ -1181,8 +1183,9 @@ VITE_INACTIVITY_TIMEOUT=600000
       shell: true,
       env: this.npmEnv,
     });
+    redis.on("error", () => console.warn("Could not launch local Redis. Verify the configured Redis endpoints."));
     redis.unref();
-    console.log(`✅ Redis server started on port ${port} (detached)`);
+    console.log(`Redis server launch requested on port ${port} (detached)`);
   }
 }
 
@@ -1196,8 +1199,9 @@ if (require.main === module) {
     });
   } else if (args.length === 1 && args[0] === "--start-services") {
     const setup = new CorezaSetup();
-    Promise.resolve().then(() => validateStartup(setup.projectRoot)).then(() => setup.checkAndStartRedis()).then(() => require("./launch-services").launchServices(setup.projectRoot)).then(result => {
-      console.log(`Check VS Code integrated terminals, then open http://localhost:${result.frontendPort}.`);
+    const launcher = require("./launch-services");
+    Promise.resolve().then(() => validateStartup(setup.projectRoot, launcher.launchEnvironment())).then(() => setup.checkAndStartRedis()).then(() => launcher.launchServices(setup.projectRoot, { progress: console.log })).then(result => {
+      console.log(`All three services passed startup checks. Frontend browser launch requested at http://localhost:${result.frontendPort}.`);
     }).catch(error => { console.error(`Startup failed: ${error.message}`); process.exitCode = 1; });
   } else if (args.every(arg => ["--wizard", "--no-start", "--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {
     new CorezaSetup({ wizard: args.includes("--wizard"), noStart: args.includes("--no-start"), replaceToken: args.includes("--replace-supabase-token"), replacePassword: args.includes("--replace-supabase-password") }).run();

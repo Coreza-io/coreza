@@ -430,3 +430,19 @@ WSS endpoint reaching the backend WebSocket listener. Render's backend hostname
 and `WEBSOCKET_PORT=10001` do not by themselves expose that listener publicly.
 Rebuild the static frontend after changing either URL. This configuration does
 not deploy services or provision TLS/WebSocket ingress.
+
+### Troubleshooting Supabase CLI link failures
+
+The pinned CLI 3.0.0 link step does not check the database password. A link
+failure now reports a safe diagnostic category (npm/cache, CLI launch,
+authorization, project status, network/TLS, local files, configuration, API
+response or unknown). Retry linking the same project or stop and reauthenticate;
+re-entering the database password is only relevant to subsequent database
+connection verification. Never reset the password or delete/recreate a project
+just because linking fails. Keep the provisioning record when retrying.
+
+Noninteractive CLI stdout/stderr are drained into bounded memory and classified;
+only fixed diagnostic messages are displayed, not raw subprocess output that
+may include secrets. An unknown category means the precise cause is not known,
+not that the password is incorrect. Report the category, operation, exit code
+and OS/version; do not share PATs, passwords or connection strings.

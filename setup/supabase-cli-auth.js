@@ -38,7 +38,7 @@ function cliEnvironment(directory) {
   };
 }
 
-async function runSupabaseCommand(root, operation, args, { signal, accessToken, password, stage } = {}) {
+async function runSupabaseCommand(root, operation, args, { signal, accessToken, password, stage, onDiagnostic } = {}) {
   signal?.throwIfAborted();
   return withCliHome(root, operation, async home => {
     signal?.throwIfAborted();
@@ -51,8 +51,8 @@ async function runSupabaseCommand(root, operation, args, { signal, accessToken, 
     const globals = operation === "version" ? [] : ["--profile", "supabase", "--workdir", "."];
     const npxArgs = [operation === "version" ? "--yes" : "--no", CLI_PACKAGE, ...globals, ...args];
     if (accessToken !== undefined) env.SUPABASE_ACCESS_TOKEN = accessToken;
-    if (password !== undefined) env.SUPABASE_DB_PASSWORD = password;
-    return runSetupCli(npxArgs, { ...COMMANDS[operation], home, cwd, env, signal });
+    if ((operation === "list" || operation === "push") && password !== undefined) env.SUPABASE_DB_PASSWORD = password;
+    return runSetupCli(npxArgs, { ...COMMANDS[operation], home, cwd, env, signal, onDiagnostic });
   });
 }
 

@@ -171,3 +171,55 @@ test("recovery removes verified inactive homes and preserves ambiguous or unrela
   await assert.rejects(withCliHome(scratch, "version", () => assert.fail("unexpected work")), /Could not verify ownership/);
   assert.ok(fs.existsSync(ambiguous));
 });
+
+
+test("CLI diagnostics return only fixed categories even when output contains secrets", () => {
+  const { createCliDiagnostics } = require("../supabase-cli-diagnostics");
+  for (const [output, category] of [
+    ["npm error npx canceled due to missing packages and no YES option", "cli-cache"],
+    ["Authorization failed for the access token and project ref pair", "api-auth"],
+    ["password authentication failed for user postgres", "database-auth"],
+    ["connect ECONNREFUSED", "network"],
+    ["Access is denied.", "local-files"],
+    ["Anon key not found.", "project-state"],
+    ["unknown flag --workdir", "cli-config"],
+    ["unrecognized provider response", "unknown"],
+  ]) {
+    const capture = createCliDiagnostics();
+    capture.stderr(Buffer.from(output + " sbp_synthetic_secret postgres://user:password@host/db"));
+    const result = capture.finish();
+    assert.equal(result.category, category);
+    assert.doesNotMatch(JSON.stringify(result), /sbp_synthetic_secret|postgres:\/\/user|user:password/);
+  }
+});
+
+test("link failure does not prompt for a database password; list failure can", async t => {
+  const CorezaSetup = require("../setup");
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-link-retry-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(scratch, "supabase", ".temp"), { recursive: true });
+  fs.writeFileSync(path.join(scratch, "supabase", ".temp", "project-ref"), project);
+  const setup = new CorezaSetup();
+  setup.projectRoot = scratch;
+  setup.config.projectId = project;
+  let links = 0;
+  let lists = 0;
+  let passwords = 0;
+  setup.runOrThrow = async (_label, operation) => {
+    if (operation === "link" && ++links === 1) throw Object.assign(new Error("link failed"), { cliOperation: "link", cliDiagnostic: "api-auth" });
+    if (operation === "list" && ++lists === 1) throw Object.assign(new Error("list failed"), { cliOperation: "list", cliDiagnostic: "database-auth" });
+  };
+  setup.collectDatabasePassword = async () => { passwords++; };
+  setup.ui = { signal: new AbortController().signal, ask: async (_label, { options }) => {
+    if (links === 1) {
+      assert.ok(!options.some(option => option.value === "password"));
+      return "retry";
+    }
+    assert.ok(options.some(option => option.value === "password"));
+    return "password";
+  } };
+  assert.equal(await setup.verifySupabaseConnection(), project);
+  assert.equal(links, 2);
+  assert.equal(lists, 2);
+  assert.equal(passwords, 1);
+});

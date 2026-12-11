@@ -2,6 +2,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { setTimeout: sleep } = require("node:timers/promises");
 const { groupStopped, processIdentity } = require("./supabase-cli-home");
+const { createCliDiagnostics } = require("./supabase-cli-diagnostics");
 
 const windows = process.platform === "win32";
 const STOP_TIMEOUT = 5_000;
@@ -41,7 +42,7 @@ function safeNpxCommand(args) {
   return windows ? [path.join(system32(), "cmd.exe"), ["/d", "/s", "/c", `"npx.cmd ${args.join(" ")}"`]] : ["npx", args];
 }
 
-async function runSetupCli(args, { home, label, cwd, env, signal, timeout, interactive = false }) {
+async function runSetupCli(args, { home, label, cwd, env, signal, timeout, interactive = false, onDiagnostic }) {
   signal?.throwIfAborted();
   const [executable, argv] = safeNpxCommand(args);
   const terminal = interactive && !windows ? spawnSync("stty", ["-g"], {
@@ -53,10 +54,11 @@ async function runSetupCli(args, { home, label, cwd, env, signal, timeout, inter
 
   home.starting();
   let child;
+  const diagnostics = interactive ? undefined : createCliDiagnostics();
   try {
     signal?.throwIfAborted();
     child = spawn(executable, argv, {
-      cwd, env, stdio: interactive ? "inherit" : "ignore",
+      cwd, env, stdio: interactive ? "inherit" : ["ignore", "pipe", "pipe"],
       detached: !windows, windowsVerbatimArguments: windows, windowsHide: !interactive,
     });
   } catch (error) {
@@ -65,6 +67,8 @@ async function runSetupCli(args, { home, label, cwd, env, signal, timeout, inter
     throw new Error(`Could not launch Supabase CLI for ${label}.`);
   }
 
+  child.stdout?.on("data", chunk => diagnostics.stdout(chunk));
+  child.stderr?.on("data", chunk => diagnostics.stderr(chunk));
   try {
     const result = await new Promise(resolve => {
       let identity;
@@ -85,8 +89,13 @@ async function runSetupCli(args, { home, label, cwd, env, signal, timeout, inter
       function stop(reason) {
         if (settled || stopTimer) return;
         failure = reason;
-        if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-        stopConfirmed = stopTree(child.pid, identity);
+        // Pipes can remain open after a wrapper exits if a descendant is still alive.
+        // Keep shutdown bounded and preserve the home when the tree cannot be confirmed.
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          stopConfirmed = stopTree(child.pid, identity);
+        } else if (child.pid && windows) {
+          stopConfirmed = false;
+        }
         stopTimer = setTimeout(() => finish(false), STOP_TIMEOUT);
       }
       const abort = () => stop(signal.reason);
@@ -109,6 +118,8 @@ async function runSetupCli(args, { home, label, cwd, env, signal, timeout, inter
 
     if (!result.ended || (windows && !result.stopConfirmed) ||
         (!windows && child.pid && !await waitForGroup(child.pid))) {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       child.unref();
       const error = new Error(`The Supabase CLI process for ${label} may still be running.`);
       error.cliStopReason = result.failure?.message;
@@ -117,8 +128,10 @@ async function runSetupCli(args, { home, label, cwd, env, signal, timeout, inter
     home.stopped();
     if (result.failure) throw result.failure;
     signal?.throwIfAborted();
+    if (result.code !== 0 && diagnostics) onDiagnostic?.(diagnostics.finish());
     return result.code;
   } finally {
+    diagnostics?.finish();
     if (terminal && spawnSync("stty", [terminal.stdout.trim()], {
       cwd, env, stdio: ["inherit", "ignore", "ignore"], timeout: 2_000,
     }).status !== 0) {

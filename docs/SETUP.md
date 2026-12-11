@@ -11,7 +11,9 @@ The installer hides credential input. For noninteractive setup, supply missing
 values through the process environment or the optional root `.env.setup.local`.
 Setup stops if frontend, backend, market-stream, local setup, or CLI link
 settings point to different hosted projects. Review and align those settings
-before rerunning the installer.
+before rerunning the installer. Setup prepares the service env files in memory
+and publishes them only after the database contract passes. An existing history
+spool or freshly bootstrapped database also requires the archive contract.
 
 The personal access token and database password authorize setup commands. The
 installer saves them only when `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=true`

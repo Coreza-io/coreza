@@ -19,7 +19,8 @@ function isPersonalAccessToken(token) {
 }
 
 function retryDelay(value, attempt, now, random) {
-  const delayMs = value && (/^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now());
+  if (value && /^\d+$/.test(value)) return Number(value) * 1000;
+  const delayMs = value && Date.parse(value) - now();
   return Number.isFinite(delayMs) ? Math.max(0, delayMs) : 250 * 2 ** attempt + Math.floor(random() * 100);
 }
 
@@ -33,6 +34,10 @@ function preflightError(status) {
   }
 }
 
+function invalidPreflightResponse() {
+  return new Error("Unrecognized database preflight response; refusing schema changes.");
+}
+
 function createSupabaseManagement(accessToken, { fetchImpl = fetch, sleep = delay, now = Date.now, random = Math.random } = {}) {
   if (!isPersonalAccessToken(accessToken)) throw new Error("A Supabase personal access token starting with sbp_ is required.");
 
@@ -42,6 +47,7 @@ function createSupabaseManagement(accessToken, { fetchImpl = fetch, sleep = dela
       const endpoint = `${ORIGIN}/v1/projects/${projectRef(ref)}/database/query/read-only`;
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
         let response;
+        let rows;
         try {
           response = await fetchImpl(endpoint, {
             method: "POST",
@@ -50,7 +56,9 @@ function createSupabaseManagement(accessToken, { fetchImpl = fetch, sleep = dela
             body: JSON.stringify({ query }),
             signal: AbortSignal.timeout(30_000),
           });
-        } catch {
+          if (response.ok) rows = await response.json();
+        } catch (error) {
+          if (error instanceof SyntaxError) throw invalidPreflightResponse();
           if (attempt === MAX_ATTEMPTS - 1) {
             throw new Error("Database preflight could not reach the Supabase Management API.");
           }
@@ -69,12 +77,11 @@ function createSupabaseManagement(accessToken, { fetchImpl = fetch, sleep = dela
           continue;
         }
 
-        const rows = await response.json().catch(() => null);
         const state = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
         const names = value => Array.isArray(value) && value.every(name => typeof name === "string" && name.length > 0);
         if (!state || !Number.isSafeInteger(state.public_objects) || state.public_objects < 0 ||
             typeof state.history_present !== "boolean" || !names(state.missing) || !names(state.archive_missing)) {
-          throw new Error("Unrecognized database preflight response; refusing schema changes.");
+          throw invalidPreflightResponse();
         }
         return state;
       }

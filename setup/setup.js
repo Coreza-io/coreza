@@ -32,9 +32,12 @@ class CorezaSetup {
       await this.checkPrerequisites();
       await this.installDependencies();
       await this.collectSupabaseCredentials();
+      const initialState = await this.inspectDatabase();
       await this.generateEncryptionKey();
-      await this.setupEnvironmentFiles();
-      await this.runSupabaseCli();
+      const environment = await this.prepareEnvironmentFiles();
+      environment.assertUnchanged();
+      await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
+      environment.publish();
       await this.checkAndStartRedis();
       await this.validateSetup();
       this.retainSupabaseCredentials();
@@ -47,6 +50,10 @@ class CorezaSetup {
       delete this.config.supabaseAccessToken;
       delete this.config.supabaseDbPassword;
       this.setupLocalSnapshot = undefined;
+      this.frontendEnvSnapshot = undefined;
+      this.backendEnvSnapshot = undefined;
+      this.streamEnvSnapshot = undefined;
+      this.loadedExistingCredentials = false;
       closeQuestions();
     }
   }
@@ -153,7 +160,8 @@ class CorezaSetup {
     if (this.loadedExistingCredentials) return;
 
     const { readEnv } = require("./backendEnv");
-    const { values: frontendEnv } = readEnv(path.join(this.projectRoot, ".env"), false);
+    this.frontendEnvSnapshot = readEnv(path.join(this.projectRoot, ".env"), false);
+    const frontendEnv = this.frontendEnvSnapshot.values;
     this.backendEnvSnapshot = readEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
@@ -165,7 +173,8 @@ class CorezaSetup {
       const literal = /^SUPABASE_DB_PASSWORD=(.*)$/m.exec(this.setupLocalSnapshot.contents)?.[1]?.trim();
       if (literal) setupLocal.SUPABASE_DB_PASSWORD = literal.replace(/^"(.*)"$/, "$1");
     }
-    const { values: streamEnv } = readEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
+    this.streamEnvSnapshot = readEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
+    const streamEnv = this.streamEnvSnapshot.values;
 
     const pick = (...candidates) =>
       candidates.find((c) => typeof c === "string" && c.trim().length > 0);
@@ -315,8 +324,8 @@ class CorezaSetup {
     console.log("✅ Encryption key generated");
   }
 
-  async setupEnvironmentFiles() {
-    console.log("\n📝 Setting up environment files...");
+  async prepareEnvironmentFiles() {
+    console.log("\n📝 Preparing environment files...");
 
     const frontendTemplate = `# === React App Config ===
 # Format: http://host:port or https://host; backend HTTP base URL.
@@ -333,11 +342,11 @@ VITE_WS_URL=ws://localhost:8081
 VITE_INACTIVITY_TIMEOUT=600000
 `;
 
-    const { readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv, validateHistory } = require("./backendEnv");
+    const { readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishPrivateEnv, assertEnvUnchanged, validateHistory } = require("./backendEnv");
     const { provisionHistory } = require("./historyProvisioning");
     const frontendFile = path.join(this.projectRoot, ".env");
-    const { contents: existingFrontendEnv } = readEnv(frontendFile, false);
-    const frontendEnv = renderEnv(existingFrontendEnv || frontendTemplate, {
+    const frontendSnapshot = this.frontendEnvSnapshot ?? readEnv(frontendFile, false);
+    const frontendEnv = renderEnv(frontendSnapshot.contents || frontendTemplate, {
       VITE_SUPABASE_URL: this.config.supabaseUrl,
       VITE_SUPABASE_PROJECT_ID: this.config.projectId,
       VITE_SUPABASE_PUBLISHABLE_KEY: this.config.supabasePublishableKey,
@@ -366,7 +375,7 @@ VITE_INACTIVITY_TIMEOUT=600000
 
     const streamRoot = path.join(backendRoot, "market-stream-service");
     const streamFile = path.join(streamRoot, ".env");
-    const streamSnapshot = readEnv(streamFile);
+    const streamSnapshot = this.streamEnvSnapshot ?? readEnv(streamFile);
     const streamUpdates = {
       SUPABASE_URL: this.config.supabaseUrl,
       SUPABASE_SECRET_KEY: this.config.supabaseSecretKey,
@@ -383,12 +392,25 @@ VITE_INACTIVITY_TIMEOUT=600000
       streamUpdates,
     );
 
-    publishBackendEnv(backendEnvFile, snapshot, backendEnv);
-    history?.complete();
-    this.status.historyProvisioned = Boolean(history);
-    if (frontendEnv !== existingFrontendEnv) fs.writeFileSync(frontendFile, frontendEnv);
-    if (streamEnv !== streamSnapshot.contents) fs.writeFileSync(streamFile, streamEnv);
-    console.log("✅ Environment files created (secrets redacted in logs)");
+    const files = [
+      [backendEnvFile, snapshot, backendEnv],
+      [frontendFile, frontendSnapshot, frontendEnv],
+      [streamFile, streamSnapshot, streamEnv],
+    ];
+    const assertUnchanged = () => {
+      for (const [file, before] of files) assertEnvUnchanged(file, before);
+    };
+    return {
+      requiresArchiveContract: Boolean(history || (snapshot.values.BACKTEST_HISTORY_SPOOL_DIR && snapshot.values.BACKTEST_HISTORY_SPOOL_ID)),
+      assertUnchanged,
+      publish: () => {
+        assertUnchanged();
+        for (const [file, before, contents] of files) publishPrivateEnv(file, before, contents);
+        history?.complete();
+        this.status.historyProvisioned = Boolean(history);
+        console.log("✅ Environment files created (secrets redacted in logs)");
+      },
+    };
   }
 
   retainSupabaseCredentials() {
@@ -441,18 +463,18 @@ VITE_INACTIVITY_TIMEOUT=600000
     return createSupabaseManagement(this.config.supabaseAccessToken).inspectDatabase(this.config.projectId, query);
   }
 
-  verifyDatabaseContract(state) {
+  verifyDatabaseContract(state, requiresArchiveContract) {
     if (state.missing.length) {
       throw new Error(`Database schema is not current: ${state.missing.join(", ")}. Follow docs/SETUP.md for an existing-project upgrade. Migration history was not repaired or rewritten.`);
     }
-    if ((this.status.historyProvisioned || this.status.migrated) && state.archive_missing.length) {
+    if (requiresArchiveContract && state.archive_missing.length) {
       throw new Error(`Database history archive contract is missing: ${state.archive_missing.join(", ")}. See docs/SETUP.md for the explicit archive upgrade.`);
     }
     this.status.schemaVerified = true;
     console.log("✅ Current database contract verified");
   }
 
-  async runSupabaseCli() {
+  async runSupabaseCli(initialState, requiresArchiveContract) {
     console.log("\n🏗️  Configuring Supabase...");
     const template = fs.readFileSync(path.join(this.projectRoot, "supabase", "config.template.toml"), "utf8");
     const config = template.replace(/\{\{PROJECT_ID\}\}/g, this.config.projectId);
@@ -464,9 +486,8 @@ VITE_INACTIVITY_TIMEOUT=600000
     );
     this.status.linked = true;
 
-    const state = await this.inspectDatabase();
-    if (state.public_objects > 0 || state.history_present) {
-      this.verifyDatabaseContract(state);
+    if (initialState.public_objects > 0 || initialState.history_present) {
+      this.verifyDatabaseContract(await this.inspectDatabase(), requiresArchiveContract);
       console.log("Existing project: schema and migration history left unchanged. See docs/SETUP.md for upgrades.");
       return;
     }
@@ -499,7 +520,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         workDir,
       );
       this.status.migrated = true;
-      this.verifyDatabaseContract(await this.inspectDatabase());
+      this.verifyDatabaseContract(await this.inspectDatabase(), true);
     } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
     }

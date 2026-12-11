@@ -232,5 +232,5 @@ function publishPrivateEnv(file, snapshot, rendered, { replaceUnchanged = false 
 
 module.exports = {
   readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv: publishPrivateEnv, publishPrivateEnv, validateHistory,
-  openPrivateTemp, retiredHistoryKeys,
+  openPrivateTemp, assertEnvUnchanged, retiredHistoryKeys,
 };

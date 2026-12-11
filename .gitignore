@@ -24,7 +24,7 @@ __pycache__/
 .venv*/
 .env
 coreza-backend/.env
-coreza-backend/.env.setup.tmp
+.env.setup.tmp
 coreza-backend/.backtest-history-provisioning.json
 coreza-backend/.backtest-history-provisioning.json.*.tmp
 *.egg-info

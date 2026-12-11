@@ -479,3 +479,66 @@ test("editor startup records become inactive when their requesting process is go
   assert.equal(requestActive(root, record), false);
   clearRequests(root, record);
 });
+
+
+test("editor bridge creates exactly two terminals in the originating window and does not replay", async t => {
+  const { startBridge } = require("../vscode-bridge/extension");
+  const { queueRequests, clearRequests } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-editor-bridge-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "setup"));
+  fs.writeFileSync(path.join(root, "setup", "launch-services.js"), "");
+  const terminalPid = process.pid === 456 ? 457 : 456;
+  const record = queueRequests(root, Date.now(), {
+    version: 2, callerPid: process.pid, terminalPids: [terminalPid], node: process.execPath,
+  });
+  const launches = [];
+  const state = new Map();
+  let prompts = 0;
+  const context = { subscriptions: [], workspaceState: {
+    get: key => state.get(key), update: async (key, value) => { state.set(key, value); },
+  } };
+  const vscode = {
+    env: {},
+    workspace: { isTrusted: true, workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }] },
+    window: { terminals: [{ processId: Promise.resolve(terminalPid) }],
+      showWarningMessage: async () => { prompts++; return "Allow this workspace"; },
+      createTerminal: options => { launches.push(options); return { show() {} }; },
+    },
+    commands: { registerCommand: () => ({ dispose() {} }) },
+  };
+  const wrong = startBridge(context, vscode, { poll: false, getParents: async () => [999] });
+  await wrong.scan();
+  assert.equal(launches.length, 0);
+  assert.equal(prompts, 0);
+  const right = startBridge(context, vscode, { poll: false, getParents: async () => [terminalPid] });
+  await right.scan();
+  await right.scan();
+  assert.equal(prompts, 1);
+  assert.deepEqual(launches.map(item => item.name), ["Coreza Backend", "Coreza Market Stream"]);
+  assert.deepEqual(launches.map(item => item.shellArgs.slice(-2)), [["--requested-service", "backend"], ["--requested-service", "market-stream"]]);
+  assert.ok(launches.every(item => item.strictEnv && item.cwd === root));
+  clearRequests(root, record);
+  await right.scan();
+  assert.equal(launches.length, 2);
+});
+
+test("editor bridge does not create terminals after the launch batch is cancelled during approval", async t => {
+  const { startBridge } = require("../vscode-bridge/extension");
+  const { queueRequests, clearRequests } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-editor-cancel-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "setup"));
+  fs.writeFileSync(path.join(root, "setup", "launch-services.js"), "");
+  const terminalPid = process.pid === 456 ? 457 : 456;
+  const record = queueRequests(root, Date.now(), {
+    version: 2, callerPid: process.pid, terminalPids: [terminalPid], node: process.execPath,
+  });
+  const context = { subscriptions: [], workspaceState: { get: () => undefined, update: async () => assert.fail("Cancelled request must not persist approval") } };
+  const vscode = { env: {}, workspace: { isTrusted: true, workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }] },
+    window: { terminals: [{ processId: Promise.resolve(terminalPid) }],
+      showWarningMessage: async () => { clearRequests(root, record); return "Allow this workspace"; },
+      createTerminal: () => assert.fail("Cancelled request must not create terminal") },
+    commands: { registerCommand: () => ({ dispose() {} }) } };
+  await startBridge(context, vscode, { poll: false, getParents: async () => [terminalPid] }).scan();
+});

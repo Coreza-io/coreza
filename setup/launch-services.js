@@ -157,8 +157,8 @@ async function launchServices(root, { signal, progress = () => {}, approveBridge
   signal?.throwIfAborted();
   const request = queueRequests(root, Date.now(), editor);
   const controller = new AbortController();
-  const relayAbort = () => controller.abort(signal.reason);
   const upstream = signal;
+  const relayAbort = () => controller.abort(upstream.reason);
   upstream?.addEventListener("abort", relayAbort, { once: true });
   if (upstream?.aborted) relayAbort();
   signal = controller.signal;

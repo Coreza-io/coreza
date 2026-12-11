@@ -32,8 +32,8 @@ function terminalEnv(node, source = process.env) {
   env[key] = path.dirname(node) + path.delimiter + (env[key] || "");
   return env;
 }
-function activate(context) {
-  const vscode = require("vscode");
+function activate(context) { startBridge(context, require("vscode")); }
+function startBridge(context, vscode, { getParents = parentPids, poll = true } = {}) {
   // Only local desktop, trusted workspaces. Never open a window, switch a
   // workspace, run a shell command in an existing terminal, or bypass trust.
   if (vscode.env.remoteName) return;
@@ -63,7 +63,7 @@ function activate(context) {
         // resolve the live caller's ancestry and compare against this window.
         let verification = verified.get(keyForBatch);
         if (!verification || verification.until < Date.now()) {
-          const liveParents = await parentPids(record.editor.callerPid);
+          const liveParents = await getParents(record.editor.callerPid);
           verification = { liveParents, until: Date.now() + 3000, expires: record.createdAt + TTL };
           verified.set(keyForBatch, verification);
         }
@@ -88,7 +88,7 @@ function activate(context) {
           // The user may have responded after the installer timed out.
           const fresh = read(marker);
           if (!validEditorRequest(fresh, pids) || fresh.batch !== record.batch ||
-              !alive(fresh.editor.callerPid) || fresh.editor.node !== record.editor.node) continue;
+              !alive(fresh.editor.callerPid) || fresh.editor.callerPid !== record.editor.callerPid || fresh.editor.node !== record.editor.node) continue;
           await context.workspaceState.update(approvalKey, record.editor.node);
         }
         for (const [id, title] of ids) {
@@ -116,13 +116,14 @@ function activate(context) {
       // bounded acknowledgement timeout if an editor cannot create terminals.
     } finally { busy = false; }
   }
-  const interval = setInterval(() => void scan(), 750);
+  const interval = poll ? setInterval(() => void scan(), 750) : undefined;
   context.subscriptions.push({ dispose() { clearInterval(interval); } },
     vscode.commands.registerCommand("corezaTerminalBridge.activate", async () => {
       if (!vscode.workspace.isTrusted) return;
       await scan();
       vscode.window.showInformationMessage("Coreza Terminal Bridge is active in this window. Run node setup/setup.js --start-services from its integrated terminal.");
     }));
-  void scan();
+  if (poll) void scan();
+  return { scan };
 }
-module.exports = { activate, validEditorRequest, terminalEnv };
+module.exports = { activate, startBridge, validEditorRequest, terminalEnv };

@@ -78,9 +78,10 @@ configure the local app or a trusted hosted HTTPS broker.
 
 ### Automatic and Advanced setup
 
-For a new hosted project, choose **Automatic** at the prompt or set
-`COREZA_SETUP_SUPABASE_MODE=automatic`. Provide a Supabase personal access token
-and a database password you choose. Coreza requires at least 12 characters and
+The browser wizard obtains setup authorization through CLI login and offers
+existing/new project selection. In terminal setup, choose **Automatic** at the
+prompt or set `COREZA_SETUP_SUPABASE_MODE=automatic` and supply a PAT.
+For a new project, provide a database password you choose. Coreza requires at least 12 characters and
 three of uppercase, lowercase, number and symbol for a new password. The wizard
 asks you to confirm a password entered interactively. You choose an organization
 and a currently available region. Setup asks before creating an organization,
@@ -93,8 +94,7 @@ smallest default compute do not establish the final price. Setup requests the
 smallest default compute and keeps the organization's current plan. A result
 with zero visible organizations can also indicate limited token scope.
 
-**Advanced** remains the default while release verification is pending and is
-the maintenance path for a configured project. Supply the existing project ref
+**Advanced** is the terminal maintenance path for a configured project. Supply the existing project ref
 or hosted URL, publishable and secret keys, PAT, and current database password.
 If a project was confirmed by Automatic setup but key discovery is unavailable,
 use `COREZA_SETUP_SUPABASE_MODE=advanced` to supply keys for that same project.
@@ -122,8 +122,9 @@ use Advanced for a manually created project or explicitly provide a suitable PAT
 after reviewing its access. The provider documents [PAT permissions](https://supabase.com/docs/guides/platform/personal-access-tokens)
 and the [Management API](https://supabase.com/docs/reference/api/introduction).
 
-The automatic installer remains opt-in pending disposable hosted-project,
-Windows/Linux, and restart verification. See the [release gates](plans/supabase-automated-setup-remaining-phases.md#9-verification-and-release-gates).
+The browser wizard is the recommended interactive installer. Terminal automatic
+provisioning remains explicit; cross-platform and restart verification remain
+release gates. See the [release gates](plans/supabase-automated-setup-remaining-phases.md#9-verification-and-release-gates).
 
 The installer hides credential input. For noninteractive setup, supply missing
 values through the process environment or the optional root `.env.setup.local`.
@@ -133,6 +134,29 @@ before rerunning the installer. Setup prepares the service env files in memory
 and publishes them only after the database contract passes. The archive contract
 is required for a freshly bootstrapped database, a configured history spool,
 or `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`, including cleanup without a spool.
+
+### Advanced environment variable reference
+
+The recommended browser wizard obtains these values automatically or prompts
+for the database password. You do not need to manually collect API keys or
+create a PAT for normal wizard installation. The following reference is for
+manual/headless setup and maintenance only. Replace `YOUR_PROJECT_REF` in
+dashboard links with your project reference.
+
+| Variable | Where it is used | Required format / notes | Where to get it |
+| --- | --- | --- | --- |
+| `VITE_SUPABASE_URL` / `SUPABASE_URL` | Frontend + backend runtime | `https://<project-ref>.supabase.co` | [Project Settings → General](https://supabase.com/dashboard/project/YOUR_PROJECT_REF/settings/general): use the project reference to form the hosted project URL. |
+| `VITE_SUPABASE_PROJECT_ID` / `SUPABASE_PROJECT_ID` | Frontend + backend + setup | Derived from Supabase URL project ref | [Project Settings → General](https://supabase.com/dashboard/project/YOUR_PROJECT_REF/settings/general): copy the Project ID/reference. |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_PUBLISHABLE_KEY` | Frontend + backend runtime | Must start with `sb_publishable_` | [Project Settings → API Keys](https://supabase.com/dashboard/project/YOUR_PROJECT_REF/settings/api-keys): copy the Publishable key. |
+| `SUPABASE_SECRET_KEY` | Backend + market-stream runtime | Secret key (backend-only; no prefix requirement) | [Project Settings → API Keys](https://supabase.com/dashboard/project/YOUR_PROJECT_REF/settings/api-keys): copy or create a Secret key. |
+| `SUPABASE_ACCESS_TOKEN` | Setup-only CLI auth (environment or optional `.env.setup.local`) | Must start with `sbp_` (Supabase account access token) | [Account → Access Tokens](https://supabase.com/dashboard/account/tokens): generate a personal access token. |
+| `SUPABASE_DB_PASSWORD` | Setup-only CLI migrations (environment or optional `.env.setup.local`) | Postgres DB password required for non-interactive `supabase db push` | Use the database password saved when creating the project. |
+| `COREZA_ENCRYPTION_KEY` | Backend + market-stream runtime | Auto-generated by setup if missing | Generated locally by setup; keep the existing value on subsequent installs. |
+| `REDIS_QUEUE_URL`, `REDIS_CACHE_URL` | Backend + market-stream runtime | Defaults to `redis://localhost:6379` | Your local Redis instance or your Redis provider's connection details. |
+
+> `SUPABASE_ACCESS_TOKEN` is an account access token, not a publishable,
+> anon, service-role or secret API key. An existing encryption key must be
+> preserved when adopting a database with encrypted credentials.
 
 ### Setup credentials
 

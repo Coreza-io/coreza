@@ -8,6 +8,7 @@ const IDS = ["frontend", "backend", "market-stream"];
 const REQUEST_TTL = 10 * 60_000;
 const requestFile = (root, id) => path.join(root, ".coreza-service-request-" + id);
 const lockFile = (root, id) => path.join(root, ".coreza-service-lock-" + id);
+const batchFile = root => path.join(root, ".coreza-service-request-batch");
 const validId = id => IDS.includes(id);
 const validUuid = value => typeof value === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
 function readRecord(file) {
@@ -28,9 +29,25 @@ function removeOwned(file, expected) {
 function validRequest(record) {
   return record && validUuid(record.batch) && Number.isSafeInteger(record.createdAt);
 }
+function requestActive(root, record, now = Date.now()) {
+  if (!validRequest(record)) return false;
+  const age = now - record.createdAt;
+  return age >= 0 && age <= REQUEST_TTL && sameRecord(batchFile(root), record);
+}
 function queueRequests(root, now = Date.now()) {
   const record = { batch: randomUUID(), createdAt: now };
   const created = [];
+  const marker = batchFile(root);
+  // Publish the exclusive batch marker before queueing any requests. An
+  // interrupted launch is deliberately not reclaimed while still current.
+  const oldBatch = readRecord(marker);
+  if (oldBatch) {
+    if (!validRequest(oldBatch)) throw new Error("Invalid startup batch record.");
+    if (now - oldBatch.createdAt <= REQUEST_TTL) throw new Error("An earlier startup request is pending. Finish that startup or wait for it to expire.");
+    removeOwned(marker, oldBatch);
+  }
+  try { fs.writeFileSync(marker, JSON.stringify(record), { flag: "wx", mode: 0o600 }); }
+  catch (error) { if (error.code === "EEXIST") throw new Error("Another Coreza startup is pending."); throw error; }
   try {
     for (const id of IDS) {
       if (fs.existsSync(lockFile(root, id))) throw new Error("A Coreza service lock already exists for " + id + ". Stop existing services and inspect the lock before retrying.");
@@ -46,11 +63,14 @@ function queueRequests(root, now = Date.now()) {
     }
     return record;
   } catch (error) {
+    removeOwned(marker, record);
     for (const file of created) removeOwned(file, record);
     throw error;
   }
 }
 function clearRequests(root, record) {
+  // Invalidate already claimed requests before removing remaining files.
+  removeOwned(batchFile(root), record);
   for (const id of IDS) removeOwned(requestFile(root, id), record);
 }
 function consumeRequest(root, id, now = Date.now()) {
@@ -64,8 +84,7 @@ function consumeRequest(root, id, now = Date.now()) {
   try {
     const record = readRecord(claimed);
     if (!validRequest(record)) throw new Error("Invalid startup request.");
-    const age = now - record.createdAt;
-    return age >= 0 && age <= REQUEST_TTL ? record : null;
+    return requestActive(root, record, now) ? record : null;
   } finally { fs.unlinkSync(claimed); }
 }
 function pidAlive(pid) {
@@ -219,4 +238,4 @@ async function waitForServices(root, ports, batch, { signal, progress = () => {}
   } while (Date.now() < deadline);
   throw new Error("Startup not confirmed for " + missing.join(", ") + ". Check the service terminals; the frontend was not opened.");
 }
-module.exports = { queueRequests, consumeRequest, clearRequests, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };
+module.exports = { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };

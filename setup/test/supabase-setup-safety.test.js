@@ -375,7 +375,7 @@ test("wizard defaults directly to CLI consent even with saved alternative creden
 
 
 test("launch requests are per-service, one-shot and expire", t => {
-  const { queueRequests, consumeRequest, clearRequests } = require("../service-startup");
+  const { queueRequests, consumeRequest, clearRequests, requestActive } = require("../service-startup");
   const { services } = require("../launch-services");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-service-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -387,9 +387,14 @@ test("launch requests are per-service, one-shot and expire", t => {
     assert.deepEqual(consumeRequest(root, service.id, now + 1000), first);
     assert.equal(consumeRequest(root, service.id, now + 1000), null);
   }
+  clearRequests(root, first);
   const second = queueRequests(root, now);
   assert.equal(consumeRequest(root, "backend", now + 11 * 60_000), null);
+  const claimed = consumeRequest(root, "frontend", now);
+  assert.deepEqual(claimed, second);
+  assert.equal(requestActive(root, claimed, now), true);
   clearRequests(root, second);
+  assert.equal(requestActive(root, claimed, now), false);
   assert.equal(consumeRequest(root, "frontend", now), null);
 });
 

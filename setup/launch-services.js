@@ -2,7 +2,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
 const { spawn, spawnSync } = require("node:child_process");
-const { queueRequests, consumeRequest, clearRequests, acquireServiceLock, verifyRedis, waitForServices, acknowledged, serviceReadiness } = require("./service-startup");
+const { processIdentity, groupStopped } = require("./supabase-cli-home");
+const { stopTree, waitForGroup } = require("./setup-child-process");
+const { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, verifyRedis, waitForServices, acknowledged, serviceReadiness } = require("./service-startup");
 
 const services = [
   { id: "frontend", title: "Coreza Frontend", directory: "." },
@@ -141,8 +143,10 @@ async function openFrontend(port, root, env) {
   const url = "http://localhost:" + port;
   if (process.platform === "win32") {
     const executable = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "rundll32.exe");
-    await detachedLaunch(executable, ["url.dll,FileProtocolHandler", url], { cwd: root, env });
-  } else await detachedLaunch(process.platform === "darwin" ? "/usr/bin/open" : "xdg-open", [url], { cwd: root, env });
+    shortLaunch(executable, ["url.dll,FileProtocolHandler", url], { cwd: root, env, windowsHide: true });
+  } else {
+    shortLaunch(process.platform === "darwin" ? "/usr/bin/open" : "xdg-open", [url], { cwd: root, env });
+  }
 }
 
 async function launchServices(root, { signal, progress = () => {} } = {}) {
@@ -206,38 +210,81 @@ async function runService(id, requested) {
     selected = id === "frontend" ? ports.slice(0, 1) : id === "backend" ? ports.slice(1, 3) : ports.slice(3);
     if (id !== "frontend") await verifyRedis(root, undefined, [id]);
     for (const [name, port] of selected) await ensureFreePort(name, port);
+    // A claimed request can be cancelled while Redis/ports are checked. Do
+    // not turn a cancelled automatic request into a standalone launch.
+    if (pending && !requestActive(root, pending)) {
+      console.log("The startup request was cancelled or expired before launch. Run the service task again to start explicitly.");
+      return;
+    }
     const windows = process.platform === "win32";
     const command = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe") : "npm";
     const npmArgs = id === "frontend" ? ["run", "dev", "--", "--strictPort"] : ["run", "dev"];
     const args = windows ? ["/d", "/s", "/c", '"npm.cmd ' + npmArgs.join(" ") + '"'] : npmArgs;
-    child = spawn(command, args, { cwd: path.resolve(root, service.directory), env, stdio: "inherit",
-      windowsVerbatimArguments: windows, windowsHide: true });
-    // Keep the exclusive service lock throughout the npm process lifetime.
-    // On an uncertain termination, leave it for explicit recovery rather than
-    // starting another worker while an orphan could still be active.
+    child = spawn(command, args, { cwd: path.resolve(root, service.directory), env,
+      // POSIX owns a separate service process group, with logs in the visible
+      // terminal. Ctrl+C is forwarded by the runner. No job-control stdin.
+      stdio: windows ? "inherit" : ["ignore", "inherit", "inherit"],
+      detached: !windows, windowsVerbatimArguments: windows, windowsHide: true });
     release = false;
     const result = await new Promise(resolve => {
       let interruption = false;
       let spawnFailed = false;
-      const interrupt = () => { interruption = true; };
+      let stopConfirmed = false;
+      let identity;
+      let timer;
+      let settled = false;
+      const finish = (code, signal, closed) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.removeListener("SIGINT", interrupt);
+        process.removeListener("SIGTERM", interrupt);
+        resolve({ code, signal, closed, interruption, spawnFailed, stopConfirmed });
+      };
+      const interrupt = () => {
+        if (interruption || settled) return;
+        interruption = true;
+        if (child.pid) {
+          if (windows) {
+            // Windows has no POSIX process groups. Only target the recorded,
+            // identity-checked process tree. An uncertain result retains lock.
+            stopConfirmed = stopTree(child.pid, identity);
+          } else {
+            try { process.kill(-child.pid, "SIGTERM"); }
+            catch (error) { if (error.code === "ESRCH") stopConfirmed = true; }
+          }
+        }
+        timer = setTimeout(() => {
+          if (!windows && child.pid && !groupStopped(child.pid)) {
+            try { process.kill(-child.pid, "SIGKILL"); } catch { /* verify below */ }
+          }
+          // Do not hang forever on a failed or ambiguous shutdown.
+          child.unref();
+          finish(null, "interrupted", false);
+        }, 10_000);
+      };
       process.on("SIGINT", interrupt);
-      // Leave SIGTERM at its default: if the terminal kills the runner, its
-      // lock remains for explicit recovery. Do not trap and ignore SIGTERM.
+      process.on("SIGTERM", interrupt);
       child.once("error", () => { spawnFailed = !child.pid; });
       child.once("spawn", () => {
+        if (windows) identity = processIdentity(child.pid);
         try { lock.started(child.pid, pending?.batch); console.log("Starting " + service.title); }
-        catch { interruption = true; console.error("Could not acknowledge service startup; inspect the terminal and lock."); }
+        catch { console.error("Could not acknowledge service startup; stopping owned process."); interrupt(); }
       });
-      child.once("close", (code, signal) => {
-        process.removeListener("SIGINT", interrupt);
-        resolve({ code, signal, interruption, spawnFailed });
-      });
+      child.once("close", (code, signal) => finish(code, signal, true));
     });
     if (result.spawnFailed) release = true;
-    else if (result.code !== null && !result.signal && !result.interruption) {
-      // A normal npm exit plus free service ports permits reuse. A killed
-      // runner or ambiguous child shutdown retains the lock.
-      try { for (const [name, port] of selected) await ensureFreePort(name, port); release = true; } catch { /* retain */ }
+    else if (result.closed) {
+      // Normal POSIX shutdown (including Ctrl+C) can safely release once the
+      // entire owned process group is gone. Windows interrupted shutdown
+      // additionally requires a successful identity-checked tree stop.
+      const stopped = windows
+        ? (result.interruption ? result.stopConfirmed : result.code !== null && !result.signal)
+        : await waitForGroup(child.pid);
+      if (stopped) {
+        try { for (const [name, port] of selected) await ensureFreePort(name, port); release = true; }
+        catch { /* retain */ }
+      }
     }
     process.exitCode = result.code ?? 1;
   } finally {

@@ -80,18 +80,21 @@ function cliRun(code, args, cwd, env, signal) {
     if (signal?.aborted) abort();
   });
 }
-async function ensureBridge(code, root, env, { signal, approve, progress }) {
-  const listing = await cliRun(code, ["--list-extensions", "--show-versions"], root, env, signal);
+async function ensureBridge(code, root, env, { signal, progress = () => {}, runCli = cliRun } = {}) {
+  const listing = await runCli(code, ["--list-extensions", "--show-versions"], root, env, signal);
   if (listing.split(/\r?\n/).some(line => line.trim().toLowerCase() === (extensionId + "@" + pkg.version).toLowerCase())) return;
-  if (!approve || !await approve()) throw new Error("The local Coreza VS Code terminal bridge was not approved. Installation is complete; services can be started manually.");
+  // Auto-start is the default for the wizard and an explicit --start-services
+  // command. Install only the bundled extension if needed; workspace approval
+  // and VS Code trust/extension policies remain enforced independently.
   signal?.throwIfAborted();
   progress("Installing the local Coreza VS Code terminal bridge…");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-vsix-"));
   let preserve = false;
   try {
     buildVsix(path.join(directory, "coreza-terminal-bridge.vsix"));
-    await cliRun(code, ["--install-extension", "coreza-terminal-bridge.vsix"], directory, env, signal);
-    const confirmed = await cliRun(code, ["--list-extensions", "--show-versions"], root, env, signal);
+    await runCli(code, ["--install-extension", "coreza-terminal-bridge.vsix"], directory, env, signal);
+    signal?.throwIfAborted();
+    const confirmed = await runCli(code, ["--list-extensions", "--show-versions"], root, env, signal);
     if (!confirmed.split(/\r?\n/).some(line => line.trim().toLowerCase() === (extensionId + "@" + pkg.version).toLowerCase())) throw new Error("The local VS Code bridge installation could not be confirmed.");
   } catch (error) {
     preserve = error.bridgeCliUnconfirmed === true;

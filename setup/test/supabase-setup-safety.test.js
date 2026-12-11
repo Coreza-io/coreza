@@ -542,3 +542,43 @@ test("editor bridge does not create terminals after the launch batch is cancelle
     commands: { registerCommand: () => ({ dispose() {} }) } };
   await startBridge(context, vscode, { poll: false, getParents: async () => [terminalPid] }).scan();
 });
+
+
+test("local terminal bridge is installed automatically when missing and reused when present", async t => {
+  const { ensureBridge } = require("../vscode-terminal-bridge");
+  const pkg = require("../vscode-bridge/package.json");
+  const installed = pkg.publisher + "." + pkg.name + "@" + pkg.version;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-auto-bridge-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const calls = [];
+  let present = false;
+  let temporary;
+  const runCli = async (_code, args, cwd) => {
+    calls.push(args[0]);
+    if (args[0] === "--list-extensions") return present ? installed + "\n" : "";
+    assert.deepEqual(args, ["--install-extension", "coreza-terminal-bridge.vsix"]);
+    temporary = cwd;
+    assert.ok(fs.statSync(path.join(cwd, args[1])).size > 0);
+    present = true;
+    return "";
+  };
+  await ensureBridge("mock-code", root, {}, { runCli });
+  assert.deepEqual(calls, ["--list-extensions", "--install-extension", "--list-extensions"]);
+  assert.equal(fs.existsSync(temporary), false);
+  calls.length = 0;
+  await ensureBridge("mock-code", root, {}, { runCli });
+  assert.deepEqual(calls, ["--list-extensions"]);
+});
+
+test("automatic local bridge does not install after startup cancellation", async () => {
+  const { ensureBridge } = require("../vscode-terminal-bridge");
+  const controller = new AbortController();
+  const calls = [];
+  const runCli = async (_code, args) => {
+    calls.push(args[0]);
+    controller.abort(new Error("Startup cancelled"));
+    return "";
+  };
+  await assert.rejects(ensureBridge("mock-code", process.cwd(), {}, { runCli, signal: controller.signal }), /Startup cancelled/);
+  assert.deepEqual(calls, ["--list-extensions"]);
+});

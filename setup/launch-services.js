@@ -140,7 +140,7 @@ async function openFrontend(port, root, env) {
   }
 }
 
-async function launchServices(root, { signal, progress = () => {}, approveBridge } = {}) {
+async function launchServices(root, { signal, progress = () => {} } = {}) {
   const { validateStartup } = require("./setup-state");
   const env = launchEnvironment();
   validateStartup(root, env);
@@ -153,7 +153,7 @@ async function launchServices(root, { signal, progress = () => {}, approveBridge
   progress("Checking configured Redis queue and cache connections…");
   await verifyRedis(root, signal);
   signal?.throwIfAborted();
-  if (editor) await ensureBridge(executable, root, env, { signal, approve: approveBridge, progress });
+  if (editor) await ensureBridge(executable, root, env, { signal, progress });
   signal?.throwIfAborted();
   const request = queueRequests(root, Date.now(), editor);
   const controller = new AbortController();

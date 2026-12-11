@@ -132,7 +132,6 @@ class CorezaSetup {
           this.ui.progress(4, "Preparing Coreza services…");
           const started = await require("./launch-services").launchServices(this.projectRoot, {
             signal: this.ui.signal, progress: message => this.ui.progress(4, message),
-            approveBridge: async () => (await this.ui.ask("Install the local Coreza Terminal Bridge extension once to create two terminals in your existing VS Code window? It is bundled with Coreza and can be removed from Extensions.", { kind: "select", options: [{ value: "yes", label: "Install local Coreza Terminal Bridge" }, { value: "no", label: "Skip automatic startup" }] })) === "yes",
           });
           outcome.message += ` All three services passed startup checks. Frontend browser launch requested at http://localhost:${started.frontendPort}.`;
         } catch (error) {
@@ -1201,10 +1200,7 @@ if (require.main === module) {
   } else if (args.length === 1 && args[0] === "--start-services") {
     const setup = new CorezaSetup();
     const launcher = require("./launch-services");
-    Promise.resolve().then(() => validateStartup(setup.projectRoot, launcher.launchEnvironment())).then(() => setup.checkAndStartRedis()).then(() => launcher.launchServices(setup.projectRoot, { progress: console.log, approveBridge: async () => {
-      try { return /^y(es)?$/i.test((await question("Install the bundled Coreza Terminal Bridge extension once in VS Code? [y/N] ")).trim()); }
-      finally { closeQuestions(); }
-    } })).then(result => {
+    Promise.resolve().then(() => validateStartup(setup.projectRoot, launcher.launchEnvironment())).then(() => setup.checkAndStartRedis()).then(() => launcher.launchServices(setup.projectRoot, { progress: console.log })).then(result => {
       console.log(`All three services passed startup checks. Frontend browser launch requested at http://localhost:${result.frontendPort}.`);
     }).catch(error => { console.error(`Startup failed: ${error.message}`); process.exitCode = 1; });
   } else if (args.every(arg => ["--wizard", "--no-start", "--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {

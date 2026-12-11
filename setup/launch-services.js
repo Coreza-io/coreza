@@ -2,6 +2,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
 const { spawn, spawnSync } = require("node:child_process");
+const { setTimeout: delay } = require("node:timers/promises");
+const { editorTarget, ensureBridge } = require("./vscode-terminal-bridge");
 const { processIdentity, groupStopped } = require("./supabase-cli-home");
 const { stopTree, waitForGroup } = require("./setup-child-process");
 const { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, verifyRedis, waitForServices, acknowledged, serviceReadiness } = require("./service-startup");
@@ -55,7 +57,6 @@ async function ensureFreePort(name, port) {
   }
 }
 
-const WORKSPACE = "Coreza.code-workspace";
 function resolveCode(env = process.env, platform = process.platform) {
   const candidates = [];
   const directories = (env.PATH || env.Path || "").split(path.delimiter).filter(p => path.isAbsolute(p));
@@ -79,16 +80,6 @@ function resolveCode(env = process.env, platform = process.platform) {
     } catch { /* next */ }
   }
   throw new Error("VS Code was not found. Install VS Code or add it to PATH, then run --start-services again. No external terminals were opened.");
-}
-
-function openWorkspace(executable, root, env) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(executable, ["--new-window", path.join(root, WORKSPACE)], {
-      cwd: root, env, detached: true, stdio: "ignore", windowsHide: true,
-    });
-    child.once("error", () => reject(new Error("Could not launch VS Code. Open Coreza.code-workspace manually.")));
-    child.once("spawn", () => { child.unref(); resolve(); });
-  });
 }
 
 function startupMode(env = process.env) {
@@ -149,7 +140,7 @@ async function openFrontend(port, root, env) {
   }
 }
 
-async function launchServices(root, { signal, progress = () => {} } = {}) {
+async function launchServices(root, { signal, progress = () => {}, approveBridge } = {}) {
   const { validateStartup } = require("./setup-state");
   const env = launchEnvironment();
   validateStartup(root, env);
@@ -158,21 +149,45 @@ async function launchServices(root, { signal, progress = () => {} } = {}) {
   for (const [name, port] of ports) await ensureFreePort(name, port);
   const mode = startupMode();
   const executable = mode === "vscode" ? resolveCode() : undefined;
-  if (mode === "vscode" && !fs.statSync(path.join(root, WORKSPACE)).isFile()) throw new Error("Coreza VS Code workspace is missing.");
+  const editor = mode === "vscode" ? await editorTarget() : undefined;
   progress("Checking configured Redis queue and cache connections…");
   await verifyRedis(root, signal);
   signal?.throwIfAborted();
-  const request = queueRequests(root);
+  if (editor) await ensureBridge(executable, root, env, { signal, approve: approveBridge, progress });
+  signal?.throwIfAborted();
+  const request = queueRequests(root, Date.now(), editor);
+  const controller = new AbortController();
+  const upstream = signal;
+  const relayAbort = () => controller.abort(upstream.reason);
+  upstream?.addEventListener("abort", relayAbort, { once: true });
+  if (upstream?.aborted) relayAbort();
+  signal = controller.signal;
+  let monitoring = true;
   try {
-    if (mode === "vscode") {
-      await openWorkspace(executable, root, env);
-      const instruction = "If VS Code asks, allow automatic tasks in the trusted Coreza workspace, or run Tasks: Run Task → Coreza: Start all services.";
-      console.log(instruction);
-      progress(instruction);
+    if (editor) {
+      // The installed bridge sees this batch in the exact existing window.
+      // Start frontend in the current terminal only after both new terminal
+      // runners acknowledge their startup; no code --new-window/reuse-window.
+      progress("Opening backend and market-stream terminals in the original VS Code window…");
+      const deadline = Date.now() + 120_000;
+      while (!["backend", "market-stream"].every(id => acknowledged(root, id, request.batch))) {
+        signal?.throwIfAborted();
+        if (Date.now() >= deadline) throw new Error("The original VS Code window did not acknowledge both service terminals. Approve this workspace in VS Code, or enable the local Coreza Terminal Bridge in the current profile and run Coreza: Activate Terminal Bridge. If necessary use Install from VSIX (see setup guide). Stop any partial startup before retrying. No new window was opened.");
+        await delay(500, undefined, { signal });
+      }
+      signal?.throwIfAborted();
+      console.log("Starting Coreza frontend in this terminal. Use Ctrl+C to stop it.");
+      // Keep this process attached to the frontend for its entire lifetime.
+      // The UI/readiness monitor finishes independently of the service.
+      void runService("frontend", true).then(() => {
+        if (monitoring) controller.abort(new Error("Frontend stopped before startup was confirmed. Check the original terminal."));
+      }, error => {
+        console.error("Frontend startup failed: " + error.message);
+        process.exitCode = 1;
+        if (monitoring) controller.abort(new Error("Frontend failed to start. Check the original terminal."));
+      });
     } else await externalTerminals(root, env, signal);
-    await waitForServices(root, ports, request.batch, { signal, progress: message => {
-      progress(message + (mode === "vscode" ? " If tasks have not started, run Coreza: Start all services in the trusted VS Code workspace." : ""));
-    } });
+    await waitForServices(root, ports, request.batch, { signal, progress });
     signal?.throwIfAborted();
     // Recheck the actual saved Redis endpoints after all services acknowledge startup.
     await verifyRedis(root, signal);
@@ -185,6 +200,8 @@ async function launchServices(root, { signal, progress = () => {} } = {}) {
   } finally {
     // Do not replay an expired/cancelled/failed request on a later workspace open.
     // Already running services are not killed on a monitor failure.
+    monitoring = false;
+    upstream?.removeEventListener("abort", relayAbort);
     clearRequests(root, request);
   }
 }
@@ -202,7 +219,7 @@ async function runService(id, requested) {
   try {
     const pending = consumeRequest(root, id);
     if (requested && !pending) {
-      console.log("No current Coreza launch request. Use Coreza: Start all services to start manually.");
+      console.log("No current Coreza launch request. Run node setup/setup.js --start-services to start the services.");
       return;
     }
     require("./setup-state").validateStartup(root, env);

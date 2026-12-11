@@ -32,10 +32,11 @@ function validRequest(record) {
 function requestActive(root, record, now = Date.now()) {
   if (!validRequest(record)) return false;
   const age = now - record.createdAt;
-  return age >= 0 && age <= REQUEST_TTL && sameRecord(batchFile(root), record);
+  return age >= 0 && age <= REQUEST_TTL && sameRecord(batchFile(root), record) &&
+    (!record.editor || pidAlive(record.editor.callerPid));
 }
-function queueRequests(root, now = Date.now()) {
-  const record = { batch: randomUUID(), createdAt: now };
+function queueRequests(root, now = Date.now(), editor) {
+  const record = { batch: randomUUID(), createdAt: now, ...(editor ? { editor } : {}) };
   const created = [];
   const marker = batchFile(root);
   // Publish the exclusive batch marker before queueing any requests. An
@@ -88,7 +89,7 @@ function consumeRequest(root, id, now = Date.now()) {
   } finally { fs.unlinkSync(claimed); }
 }
 function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== "ESRCH"; }
 }
 function acquireServiceLock(root, id) {

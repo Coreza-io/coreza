@@ -317,14 +317,12 @@ test("automatic service launch uses distinct service folders and an allowlisted 
   const workspace = JSON.parse(fs.readFileSync(path.join(__dirname, "../../Coreza.code-workspace"), "utf8"));
   const tasks = workspace.tasks.tasks;
   assert.deepEqual(tasks.find(task => task.label === "Coreza: Start all services").dependsOn, services.map(service => service.title));
-  const automatic = tasks.find(task => task.runOptions?.runOn === "folderOpen");
-  assert.equal(automatic.dependsOn.length, 3);
+  assert.equal(tasks.some(task => task.runOptions?.runOn === "folderOpen"), false);
   for (const service of services) {
     const manual = tasks.find(task => task.label === service.title);
     assert.deepEqual(manual.args.slice(-2), ["--service", service.id]);
     assert.equal(manual.presentation.panel, "dedicated");
-    const requested = tasks.find(task => task.label === service.title + " (requested startup)");
-    assert.deepEqual(requested.args.slice(-2), ["--requested-service", service.id]);
+    assert.equal(tasks.some(task => task.label === service.title + " (requested startup)"), false);
   }
 });
 
@@ -430,4 +428,38 @@ test("Redis readiness uses dedicated and fallback URLs, TLS and Sentinel setting
   const [sentinel] = redisOptions({ REDIS_SENTINEL_HOSTS: "localhost:26379", REDIS_SENTINEL_MASTER_QUEUE: "queue" }, "queue");
   assert.equal(sentinel.name, "queue");
   assert.deepEqual(sentinel.sentinels, [{ host: "localhost", port: 26379 }]);
+});
+
+
+test("local editor bridge accepts only a current request matching a terminal ancestor", () => {
+  const { validEditorRequest, terminalEnv } = require("../vscode-bridge/extension");
+  const record = { batch: randomUUID(), createdAt: 1000, editor: {
+    version: 1, callerPid: 123, terminalPids: [456, 789], node: process.execPath,
+  } };
+  assert.equal(validEditorRequest(record, [456], 2000), true);
+  assert.equal(validEditorRequest(record, [999], 2000), false);
+  assert.equal(validEditorRequest(record, [456], 1000 + 11 * 60_000), false);
+  assert.equal(validEditorRequest({ ...record, editor: { ...record.editor, node: path.resolve("malicious.exe") } }, [456], 2000), false);
+  assert.equal(terminalEnv(process.execPath, { PATH: "/bin", SUPABASE_ACCESS_TOKEN: "secret" }).SUPABASE_ACCESS_TOKEN, undefined);
+});
+
+test("local VSIX contains only the fixed extension package and manifest entries", t => {
+  const { buildVsix, crc32 } = require("../vscode-bridge/build-vsix");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-vsix-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "bridge.vsix");
+  buildVsix(file);
+  const bytes = fs.readFileSync(file);
+  let offset = 0;
+  const entries = [];
+  while (bytes.readUInt32LE(offset) === 0x04034b50) {
+    const size = bytes.readUInt32LE(offset + 18), length = bytes.readUInt16LE(offset + 26);
+    const name = bytes.subarray(offset + 30, offset + 30 + length).toString();
+    const data = bytes.subarray(offset + 30 + length, offset + 30 + length + size);
+    assert.equal(crc32(data), bytes.readUInt32LE(offset + 14));
+    entries.push(name);
+    offset += 30 + length + size;
+  }
+  assert.deepEqual(entries, ["[Content_Types].xml", "extension.vsixmanifest", "extension/package.json", "extension/extension.js"]);
+  assert.equal(bytes.readUInt32LE(offset), 0x02014b50);
 });

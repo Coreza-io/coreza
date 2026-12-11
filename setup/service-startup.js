@@ -34,8 +34,8 @@ function requestActive(root, record, now = Date.now()) {
   const age = now - record.createdAt;
   return age >= 0 && age <= REQUEST_TTL && sameRecord(batchFile(root), record);
 }
-function queueRequests(root, now = Date.now()) {
-  const record = { batch: randomUUID(), createdAt: now };
+function queueRequests(root, now = Date.now(), editor) {
+  const record = { batch: randomUUID(), createdAt: now, ...(editor ? { editor } : {}) };
   const created = [];
   const marker = batchFile(root);
   // Publish the exclusive batch marker before queueing any requests. An

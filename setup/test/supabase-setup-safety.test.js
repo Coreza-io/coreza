@@ -1,0 +1,173 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { createHash, randomBytes, randomUUID, webcrypto } = require("node:crypto");
+const { setTimeout: sleep } = require("node:timers/promises");
+const { validateCredentialRows, verifyCredentialKey } = require("../supabase-encryption-verification");
+const { createSupabaseManagement } = require("../supabase-management");
+const { runSetupCli } = require("../setup-child-process");
+const { withCliHome } = require("../supabase-cli-home");
+
+const project = "a".repeat(20);
+const user = "00000000-0000-4000-8000-000000000001";
+
+async function credential(master, index, asHex) {
+  const key = await webcrypto.subtle.importKey("raw", master, "HKDF", false, ["deriveKey"]);
+  const derived = await webcrypto.subtle.deriveKey({
+    name: "HKDF", hash: "SHA-256", salt: Buffer.from(`coreza-salt-${user}`),
+    info: Buffer.from("coreza-credentials-v1"),
+  }, key, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const iv = randomBytes(12);
+  const encrypted = Buffer.from(await webcrypto.subtle.encrypt({
+    name: "AES-GCM", iv,
+  }, derived, Buffer.from('{"apiKey":"synthetic"}')));
+  const encode = value => asHex ? "\\x" + value.toString("hex") : value.toString("base64");
+  return {
+    id: `00000000-0000-4000-8000-00000000000${index}`, user_id: user,
+    enc_payload: encode(encrypted.subarray(0, -16)), iv: encode(iv), auth_tag: encode(encrypted.subarray(-16)),
+    enc_version: 2, key_ref: "user:v2", key_algo: "AES-256-GCM", is_encrypted: true,
+    oversized: false, wrapped: false,
+  };
+}
+
+test("verifies all Web Crypto credentials in hex and base64, and rejects wrong or mixed keys", async () => {
+  const key = randomBytes(32);
+  const other = randomBytes(32);
+  const first = await credential(key, 1, true);
+  const second = await credential(key, 2, false);
+  const rows = validateCredentialRows([first, second]);
+  assert.equal(verifyCredentialKey(rows, key.toString("base64")), true);
+  assert.equal(verifyCredentialKey(rows, other.toString("base64")), false);
+  assert.throws(() => verifyCredentialKey([first, { ...second, auth_tag: randomBytes(16).toString("base64") }],
+    key.toString("base64")), /mixed keys or corrupted data/);
+  assert.throws(() => validateCredentialRows([first, { ...second, is_encrypted: false }]), /malformed or unsupported/);
+  assert.throws(() => validateCredentialRows([first, { ...second, enc_payload: "\\x1g" }]), /malformed or unsupported/);
+  assert.throws(() => validateCredentialRows(Array(257).fill(first)), /setup limit/);
+});
+
+test("credential inventory projects ciphertext only and refuses RLS-filtered or oversized responses", async () => {
+  let response = [{ all_rows_visible: false, credential_rows: [] }];
+  const api = createSupabaseManagement("sbp_synthetic", { fetchImpl: async (url, request) => {
+    assert.ok(url.endsWith("/database/query/read-only"));
+    const { query } = JSON.parse(request.body);
+    assert.match(query, /row_security_active/);
+    assert.match(query, /ORDER BY id LIMIT 257/);
+    assert.doesNotMatch(query, /client_json|token_json|service_type/);
+    return Response.json(response);
+  } });
+  await assert.rejects(api.inspectEncryptedCredentials(project), /access to all encrypted/);
+  response = [{ all_rows_visible: true, credential_rows: [] }];
+  assert.deepEqual(await api.inspectEncryptedCredentials(project), []);
+  response = "x".repeat(9 * 1024 * 1024);
+  await assert.rejects(api.inspectEncryptedCredentials(project), /response limit/);
+});
+
+test("encryption policy verifies before accepting a replacement and blocks publication if rows change", async t => {
+  const CorezaSetup = require("../setup");
+  const key = randomBytes(32);
+  const other = randomBytes(32);
+  let rows = [await credential(key, 1, true)];
+  t.mock.method(globalThis, "fetch", async () => Response.json([{ all_rows_visible: true, credential_rows: rows }]));
+  const setup = new CorezaSetup();
+  setup.config.supabaseAccessToken = "sbp_synthetic";
+  const answers = [other.toString("base64"), key.toString("base64")];
+  setup.ui = {
+    signal: new AbortController().signal,
+    ask: async (label, options) => {
+      assert.equal(options.kind, "password");
+      assert.ok(!label.includes(key.toString("base64")));
+      return answers.shift();
+    },
+  };
+  await setup.verifyProjectEncryption(project);
+  assert.equal(answers.length, 0);
+  assert.equal(setup.config.encryptionKey, key.toString("base64"));
+  rows = [await credential(other, 1, true)];
+  await assert.rejects(setup.verifyProjectEncryption(project, undefined, false), /Restore the original/);
+  assert.equal(setup.config.encryptionKey, key.toString("base64"));
+});
+
+test("an interrupted bootstrap with a confirmed remote ledger does not push again", async t => {
+  const CorezaSetup = require("../setup");
+  const { bootstrapManifest } = require("../bootstrap-manifest");
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-resume-test-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(scratch, "setup"));
+  fs.mkdirSync(path.join(scratch, "supabase", "migrations"), { recursive: true });
+  fs.writeFileSync(path.join(scratch, "setup", "database-schema.sql"), "-- fixture");
+  fs.writeFileSync(path.join(scratch, "supabase", "migrations", "20261209090000_backtest_history_archive.sql"), "-- fixture");
+  fs.writeFileSync(path.join(scratch, "supabase", "config.template.toml"), 'project_id = "{{PROJECT_ID}}"');
+  const manifest = bootstrapManifest(scratch).identity;
+  const setup = new CorezaSetup();
+  setup.projectRoot = scratch;
+  setup.config.projectId = project;
+  setup.installation = { state: { phase: "migration-intent", lineage: "fresh-bootstrap", manifest } };
+  const confirmed = { public_objects: 1, history_present: true, versions: manifest.versions, missing: [], archive_missing: [] };
+  setup.verifySupabaseConnection = async () => project;
+  setup.inspectDatabase = async () => confirmed;
+  setup.retainSupabaseCredentials = () => {};
+  setup.runOrThrow = () => assert.fail("bootstrap attempted another push");
+  await setup.runSupabaseCli(confirmed, true);
+  assert.equal(setup.status.schemaVerified, true);
+});
+
+test("owned CLI homes clean up normal exits, timeouts and aborts", { skip: process.platform === "win32" }, async t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-cli-safety-test-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(scratch, "npx"), '#!/bin/sh\ncase "$1" in\n  normal) exit 0 ;;\n  stall) /bin/sleep 30 & wait ;;\nesac\n', { mode: 0o700 });
+
+  for (const scenario of ["normal", "timeout", "abort"]) {
+    const abort = new AbortController();
+    let directory;
+    const run = withCliHome(scratch, "list", home => {
+      directory = home.directory;
+      return runSetupCli([scenario === "normal" ? "normal" : "stall"], {
+        home, cwd: scratch, env: { PATH: scratch }, signal: abort.signal,
+        label: "fixture", timeout: scenario === "timeout" ? 80 : 4_000,
+      });
+    });
+    if (scenario === "normal") assert.equal(await run, 0);
+    else if (scenario === "timeout") await assert.rejects(run, /timed out/);
+    else {
+      const rejected = assert.rejects(run, /fixture aborted/);
+      await sleep(80);
+      abort.abort(new Error("fixture aborted"));
+      await rejected;
+    }
+    assert.ok(directory && !fs.existsSync(directory));
+  }
+  let launchDirectory;
+  await assert.rejects(withCliHome(scratch, "list", home => {
+    launchDirectory = home.directory;
+    return runSetupCli(["noop"], { home, cwd: scratch, env: { PATH: path.join(scratch, "absent") }, label: "fixture", timeout: 100 });
+  }), /Could not launch/);
+  assert.ok(launchDirectory && !fs.existsSync(launchDirectory));
+});
+
+test("recovery removes verified inactive homes and preserves ambiguous or unrelated homes", { skip: process.platform === "win32" }, async t => {
+  const base = fs.realpathSync("/tmp");
+  const scratch = fs.mkdtempSync(path.join(base, "coreza-owner-test-"));
+  const hash = createHash("sha256").update(scratch).digest("hex").slice(0, 16);
+  const orphan = randomUUID();
+  const ambiguousId = randomUUID();
+  const unrelated = path.join(base, `coreza-cli-${randomUUID()}`);
+  const deadPid = 0x7fffffff;
+  const inactive = path.join(base, `coreza-supabase-${hash}-${deadPid}-${orphan}-list`);
+  const ambiguous = path.join(base, `coreza-supabase-${hash}-${deadPid}-${ambiguousId}-login`);
+  t.after(() => {
+    for (const dir of [scratch, inactive, ambiguous, unrelated]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const dir of [inactive, unrelated]) fs.mkdirSync(dir, { mode: 0o700 });
+  fs.writeFileSync(path.join(inactive, "owner.json"), JSON.stringify({
+    version: 1, id: orphan, operation: "list", setupPid: deadPid, setupIdentity: null,
+    createdAt: 1, phase: "stopped",
+  }), { mode: 0o600 });
+  await withCliHome(scratch, "version", () => {});
+  assert.equal(fs.existsSync(inactive), false);
+  assert.equal(fs.existsSync(unrelated), true);
+  fs.mkdirSync(ambiguous, { mode: 0o700 });
+  await assert.rejects(withCliHome(scratch, "version", () => assert.fail("unexpected work")), /Could not verify ownership/);
+  assert.ok(fs.existsSync(ambiguous));
+});

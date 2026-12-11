@@ -1,6 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
-const { openPrivateTemp, assertPrivateSetupFile, syncParentDirectory } = require("./private-files");
+const { openPrivateTemp, assertPrivateSetupFile, readFileSnapshot, syncParentDirectory } = require("./private-files");
 const { createRequire } = require("node:module");
 
 const backendRoot = path.resolve(__dirname, "../coreza-backend");
@@ -46,29 +46,6 @@ function parseEnv(contents, caseInsensitive) {
     if (!folded.has(key)) folded.set(key, value);
   }
   return Object.fromEntries(folded);
-}
-
-function readFileSnapshot(file, beforeRead) {
-  let fd;
-  try {
-    const stat = fs.lstatSync(file, { bigint: true });
-    if (!stat.isFile()) throw new Error("Setup environment files must be regular files.");
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    const opened = fs.fstatSync(fd, { bigint: true });
-    // Windows lstat may report an unknown device (0) while fstat reports
-    // the real volume ID. Still require the same inode and a regular file.
-    const deviceMismatch = stat.dev !== opened.dev && !(windows && stat.dev === 0n);
-    if (!opened.isFile() || deviceMismatch || stat.ino !== opened.ino) {
-      throw new Error("A setup file changed while it was being opened.");
-    }
-    beforeRead?.(file, opened);
-    return { stat: opened, contents: fs.readFileSync(fd, "utf8") };
-  } catch (error) {
-    if (error.code === "ENOENT" && fd === undefined) return { contents: "" };
-    throw error;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
 }
 
 function readEnv(file, caseInsensitive = windows, beforeRead) {

@@ -1,39 +1,57 @@
 # Installing and upgrading Coreza
 
-For first-time setup or maintenance, run `node setup/setup.js` from the repository
-root or run `setup.exe --setup-only` on Windows. Setup uses Supabase CLI **3.0.0**,
-with an explicit remote target for database changes. Existing environment-file
-values are reused, including the backend encryption key.
+Run `node setup/setup.js --wizard` from the repository root for interactive hosted
+setup. Use `node setup/setup.js` for terminal setup and maintenance, or
+`setup.exe --setup-only` on Windows. Install Node.js, npm and Redis, and use a
+terminal with browser and network access for the wizard. Setup uses Supabase
+CLI **3.0.0**, an explicit remote target and the existing encryption key when
+one is configured.
 
 ### Connect Supabase in your browser
 
-For a single-user local install, register your own Supabase OAuth app with callback
-`http://localhost:8787/v1/supabase/connect/callback`. Use Node.js 22.13+ and
-leave `COREZA_SETUP_OAUTH_BROKER_URL` unset, then run
-`node setup/setup.js --wizard`. Paste your app's Client ID and Client Secret
-into the local browser wizard when prompted. The secret is masked and these
-app credentials are not saved by setup. Alternatively, privately set
-`SUPABASE_OAUTH_CLIENT_ID` and `SUPABASE_OAUTH_CLIENT_SECRET` in the setup shell
-to skip the corresponding prompts. Setup starts and stops the loopback-only
-broker; no website or hosting is needed. Port 8787 must be free. Use the same
-app credentials for later explicit OAuth maintenance. Do not distribute these secrets.
-Alternatively set `COREZA_SETUP_OAUTH_BROKER_URL` to a trusted hosted HTTPS broker
-origin before launching the wizard.
-Click **Connect Supabase** and authorize Coreza in the system browser. For a new
-project, register the app with owner approval and **All projects** (not **Let them
-choose**); the latter can block authorization when the organization is empty.
-Authorize the organization and all current and future projects. Return
-to the original setup tab without reloading it, then enter and confirm the
-database password you chose. Approve the organization, project name, region,
-and costs before Coreza creates the project.
-The wizard runs locally and sends the database password directly to Supabase
-during provisioning. The OAuth broker handles only the authorization tokens.
+On a fresh install, the wizard defaults to **Supabase CLI browser login**.
+Approve creating a temporary PAT with broad account access, subject to your
+Supabase roles. Use a scoped manual PAT if it can perform the required operations.
 
-The browser wizard is opt-in while live OAuth, pinned CLI password and migration
-behavior, and supported platforms are unverified. Use terminal setup with a PAT
-for headless and CI environments or when the broker or your grant is unavailable.
-The existing Windows launcher continues to use the normal local startup path.
-[OAuth broker registration and deployment](../services/supabase-oauth-broker/README.md)
+Open the official Supabase link printed in your terminal, authorize the login,
+and copy the verification code from Supabase. Paste it into the same terminal
+and press Enter. Return to the setup tab to choose an organization and then a
+project. If a browser fails to open, paste the printed link into an available
+browser. Login has a five-minute limit. After a failure, retry or choose manual
+PAT in the wizard.
+
+Select an existing project and supply its current postgres password. Setup
+checks the project and its database before saving the selection. If you select
+an unused project, the wizard asks whether to apply the initial Coreza schema.
+For a new project,
+review the organization, region, plan, default compute and possible charges
+before approving. Choose and confirm a strong password and save it in your
+password manager. Existing bindings and pending provisioning records are
+resumed before setup offers any new target.
+
+The CLI login uses POSIX owner-only files on Linux/macOS and a protected
+current-user ACL under local AppData on Windows. On an unsupported terminal
+or when the private directory cannot be verified, choose manual PAT. The
+CLI login flow still needs live validation on Windows, macOS and Linux.
+Windows detailed history uses experimental fixed NTFS support. On Intel and
+Apple Silicon macOS, keep detailed history off or use a supported Linux
+container. Linux detailed history requires a supported local filesystem
+and `flock`.
+
+### Authentication modes and precedence
+
+Set `COREZA_SETUP_SUPABASE_AUTH_MODE=cli`, `pat` or `oauth` to select an
+authentication mode explicitly. A `SUPABASE_ACCESS_TOKEN` supplied in the shell
+or `--replace-supabase-token` selects PAT and conflicts with an explicit CLI or
+OAuth mode. Without a mode or supplied PAT, the wizard prioritizes a saved
+PAT or OAuth grant and lets you choose. A fresh wizard offers CLI first.
+Terminal setup uses a supplied or saved PAT or a saved OAuth grant. CLI browser
+login needs `--wizard` and an interactive terminal.
+
+Custom OAuth uses the organization and projects covered by the authorized
+grant. Select **Custom OAuth app (advanced)** in the wizard and follow the
+[OAuth broker instructions](../services/supabase-oauth-broker/README.md) to
+configure the local app or a trusted hosted HTTPS broker.
 
 ### Automatic and Advanced setup
 
@@ -66,7 +84,7 @@ file can resume a previous invocation. Set the following in the setup process:
 | --- | --- |
 | `COREZA_SETUP_SUPABASE_MODE` | `automatic` |
 | `COREZA_SETUP_ORG_SLUG` | A visible organization slug. |
-| `COREZA_SETUP_ORG_NAME` | Name for a new organization if none are visible. Use this in place of the slug. |
+| `COREZA_SETUP_ORG_NAME` | Name for a new organization. Use this in place of the slug. |
 | `COREZA_SETUP_PROJECT_NAME` | Project name, default `Coreza`. |
 | `COREZA_SETUP_REGION` | A region code available to the organization. |
 | `COREZA_SETUP_APPROVE_CREATE` | `true` to authorize the supplied creation inputs, including any required modern keys. |
@@ -95,22 +113,22 @@ or `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`, including cleanup without a spool.
 
 ### Setup credentials
 
-By default, Automatic setup saves the setup authorization and database password
-before its first approved cloud creation. It binds those credentials to the
-local provisioning record, then adds the confirmed project ref. Advanced setup verifies the selected
-project and database before saving credentials. The repository-root
-`.env.setup.local` uses local plaintext protected by file
-permissions, with owner-only access on Linux/macOS or a current-user ACL on
-Windows. Use the least-privileged token that can perform setup because a personal
-access token can grant broad account access. Keep this file out of shared folders,
-builds, images, and artifact or cache uploads.
-[Supabase personal access tokens](https://supabase.com/docs/guides/platform/personal-access-tokens)
+The CLI login PAT is used for setup only, with an isolated CLI home and keyring
+access disabled. The installer removes the local CLI token after authentication.
+Revoke the named `Coreza-…` token listed in the wizard or terminal at
+[Supabase access tokens](https://supabase.com/dashboard/account/tokens) after
+setup, cancellation or failed sign-in. Local cleanup leaves the remote token
+active. A later setup run may need new browser authorization. Normal Coreza
+startup uses the published runtime files.
 
-Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` for ephemeral CI or to opt out
-for an invocation. Existing saved credentials stay in place. Use your password
-manager for the database password and explicitly remove the local setup file to
-remove saved credentials. Revoke an unused or replaced token in your Supabase
-account.
+The optional private `.env.setup.local` retains the database password for
+retries independently of CLI login. Manual PAT and OAuth keep their existing
+retention defaults. This file contains local plaintext protected by file
+permissions on Linux/macOS or a current-user ACL on Windows. Keep it out of
+shared folders, builds, images, artifacts and cache uploads.
+
+Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` to leave the private file
+untouched for this run. Keep the database password in a password manager.
 
 During maintenance, values supplied through `SUPABASE_ACCESS_TOKEN` and
 `SUPABASE_DB_PASSWORD` override saved credentials for the same project. To prompt
@@ -139,6 +157,27 @@ also sent as a Bearer token. After schema verification, setup checks frontend
 Auth again and uses a backend-key `HEAD /rest/v1/users?select=id&limit=0` request
 to verify read access without returning user data.
 [Supabase API keys](https://supabase.com/docs/guides/getting-started/api-keys)
+
+### Interrupted CLI commands
+
+CLI login has a five-minute timeout. The version check, project link and
+migration list have three minutes each. The migration push has fifteen minutes.
+These limits apply to CLI, PAT and OAuth setup. Cancel in the wizard or
+interrupt the terminal command to stop the owned CLI process tree. An
+interrupted migration push preserves its local bootstrap intent. Inspect
+the remote schema and ledger before following the setup recovery steps below.
+
+Each CLI command runs with a private, checkout-scoped temporary home. Setup
+removes it after confirming the command stopped and recovers confirmed inactive
+homes on a later run. If the installer reports ambiguous ownership, a surviving
+child, or a cleanup failure, keep the printed directory and any retained
+`.coreza-setup.lock` until you confirm the recorded setup and CLI processes
+have stopped. Then remove only the printed directory and the inactive setup
+lock. On Windows an interrupted tree may require this manual confirmation.
+Revoke the named login token if one was created. Older unmarked
+`coreza-cli-<UUID>` directories may belong to other checkouts. Inspect them
+individually and remove only directories you can identify after all relevant
+setup and CLI processes have stopped.
 
 ### Starting Coreza
 
@@ -241,6 +280,9 @@ as it can be present on an otherwise unused Supabase project. This exception
 does not drop or modify the helper, permit other public objects, or bypass
 the migration-history check. If the inspection fails or returns an unknown
 format, setup stops before attempting schema changes.
+When connecting a project created outside the installer, the preflight also
+checks for Auth users, Storage buckets and custom schemas before treating the
+database as unused.
 
 For an empty project, setup records its migration intent and stages
 `00000000000000_coreza_initial_schema.sql` and
@@ -271,6 +313,24 @@ no schema or migration-history changes. Compatible projects can proceed to
 service startup. Missing tables, columns, functions, constraints, enabled triggers,
 RLS, grants, the partial schedule-key index or Realtime membership stop setup with a list of missing requirements.
 This catalog check does not exercise application behavior or prove owner isolation.
+
+Have the original 32-byte base64 `COREZA_ENCRYPTION_KEY` available when adopting
+or maintaining a populated Coreza project. Setup checks the backend and
+market-stream configuration for conflicts. If encrypted credentials exist, it
+verifies the original key against every encrypted record before creating missing
+API keys and again before publishing runtime configuration. The wizard and
+interactive terminal mask key entry. For headless setup, supply the original
+key in the environment or restore it to the protected service environment files.
+If the correct key fails or the project has mixed keys, malformed records or
+unsupported formats, recover the original key or compatible records before retrying.
+
+An unused project can receive a new key automatically. For a populated project
+with no encrypted records, use the existing key or explicitly approve generation
+in interactive setup. Headless setup for that project requires a key supplied
+through the environment or the protected runtime files. Verification needs
+Supabase read-only SQL access that can see every credential row. Setup stops
+when it cannot confirm visibility or when the inventory exceeds 256 encrypted
+records or 32 KiB of encoded ciphertext per record.
 
 Upgrade existing projects explicitly before rerunning setup:
 

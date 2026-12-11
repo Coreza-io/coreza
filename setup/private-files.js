@@ -32,6 +32,35 @@ function assertPrivateSetupFile(file, stat) {
   }
 }
 
+function assertPrivateDirectory(directory) {
+  const stat = fs.lstatSync(directory, { bigint: true });
+  if (!stat.isDirectory() || fs.realpathSync(directory) !== directory ||
+      (!windows && (stat.mode & 0o777n) !== 0o700n)) {
+    throw new Error("The Supabase CLI directory is not private.");
+  }
+  assertPrivateSetupFile(directory, stat);
+}
+
+function createPrivateDirectory(directory) {
+  if (!windows) {
+    fs.mkdirSync(directory, { mode: 0o700 });
+    fs.chmodSync(directory, 0o700);
+  } else {
+    const created = runPrivateFileScript(directory, `
+      $ErrorActionPreference = 'Stop'
+      if (Test-Path -LiteralPath $env:COREZA_SETUP_PRIVATE_TEMP) { exit 1 }
+      $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($sid)
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+      [void][System.IO.Directory]::CreateDirectory($env:COREZA_SETUP_PRIVATE_TEMP, $acl)
+    `);
+    if (!created) throw new Error("Could not create a private Supabase CLI directory.");
+  }
+  assertPrivateDirectory(directory);
+}
+
 function openPrivateTemp(file) {
   if (fs.existsSync(file)) {
     throw new Error("A private setup staging file already exists. If setup was interrupted, remove it after all setup instances have stopped.");
@@ -58,6 +87,41 @@ function openPrivateTemp(file) {
   }
 }
 
+function readFileSnapshot(file, beforeRead, maxBytes) {
+  let fd;
+  try {
+    const stat = fs.lstatSync(file, { bigint: true });
+    if (!stat.isFile()) throw new Error("Setup environment files must be regular files.");
+    const nonblocking = maxBytes === undefined ? 0 : fs.constants.O_NONBLOCK ?? 0;
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | nonblocking);
+    const opened = fs.fstatSync(fd, { bigint: true });
+    // Windows lstat may report an unknown device (0) while fstat reports
+    // the real volume ID. Still require the same inode and a regular file.
+    const deviceMismatch = stat.dev !== opened.dev && !(windows && stat.dev === 0n);
+    if (!opened.isFile() || deviceMismatch || stat.ino !== opened.ino) {
+      throw new Error("A setup file changed while it was being opened.");
+    }
+    beforeRead?.(file, opened);
+    if (maxBytes !== undefined) {
+      const bytes = Buffer.alloc(maxBytes + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const count = fs.readSync(fd, bytes, length, bytes.length - length, null);
+        if (!count) break;
+        length += count;
+      }
+      if (length > maxBytes) throw new Error("Setup file exceeds its allowed size.");
+      return { stat: opened, contents: bytes.toString("utf8", 0, length) };
+    }
+    return { stat: opened, contents: fs.readFileSync(fd, "utf8") };
+  } catch (error) {
+    if (error.code === "ENOENT" && fd === undefined) return { contents: "" };
+    throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 function syncParentDirectory(file) {
   // Windows does not expose directory fsync through Node.
   if (windows) return;
@@ -69,4 +133,4 @@ function syncParentDirectory(file) {
   }
 }
 
-module.exports = { openPrivateTemp, assertPrivateSetupFile, syncParentDirectory };
+module.exports = { openPrivateTemp, assertPrivateSetupFile, readFileSnapshot, syncParentDirectory, createPrivateDirectory, assertPrivateDirectory };

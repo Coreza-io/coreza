@@ -143,21 +143,22 @@ If you prefer manual setup or the automated setup fails:
 ### Prerequisites
 
 - Node.js 18+
-- A Supabase account and project (required for authentication and database)
+- A Supabase account for hosted authentication and database setup
 - Git
 
 ### Supabase setup (for `node setup/setup.js`)
 
-For a single-user local OAuth setup, register your own Supabase OAuth app
-(see [setup instructions](docs/SETUP.md)). With Node.js 22.13+, run
-`node setup/setup.js --wizard` and paste the app's Client ID and Client Secret
-when prompted in the local browser. Setup starts a temporary loopback broker,
-connects Supabase in your browser and asks you to choose a database password.
-Private environment variables remain optional for supplying the app credentials.
-No public website or hosted service is needed for this local mode. Setup asks you
-to confirm the organization, region, and costs before creation. The wizard is
-opt-in pending release verification. The terminal still supports PAT-based
-Automatic setup and Advanced setup for an existing project.
+Run `node setup/setup.js --wizard` in an interactive terminal. On a fresh setup,
+choose **Supabase CLI browser login** and approve the setup token's broad account
+access. Open the official sign-in link printed in your terminal, then copy the
+verification code from Supabase and paste it into the terminal. In the wizard,
+select an existing project or approve a new project after reviewing costs. Save
+the database password in your password manager.
+
+The wizard removes the temporary local CLI token. After setup, revoke the named
+token in [Supabase access tokens](https://supabase.com/dashboard/account/tokens).
+The wizard also offers manual PAT and custom OAuth. Terminal and headless
+setup are covered in the [setup guide](docs/SETUP.md).
 
 Advanced setup uses the credentials and runtime values below.
 

@@ -125,10 +125,14 @@ async function startSetupUi() {
       status.prompt = { id: random(), kind: "connect", label: "Authorize Coreza in Supabase, then return to this tab.", url };
     },
     clearPrompt() { status.prompt = null; },
+    showTokenRevocation(name, url) {
+      status.tokenRevocation ??= { names: [], url };
+      status.tokenRevocation.names.push(name);
+    },
     progress(step, message) { status.step = step; status.message = message; },
-    ask(label, { kind = "text", options, url } = {}) {
+    ask(label, { kind = "text", options, url, placeholder } = {}) {
       controller.signal.throwIfAborted();
-      status.prompt = { id: random(), kind, label, options, url };
+      status.prompt = { id: random(), kind, label, options, url, placeholder };
       return new Promise((resolve, reject) => { answer = { resolve, reject }; });
     },
     async finish(message, success) {

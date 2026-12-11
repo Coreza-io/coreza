@@ -24,7 +24,7 @@ __pycache__/
 .venv*/
 .env
 coreza-backend/.env
-coreza-backend/.env.setup.tmp
+.env.setup.tmp
 coreza-backend/.backtest-history-provisioning.json
 coreza-backend/.backtest-history-provisioning.json.*.tmp
 *.egg-info
@@ -50,3 +50,9 @@ frontend/.env
 frontend/dist/
 
 .env.setup.local
+.env.setup.local.*
+!setup/.env.setup.local.example
+.coreza-setup-state.json*
+.coreza-setup.lock
+.env.coreza-setup-stage*
+.coreza-supabase-provisioning.json*

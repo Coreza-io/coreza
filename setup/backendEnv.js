@@ -1,6 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { openPrivateTemp, assertPrivateSetupFile, syncParentDirectory } = require("./private-files");
 const { createRequire } = require("node:module");
 
 const backendRoot = path.resolve(__dirname, "../coreza-backend");
@@ -48,16 +48,37 @@ function parseEnv(contents, caseInsensitive) {
   return Object.fromEntries(folded);
 }
 
-function readEnv(file, caseInsensitive = windows) {
+function readFileSnapshot(file, beforeRead) {
+  let fd;
   try {
     const stat = fs.lstatSync(file, { bigint: true });
     if (!stat.isFile()) throw new Error("Setup environment files must be regular files.");
-    const contents = fs.readFileSync(file, "utf8");
-    return { stat, contents, values: parseEnv(contents, caseInsensitive) };
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || stat.dev !== opened.dev || stat.ino !== opened.ino) {
+      throw new Error("A setup file changed while it was being opened.");
+    }
+    beforeRead?.(file, opened);
+    return { stat: opened, contents: fs.readFileSync(fd, "utf8") };
   } catch (error) {
-    if (error.code === "ENOENT") return { contents: "", values: {} };
+    if (error.code === "ENOENT" && fd === undefined) return { contents: "" };
     throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+function readEnv(file, caseInsensitive = windows, beforeRead) {
+  const snapshot = readFileSnapshot(file, beforeRead);
+  return { ...snapshot, values: parseEnv(snapshot.contents, caseInsensitive) };
+}
+
+function readRuntimeEnv(file, caseInsensitive) {
+  const snapshot = readEnv(file, caseInsensitive);
+  if (Object.keys(snapshot.values).some(key => /^(?:VITE_)?(?:SUPABASE_(?:ACCESS_TOKEN|DB_PASSWORD|OAUTH_.*|SETUP_AUTH_MODE)|COREZA_OAUTH_SESSION_KEY)$/i.test(key))) {
+    throw new Error("Remove setup-only Supabase credentials from runtime .env files before continuing. Use the setup process environment or private .env.setup.local.");
+  }
+  return snapshot;
 }
 
 function encode(key, value) {
@@ -101,6 +122,18 @@ function validateHistory(contents, previous, rendered) {
       }
     }
   }
+}
+
+function removeEnvKeys(contents, keys, caseInsensitive) {
+  const removed = new Set(keys.map(key => envKey(key, caseInsensitive)));
+  const expected = parseEnv(contents, caseInsensitive);
+  for (const key of removed) delete expected[key];
+  const rendered = normalize(contents).replace(assignment, (line, prefix, key, suffix) =>
+    removed.has(envKey(key, caseInsensitive)) ? prefix + suffix : line);
+  if (!sameAssignments(expected, parseEnv(rendered, caseInsensitive))) {
+    throw new Error("Removing replaced setup credentials would change other environment values.");
+  }
+  return contents.includes("\r\n") ? rendered.replace(/\n/g, "\r\n") : rendered;
 }
 
 function renderEnv(contents, updates, caseInsensitive) {
@@ -160,52 +193,18 @@ function renderBackendEnv(snapshot, template, updates, removeRetired) {
   return rendered;
 }
 
-function openPrivateTemp(file) {
-  if (fs.existsSync(file)) {
-    throw new Error("Backend env staging file coreza-backend/.env.setup.tmp already exists. If setup was interrupted, remove it after all setup instances have stopped.");
-  }
-  if (process.platform !== "win32") return fs.openSync(file, "wx", 0o600);
-
-  // Windows ignores the POSIX mode passed to open. Apply the DACL at creation.
-  const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe");
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = [System.Security.AccessControl.FileSecurity]::new()
-    $acl.SetOwner($sid)
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
-    $file = [System.IO.FileStream]::new($env:COREZA_SETUP_PRIVATE_TEMP, 'CreateNew', 'Write', 'None', 4096, 'None', $acl)
-    $file.Dispose()
-  `;
-  const result = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], {
-    env: { SystemRoot: process.env.SystemRoot ?? "C:\\Windows", COREZA_SETUP_PRIVATE_TEMP: file },
-    timeout: 10_000,
-    windowsHide: true,
-    stdio: "ignore",
-  });
-  if (result.status !== 0) throw new Error("Could not create a private backend env staging file. Check permissions and whether another setup is running.");
-  try {
-    return fs.openSync(file, "r+");
-  } catch (error) {
-    fs.unlinkSync(file);
-    throw error;
-  }
-}
-
-function assertBackendEnvUnchanged(file, snapshot) {
-  const current = readEnv(file);
+function assertEnvUnchanged(file, snapshot, beforeRead) {
+  const current = readFileSnapshot(file, beforeRead);
   if (current.contents !== snapshot.contents || current.stat?.dev !== snapshot.stat?.dev
     || current.stat?.ino !== snapshot.stat?.ino
     || current.stat?.mtimeNs !== snapshot.stat?.mtimeNs || current.stat?.ctimeNs !== snapshot.stat?.ctimeNs) {
-    throw new Error("Backend .env changed during setup. Rerun setup to use the latest file.");
+    throw new Error("An environment file changed during setup. Rerun setup to use the latest file.");
   }
 }
 
-function publishBackendEnv(file, snapshot, rendered) {
+function publishPrivateEnv(file, snapshot, rendered, { beforeRead } = {}) {
   if (snapshot.stat && rendered === snapshot.contents) {
-    assertBackendEnvUnchanged(file, snapshot);
+    assertEnvUnchanged(file, snapshot, beforeRead);
     return;
   }
 
@@ -221,9 +220,10 @@ function publishBackendEnv(file, snapshot, rendered) {
     fs.closeSync(fd);
     fd = undefined;
 
-    assertBackendEnvUnchanged(file, snapshot);
+    assertEnvUnchanged(file, snapshot, beforeRead);
     fs.renameSync(temp, file);
     ownsTemp = false;
+    syncParentDirectory(file);
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
     if (ownsTemp) fs.unlinkSync(temp);
@@ -231,6 +231,6 @@ function publishBackendEnv(file, snapshot, rendered) {
 }
 
 module.exports = {
-  readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv, validateHistory,
-  openPrivateTemp, retiredHistoryKeys,
+  readEnv, renderEnv, removeEnvKeys, renderServiceEnv, renderBackendEnv, publishBackendEnv: publishPrivateEnv, publishPrivateEnv, validateHistory,
+  openPrivateTemp, assertEnvUnchanged, assertPrivateSetupFile, readFileSnapshot, readRuntimeEnv, parseEnv, retiredHistoryKeys,
 };

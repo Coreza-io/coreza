@@ -1,11 +1,147 @@
 # Installing and upgrading Coreza
 
-Run `node setup/setup.js` from the repository root. The Windows launcher runs this
-same installer before starting the services. Setup uses Supabase CLI **3.0.0**,
-with an explicit remote target for database changes. Supply the project URL,
-publishable key, secret key, personal access token, and database password when
-prompted. Existing environment-file values are reused, including the backend
-encryption key.
+For first-time setup or maintenance, run `node setup/setup.js` from the repository
+root or run `setup.exe --setup-only` on Windows. Setup uses Supabase CLI **3.0.0**,
+with an explicit remote target for database changes. Existing environment-file
+values are reused, including the backend encryption key.
+
+### Connect Supabase in your browser
+
+Set `COREZA_SETUP_OAUTH_BROKER_URL` in your shell to the trusted HTTPS broker
+origin supplied by your Coreza maintainer, then run `node setup/setup.js --wizard`.
+Click **Connect Supabase** and authorize Coreza in the system browser. For a new
+project, authorize the organization and all current and future projects. Return
+to the original setup tab without reloading it, then enter and confirm the
+database password you chose. Approve the organization, project name, region,
+and costs before Coreza creates the project.
+The wizard runs locally and sends the database password directly to Supabase
+during provisioning. The OAuth broker handles only the authorization tokens.
+
+The browser wizard is opt-in while live OAuth, pinned CLI password and migration
+behavior, and supported platforms are unverified. Use terminal setup with a PAT
+for headless and CI environments or when the broker or your grant is unavailable.
+The existing Windows launcher continues to use the normal local startup path.
+[OAuth broker registration and deployment](../services/supabase-oauth-broker/README.md)
+
+### Automatic and Advanced setup
+
+For a new hosted project, choose **Automatic** at the prompt or set
+`COREZA_SETUP_SUPABASE_MODE=automatic`. Provide a Supabase personal access token
+and a database password you choose. Coreza requires at least 12 characters and
+three of uppercase, lowercase, number and symbol for a new password. The wizard
+asks you to confirm a password entered interactively. You choose an organization
+and a currently available region. Setup asks before creating an organization,
+project, or missing modern API key. It waits for project services, retrieves the
+keys, and runs the same database and environment verification as Advanced setup.
+
+Use the dashboard to verify available quota and project costs. The API exposes
+the organization's plan and supported regions, while availability and the
+smallest default compute do not establish the final price. Setup requests the
+smallest default compute and keeps the organization's current plan. A result
+with zero visible organizations can also indicate limited token scope.
+
+**Advanced** remains the default while release verification is pending and is
+the maintenance path for a configured project. Supply the existing project ref
+or hosted URL, publishable and secret keys, PAT, and current database password.
+If a project was confirmed by Automatic setup but key discovery is unavailable,
+use `COREZA_SETUP_SUPABASE_MODE=advanced` to supply keys for that same project.
+
+For noninteractive Automatic setup, supply `SUPABASE_ACCESS_TOKEN` and
+`SUPABASE_DB_PASSWORD` through a trusted secret source. A matching private setup
+file can resume a previous invocation. Set the following in the setup process:
+
+| Variable | Value |
+| --- | --- |
+| `COREZA_SETUP_SUPABASE_MODE` | `automatic` |
+| `COREZA_SETUP_ORG_SLUG` | A visible organization slug. |
+| `COREZA_SETUP_ORG_NAME` | Name for a new organization if none are visible. Use this in place of the slug. |
+| `COREZA_SETUP_PROJECT_NAME` | Project name, default `Coreza`. |
+| `COREZA_SETUP_REGION` | A region code available to the organization. |
+| `COREZA_SETUP_APPROVE_CREATE` | `true` to authorize the supplied creation inputs, including any required modern keys. |
+| `COREZA_SETUP_APPROVE_COST` | `dashboard-verified` after reviewing quota and pricing. |
+
+Use a PAT with the fewest permissions that work for the selected organization
+and project. Automatic setup needs organization and project discovery, project
+creation, health and secret-key reads, and writes for missing keys. Organization
+creation requires its own account permission. A token restricted to one project
+cannot create or access a different project. If supported scopes are insufficient,
+use Advanced for a manually created project or explicitly provide a suitable PAT
+after reviewing its access. The provider documents [PAT permissions](https://supabase.com/docs/guides/platform/personal-access-tokens)
+and the [Management API](https://supabase.com/docs/reference/api/introduction).
+
+The automatic installer remains opt-in pending disposable hosted-project,
+Windows/Linux, and restart verification. See the [release gates](plans/supabase-automated-setup-remaining-phases.md#9-verification-and-release-gates).
+
+The installer hides credential input. For noninteractive setup, supply missing
+values through the process environment or the optional root `.env.setup.local`.
+Setup stops if frontend, backend, market-stream, local setup, or CLI link
+settings point to different hosted projects. Review and align those settings
+before rerunning the installer. Setup prepares the service env files in memory
+and publishes them only after the database contract passes. The archive contract
+is required for a freshly bootstrapped database, a configured history spool,
+or `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`, including cleanup without a spool.
+
+### Setup credentials
+
+By default, Automatic setup saves the setup authorization and database password
+before its first approved cloud creation. It binds those credentials to the
+local provisioning record, then adds the confirmed project ref. Advanced setup verifies the selected
+project and database before saving credentials. The repository-root
+`.env.setup.local` uses local plaintext protected by file
+permissions, with owner-only access on Linux/macOS or a current-user ACL on
+Windows. Use the least-privileged token that can perform setup because a personal
+access token can grant broad account access. Keep this file out of shared folders,
+builds, images, and artifact or cache uploads.
+[Supabase personal access tokens](https://supabase.com/docs/guides/platform/personal-access-tokens)
+
+Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` for ephemeral CI or to opt out
+for an invocation. Existing saved credentials stay in place. Use your password
+manager for the database password and explicitly remove the local setup file to
+remove saved credentials. Revoke an unused or replaced token in your Supabase
+account.
+
+During maintenance, values supplied through `SUPABASE_ACCESS_TOKEN` and
+`SUPABASE_DB_PASSWORD` override saved credentials for the same project. To prompt
+for a replacement, pass `--replace-supabase-token` or `--replace-supabase-password`
+to the setup script, or pass the same flag with `setup.exe --setup-only`. Enter
+the current database password if you rotated it in Supabase. Setup verifies the
+replacement before saving it.
+
+A saved OAuth connection can refresh during explicit setup. A failed or
+interrupted refresh requires `--wizard` to reconnect to the same organization
+and project. To switch to PAT authentication, supply `SUPABASE_ACCESS_TOKEN` or
+use `--replace-supabase-token` in terminal setup. An opted-out run leaves the
+private file intact. A retained OAuth refresh token is a long-lived credential,
+so keep it private alongside the database password. Removing the file only
+removes the local copy. Revoke app access in the Supabase dashboard to disconnect
+the grant. Normal Coreza startup uses the runtime files without the broker.
+[Manage OAuth app access](https://supabase.com/docs/guides/integrations/build-a-supabase-oauth-integration/manage-oauth-app-access)
+
+To replace runtime keys, supply `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SECRET_KEY`
+from the same project through the setup process environment. Resolve any
+conflicting Vite overrides before running maintenance. Setup checks each key
+against `GET /auth/v1/settings` on the selected hosted project with the `apikey`
+header. It requires HTTP 401 for missing and invalid keys and a recognized Auth
+settings response for each supplied key. A legacy backend `service_role` JWT is
+also sent as a Bearer token. After schema verification, setup checks frontend
+Auth again and uses a backend-key `HEAD /rest/v1/users?select=id&limit=0` request
+to verify read access without returning user data.
+[Supabase API keys](https://supabase.com/docs/guides/getting-started/api-keys)
+
+### Starting Coreza
+
+After setup completes, run `setup.exe` to start the services on Windows.
+`node setup/validate.js` checks the installation locally. Normal launcher startup
+checks the local completion record and runtime environment files without the
+setup credentials or the Supabase CLI. For an existing installation without a
+completion record, run explicit setup once to verify it. If publication was
+interrupted or the runtime binding or contract changed, rerun explicit setup
+against the same installed project before launching.
+
+Stop the frontend, backend, and market-stream before setup or maintenance. The
+installer lock covers one checkout, and the launcher checks it at startup. Direct
+`npm` starts bypass launcher validation. Wait for maintenance to finish before
+launching any service.
 
 Backend environment defaults come from `coreza-backend/.env.example`, including
 Redis/BullMQ, ports, workflow attempts, listener/polling limits, backtest mode,
@@ -52,14 +188,13 @@ runs and financial reports remain available independently of journal readiness.
   `BACKTEST_HISTORY_BATCH_PROFILE` and `BACKTEST_HISTORY_ADMISSION`.
   The runtime no longer reads these settings. A valid journal configuration is
   required for detailed history regardless of any leftover values. For remote
-  cleanup without a local spool, explicitly set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`. 
+  cleanup without a local spool, explicitly set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`.
   Existing explicit settings are preserved. For an existing or adopted spool,
   unset retention remains unset; setup does not introduce an expiry policy
   during an upgrade. To change retention, configure it explicitly.
 - For an existing Supabase project that lacks the archive schema, inspect its
   schema and migration ledger before applying the [archive migration](../supabase/migrations/20261209090000_backtest_history_archive.sql)
-  through the existing-project procedure. Setup checks the archive contract when
-  provisioning history. After startup, check `backtestHistory` in `/health` for
+  through the existing-project procedure. After startup, check `backtestHistory` in `/health` for
   journal readiness, local recovery and remote cleanup. Local preflight verifies
   the spool and leaves remote publication to the running backend.
 - Docker Compose reads the journal UUID and limits from the root `.env` and maps
@@ -85,12 +220,13 @@ does not drop or modify the helper, permit other public objects, or bypass
 the migration-history check. If the inspection fails or returns an unknown
 format, setup stops before attempting schema changes.
 
-For an empty project, setup stages `setup/database-schema.sql` as
-`00000000000000_coreza_initial_schema.sql` and the current backtest history archive
-migration in a temporary workspace. It rechecks that the project is empty before
-pushing those two files and checks the resulting contract in
-`setup/database-contract.sql`. Existing installations use the read-only contract
-check.
+For an empty project, setup records its migration intent and stages
+`00000000000000_coreza_initial_schema.sql` and
+`20261209090000_backtest_history_archive.sql` in a temporary workspace. It
+rechecks that the project is empty immediately before pushing. It requires both
+versions in the remote ledger and verifies the base and archive contracts, even
+if detailed history and cleanup are disabled. Existing projects on a separate
+migration lineage use the read-only contract check.
 
 `node_executions` is no longer created or required by setup; existing copies are
 left in place. Per-node SQL history endpoints retain their empty response shape.
@@ -138,6 +274,35 @@ Upgrade existing projects explicitly before rerunning setup:
 
 Already-deployed legacy Edge Functions are not deleted by this installer. Their
 source and deployment steps have been removed from the repository.
+
+### Interrupted setup
+
+- Keep `.coreza-supabase-provisioning.json` during Automatic setup. If Supabase
+  confirmed the project, rerun setup to continue with the same ref. If a creation
+  request timed out or returned an uncertain result, first locate the resource in
+  the Supabase dashboard. Rerun with `COREZA_SETUP_RECONCILE_ORG_SLUG`,
+  `COREZA_SETUP_RECONCILE_PROJECT_REF`, or `COREZA_SETUP_RECONCILE_KEY_ID` set to
+  the confirmed resource identifier for that operation. Setup checks it against
+  the saved intent. If you cannot identify the resource, stop and resolve the
+  request with Supabase before making another creation attempt.
+- Keep `.coreza-setup-state.json`. If `.coreza-setup.lock` remains after a crash,
+  confirm all installer and launcher processes have exited and services have
+  stopped before removing the lock. Then rerun explicit setup for the same
+  project. Remove a stale `.coreza-setup-state.json.setup.tmp` only after checking
+  that the committed state record is intact.
+- If both bootstrap versions are applied, setup verifies the schema and resumes
+  without replaying SQL. For a partly applied bootstrap, inspect the actual
+  ledger and schema and apply only the missing forward migration after review.
+  Follow the existing-project procedure above. Keep the bootstrap files from the
+  recorded installer version until recovery finishes.
+- If an outstanding `migration-intent` refers to a project you have confirmed
+  is still untouched, set `COREZA_SETUP_RETRY_FRESH_BOOTSTRAP` to that exact
+  project reference for an explicit retry. Setup requires the original manifest
+  and checks for an empty `public` schema and absent migration ledger again.
+- If publication is interrupted, leave the committed runtime files and journal
+  record in place. Rerun explicit setup for the same project to verify the
+  database and publish fresh configuration from the existing files. Startup
+  stays blocked until setup finishes.
 
 ## Frontend production delivery
 

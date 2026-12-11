@@ -1,7 +1,7 @@
 // Coreza Setup & Launcher
 //
 // Thin Windows launcher that:
-//   1. Runs `node setup/setup.js` (interactive — uses inherited stdio).
+//   1. Checks local installation state, or runs setup explicitly.
 //   2. Spawns the three dev servers in their own console windows.
 //   3. Waits for the frontend to be reachable, then opens the default browser.
 //
@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -34,7 +35,9 @@ const (
 
 func main() {
 	setupOnly := flag.Bool("setup-only", false, "Run setup only; do not launch services")
-	startOnly := flag.Bool("start-only", false, "Skip setup; just launch services")
+	startOnly := flag.Bool("start-only", false, "Validate and launch services (same as default)")
+	replaceToken := flag.Bool("replace-supabase-token", false, "Replace the saved token during setup")
+	replacePassword := flag.Bool("replace-supabase-password", false, "Replace the saved password during setup")
 	noBrowser := flag.Bool("no-browser", false, "Do not open the browser after launch")
 	flag.Parse()
 
@@ -49,18 +52,29 @@ func main() {
 	banner()
 	fmt.Printf("Repository: %s\n\n", root)
 
-	if !*startOnly {
-		if err := ensureNode(); err != nil {
-			fail("%v\n\nInstall Node.js 18+ from https://nodejs.org and re-run setup.exe.", err)
-		}
-		if err := runSetup(root); err != nil {
-			fail("Setup failed: %v", err)
-		}
+	if (*setupOnly && *startOnly) || (!*setupOnly && (*replaceToken || *replacePassword)) {
+		fail("Use credential replacement with --setup-only.")
+	}
+	if err := ensureNode(); err != nil {
+		fail("%v\n\nInstall Node.js 18+ from https://nodejs.org and re-run setup.exe.", err)
 	}
 	if *setupOnly {
+		var args []string
+		if *replaceToken {
+			args = append(args, "--replace-supabase-token")
+		}
+		if *replacePassword {
+			args = append(args, "--replace-supabase-password")
+		}
+		if err := runSetup(root, args...); err != nil {
+			fail("Setup failed: %v", err)
+		}
 		fmt.Println("\nSetup-only mode complete.")
 		pause()
 		return
+	}
+	if err := runSetup(root, "--startup"); err != nil {
+		fail("Startup validation failed: %v. Use setup.exe --setup-only to install or verify an existing project.", err)
 	}
 
 	port := detectFrontendPort(root)
@@ -87,7 +101,7 @@ func main() {
 	fmt.Printf("  Backend:       http://localhost:%d\n", backendPort)
 	fmt.Printf("  Market stream: ws://localhost:%d\n", marketStreamPort)
 	fmt.Println("\nClose any of the three console windows to stop that service.")
-	fmt.Println("Re-run setup.exe to start everything again (use --start-only to skip the setup check).")
+	fmt.Println("Re-run setup.exe to start everything again.")
 	pause()
 }
 
@@ -114,14 +128,34 @@ func ensureNode() error {
 	return nil
 }
 
-func runSetup(root string) error {
+func runSetup(root string, args ...string) error {
 	fmt.Println("=== Running setup/setup.js ===")
-	cmd := exec.Command("node", filepath.Join("setup", "setup.js"))
+	cmd := exec.Command("node", append([]string{filepath.Join("setup", "setup.js")}, args...)...)
 	cmd.Dir = root
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	if len(args) == 1 && args[0] == "--startup" {
+		cmd.Env = runtimeEnvironment()
+	}
 	return cmd.Run()
+}
+
+func runtimeEnvironment() []string {
+	var env []string
+	for _, value := range os.Environ() {
+		name, _, _ := strings.Cut(value, "=")
+		name = strings.TrimPrefix(strings.ToUpper(name), "VITE_")
+		if strings.HasPrefix(name, "SUPABASE_OAUTH_") {
+			continue
+		}
+		switch name {
+		case "SUPABASE_ACCESS_TOKEN", "SUPABASE_DB_PASSWORD", "SUPABASE_SETUP_AUTH_MODE", "COREZA_OAUTH_SESSION_KEY":
+			continue
+		}
+		env = append(env, value)
+	}
+	return env
 }
 
 // launchService opens a new cmd.exe window running the given npm command in cwd.
@@ -132,12 +166,14 @@ func launchService(title, cwd, command string) {
 		fmt.Printf("[launch] %s :: cd %s && %s\n", title, cwd, command)
 		c := exec.Command("sh", "-c", command)
 		c.Dir = cwd
+		c.Env = runtimeEnvironment()
 		_ = c.Start()
 		return
 	}
 	// `start "title" /D "<cwd>" cmd /k "<command>"`
 	args := []string{"/c", "start", title, "/D", cwd, "cmd", "/k", command}
 	c := exec.Command("cmd", args...)
+	c.Env = runtimeEnvironment()
 	if err := c.Start(); err != nil {
 		fmt.Printf("Failed to launch %s: %v\n", title, err)
 		return
@@ -191,6 +227,7 @@ func openBrowser(url string) {
 	default:
 		c = exec.Command("xdg-open", url)
 	}
+	c.Env = runtimeEnvironment()
 	_ = c.Start()
 }
 

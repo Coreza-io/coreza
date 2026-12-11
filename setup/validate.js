@@ -12,14 +12,23 @@ class SetupValidator {
   async validate() {
     console.log("🔍 Validating Coreza setup...\n");
 
-    this.checkEnvironmentFiles();
+    const offline = process.argv.includes("--offline-history");
+    if (offline) {
+      this.checkEnvironmentFiles();
+    } else {
+      try {
+        require("./setup-state").validateStartup(process.cwd());
+        console.log("✅ Environment files configured consistently");
+      } catch (error) {
+        this.errors.push(error.message);
+      }
+    }
     const backendRoot = path.resolve("coreza-backend");
     const backendEnv = path.join(backendRoot, ".env");
     if (fs.existsSync(backendEnv)) {
       try {
         const { readEnv } = require("./backendEnv");
         const { validateConfiguredHistory } = require("./historyProvisioning");
-        const offline = process.argv.includes("--offline-history");
         if (validateConfiguredHistory(backendRoot, readEnv(backendEnv).values, offline)) {
           console.log(offline ? "✅ Local journal opened and closed offline" : "✅ Journal configuration checked");
         }
@@ -28,7 +37,6 @@ class SetupValidator {
       }
     }
 
-    this.checkSetupLocalFile();
     this.checkSupabaseConfig();
     this.checkDatabaseSchema();
     this.checkMarketStreamService();
@@ -77,26 +85,6 @@ class SetupValidator {
 
     if (this.errors.length === 0) {
       console.log("✅ Environment files configured correctly");
-    }
-  }
-
-  checkSetupLocalFile() {
-    console.log("🔐 Checking setup-only credentials (.env.setup.local)...");
-    if (!fs.existsSync(".env.setup.local")) {
-      this.warnings.push(
-        ".env.setup.local missing — Supabase CLI commands (login/link/db push) require SUPABASE_ACCESS_TOKEN and SUPABASE_DB_PASSWORD.",
-      );
-      return;
-    }
-    const setupEnv = fs.readFileSync(".env.setup.local", "utf8");
-    for (const v of [
-      "SUPABASE_PROJECT_ID",
-      "SUPABASE_ACCESS_TOKEN",
-      "SUPABASE_DB_PASSWORD",
-    ]) {
-      if (!setupEnv.includes(`${v}=`)) {
-        this.warnings.push(`${v} missing from .env.setup.local`);
-      }
     }
   }
 

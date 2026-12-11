@@ -1,0 +1,18 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const { createHash } = require("node:crypto");
+
+const migrations = [
+  ["00000000000000_coreza_initial_schema.sql", "setup/database-schema.sql"],
+  ["20261209090000_backtest_history_archive.sql", "supabase/migrations/20261209090000_backtest_history_archive.sql"],
+];
+const versions = migrations.map(([file]) => file.split("_", 1)[0]);
+
+function bootstrapManifest(root) {
+  const files = migrations.map(([name, source]) => [name, fs.readFileSync(path.join(root, source), "utf8")]);
+  const digest = createHash("sha256").update(JSON.stringify(files.map(([name, sql]) =>
+    [name, sql.replace(/\r\n/g, "\n")]))).digest("hex");
+  return { files, identity: { versions, digest } };
+}
+
+module.exports = { bootstrapManifest, versions };

@@ -5,3 +5,9 @@ dist
 .git
 .gitignore
 README.md
+**/.env.setup.local*
+**/.env.setup.tmp
+**/.coreza-setup-state.json*
+**/.coreza-setup.lock
+**/.env.coreza-setup-stage*
+**/.coreza-supabase-provisioning.json*

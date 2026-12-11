@@ -2,7 +2,7 @@
 
 A tiny (~2 MB) Windows launcher that:
 
-1. Runs `node setup/setup.js` (interactive — the existing setup wizard).
+1. Validates the local installation. Setup runs on explicit request.
 2. Spawns the three dev servers in their own labeled console windows:
    - **Coreza Frontend** (`npm run dev` in repo root, port 8080)
    - **Coreza Backend** (`npm run dev` in `coreza-backend/`, port 8000)
@@ -11,14 +11,18 @@ A tiny (~2 MB) Windows launcher that:
 
 ## Usage
 
-If `setup.exe` is not already present at repo root, download it from the latest GitHub Release (or build it using the command below), then place it at the repository root (next to `package.json`) and double-click it.
+Place a current `setup.exe` at the repository root next to `package.json`. Run
+`setup.exe --setup-only` the first time or to verify an existing installation.
+Double-click it for normal startup after setup succeeds.
 
 Flags:
 
 | Flag | Effect |
 |---|---|
 | `--setup-only` | Run the setup wizard, then exit (don't launch services). |
-| `--start-only` | Skip the setup step; just launch services. |
+| `--start-only` | Validate and launch services, the standard startup behavior. |
+| `--replace-supabase-token` | Replace the saved PAT during explicit setup. Use with `--setup-only`. |
+| `--replace-supabase-password` | Supply the actual database password during explicit setup. Use with `--setup-only`. |
 | `--no-browser` | Don't open the browser at the end. |
 
 ## Build

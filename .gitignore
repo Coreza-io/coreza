@@ -50,3 +50,4 @@ frontend/.env
 frontend/dist/
 
 .env.setup.local
+.env.setup.local.setup.tmp

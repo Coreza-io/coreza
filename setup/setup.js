@@ -1,34 +1,20 @@
 #!/usr/bin/env node
 
-const readline = require("readline");
 const fs = require("fs");
 const path = require("path");
-const { execSync, spawn, spawnSync } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const crypto = require("crypto");
 const os = require("os");
+const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
+const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 
 // Pin the CLI target/flag contract used by this installer.
 const SUPABASE_CLI = "npx --yes supabase@3.0.0";
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-});
-
-function question(query) {
-  return new Promise((resolve) => rl.question(query, resolve));
-}
-
-function mask(value) {
-  if (!value || typeof value !== "string") return "";
-  if (value.length <= 8) return "****";
-  return `${value.slice(0, Math.min(14, value.length - 4))}****${value.slice(-4)}`;
-}
-
 class CorezaSetup {
   constructor() {
     this.config = {};
-    this.npmEnv = process.env;
+    this.npmEnv = environmentWithoutSupabaseSetupSecrets(process.env);
     this.npmRetryCache = undefined;
     this.status = {
       linked: false,
@@ -51,13 +37,17 @@ class CorezaSetup {
       await this.runSupabaseCli();
       await this.checkAndStartRedis();
       await this.validateSetup();
+      this.retainSupabaseCredentials();
       await this.showCompletionMessage();
     } catch (error) {
       console.error("\n❌ Setup failed:", error.message);
       process.exitCode = 1;
     } finally {
       this.cleanupNpmCache();
-      rl.close();
+      delete this.config.supabaseAccessToken;
+      delete this.config.supabaseDbPassword;
+      this.setupLocalSnapshot = undefined;
+      closeQuestions();
     }
   }
 
@@ -89,7 +79,7 @@ class CorezaSetup {
     if (!this.npmRetryCache && result.code !== 0 && result.cacheFileMissing) {
       console.warn("npm could not read a cached package. Retrying with a fresh temporary cache...");
       this.npmRetryCache = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-npm-cache-"));
-      this.npmEnv = { ...process.env };
+      this.npmEnv = environmentWithoutSupabaseSetupSecrets(process.env);
       for (const key of Object.keys(this.npmEnv)) {
         if (key.toLowerCase() === "npm_config_cache") delete this.npmEnv[key];
       }
@@ -107,7 +97,7 @@ class CorezaSetup {
       console.warn(`Could not remove temporary npm cache at ${this.npmRetryCache}: ${error.message}`);
     }
     this.npmRetryCache = undefined;
-    this.npmEnv = process.env;
+    this.npmEnv = environmentWithoutSupabaseSetupSecrets(process.env);
   }
 
   runNpmCommand(command, cwd, env) {
@@ -159,25 +149,6 @@ class CorezaSetup {
     console.log("✅ Prerequisites check passed");
   }
 
-  parseEnvFile(filePath) {
-    if (!fs.existsSync(filePath)) return {};
-    const env = {};
-    const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const equalsIndex = trimmed.indexOf("=");
-      if (equalsIndex === -1) continue;
-      const key = trimmed.slice(0, equalsIndex).trim();
-      let value = trimmed.slice(equalsIndex + 1).trim();
-      if (value.startsWith('"') && value.endsWith('"')) {
-        value = value.slice(1, -1);
-      }
-      env[key] = value;
-    }
-    return env;
-  }
-
   loadExistingCredentials() {
     if (this.loadedExistingCredentials) return;
 
@@ -187,18 +158,49 @@ class CorezaSetup {
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
-    const setupLocal = this.parseEnvFile(
-      path.join(this.projectRoot, ".env.setup.local"),
-    );
+    this.setupLocalSnapshot = readEnv(path.join(this.projectRoot, ".env.setup.local"));
+    const setupLocal = this.setupLocalSnapshot.values;
+    // Older installers wrote the password as an unquoted literal, including '#'.
+    if (this.setupLocalSnapshot.contents.startsWith("# Setup/CI-only — never commit")) {
+      const literal = /^SUPABASE_DB_PASSWORD=(.*)$/m.exec(this.setupLocalSnapshot.contents)?.[1]?.trim();
+      if (literal) setupLocal.SUPABASE_DB_PASSWORD = literal.replace(/^"(.*)"$/, "$1");
+    }
+    const { values: streamEnv } = readEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
 
     const pick = (...candidates) =>
       candidates.find((c) => typeof c === "string" && c.trim().length > 0);
 
-    this.config.supabaseUrl = pick(
-      backendEnv.SUPABASE_URL,
-      frontendEnv.VITE_SUPABASE_URL,
-      process.env.SUPABASE_URL,
-    );
+    const linkedRefFile = path.join(this.projectRoot, "supabase", ".temp", "project-ref");
+    const linkedRef = fs.existsSync(linkedRefFile) ? fs.readFileSync(linkedRefFile, "utf8") : undefined;
+    const cliConfigFile = path.join(this.projectRoot, "supabase", "config.toml");
+    const cliConfig = fs.existsSync(cliConfigFile) ? fs.readFileSync(cliConfigFile, "utf8") : "";
+    // A local CLI project name (such as the repository default) is not a hosted ref.
+    const configuredRef = /^project_id\s*=\s*"([a-z0-9]{20})"\s*(?:#.*)?$/m.exec(cliConfig.split(/^\[/m, 1)[0])?.[1];
+    const candidates = [
+      ["frontend .env", frontendEnv.VITE_SUPABASE_PROJECT_ID, frontendEnv.VITE_SUPABASE_URL],
+      ["backend .env", backendEnv.SUPABASE_PROJECT_ID, backendEnv.SUPABASE_URL],
+      ["market-stream .env", streamEnv.SUPABASE_PROJECT_ID, streamEnv.SUPABASE_URL],
+      [".env.setup.local", setupLocal.SUPABASE_PROJECT_ID],
+      ["process environment", process.env.SUPABASE_PROJECT_ID, process.env.SUPABASE_URL,
+        process.env.VITE_SUPABASE_PROJECT_ID, process.env.VITE_SUPABASE_URL],
+      ["Supabase CLI link", linkedRef],
+      ["supabase/config.toml", configuredRef],
+    ];
+    let selected;
+    for (const [source, ...values] of candidates) {
+      for (const value of values) {
+        if (!pick(value)) continue;
+        let ref;
+        try { ref = projectRef(value); } catch {
+          throw new Error(`Invalid hosted Supabase project reference in ${source}. Correct it before rerunning setup.`);
+        }
+        if (selected && selected.ref !== ref) {
+          throw new Error(`Supabase project settings conflict between ${selected.source} and ${source}. Resolve them before rerunning setup.`);
+        }
+        selected ??= { ref, source };
+      }
+    }
+    this.config.projectId = selected?.ref;
     this.config.supabasePublishableKey = pick(
       backendEnv.SUPABASE_PUBLISHABLE_KEY,
       frontendEnv.VITE_SUPABASE_PUBLISHABLE_KEY,
@@ -209,18 +211,12 @@ class CorezaSetup {
       process.env.SUPABASE_SECRET_KEY,
     );
     this.config.supabaseAccessToken = pick(
-      setupLocal.SUPABASE_ACCESS_TOKEN,
       process.env.SUPABASE_ACCESS_TOKEN,
+      setupLocal.SUPABASE_ACCESS_TOKEN,
     );
     this.config.supabaseDbPassword = pick(
-      setupLocal.SUPABASE_DB_PASSWORD,
       process.env.SUPABASE_DB_PASSWORD,
-    );
-    this.config.projectId = pick(
-      setupLocal.SUPABASE_PROJECT_ID,
-      backendEnv.SUPABASE_PROJECT_ID,
-      frontendEnv.VITE_SUPABASE_PROJECT_ID,
-      process.env.SUPABASE_PROJECT_ID,
+      setupLocal.SUPABASE_DB_PASSWORD,
     );
     this.config.encryptionKey = pick(
       backendEnv.COREZA_ENCRYPTION_KEY,
@@ -243,19 +239,7 @@ class CorezaSetup {
     this.loadExistingCredentials();
 
     // 1. Project ID (also accept a full project URL for compatibility)
-    const existingProject = this.config.supabaseUrl || this.config.projectId;
-    const projectInput = existingProject
-      ? existingProject.trim()
-      : (await question("Supabase Project ID: ")).trim();
-    const urlMatch = projectInput.match(
-      /^https:\/\/([a-z0-9]+)\.supabase\.co\/?$/,
-    );
-    const projectId = urlMatch ? urlMatch[1] : projectInput;
-    if (!/^[a-z0-9]{20}$/.test(projectId)) {
-      throw new Error(
-        "Invalid Supabase Project ID. Enter the 20-character project ref or https://<project-ref>.supabase.co",
-      );
-    }
+    const projectId = this.config.projectId ?? projectRef(await question("Supabase Project ID: "));
     this.config.projectId = projectId;
     this.config.supabaseUrl = `https://${projectId}.supabase.co`;
     console.log(`✅ Project ID: ${this.config.projectId}`);
@@ -263,12 +247,10 @@ class CorezaSetup {
 
     // 2. Publishable key
     if (this.config.supabasePublishableKey) {
-      console.log(
-        `Using existing Publishable Key: ${mask(this.config.supabasePublishableKey)}`,
-      );
+      console.log("Using existing publishable key.");
     } else {
       this.config.supabasePublishableKey = (
-        await question("Supabase Publishable Key (sb_publishable_...): ")
+        await question("Supabase Publishable Key (sb_publishable_...) [hidden]: ", true)
       ).trim();
     }
     if (!this.config.supabasePublishableKey.startsWith("sb_publishable_")) {
@@ -282,7 +264,7 @@ class CorezaSetup {
       console.log("Using existing Secret Key: ********");
     } else {
       this.config.supabaseSecretKey = (
-        await question("Supabase Secret Key [backend only]: ")
+        await question("Supabase Secret Key [hidden, backend only]: ", true)
       ).trim();
     }
     if (!this.config.supabaseSecretKey?.trim()) {
@@ -297,10 +279,10 @@ class CorezaSetup {
       console.log("Using existing Access Token: ********");
     } else {
       this.config.supabaseAccessToken = (
-        await question("Supabase Access Token (sbp_...) [CLI setup only]: ")
+        await question("Supabase Access Token (sbp_...) [hidden, setup only]: ", true)
       ).trim();
     }
-    if (!this.config.supabaseAccessToken.startsWith("sbp_")) {
+    if (!isPersonalAccessToken(this.config.supabaseAccessToken)) {
       throw new Error(
         "Invalid Supabase access token. Expected personal access token starting with sbp_.\n" +
           "Do not use publishable, secret, anon, or service-role keys here.",
@@ -311,16 +293,15 @@ class CorezaSetup {
     if (this.config.supabaseDbPassword) {
       console.log("Using existing Supabase DB password: ********");
     } else {
-      this.config.supabaseDbPassword = (
-        await question(
-          "Supabase DB Password (postgres role) [used for db push]: ",
-        )
-      ).trim();
+      this.config.supabaseDbPassword = await question("Supabase DB Password (postgres role) [hidden]: ", true);
     }
-    if (!this.config.supabaseDbPassword) {
+    if (!this.config.supabaseDbPassword?.trim()) {
       throw new Error(
         "Missing SUPABASE_DB_PASSWORD. This is required for non-interactive db push.",
       );
+    }
+    if (/[\r\n\0]/.test(this.config.supabaseDbPassword)) {
+      throw new Error("The Supabase database password must be a single line.");
     }
   }
 
@@ -402,44 +383,34 @@ VITE_INACTIVITY_TIMEOUT=600000
       streamUpdates,
     );
 
-    const setupLocalEnv = `# Setup/CI-only — never commit
-# Used by Supabase CLI for non-interactive login, link, and db push.
-# Format: your Supabase project reference from its URL/dashboard; required, no default.
-SUPABASE_PROJECT_ID=${this.config.projectId}
-# Format: sbp_... personal access token; setup/CLI only, not a project API key.
-SUPABASE_ACCESS_TOKEN=${this.config.supabaseAccessToken}
-# Format: the project postgres role password; required for CLI database changes, no default.
-SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
-`;
-
     publishBackendEnv(backendEnvFile, snapshot, backendEnv);
     history?.complete();
     this.status.historyProvisioned = Boolean(history);
     if (frontendEnv !== existingFrontendEnv) fs.writeFileSync(frontendFile, frontendEnv);
     if (streamEnv !== streamSnapshot.contents) fs.writeFileSync(streamFile, streamEnv);
-    fs.writeFileSync(
-      path.join(this.projectRoot, ".env.setup.local"),
-      setupLocalEnv,
-    );
-
-    this.ensureGitignoreEntry(".env.setup.local");
-
     console.log("✅ Environment files created (secrets redacted in logs)");
   }
 
-  ensureGitignoreEntry(entry) {
-    const gitignorePath = path.join(this.projectRoot, ".gitignore");
-    let contents = "";
-    if (fs.existsSync(gitignorePath)) {
-      contents = fs.readFileSync(gitignorePath, "utf8");
+  retainSupabaseCredentials() {
+    if (process.env.COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS !== "true") return;
+    const { renderEnv, publishPrivateEnv } = require("./backendEnv");
+    const setupFile = path.join(this.projectRoot, ".env.setup.local");
+    const snapshot = this.setupLocalSnapshot;
+    try {
+      let source = snapshot.contents || "# Coreza setup-only credentials — never commit\n";
+      if (source.startsWith("# Setup/CI-only — never commit")) {
+        source = source.replace(/^# Setup\/CI-only — never commit/, "# Coreza setup-only credentials — never commit")
+          .replace(/^(?:SUPABASE_PROJECT_ID|SUPABASE_ACCESS_TOKEN|SUPABASE_DB_PASSWORD)=.*\r?\n?/gm, "");
+      }
+      const retained = renderEnv(source, {
+        SUPABASE_PROJECT_ID: this.config.projectId,
+        SUPABASE_ACCESS_TOKEN: this.config.supabaseAccessToken,
+        SUPABASE_DB_PASSWORD: this.config.supabaseDbPassword,
+      }, process.platform === "win32");
+      publishPrivateEnv(setupFile, snapshot, retained, { replaceUnchanged: true });
+    } catch {
+      console.warn("Setup succeeded, but setup credentials could not be saved privately. Supply them again when rerunning setup.");
     }
-    const lines = contents.split(/\r?\n/).map((l) => l.trim());
-    if (lines.includes(entry)) return;
-    const updated =
-      (contents.endsWith("\n") || contents.length === 0
-        ? contents
-        : contents + "\n") + `${entry}\n`;
-    fs.writeFileSync(gitignorePath, updated);
   }
 
   supabaseEnv() {
@@ -456,37 +427,18 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
       shell: true,
       cwd,
       env: this.supabaseEnv(),
-      stdio: "inherit",
+      // The CLI can include a connection string in failure diagnostics.
+      stdio: "ignore",
     });
     if (result.status !== 0) {
       console.error(`\n❌ ${friendlyError}`);
-      throw new Error(`${label} failed`);
+      throw new Error(`${label} failed${result.status == null ? "" : ` (exit code ${result.status})`}`);
     }
   }
 
   async inspectDatabase() {
     const query = fs.readFileSync(path.join(this.projectRoot, "setup", "database-contract.sql"), "utf8");
-    const response = await fetch(
-      `https://api.supabase.com/v1/projects/${this.config.projectId}/database/query/read-only`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.config.supabaseAccessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ query }),
-        signal: AbortSignal.timeout(30000),
-      },
-    );
-    if (!response.ok) {
-      throw new Error(`Database preflight failed (HTTP ${response.status}). Check project access; no schema changes were attempted by this check.`);
-    }
-    const rows = await response.json();
-    const state = Array.isArray(rows) ? rows[0] : undefined;
-    if (!state || !Number.isInteger(state.public_objects) || typeof state.history_present !== "boolean" || !Array.isArray(state.missing) || !Array.isArray(state.archive_missing)) {
-      throw new Error("Unrecognized database preflight response; refusing schema changes.");
-    }
-    return state;
+    return createSupabaseManagement(this.config.supabaseAccessToken).inspectDatabase(this.config.projectId, query);
   }
 
   verifyDatabaseContract(state) {
@@ -543,7 +495,7 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
       this.runOrThrow(
         "Apply current fresh-install schema",
         `${SUPABASE_CLI} db push --remote=${this.config.projectId} --yes --skip-vault`,
-        "Fresh schema application failed. Inspect the error and docs/SETUP.md; setup will not repair migration history or retry DDL automatically.",
+        "Fresh schema application failed. Inspect the database and docs/SETUP.md; verify what applied before retrying.",
         workDir,
       );
       this.status.migrated = true;
@@ -641,7 +593,7 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
 
     console.log("\n🔐 Security Notes:");
     console.log(
-      "• .env.setup.local contains your access token + DB password — keep it private (gitignored).",
+      "• Keep any retained access token or database password in private setup-only storage.",
     );
     console.log(
       "• SUPABASE_SECRET_KEY is in coreza-backend/.env only — never expose to frontend.",
@@ -656,6 +608,7 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
     const check = spawnSync("redis-server", ["--version"], {
       shell: true,
       encoding: "utf8",
+      env: this.npmEnv,
     });
 
     if (check.status === 0 && /Redis/i.test(check.stdout)) {
@@ -693,6 +646,7 @@ SUPABASE_DB_PASSWORD=${this.config.supabaseDbPassword}
       detached: true,
       stdio: "ignore",
       shell: true,
+      env: this.npmEnv,
     });
     redis.unref();
     console.log(`✅ Redis server started on port ${port} (detached)`);

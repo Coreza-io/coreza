@@ -28,7 +28,6 @@ class SetupValidator {
       }
     }
 
-    this.checkSetupLocalFile();
     this.checkSupabaseConfig();
     this.checkDatabaseSchema();
     this.checkMarketStreamService();
@@ -77,26 +76,6 @@ class SetupValidator {
 
     if (this.errors.length === 0) {
       console.log("✅ Environment files configured correctly");
-    }
-  }
-
-  checkSetupLocalFile() {
-    console.log("🔐 Checking setup-only credentials (.env.setup.local)...");
-    if (!fs.existsSync(".env.setup.local")) {
-      this.warnings.push(
-        ".env.setup.local missing — Supabase CLI commands (login/link/db push) require SUPABASE_ACCESS_TOKEN and SUPABASE_DB_PASSWORD.",
-      );
-      return;
-    }
-    const setupEnv = fs.readFileSync(".env.setup.local", "utf8");
-    for (const v of [
-      "SUPABASE_PROJECT_ID",
-      "SUPABASE_ACCESS_TOKEN",
-      "SUPABASE_DB_PASSWORD",
-    ]) {
-      if (!setupEnv.includes(`${v}=`)) {
-        this.warnings.push(`${v} missing from .env.setup.local`);
-      }
     }
   }
 

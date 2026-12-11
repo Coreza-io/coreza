@@ -162,7 +162,7 @@ function renderBackendEnv(snapshot, template, updates, removeRetired) {
 
 function openPrivateTemp(file) {
   if (fs.existsSync(file)) {
-    throw new Error("Backend env staging file coreza-backend/.env.setup.tmp already exists. If setup was interrupted, remove it after all setup instances have stopped.");
+    throw new Error("A private setup staging file already exists. If setup was interrupted, remove it after all setup instances have stopped.");
   }
   if (process.platform !== "win32") return fs.openSync(file, "wx", 0o600);
 
@@ -185,7 +185,7 @@ function openPrivateTemp(file) {
     windowsHide: true,
     stdio: "ignore",
   });
-  if (result.status !== 0) throw new Error("Could not create a private backend env staging file. Check permissions and whether another setup is running.");
+  if (result.status !== 0) throw new Error("Could not create a private setup staging file. Check permissions and whether another setup is running.");
   try {
     return fs.openSync(file, "r+");
   } catch (error) {
@@ -194,18 +194,18 @@ function openPrivateTemp(file) {
   }
 }
 
-function assertBackendEnvUnchanged(file, snapshot) {
+function assertEnvUnchanged(file, snapshot) {
   const current = readEnv(file);
   if (current.contents !== snapshot.contents || current.stat?.dev !== snapshot.stat?.dev
     || current.stat?.ino !== snapshot.stat?.ino
     || current.stat?.mtimeNs !== snapshot.stat?.mtimeNs || current.stat?.ctimeNs !== snapshot.stat?.ctimeNs) {
-    throw new Error("Backend .env changed during setup. Rerun setup to use the latest file.");
+    throw new Error("An environment file changed during setup. Rerun setup to use the latest file.");
   }
 }
 
-function publishBackendEnv(file, snapshot, rendered) {
-  if (snapshot.stat && rendered === snapshot.contents) {
-    assertBackendEnvUnchanged(file, snapshot);
+function publishPrivateEnv(file, snapshot, rendered, { replaceUnchanged = false } = {}) {
+  if (!replaceUnchanged && snapshot.stat && rendered === snapshot.contents) {
+    assertEnvUnchanged(file, snapshot);
     return;
   }
 
@@ -221,7 +221,7 @@ function publishBackendEnv(file, snapshot, rendered) {
     fs.closeSync(fd);
     fd = undefined;
 
-    assertBackendEnvUnchanged(file, snapshot);
+    assertEnvUnchanged(file, snapshot);
     fs.renameSync(temp, file);
     ownsTemp = false;
   } finally {
@@ -231,6 +231,6 @@ function publishBackendEnv(file, snapshot, rendered) {
 }
 
 module.exports = {
-  readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv, validateHistory,
+  readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv: publishPrivateEnv, publishPrivateEnv, validateHistory,
   openPrivateTemp, retiredHistoryKeys,
 };

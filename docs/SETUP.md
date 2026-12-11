@@ -7,6 +7,22 @@ publishable key, secret key, personal access token, and database password when
 prompted. Existing environment-file values are reused, including the backend
 encryption key.
 
+The installer hides credential input. For noninteractive setup, supply missing
+values through the process environment or the optional root `.env.setup.local`.
+Setup stops if frontend, backend, market-stream, local setup, or CLI link
+settings point to different hosted projects. Review and align those settings
+before rerunning the installer.
+
+The personal access token and database password authorize setup commands. The
+installer saves them only when `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=true`
+is set for that invocation and local validation succeeds. It reuses existing
+setup credentials and leaves that file alone unless retention is requested. The
+Windows launcher currently runs the installer on startup, so it will ask for
+setup credentials again if none are retained or supplied. The standalone
+`node setup/validate.js` check can run without either credential. Review the access
+granted by the personal access token and revoke it when you no longer need it.
+[Supabase personal access tokens](https://supabase.com/docs/guides/platform/personal-access-tokens)
+
 Backend environment defaults come from `coreza-backend/.env.example`, including
 Redis/BullMQ, ports, workflow attempts, listener/polling limits, backtest mode,
 logging and live timing. Setup preserves existing values for those template keys

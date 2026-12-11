@@ -50,7 +50,9 @@ async function runSupabaseCommand(root, operation, args, { signal, accessToken, 
     }
     stage?.(cwd);
     const globals = operation === "version" ? [] : ["--profile", "supabase", "--workdir", "."];
-    const npxArgs = [operation === "version" ? "--yes" : "--no", CLI_PACKAGE, ...globals, ...args];
+    // npm-level consent only: --no changed command routing on Windows with CLI 3.0.0.
+    // Supabase mutation approval remains separate from npm package installation.
+    const npxArgs = ["--yes", CLI_PACKAGE, ...globals, ...args];
     if (accessToken !== undefined) env.SUPABASE_ACCESS_TOKEN = accessToken;
     if ((operation === "list" || operation === "push") && password !== undefined) env.SUPABASE_DB_PASSWORD = password;
     return runSetupCli(npxArgs, { ...COMMANDS[operation], home, cwd, env, signal, onDiagnostic });

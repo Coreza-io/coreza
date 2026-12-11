@@ -4,6 +4,7 @@ const { openPrivateTemp, assertPrivateSetupFile, assertPrivateDirectory, readFil
 const { isPersonalAccessToken } = require("./supabase-management");
 const { closeQuestions } = require("./setup-secrets");
 const { runSetupCli } = require("./setup-child-process");
+const { loadPty, runBrowserLogin } = require("./supabase-cli-browser-login");
 const { TOKEN_DASHBOARD, withCliHome } = require("./supabase-cli-home");
 
 const CLI_PACKAGE = "supabase@3.0.0";
@@ -38,6 +39,13 @@ function cliEnvironment(directory) {
   };
 }
 
+function cliArguments(operation, args) {
+  const globals = operation === "version" ? [] : ["--profile", "supabase", "--workdir", "."];
+  // npm-level consent only: --no changed command routing on Windows with CLI 3.0.0.
+  // Supabase mutation approval remains separate from npm package installation.
+  return ["--yes", CLI_PACKAGE, ...globals, ...args];
+}
+
 async function runSupabaseCommand(root, operation, args, { signal, accessToken, password, stage, onDiagnostic } = {}) {
   signal?.throwIfAborted();
   return withCliHome(root, operation, async home => {
@@ -48,16 +56,16 @@ async function runSupabaseCommand(root, operation, args, { signal, accessToken, 
       fs.writeFileSync(path.join(cwd, "package.json"), "{}\n", { flag: "wx", mode: 0o600 });
     }
     stage?.(cwd);
-    const globals = operation === "version" ? [] : ["--profile", "supabase", "--workdir", "."];
-    const npxArgs = [operation === "version" ? "--yes" : "--no", CLI_PACKAGE, ...globals, ...args];
+    const npxArgs = cliArguments(operation, args);
     if (accessToken !== undefined) env.SUPABASE_ACCESS_TOKEN = accessToken;
     if ((operation === "list" || operation === "push") && password !== undefined) env.SUPABASE_DB_PASSWORD = password;
     return runSetupCli(npxArgs, { ...COMMANDS[operation], home, cwd, env, signal, onDiagnostic });
   });
 }
 
-async function loginWithSupabaseCli(root, signal, verify, announce) {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+async function loginWithSupabaseCli(root, signal, verify, announce, browser) {
+  const pty = browser ? loadPty() : undefined;
+  if (!browser && (!process.stdin.isTTY || !process.stdout.isTTY)) {
     throw new Error("Supabase CLI login needs an interactive terminal. Choose manual PAT or rerun --wizard from a terminal.");
   }
   signal?.throwIfAborted();
@@ -75,12 +83,13 @@ async function loginWithSupabaseCli(root, signal, verify, announce) {
     privateTokenFile(file, fs.lstatSync(file, { bigint: true }));
     closeQuestions();
     announce(tokenName);
-    console.log(`Open the official Supabase link printed below and paste the verification code into this terminal. Revoke ${tokenName} at ${TOKEN_DASHBOARD} after setup or if login fails.`);
-    const args = ["--yes", CLI_PACKAGE, "--profile", "supabase", "--workdir", ".", "login", "--no-browser", "--name", tokenName];
-    const status = await runSetupCli(args, {
-      ...COMMANDS.login, home, cwd: directory, env: cliEnvironment(directory), signal, interactive: true,
-    });
-    if (status !== 0) throw new Error("Supabase CLI login failed. Check the terminal.");
+    if (!browser) console.log(`Open the official Supabase link printed below and paste the verification code into this terminal. Revoke ${tokenName} at ${TOKEN_DASHBOARD} after setup or if login fails.`);
+    const args = cliArguments("login", ["login", "--no-browser", "--name", tokenName]);
+    const options = { ...COMMANDS.login, home, cwd: directory, env: cliEnvironment(directory), signal };
+    const status = browser
+      ? await runBrowserLogin(pty, args, { ...options, ...browser })
+      : await runSetupCli(args, { ...options, interactive: true });
+    if (status !== 0) throw new Error(browser ? "Supabase CLI login failed. Retry browser sign-in or choose terminal login." : "Supabase CLI login failed. Check the terminal.");
     assertPrivateDirectory(directory);
     const { contents } = readFileSnapshot(file, privateTokenFile, 4096);
     const token = contents.trim();
@@ -89,4 +98,4 @@ async function loginWithSupabaseCli(root, signal, verify, announce) {
   });
 }
 
-module.exports = { TOKEN_DASHBOARD, loginWithSupabaseCli, runSupabaseCommand };
+module.exports = { TOKEN_DASHBOARD, loginWithSupabaseCli, runSupabaseCommand, cliArguments };

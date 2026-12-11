@@ -140,4 +140,4 @@ async function runSetupCli(args, { home, label, cwd, env, signal, timeout, inter
   }
 }
 
-module.exports = { runSetupCli };
+module.exports = { runSetupCli, safeNpxCommand, stopTree, waitForGroup };

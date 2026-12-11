@@ -223,3 +223,84 @@ test("link failure does not prompt for a database password; list failure can", a
   assert.equal(lists, 2);
   assert.equal(passwords, 1);
 });
+
+
+test("browser CLI prompt accepts only the pinned official login URL and handles chunked retries", () => {
+  const { createLoginPromptParser, validVerificationCode } = require("../supabase-cli-login-prompt");
+  const name = "Coreza-00000000-0000-4000-8000-000000000001";
+  const url = "https://supabase.com/dashboard/cli/login?session_id=00000000-0000-4000-8000-000000000002&token_name=" + name + "&public_key=04" + "ab".repeat(64);
+  const parser = createLoginPromptParser(name);
+  assert.equal(parser.feed(url.slice(0, 100)), undefined);
+  assert.equal(parser.feed(url.slice(100) + "\r\nEnter your verifi"), undefined);
+  assert.deepEqual(parser.feed("\x1b[32mcation code:\x1b[0m"), { url, attempt: 1 });
+  assert.equal(parser.feed("Enter your verification code:"), undefined);
+  parser.submitted();
+  assert.equal(parser.feed("Enter your verification code: 1234"), undefined);
+  assert.deepEqual(parser.feed("\nRetry (1/2): Enter your verification code:"), { url, attempt: 2 });
+  parser.submitted();
+  assert.deepEqual(parser.feed("Retry (2/2): Enter your verification code:"), { url, attempt: 3 });
+  parser.submitted();
+  assert.equal(parser.feed("Retry (3/2): Enter your verification code:"), undefined);
+  const untrusted = createLoginPromptParser(name);
+  assert.equal(untrusted.feed(url.replace("supabase.com", "supabase.example") + "\nEnter your verification code:"), undefined);
+  assert.equal(validVerificationCode(" 2673251e "), true);
+  for (const bad of ["", "a\nb", "a;ls", "sbp_secret", "\x1b[31m", "a".repeat(33)]) assert.equal(validVerificationCode(bad), false);
+});
+
+
+test("all pinned CLI invocations use npm yes without adding Supabase mutation consent", () => {
+  const { cliArguments } = require("../supabase-cli-auth");
+  const commands = {
+    version: ["--version"],
+    login: ["login", "--no-browser"],
+    link: ["link", "--project-ref", project],
+    list: ["migration", "list", "--remote=" + project],
+    push: ["db", "push", "--remote=" + project, "--yes", "--skip-vault"],
+  };
+  for (const [operation, args] of Object.entries(commands)) {
+    assert.deepEqual(cliArguments(operation, args), ["--yes", "supabase@3.0.0",
+      ...(operation === "version" ? [] : ["--profile", "supabase", "--workdir", "."]), ...args]);
+  }
+});
+
+test("verification codes cannot contain trailing terminal controls", () => {
+  const { validVerificationCode } = require("../supabase-cli-login-prompt");
+  for (const value of ["abc\r", "abc\n", "\tabc", "abc\x00", "abc\x1b", " ".repeat(65) + "abc", true]) {
+    assert.equal(validVerificationCode(value), false);
+  }
+});
+
+test("browser PTY forwards only submitted codes, handles CLI retry and dismisses prompt at exit", async () => {
+  const { runBrowserLogin } = require("../supabase-cli-browser-login");
+  const tokenName = "Coreza-00000000-0000-4000-8000-000000000001";
+  const url = "https://supabase.com/dashboard/cli/login?session_id=00000000-0000-4000-8000-000000000002&token_name=" + tokenName + "&public_key=04" + "ab".repeat(64);
+  const writes = [];
+  let data, exit, dismissed = 0, stopped = 0;
+  const terminal = {
+    pid: 0x7fffffff,
+    onData(fn) { data = fn; return { dispose() {} }; },
+    onExit(fn) { exit = fn; return { dispose() {} }; },
+    write(value) {
+      writes.push(value);
+      queueMicrotask(() => {
+        if (writes.length === 1) data("Retry (1/2): Enter your verification code:");
+        else exit({ exitCode: 0 });
+      });
+    },
+  };
+  const attempts = [];
+  const run = runBrowserLogin({ spawn: () => terminal }, ["--yes", "supabase@3.0.0", "login"], {
+    home: { tokenName, starting() {}, running() { return null; }, stopped() { stopped++; } },
+    cwd: process.cwd(), env: {}, timeout: 5000,
+    signal: new AbortController().signal,
+    requestCode: async (link, attempt) => { assert.equal(link, url); attempts.push(attempt); return attempt === 1 ? "1234abcd" : "5678abcd"; },
+    dismissPrompt: () => { dismissed++; },
+    progress() {},
+  });
+  data(url + "\r\nEnter your verification code:");
+  assert.equal(await run, 0);
+  assert.deepEqual(attempts, [1, 2]);
+  assert.deepEqual(writes, ["1234abcd\r", "5678abcd\r"]);
+  assert.equal(dismissed, 1);
+  assert.equal(stopped, 1);
+});

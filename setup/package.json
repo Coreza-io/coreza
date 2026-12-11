@@ -5,5 +5,8 @@
   "scripts": {
     "setup": "node setup.js",
     "start": "npm run setup"
+  },
+  "optionalDependencies": {
+    "node-pty": "1.1.0"
   }
 }

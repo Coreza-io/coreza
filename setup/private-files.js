@@ -32,6 +32,35 @@ function assertPrivateSetupFile(file, stat) {
   }
 }
 
+function assertPrivateDirectory(directory) {
+  const stat = fs.lstatSync(directory, { bigint: true });
+  if (!stat.isDirectory() || fs.realpathSync(directory) !== directory ||
+      (!windows && (stat.mode & 0o777n) !== 0o700n)) {
+    throw new Error("The Supabase CLI directory is not private.");
+  }
+  assertPrivateSetupFile(directory, stat);
+}
+
+function createPrivateDirectory(directory) {
+  if (!windows) {
+    fs.mkdirSync(directory, { mode: 0o700 });
+    fs.chmodSync(directory, 0o700);
+  } else {
+    const created = runPrivateFileScript(directory, `
+      $ErrorActionPreference = 'Stop'
+      if (Test-Path -LiteralPath $env:COREZA_SETUP_PRIVATE_TEMP) { exit 1 }
+      $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($sid)
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+      [void][System.IO.Directory]::CreateDirectory($env:COREZA_SETUP_PRIVATE_TEMP, $acl)
+    `);
+    if (!created) throw new Error("Could not create a private Supabase CLI directory.");
+  }
+  assertPrivateDirectory(directory);
+}
+
 function openPrivateTemp(file) {
   if (fs.existsSync(file)) {
     throw new Error("A private setup staging file already exists. If setup was interrupted, remove it after all setup instances have stopped.");
@@ -69,4 +98,4 @@ function syncParentDirectory(file) {
   }
 }
 
-module.exports = { openPrivateTemp, assertPrivateSetupFile, syncParentDirectory };
+module.exports = { openPrivateTemp, assertPrivateSetupFile, syncParentDirectory, createPrivateDirectory, assertPrivateDirectory };

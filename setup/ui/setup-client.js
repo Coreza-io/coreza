@@ -4,6 +4,7 @@ const status = document.querySelector("#status");
 const heading = document.querySelector("#heading");
 const form = document.querySelector("#prompt");
 const cancel = document.querySelector("#cancel");
+const tokenRevocation = document.querySelector("#token-revocation");
 const steps = [...document.querySelectorAll("ol li")];
 let session;
 let promptId;
@@ -39,6 +40,12 @@ function renderPrompt(prompt) {
     input.id = "answer";
     label.htmlFor = input.id;
     if (prompt.kind === "select") {
+      if (prompt.placeholder) {
+        const placeholder = new Option(prompt.placeholder, "", true, true);
+        placeholder.disabled = true;
+        input.add(placeholder);
+        input.required = true;
+      }
       for (const option of prompt.options) input.add(new Option(option.label, option.value));
     } else {
       input.type = prompt.kind;
@@ -47,20 +54,35 @@ function renderPrompt(prompt) {
     form.append(input);
   }
   const submit = document.createElement("button");
-  submit.textContent = prompt.kind === "project" ? "Create Coreza Project" : prompt.kind === "confirm" ? "Approve" : "Continue";
+  submit.textContent = { project: "Create project", confirm: "Approve", consent: "Approve Supabase sign-in" }[prompt.kind] ?? "Continue";
   form.append(submit);
+  const decline = prompt.kind === "consent" ? document.createElement("button") : undefined;
+  if (decline) {
+    decline.className = "secondary";
+    decline.textContent = "Choose another method";
+    form.append(" ", decline);
+  }
   form.onsubmit = async event => {
     event.preventDefault();
     submit.disabled = true;
-    const value = input ? input.value : true;
+    if (decline) decline.disabled = true;
+    const value = input ? input.value : event.submitter !== decline;
     if (input?.type === "password") input.value = "";
     try {
       if (!(await post("/answer", { id: prompt.id, value })).ok) throw new Error();
     } catch {
       submit.disabled = false;
+      if (decline) decline.disabled = false;
       status.textContent = "Could not submit to the installer. Try again or cancel setup.";
     }
   };
+}
+
+function renderRevocation(revocation) {
+  if (!revocation) return;
+  tokenRevocation.hidden = false;
+  tokenRevocation.firstChild.textContent = `After setup, revoke any of these tokens that were created: ${revocation.names.join(", ")}. `;
+  tokenRevocation.querySelector("a").href = revocation.url;
 }
 
 async function poll() {
@@ -73,6 +95,7 @@ async function poll() {
       : steps[state.step - 1].textContent;
     steps.forEach((step, i) => i === state.step - 1 ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
     status.textContent = state.message;
+    renderRevocation(state.tokenRevocation);
     renderPrompt(state.prompt);
     if (state.finished) {
       stopped = true;

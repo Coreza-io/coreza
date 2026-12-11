@@ -48,12 +48,13 @@ function parseEnv(contents, caseInsensitive) {
   return Object.fromEntries(folded);
 }
 
-function readFileSnapshot(file, beforeRead) {
+function readFileSnapshot(file, beforeRead, maxBytes) {
   let fd;
   try {
     const stat = fs.lstatSync(file, { bigint: true });
     if (!stat.isFile()) throw new Error("Setup environment files must be regular files.");
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const nonblocking = maxBytes === undefined ? 0 : fs.constants.O_NONBLOCK ?? 0;
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | nonblocking);
     const opened = fs.fstatSync(fd, { bigint: true });
     // Windows lstat may report an unknown device (0) while fstat reports
     // the real volume ID. Still require the same inode and a regular file.
@@ -62,6 +63,17 @@ function readFileSnapshot(file, beforeRead) {
       throw new Error("A setup file changed while it was being opened.");
     }
     beforeRead?.(file, opened);
+    if (maxBytes !== undefined) {
+      const bytes = Buffer.alloc(maxBytes + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const count = fs.readSync(fd, bytes, length, bytes.length - length, null);
+        if (!count) break;
+        length += count;
+      }
+      if (length > maxBytes) throw new Error("Setup file exceeds its allowed size.");
+      return { stat: opened, contents: bytes.toString("utf8", 0, length) };
+    }
     return { stat: opened, contents: fs.readFileSync(fd, "utf8") };
   } catch (error) {
     if (error.code === "ENOENT" && fd === undefined) return { contents: "" };

@@ -18,6 +18,7 @@ function validRecord(state) {
   if (state.org !== undefined && !orgSlug(state.org)) return false;
   if (state.project !== undefined && (!state.org || !validRef(state.project))) return false;
   if (state.project && (!nameValid(state.name) || !regionValid(state.region))) return false;
+  if (state.adopted !== undefined && (state.adopted !== true || !state.project)) return false;
   if (state.keys !== undefined && (!state.project || !state.keys || Array.isArray(state.keys) ||
       typeof state.keys !== "object" || Object.entries(state.keys).some(([type, id]) =>
         !keyTypes.includes(type) || !keyIdValid(id)))) return false;
@@ -87,7 +88,9 @@ function selectKey(keys, type, id) {
   if (matching.length) throw new Error(`Several Supabase ${type} keys are available. Use Advanced for this project to supply the intended key.`);
 }
 
-async function provisionSupabase(root, record, config, persistCredentials, { auth, ui } = {}) {
+async function provisionSupabase(root, record, config, persistCredentials, {
+  auth, ui, organizations, collectPassword, checkExistingProject,
+} = {}) {
   const api = createSupabaseManagement(auth ?? config.supabaseAccessToken, { signal: ui?.signal });
   const env = process.env;
   const noninteractive = !ui && !interactive();
@@ -151,7 +154,7 @@ async function provisionSupabase(root, record, config, persistCredentials, { aut
       if (auth && id && id !== auth.org) {
         throw new Error("The reconciled organization must match the OAuth grant.");
       }
-      const org = id && (await api.listOrganizations()).find(row => row.slug === id && row.name === intent.name);
+      const org = id && (organizations ?? await api.listOrganizations()).find(row => row.slug === id && row.name === intent.name);
       requireCandidate(org, id, "COREZA_SETUP_RECONCILE_ORG_SLUG");
       save({ org: id, intent: undefined });
     } else if (intent.type === "project") {
@@ -179,41 +182,73 @@ async function provisionSupabase(root, record, config, persistCredentials, { aut
     throw new Error("Set COREZA_SETUP_REGION to an available Supabase region for noninteractive creation.");
   }
   if (!record.state?.org) {
-    const organizations = await api.listOrganizations();
-    if (!organizations.length) {
-      if (auth) throw new Error("No organization is visible to this OAuth grant. Create or select an organization in Supabase, then reconnect.");
-      console.log("This PAT can see no Supabase organizations. Check its scope before creating an organization.");
-      if (orgInput) throw new Error("The requested organization is not visible with this PAT.");
+    organizations ??= await api.listOrganizations();
+    let slug = orgInput;
+    const createOption = "!create";
+    if (!slug && !newOrgName && ui) {
+      const options = organizations.map(org => ({
+        value: org.slug,
+        label: `${org.name} (${org.slug})${typeof org.plan === "string" ? ` · ${org.plan}` : ""}`,
+      }));
+      options.push({ value: createOption, label: "Create a Supabase organization" });
+      slug = await ask(organizations.length ? "Choose a Supabase organization."
+        : "This PAT can see no organizations. Verify its scope before creating one.",
+      { kind: "select", options, placeholder: "Select an organization or creation" });
+    }
+    if (!slug && !newOrgName && organizations.length && !noninteractive) {
+      for (const org of organizations) console.log(`Supabase organization: ${org.slug} (${JSON.stringify(org.name)})`);
+      if (organizations.length === 1) {
+        slug = organizations[0].slug;
+        await approve(`Use Supabase organization ${slug}?`);
+      } else {
+        slug = (await ask("Supabase organization slug: ")).trim();
+      }
+    }
+    if (slug === createOption || (!slug && (newOrgName || !organizations.length))) {
+      if (auth) throw new Error("Use the Supabase organization covered by your OAuth grant.");
       const name = newOrgName ?? (await ask("Name for a new Supabase organization: ")).trim();
       if (!nameValid(name)) throw new Error("Enter a valid Supabase organization name.");
       approveBeforeCreation();
       if (!noninteractive) await approve(`Create Supabase organization "${name}" after reviewing dashboard pricing?`);
       if (!record.state) save({});
       await persistCredentials(record.state.id);
-      await mutate({ type: "organization", name, before: [] }, () => api.createOrganization(name), result => {
-        if (result.name !== name) throw new Error("Supabase returned a different organization name.");
+      await mutate({ type: "organization", name, before: organizations.map(org => org.slug) }, () => api.createOrganization(name), result => {
+        if (result.name !== name || organizations.some(org => org.slug === result.slug)) {
+          throw new Error("Supabase returned an organization that does not match the approved creation.");
+        }
         return { org: result.slug };
       });
     } else {
-      if (newOrgName) throw new Error("This PAT can see existing organizations. Choose one with COREZA_SETUP_ORG_SLUG.");
-      let slug = orgInput;
-      if (!slug && !noninteractive) {
-        for (const org of organizations) console.log(`Supabase organization: ${org.slug} (${JSON.stringify(org.name)})`);
-        if (organizations.length === 1) {
-          slug = organizations[0].slug;
-          await approve(`Use Supabase organization ${slug}?`);
-        } else {
-          slug = (await ask("Supabase organization slug: ")).trim();
-        }
-      }
-      if (!organizations.some(org => org.slug === slug)) throw new Error("Set COREZA_SETUP_ORG_SLUG to an organization visible to this PAT.");
+      if (!organizations.some(org => org.slug === slug)) throw new Error("Choose an organization visible to your Supabase authorization.");
       save({ org: slug });
     }
   }
 
   const slug = record.state.org;
+  let projects;
+  if (!record.state.project && ui) {
+    projects = await api.listProjects(slug);
+    const eligible = projects.filter(project => !project.is_branch);
+    const target = await ask(`Choose a project in ${slug}.`, {
+      kind: "select", placeholder: "Select a project or creation",
+      options: [...eligible.map(project => ({
+        label: `${project.name} (${project.ref}, ${project.region})`, value: project.ref,
+      })), { label: "Create a Supabase project", value: "create" }],
+    });
+    if (target !== "create") {
+      const listed = eligible.find(project => project.ref === target);
+      if (!listed) throw new Error("Choose a project from the selected organization.");
+      const confirmed = await api.getProject(listed.ref);
+      if (confirmed.ref !== listed.ref || confirmed.organization_slug !== slug ||
+          confirmed.name !== listed.name || confirmed.region !== listed.region) {
+        throw new Error("The selected Supabase project changed. Review the current project in the dashboard.");
+      }
+      save({ project: confirmed.ref, name: confirmed.name, region: confirmed.region, adopted: true });
+    }
+  }
+  let passwordCollected = false;
   if (!record.state.project) {
-    const projects = await api.listProjects(slug);
+    projects ??= await api.listProjects(slug);
     const plan = await api.organizationPlan(slug).catch(error => {
       if (error.status !== 403) throw error;
       // Some tokens can create projects without seeing organization billing details.
@@ -241,6 +276,8 @@ async function provisionSupabase(root, record, config, persistCredentials, { aut
     const planLabel = ["free", "pro", "team", "enterprise", "platform"].includes(plan) ? plan : "unknown";
     console.log(`Organization ${slug} has a ${planLabel} plan and ${projects.filter(row => !row.is_branch).length} visible projects. Check quota and pricing in the Supabase dashboard. Setup requests the plan's smallest default compute.`);
     if (computeSizes.length) console.log(`The organization reports these compute options: ${computeSizes.join(", ")}.`);
+    await collectPassword?.(true);
+    passwordCollected = true;
     approveBeforeCreation();
     if (!noninteractive) {
       await approve(`Create "${name}" in ${slug}/${region} on the ${planLabel} plan? Review costs and quota in Supabase before approving. Setup requests the plan's smallest default compute.`, "project");
@@ -264,9 +301,13 @@ async function provisionSupabase(root, record, config, persistCredentials, { aut
   console.log(`Waiting for Supabase project ${ref} to be ready.`);
   ui?.progress(4, `Waiting for Supabase project ${ref} to be ready…`);
   await waitUntilReady(api, ref, slug, ui?.signal);
+  if (record.state.adopted) await checkExistingProject?.();
+  if (!passwordCollected) await collectPassword?.(false);
   ui?.progress(4, `Retrieving API keys for ${ref}…`);
   for (const type of keyTypes) {
     ui?.signal.throwIfAborted();
+    const field = type === "publishable" ? "supabasePublishableKey" : "supabaseSecretKey";
+    if (config[field]) continue;
     let keys;
     try {
       keys = await api.listApiKeys(ref);
@@ -289,7 +330,7 @@ async function provisionSupabase(root, record, config, persistCredentials, { aut
     if (!key?.api_key) {
       throw new Error(`Supabase did not reveal the ${type} key for ${ref}. Supply the intended key using Advanced for this same project.`);
     }
-    config[type === "publishable" ? "supabasePublishableKey" : "supabaseSecretKey"] = key.api_key;
+    config[field] = key.api_key;
   }
 }
 

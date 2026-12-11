@@ -2,9 +2,11 @@ import React, { Suspense } from "react";
 import GenericAuthModal from "@/components/auth/GenericAuthModal";
 import { SchwabAuthModal } from "@/components/auth/SchwabAuthModal";
 import { GmailAuthModal } from "@/components/auth/GmailAuthModal";
+import type { NodeConfig } from "@/nodes/manifest";
 
 interface LayoutAuthModalProps {
   definition: any;
+  authDefinition?: NodeConfig;
   showAuth: boolean;
   readOnly?: boolean;
   setShowAuth: (show: boolean) => void;
@@ -14,13 +16,14 @@ interface LayoutAuthModalProps {
 
 const LayoutAuthModal: React.FC<LayoutAuthModalProps> = ({
   definition,
+  authDefinition,
   showAuth,
   readOnly,
   setShowAuth,
   fetchCredentials,
   userId,
 }) => {
-  if (readOnly || !showAuth) return null;
+  if (readOnly || !showAuth || !authDefinition) return null;
 
   const refreshCredentialSelects = () => {
     (definition.fields || []).forEach((f: any) => {
@@ -42,14 +45,14 @@ const LayoutAuthModal: React.FC<LayoutAuthModalProps> = ({
 
   return (
     <Suspense fallback={<div>Loading...</div>}>
-      {definition.auth === "SchwabAuthModal" ? (
+      {authDefinition.auth === "SchwabAuthModal" ? (
         <SchwabAuthModal
           isOpen={showAuth}
           onClose={handleClose}
           onSuccess={handleSuccess}
           userId={userId || ""}
         />
-      ) : definition.auth === "GmailAuthModal" ? (
+      ) : authDefinition.auth === "GmailAuthModal" ? (
         <GmailAuthModal
           isOpen={showAuth}
           onClose={handleClose}
@@ -57,7 +60,7 @@ const LayoutAuthModal: React.FC<LayoutAuthModalProps> = ({
           userId={userId || ""}
         />
       ) : (
-        <GenericAuthModal definition={definition} onClose={handleClose} />
+        <GenericAuthModal definition={authDefinition} onClose={handleClose} />
       )}
     </Suspense>
   );

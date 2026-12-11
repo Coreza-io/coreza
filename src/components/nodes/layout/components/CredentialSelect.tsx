@@ -17,7 +17,7 @@ interface CredentialSelectProps {
   onChange: (value: string) => void;
   options: CredentialOption[];
   isLoading?: boolean;
-  onAddCredential: () => void;
+  onAddCredential?: () => void;
   onCredentialChanged?: (value: string) => void;
   disabled?: boolean;
 }
@@ -92,15 +92,17 @@ export const CredentialSelect: React.FC<CredentialSelectProps> = ({
           )}
         </SelectContent>
       </Select>
-      <Button
-        size="sm"
-        variant="secondary"
-        type="button"
-        onClick={onAddCredential}
-        disabled={disabled}
-      >
-        Add
-      </Button>
+      {onAddCredential && (
+        <Button
+          size="sm"
+          variant="secondary"
+          type="button"
+          onClick={onAddCredential}
+          disabled={disabled}
+        >
+          Add
+        </Button>
+      )}
     </div>
   );
 };

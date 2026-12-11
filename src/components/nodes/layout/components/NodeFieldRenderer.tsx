@@ -24,6 +24,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FieldWrapper } from "./FieldWrapper";
 import GroupedSelect from "./GroupedSelect";
 import CredentialSelect from "./CredentialSelect";
+import { nodeManifest, type NodeConfig } from "@/nodes/manifest";
 import DependentSelect from "./DependentSelect";
 
 const supportedTimezones = (Intl as typeof Intl & { supportedValuesOf?: (key: "timeZone") => string[] })
@@ -46,7 +47,7 @@ interface NodeFieldRendererProps {
   getPreview?: (fieldKey: string) => string | null;
   referenceStyle?: React.CSSProperties;
   fetchDependentOptions?: (field: any, parentValue: string) => void;
-  setShowAuth?: (show: boolean) => void;
+  setShowAuth?: (show: boolean, target?: NodeConfig) => void;
   workflowId?: string;
   workflowSessionId?: string;
   nodeId?: string;
@@ -441,13 +442,24 @@ const NodeFieldRenderer: React.FC<NodeFieldRendererProps> = ({
 
       case "select": {
         if (field.optionsSource === "credentialsApi") {
+          // A dependent credential belongs to the selected service, not the
+          // containing node (e.g. BacktestInit). Resolve only trusted manifest
+          // definitions for dynamic providers; keep static node auth unchanged.
+          const provider = field.dependsOn ? fieldState[field.dependsOn] : undefined;
+          const target: NodeConfig | undefined = field.dependsOn
+            ? typeof provider === "string"
+              ? Object.values(nodeManifest).find(node => node.name.toLowerCase() === provider.toLowerCase())
+              : undefined
+            : definition;
+          const canAdd = target && (target.auth === "SchwabAuthModal" ||
+            target.auth === "GmailAuthModal" || Boolean(target.authAction?.url));
           return (
             <CredentialSelect
               value={fieldValue}
               onChange={(val) => onChange(field.key, val)}
               options={selectOptions[field.key] || []}
               isLoading={loadingSelect[field.key]}
-              onAddCredential={() => setShowAuth?.(true)}
+              onAddCredential={canAdd && setShowAuth ? () => setShowAuth(true, target) : undefined}
               onCredentialChanged={(val) => {
                 const dependentApiFields = definition.fields?.filter(
                   (f: any) =>

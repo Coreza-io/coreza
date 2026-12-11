@@ -5,7 +5,7 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const crypto = require("crypto");
 const os = require("os");
-const { brokerOrigin, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
+const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
 const { bootstrapManifest, versions: bootstrapVersions } = require("./bootstrap-manifest");
@@ -45,6 +45,7 @@ class CorezaSetup {
       releaseLock = acquireSetupLock(this.projectRoot);
       if (this.options.wizard) {
         this.oauthOrigin = brokerOrigin();
+        this.localBroker = await startLocalBroker(this.oauthOrigin);
         this.ui = await require("./setup-ui").startSetupUi();
       }
       await this.checkPrerequisites();
@@ -97,6 +98,7 @@ class CorezaSetup {
       process.exitCode = 1;
     } finally {
       await this.oauthHandoff?.cancel().catch(() => {});
+      await this.localBroker?.stop();
       this.oauth = undefined;
       this.cleanupNpmCache();
       delete this.config.supabaseAccessToken;
@@ -382,11 +384,16 @@ class CorezaSetup {
     const pendingOrg = this.provisioning.state?.org;
     const expectedOrg = pendingOrg ?? saved.SUPABASE_OAUTH_ORG_SLUG;
     const origin = this.oauthOrigin ?? brokerOrigin();
+    if (!this.ui && saved.SUPABASE_OAUTH_BROKER_ORIGIN !== origin) {
+      throw new Error("Reconnect to the same Supabase organization with --wizard before continuing.");
+    }
+    if (!this.localBroker) this.localBroker = await startLocalBroker(origin);
+    const fetchImpl = this.localBroker?.fetch;
     let bundle;
     let org;
     if (this.ui) {
       this.ui.progress(1, retention);
-      this.oauthHandoff = await connectSupabase(origin, this.ui, expectedOrg);
+      this.oauthHandoff = await connectSupabase(origin, this.ui, expectedOrg, fetchImpl);
       bundle = this.oauthHandoff.bundle;
       assertGrant(bundle, project);
       const api = createSupabaseManagement({ mode: "oauth", getAccessToken: async options => {
@@ -419,7 +426,7 @@ class CorezaSetup {
     }
     this.oauthOrigin = origin;
     this.oauth = createOAuthAuth({
-      origin, bundle, org, project,
+      origin, bundle, org, project, fetchImpl,
       canRefresh: current => this.retainCredentials &&
         this.setupLocalSnapshot.values.SUPABASE_OAUTH_REFRESH_TOKEN === current.refreshToken &&
         this.setupLocalSnapshot.values.SUPABASE_OAUTH_REFRESH_PENDING !== "true",

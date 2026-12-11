@@ -16,28 +16,39 @@ const token = value => typeof value === "string" && /^[\x21-\x7e]{1,4096}$/.test
 const orgSlug = value => typeof value === "string" && /^[\w-]{1,256}$/.test(value);
 
 const base = new URL(process.env.COREZA_OAUTH_PUBLIC_ORIGIN ?? "");
+const local = process.env.COREZA_OAUTH_LOCAL_MODE === "true";
+const localCapability = process.env.COREZA_OAUTH_LOCAL_CAPABILITY;
+const port = Number(process.env.COREZA_OAUTH_PORT ?? 8787);
 const clientId = process.env.SUPABASE_OAUTH_CLIENT_ID;
 const clientSecret = process.env.SUPABASE_OAUTH_CLIENT_SECRET;
 const encryptionKey = Buffer.from(process.env.COREZA_OAUTH_SESSION_KEY ?? "", "base64");
-if (base.protocol !== "https:" || base.href !== base.origin + "/" || base.username || base.password ||
+if ((local ? base.origin !== "http://127.0.0.1:8787" || port !== 8787 || !capability(localCapability) || !process.send
+    : base.protocol !== "https:") || base.href !== base.origin + "/" || base.username || base.password ||
     !/^[\da-f-]{36}$/i.test(clientId ?? "") || !token(clientSecret) || encryptionKey.length !== 32) {
-  throw new Error("Set an HTTPS public origin, Supabase OAuth app credentials, and a 32-byte base64 session key.");
+  throw new Error("Invalid OAuth broker origin, local capability, app credentials or session key.");
 }
 const redirectUri = base.origin + prefix + "/callback";
 const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
 
-process.umask(0o077);
-const dataDir = resolve(process.env.COREZA_OAUTH_DATA_DIR || resolve(__dirname, "data"));
-mkdirSync(dataDir, { mode: 0o700, recursive: true });
-const dbPath = resolve(dataDir, "sessions.sqlite");
-const dirStat = lstatSync(dataDir);
-const fileStat = lstatSync(dbPath, { throwIfNoEntry: false });
-if (!dirStat.isDirectory() || dirStat.uid !== process.getuid() || (dirStat.mode & 0o077) !== 0 ||
-    (fileStat && (!fileStat.isFile() || fileStat.uid !== process.getuid() || (fileStat.mode & 0o077) !== 0))) {
-  throw new Error("Use a private, non-symlink session directory owned by the broker account.");
+// Local handoffs are transient; keep them in memory and avoid POSIX-only
+// filesystem permission checks on Windows. Hosted storage is unchanged.
+function openSessions() {
+  if (local) return new DatabaseSync(":memory:");
+  process.umask(0o077);
+  const dataDir = resolve(process.env.COREZA_OAUTH_DATA_DIR || resolve(__dirname, "data"));
+  mkdirSync(dataDir, { mode: 0o700, recursive: true });
+  const dbPath = resolve(dataDir, "sessions.sqlite");
+  const dirStat = lstatSync(dataDir);
+  const fileStat = lstatSync(dbPath, { throwIfNoEntry: false });
+  if (!dirStat.isDirectory() || dirStat.uid !== process.getuid() || (dirStat.mode & 0o077) !== 0 ||
+      (fileStat && (!fileStat.isFile() || fileStat.uid !== process.getuid() || (fileStat.mode & 0o077) !== 0))) {
+    throw new Error("Use a private, non-symlink session directory owned by the broker account.");
+  }
+  const database = new DatabaseSync(dbPath);
+  chmodSync(dbPath, 0o600);
+  return database;
 }
-const db = new DatabaseSync(dbPath);
-chmodSync(dbPath, 0o600);
+const db = openSessions();
 db.exec(`
   PRAGMA secure_delete = ON;
   CREATE TABLE IF NOT EXISTS sessions (
@@ -75,7 +86,7 @@ function send(res, status, data, html = false) {
     "Content-Type": html ? "text/html; charset=utf-8" : "application/json; charset=utf-8",
     "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-    "Strict-Transport-Security": "max-age=31536000",
+    ...(!local && { "Strict-Transport-Security": "max-age=31536000" }),
   });
   res.end(html ? `<!doctype html><meta charset="utf-8"><title>Coreza setup</title><p>${data}</p>` : JSON.stringify(data));
 }
@@ -175,6 +186,10 @@ async function handle(req, res) {
   const action = route.startsWith(prefix + "/") ? route.slice(prefix.length + 1) : "";
   const caps = { start: 60, result: 3600, cancel: 120, refresh: 60 };
   if (req.method !== "POST" || !Object.hasOwn(caps, action) || url.search) return send(res, 404, { error: "not_found" });
+  if (local && (!capability(req.headers["x-coreza-local-broker"]) ||
+      !timingSafeEqual(digest(req.headers["x-coreza-local-broker"]), digest(localCapability)))) {
+    return send(res, 403, { error: "invalid_local_capability" });
+  }
   if (limited(action, caps[action])) return send(res, 429, { error: "rate_limited" });
   const input = await body(req);
   if (!input) return send(res, 400, { error: "invalid_request" });
@@ -214,9 +229,13 @@ async function handle(req, res) {
   return send(res, 200, { status: session.stage === "failed" ? "failed" : "pending" });
 }
 
-http.createServer({ requestTimeout: 25_000, headersTimeout: 10_000, maxHeaderSize: 8192 }, (req, res) => {
+const server = http.createServer({ requestTimeout: 25_000, headersTimeout: 10_000, maxHeaderSize: 8192 }, (req, res) => {
   handle(req, res).catch(() => {
     if (!res.headersSent) send(res, 503, { error: "temporarily_unavailable" });
     else res.end();
   });
-}).listen(Number(process.env.COREZA_OAUTH_PORT ?? 8787), "127.0.0.1");
+});
+if (local) process.once("disconnect", () => process.exit(0));
+server.listen(port, "127.0.0.1", () => {
+  if (local) process.send("coreza-oauth-ready");
+});

@@ -1,17 +1,87 @@
 const { randomBytes } = require("node:crypto");
+const { fork } = require("node:child_process");
+const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const connectPath = "/v1/supabase/connect";
+const localOrigin = "http://127.0.0.1:8787";
 const baseScopes = ["organizations:read", "projects:read", "database:read", "secrets:read"];
 const token = value => typeof value === "string" && /^[\x21-\x7e]{1,4096}$/.test(value);
 
-function brokerOrigin(value = process.env.COREZA_SETUP_OAUTH_BROKER_URL) {
+function brokerOrigin(value = process.env.COREZA_SETUP_OAUTH_BROKER_URL || localOrigin) {
   let url;
   try { url = new URL(value); } catch { /* Explain the public configuration below. */ }
-  if (!url || url.protocol !== "https:" || url.href !== url.origin + "/" || url.username || url.password) {
-    throw new Error("Set COREZA_SETUP_OAUTH_BROKER_URL to the trusted Coreza HTTPS broker origin, or use Advanced setup with a PAT.");
+  if (!url || (url.protocol !== "https:" && url.origin !== localOrigin) ||
+      url.href !== url.origin + "/" || url.username || url.password) {
+    throw new Error("Use the local OAuth broker at http://127.0.0.1:8787 or set COREZA_SETUP_OAUTH_BROKER_URL to a trusted HTTPS broker origin.");
   }
   return url.origin;
+}
+
+// A local confidential OAuth app is configured by its owner, never shipped with Coreza.
+async function startLocalBroker(origin) {
+  if (origin !== localOrigin) return undefined;
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 13)) {
+    throw new Error("The local OAuth wizard requires Node.js 22.13 or higher. Use terminal PAT setup otherwise.");
+  }
+  const { SUPABASE_OAUTH_CLIENT_ID: clientId, SUPABASE_OAUTH_CLIENT_SECRET: clientSecret } = process.env;
+  if (!/^[\da-f-]{36}$/i.test(clientId ?? "") || !token(clientSecret)) {
+    throw new Error("Register a local Supabase OAuth app and set SUPABASE_OAUTH_CLIENT_ID and SUPABASE_OAUTH_CLIENT_SECRET privately before running --wizard. See the broker README.");
+  }
+  const capability = randomBytes(32).toString("base64url");
+  const child = fork(path.join(__dirname, "..", "services", "supabase-oauth-broker", "server.cjs"), [], {
+    execArgv: [],
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+    env: {
+      ...require("./setup-secrets").environmentWithoutSupabaseSetupSecrets(process.env),
+      COREZA_OAUTH_PUBLIC_ORIGIN: localOrigin,
+      COREZA_OAUTH_PORT: "8787",
+      COREZA_OAUTH_LOCAL_MODE: "true",
+      COREZA_OAUTH_LOCAL_CAPABILITY: capability,
+      COREZA_OAUTH_SESSION_KEY: randomBytes(32).toString("base64"),
+      SUPABASE_OAUTH_CLIENT_ID: clientId,
+      SUPABASE_OAUTH_CLIENT_SECRET: clientSecret,
+    },
+  });
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+    await new Promise(resolve => {
+      child.once("exit", resolve);
+      // The local broker also exits automatically if its parent IPC channel closes.
+      if (child.connected) child.disconnect();
+      child.kill();
+    });
+  };
+  try {
+    await new Promise((resolve, reject) => {
+      const failed = () => reject(new Error("Could not start the local OAuth broker. Check Node.js 22.13+ and whether port 8787 is already in use."));
+      const timer = setTimeout(failed, 10_000);
+      const ready = message => {
+        if (message !== "coreza-oauth-ready") return;
+        clearTimeout(timer);
+        resolve();
+      };
+      child.on("message", ready);
+      child.on("error", failed);
+      child.once("exit", () => { clearTimeout(timer); failed(); });
+    });
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return {
+    stop,
+    fetch(url, options) {
+      if (!child.connected || new URL(url).origin !== localOrigin) {
+        throw new Error("The local OAuth broker is unavailable.");
+      }
+      return fetch(url, {
+        ...options,
+        headers: { ...options.headers, "X-Coreza-Local-Broker": capability },
+      });
+    },
+  };
 }
 
 function validateBundle(value) {
@@ -159,4 +229,4 @@ function createOAuthAuth({ origin, bundle, org, project, canRefresh, beforeRefre
   };
 }
 
-module.exports = { brokerOrigin, connectSupabase, createOAuthAuth, validateBundle, assertGrant };
+module.exports = { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant };

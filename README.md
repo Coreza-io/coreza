@@ -148,8 +148,11 @@ If you prefer manual setup or the automated setup fails:
 
 ### Supabase setup (for `node setup/setup.js`)
 
-With a configured Coreza OAuth broker, run `node setup/setup.js --wizard` to
-connect Supabase in your browser and choose a database password. Setup asks you
+For a single-user local OAuth setup, register your own Supabase OAuth app and
+privately configure its client ID/secret (see [setup instructions](docs/SETUP.md)).
+With Node.js 22.13+, run `node setup/setup.js --wizard` to start a temporary
+loopback broker, connect Supabase in your browser and choose a database password.
+No public website or hosted service is needed for this local mode. Setup asks you
 to confirm the organization, region, and costs before creation. The wizard is
 opt-in pending release verification. The terminal still supports PAT-based
 Automatic setup and Advanced setup for an existing project.

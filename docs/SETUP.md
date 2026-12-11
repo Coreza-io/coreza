@@ -220,7 +220,7 @@ runs and financial reports remain available independently of journal readiness.
 
 - On supported Linux filesystems, native setup offers to create a private spool
   and records its UUID before opening it. Windows uses a local fixed NTFS spool
-  and requires explicit experimental opt-in. Setup runs under the backend's
+  and is enabled by default on fresh browser-wizard installs. Terminal setup still requires explicit experimental opt-in. Setup runs under the backend's
   account and uses the same directory and spool checks as the backend.
 - For noninteractive native setup, set `COREZA_SETUP_HISTORY=auto` on Linux or
   `COREZA_SETUP_HISTORY=experimental` on Windows to approve provisioning and
@@ -456,3 +456,9 @@ expected login prompt does not appear within 90 seconds, the installer stops the
 owned CLI process and offers terminal login when cleanup is confirmed. The
 five-minute overall authentication limit still applies. All pinned CLI invocations
 use npm-level `--yes`; this does not authorize a Supabase mutation.
+
+## Automatic launch after wizard setup
+
+After verified installation and setup-lock release, the browser wizard requests three separate service terminals, using each service's existing `npm run dev` script. Windows uses labeled cmd windows; macOS uses Terminal; Linux requires a supported desktop terminal emulator. Only terminal launch is confirmed, not service readiness. Check logs before using the frontend (default http://localhost:8080). Occupied configured ports or a missing terminal prevent automatic launch; installation remains complete. Use `node setup/setup.js --start-services` to start an already verified installation, or start missing services manually after checking open terminals. `--wizard --no-start` skips service launch; ordinary terminal/headless setup and `setup.exe --setup-only` remain setup-only. The wizard automatically closes its local server after successful completion and attempts to close its tab; browser policy may leave a completed tab open. The Node installer exits without killing an existing PowerShell/IDE terminal. Revoke the named setup PATs using the terminal message or the Supabase access tokens dashboard. No setup-only credentials are passed to automatically launched service terminals.
+
+Fresh wizard installs use the recommended history quota and retention defaults without asking for confirmation on supported Linux and Windows systems (Windows remains experimental and still requires preflight). Set `COREZA_SETUP_HISTORY=off` before setup to disable history provisioning. Existing bindings, explicit history settings, unsupported-platform behaviour and adoption confirmation remain unchanged. The defaults are disk/archive limits, not RAM allocations.

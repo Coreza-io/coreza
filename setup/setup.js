@@ -89,7 +89,7 @@ class CorezaSetup {
       this.ui?.signal.throwIfAborted();
       this.recordPhase("complete", runtimeBinding(this.projectRoot));
       await this.showCompletionMessage();
-      outcome = { success: true, message: `Supabase project ${this.config.projectId} is ready. Close setup and start Coreza normally.` };
+      outcome = { success: true, message: `Supabase project ${this.config.projectId} is ready.` };
     } catch (error) {
       const message = this.ui?.signal.aborted && !error.cliCleanupFailed ? this.ui.signal.reason.message : error.message;
       const ref = this.config.projectId;
@@ -125,7 +125,20 @@ class CorezaSetup {
         console.error(message);
         outcome = { success: false, message };
       }
-      if (this.ui) await this.ui.finish(outcome?.message ?? "Setup stopped.", outcome?.success);
+      // Launch only after verified publication, credential cleanup and lock release.
+      // A launcher failure does not undo a successful database installation.
+      if (outcome?.success && this.ui && !this.options.noStart && !this.ui.signal.aborted) {
+        try {
+          this.ui.progress(4, "Opening the three Coreza service terminals…");
+          const started = await require("./launch-services").launchServices(this.projectRoot);
+          outcome.message += ` Three service terminal launches requested. Check their logs, then open http://localhost:${started.frontendPort}.`;
+        } catch (error) {
+          outcome.message += ` Automatic launch incomplete: ${error.message} Setup remains installed. See the terminal for manual startup instructions.`;
+          outcome.launchFailed = true;
+          console.warn(outcome.message);
+        }
+      }
+      if (this.ui) await this.ui.finish(outcome?.message ?? "Setup stopped.", outcome?.success, Boolean(outcome?.success && !outcome.launchFailed));
     }
   }
 
@@ -454,6 +467,7 @@ class CorezaSetup {
           const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
             token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
               this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
+              console.log(`After setup or failed sign-in, revoke ${name} at ${TOKEN_DASHBOARD} if created.`);
               this.ui.progress(1, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
             }, browserLogin ? {
               requestCode: async (url, attempt) => {
@@ -753,7 +767,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     }
     validateHistory(snapshot.contents, snapshot.values, { ...snapshot.values, ...backendUpdates });
     const history = await provisionHistory(backendRoot, snapshot.values, this.config.projectId,
-      label => this.ask(label), Boolean(this.ui || process.stdin.isTTY));
+      label => this.ask(label), Boolean(this.ui || process.stdin.isTTY), { useDefaults: Boolean(this.ui) });
     const backendTemplate = fs.readFileSync(path.join(backendRoot, ".env.example"), "utf8");
     const backendEnv = renderBackendEnv(snapshot, backendTemplate, { ...backendUpdates, ...history?.history }, Boolean(history));
 
@@ -1126,7 +1140,8 @@ VITE_INACTIVITY_TIMEOUT=600000
     console.log(
       "3. Start market-stream-service: cd coreza-backend/market-stream-service && npm run dev",
     );
-    console.log("4. Open http://localhost:5173 to access the platform");
+    console.log("4. Open http://localhost:8080 to access the platform (or the configured Vite port)");
+    console.log("To launch the three service terminals after setup: node setup/setup.js --start-services");
 
     console.log("\n🔐 Security Notes:");
     console.log(
@@ -1196,10 +1211,15 @@ if (require.main === module) {
       console.error(`Startup validation failed: ${error.message}`);
       process.exitCode = 1;
     });
-  } else if (args.every(arg => ["--wizard", "--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {
-    new CorezaSetup({ wizard: args.includes("--wizard"), replaceToken: args.includes("--replace-supabase-token"), replacePassword: args.includes("--replace-supabase-password") }).run();
+  } else if (args.length === 1 && args[0] === "--start-services") {
+    const setup = new CorezaSetup();
+    Promise.resolve().then(() => validateStartup(setup.projectRoot)).then(() => setup.checkAndStartRedis()).then(() => require("./launch-services").launchServices(setup.projectRoot)).then(result => {
+      console.log(`Check service terminals, then open http://localhost:${result.frontendPort}.`);
+    }).catch(error => { console.error(`Startup failed: ${error.message}`); process.exitCode = 1; });
+  } else if (args.every(arg => ["--wizard", "--no-start", "--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {
+    new CorezaSetup({ wizard: args.includes("--wizard"), noStart: args.includes("--no-start"), replaceToken: args.includes("--replace-supabase-token"), replacePassword: args.includes("--replace-supabase-password") }).run();
   } else {
-    console.error("Use node setup/setup.js [--startup | --wizard | --replace-supabase-token | --replace-supabase-password].");
+    console.error("Use node setup/setup.js [--startup | --start-services | --wizard [--no-start] | --replace-supabase-token | --replace-supabase-password].");
     process.exitCode = 1;
   }
 }

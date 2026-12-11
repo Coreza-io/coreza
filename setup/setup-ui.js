@@ -143,11 +143,12 @@ async function startSetupUi() {
       status.prompt = { id: random(), kind, label, options, url, placeholder };
       return new Promise((resolve, reject) => { answer = { resolve, reject }; });
     },
-    async finish(message, success) {
+    async finish(message, success, autoClose = false) {
       clearTimeout(timeout);
       status.message = message;
       status.finished = true;
       status.success = success;
+      status.autoClose = autoClose;
       status.prompt = null;
       if (server.listening) {
         await Promise.race([new Promise(resolve => server.once("close", resolve)), delay(15_000, undefined, { ref: false })]);

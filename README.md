@@ -250,3 +250,5 @@ Coreza is provided for **educational and research purposes only**. It is open-so
 Always backtest and paper-trade strategies extensively before connecting to any live brokerage account. Past performance of any strategy, indicator, or backtest output does not guarantee future returns. Trading equities, futures, options, and crypto involves substantial risk of loss and is not suitable for every investor. You are solely responsible for complying with applicable laws, tax rules, and broker terms in your jurisdiction.
 
 Happy trading! 🚀
+
+After a successful browser-wizard installation, Coreza requests three separate service terminals automatically and exits the setup session. To skip automatic startup, run `node setup/setup.js --wizard --no-start`. To launch a verified existing installation without provisioning again, run `node setup/setup.js --start-services`. The original shell may remain open; a browser may prevent programmatic tab closure. Check service logs and revoke the named temporary setup token.

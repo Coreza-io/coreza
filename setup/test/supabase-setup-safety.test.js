@@ -304,3 +304,20 @@ test("browser PTY forwards only submitted codes, handles CLI retry and dismisses
   assert.equal(dismissed, 1);
   assert.equal(stopped, 1);
 });
+
+
+test("automatic service launch uses distinct service folders and an allowlisted environment", () => {
+  const { services, launchEnvironment, windowsLaunchSpec } = require("../launch-services");
+  assert.deepEqual(services.map(service => service.directory), [".", "coreza-backend", "coreza-backend/market-stream-service"]);
+  assert.deepEqual(launchEnvironment({
+    PATH: "/bin", HOME: "/home/user", SUPABASE_ACCESS_TOKEN: "sbp_example",
+    SUPABASE_DB_PASSWORD: "secret", SUPABASE_SECRET_KEY: "secret",
+    COREZA_ENCRYPTION_KEY: "secret", VITE_SUPABASE_SECRET_KEY: "secret", NPM_TOKEN: "secret",
+  }), { PATH: "/bin", HOME: "/home/user" });
+  for (const service of services) {
+    const spec = windowsLaunchSpec(service, "C:\\Windows");
+    assert.deepEqual(spec.args.slice(0, 3), ["/d", "/s", "/c"]);
+    assert.ok(spec.args[3].includes('start "' + service.title + '"'));
+    assert.ok(spec.args[3].includes('"npm run dev"'));
+  }
+});

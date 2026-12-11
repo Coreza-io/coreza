@@ -120,6 +120,14 @@ async function poll() {
       stopped = true;
       cancel.textContent = "Close setup";
       cancel.onclick = () => post("/close").then(() => { cancel.disabled = true; }).catch(() => {});
+      if (state.success && state.autoClose) {
+        // Browser-opened tabs are not always script-closeable. Close the
+        // local server regardless, then attempt to close only this tab.
+        try { await post("/close"); } catch { /* server may already have exited */ }
+        cancel.hidden = true;
+        window.close();
+        status.textContent = state.message + " You can close this tab if your browser keeps it open.";
+      }
     }
   } catch {
     status.textContent = "The local installer is unavailable. Check the terminal for the latest result.";

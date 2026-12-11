@@ -223,3 +223,26 @@ test("link failure does not prompt for a database password; list failure can", a
   assert.equal(lists, 2);
   assert.equal(passwords, 1);
 });
+
+
+test("browser CLI prompt accepts only the pinned official login URL and handles chunked retries", () => {
+  const { createLoginPromptParser, validVerificationCode } = require("../supabase-cli-login-prompt");
+  const name = "Coreza-00000000-0000-4000-8000-000000000001";
+  const url = "https://supabase.com/dashboard/cli/login?session_id=00000000-0000-4000-8000-000000000002&token_name=" + name + "&public_key=04" + "ab".repeat(64);
+  const parser = createLoginPromptParser(name);
+  assert.equal(parser.feed(url.slice(0, 100)), undefined);
+  assert.equal(parser.feed(url.slice(100) + "\r\nEnter your verifi"), undefined);
+  assert.deepEqual(parser.feed("\x1b[32mcation code:\x1b[0m"), { url, attempt: 1 });
+  assert.equal(parser.feed("Enter your verification code:"), undefined);
+  parser.submitted();
+  assert.equal(parser.feed("Enter your verification code: 1234"), undefined);
+  assert.deepEqual(parser.feed("\nRetry (1/2): Enter your verification code:"), { url, attempt: 2 });
+  parser.submitted();
+  assert.deepEqual(parser.feed("Retry (2/2): Enter your verification code:"), { url, attempt: 3 });
+  parser.submitted();
+  assert.equal(parser.feed("Retry (3/2): Enter your verification code:"), undefined);
+  const untrusted = createLoginPromptParser(name);
+  assert.equal(untrusted.feed(url.replace("supabase.com", "supabase.example") + "\nEnter your verification code:"), undefined);
+  assert.equal(validVerificationCode(" 2673251e "), true);
+  for (const bad of ["", "a\nb", "a;ls", "sbp_secret", "\x1b[31m", "a".repeat(33)]) assert.equal(validVerificationCode(bad), false);
+});

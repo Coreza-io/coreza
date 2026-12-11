@@ -13,12 +13,16 @@ On a fresh install, the wizard defaults to **Supabase CLI browser login**.
 Approve creating a temporary PAT with broad account access, subject to your
 Supabase roles. Use a scoped manual PAT if it can perform the required operations.
 
-Open the official Supabase link printed in your terminal, authorize the login,
-and copy the verification code from Supabase. Paste it into the same terminal
-and press Enter. Return to the setup tab to choose an organization and then a
-project. If a browser fails to open, paste the printed link into an available
-browser. Login has a five-minute limit. After a failure, retry or choose manual
-PAT in the wizard.
+Click **Sign in to Supabase** in the wizard, authorize the login in the new tab,
+and paste the verification code into the masked wizard field. Click **Verify and
+continue**. The official pinned CLI still performs authentication and stores the
+PAT in its isolated home; the optional setup-only node-pty 1.1.0 bridge supplies
+its interactive terminal. The browser receives only the validated official login
+URL and never receives the PAT. Login has a five-minute limit. If the bridge is
+unavailable, choose **Supabase CLI terminal login (fallback)**, open the link
+printed in the terminal and paste the code there. Manual PAT remains available.
+Windows/macOS/Linux native bridge behaviour requires live validation; optional
+native dependency installation failure does not disable terminal/PAT/OAuth setup.
 
 Select an existing project and supply its current postgres password. Setup
 checks the project and its database before saving the selection. If you select

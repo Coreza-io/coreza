@@ -125,6 +125,12 @@ async function startSetupUi() {
       status.prompt = { id: random(), kind: "connect", label: "Authorize Coreza in Supabase, then return to this tab.", url };
     },
     clearPrompt() { status.prompt = null; },
+    dismissPrompt() {
+      const current = answer;
+      answer = undefined;
+      status.prompt = null;
+      current?.reject(new Error("The Supabase CLI login prompt closed."));
+    },
     showTokenRevocation(name, url) {
       status.tokenRevocation ??= { names: [], url };
       status.tokenRevocation.names.push(name);

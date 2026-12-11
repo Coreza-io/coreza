@@ -150,6 +150,17 @@ class CorezaSetup {
       }
     }
     console.log("✅ Dependencies installed successfully");
+    if (this.ui) {
+      // Setup-only optional native dependency; terminal/PAT/OAuth remain usable.
+      this.ui.signal.throwIfAborted();
+      try {
+        const result = await this.runNpmWithCacheRetry("npm install --no-audit --no-fund", path.join(this.projectRoot, "setup"));
+        if (result.code !== 0) console.warn("Optional browser login bridge installation failed. Terminal login and manual PAT remain available.");
+      } catch {
+        console.warn("Optional browser login bridge installation failed. Terminal login and manual PAT remain available.");
+      }
+      this.ui.signal.throwIfAborted();
+    }
   }
 
   async runNpmWithCacheRetry(command, cwd = this.projectRoot) {
@@ -411,7 +422,8 @@ class CorezaSetup {
     const preferred = this.config.supabaseAccessToken ? "pat" : saved === "oauth" ? "oauth" : "cli";
     let mode = explicit ?? (forcePat ? "pat" : this.ui ? undefined : preferred === "oauth" ? "oauth" : "pat");
     const options = [
-      { value: "cli", label: "Supabase CLI browser login" },
+      { value: "cli", label: "Supabase CLI browser login (recommended)" },
+      { value: "cli-terminal", label: "Supabase CLI terminal login (fallback)" },
       { value: "pat", label: "Enter or reuse a personal access token" },
       { value: "oauth", label: "Custom OAuth app (advanced)" },
     ];
@@ -421,9 +433,10 @@ class CorezaSetup {
       if (!mode) {
         mode = await this.ui.ask("Choose how to connect to Supabase.", { kind: "select", options: orderedOptions });
       }
-      this.authMode = mode;
-      if (mode === "cli") {
-        if (!this.ui) throw new Error("CLI browser login requires --wizard in a terminal. Use PAT for headless setup.");
+      this.authMode = mode === "cli-terminal" ? "cli" : mode;
+      if (mode === "cli" || mode === "cli-terminal") {
+        if (!this.ui) throw new Error("CLI browser login requires --wizard. Use PAT for headless setup.");
+        const browserLogin = mode === "cli";
         const consent = await this.ui.ask(
           "Supabase CLI creates a setup token with broad access to your account, subject to your Supabase permissions. You can choose a scoped manual PAT instead. Approve browser sign-in?",
           { kind: "consent" },
@@ -436,8 +449,15 @@ class CorezaSetup {
           const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
             token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
               this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
-              this.ui.progress(1, "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
-            });
+              this.ui.progress(1, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
+            }, browserLogin ? {
+              requestCode: async (url, attempt) => {
+                this.ui.progress(1, attempt === 1 ? "Open Supabase in a new tab, authorize sign-in, then copy the verification code here." : "Supabase could not verify the previous code. Check the code and try again.");
+                return this.ui.ask("Enter your Supabase verification code", { kind: "verification", url });
+              },
+              dismissPrompt: () => this.ui.dismissPrompt(),
+              progress: message => this.ui.progress(1, message),
+            } : undefined);
           this.config.supabaseAccessToken = login.token;
           this.verifiedOrganizations = login.organizations;
           break;

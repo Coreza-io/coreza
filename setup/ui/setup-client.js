@@ -24,18 +24,23 @@ function renderPrompt(prompt) {
   const label = document.createElement("label");
   label.textContent = prompt.label;
   form.append(label);
-  if (prompt.kind === "connect") {
+  if (prompt.kind === "connect" || prompt.kind === "verification") {
     const link = document.createElement("a");
     link.className = "action";
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.href = prompt.url;
-    link.textContent = "Connect Supabase";
+    link.textContent = prompt.kind === "verification" ? "Sign in to Supabase" : "Connect Supabase";
+    if (prompt.kind === "verification") {
+      let url;
+      try { url = new URL(prompt.url); } catch { return; }
+      if (url.origin !== "https://supabase.com" || url.pathname !== "/dashboard/cli/login") return;
+    }
     form.append(link);
-    return;
+    if (prompt.kind === "connect") return;
   }
   let input;
-  if (prompt.kind === "password" || prompt.kind === "text" || prompt.kind === "select") {
+  if (prompt.kind === "password" || prompt.kind === "verification" || prompt.kind === "text" || prompt.kind === "select") {
     input = document.createElement(prompt.kind === "select" ? "select" : "input");
     input.id = "answer";
     label.htmlFor = input.id;
@@ -48,13 +53,20 @@ function renderPrompt(prompt) {
       }
       for (const option of prompt.options) input.add(new Option(option.label, option.value));
     } else {
-      input.type = prompt.kind;
+      input.type = prompt.kind === "verification" ? "password" : prompt.kind;
       input.autocomplete = "off";
+      if (prompt.kind === "verification") {
+        input.required = true;
+        input.maxLength = 32;
+        input.pattern = "[A-Za-z0-9]{1,32}";
+        input.placeholder = "Paste verification code";
+        input.spellcheck = false;
+      }
     }
     form.append(input);
   }
   const submit = document.createElement("button");
-  submit.textContent = { project: "Create project", confirm: "Approve", consent: "Approve Supabase sign-in" }[prompt.kind] ?? "Continue";
+  submit.textContent = { project: "Create project", confirm: "Approve", consent: "Approve Supabase sign-in", verification: "Verify and continue" }[prompt.kind] ?? "Continue";
   form.append(submit);
   const decline = prompt.kind === "consent" ? document.createElement("button") : undefined;
   if (decline) {

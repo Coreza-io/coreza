@@ -219,9 +219,12 @@ class CorezaSetup {
       );
     }
 
-    const result = await runSupabaseCommand(this.projectRoot, "version", ["--version"], { signal: this.ui?.signal });
+    let diagnostic;
+    const result = await runSupabaseCommand(this.projectRoot, "version", ["--version"], {
+      signal: this.ui?.signal, onDiagnostic: value => { diagnostic = value; },
+    });
     if (result !== 0) {
-      throw new Error("Supabase CLI 3.0.0 is unavailable. Check npm and network access.");
+      throw new Error(`Supabase CLI 3.0.0 is unavailable. ${diagnostic ? `[${diagnostic.category}] ${diagnostic.message}` : "Check npm and network access."}`);
     }
 
     console.log("✅ Prerequisites check passed");
@@ -810,12 +813,18 @@ VITE_INACTIVITY_TIMEOUT=600000
     const accessToken = this.oauth ? await this.oauth.getAccessToken() : this.config.supabaseAccessToken;
     this.ui?.signal.throwIfAborted();
     console.log(`\n▶  ${label}`);
+    let diagnostic;
     const result = await runSupabaseCommand(this.projectRoot, operation, args, {
       signal: this.ui?.signal, accessToken, password: this.config.supabaseDbPassword, stage,
+      onDiagnostic: value => { diagnostic = value; },
     });
     if (result !== 0) {
-      console.error(`\n❌ ${friendlyError}`);
-      throw new Error(`${label} failed${result == null ? "" : ` (exit code ${result})`}`);
+      const detail = diagnostic ? ` [${diagnostic.category}] ${diagnostic.message}` : "";
+      const error = new Error(`${label} failed${result == null ? "" : ` (exit code ${result})`}.${detail}`);
+      error.cliOperation = operation;
+      error.cliDiagnostic = diagnostic?.category;
+      console.error(`\n❌ ${friendlyError}\n${error.message}`);
+      throw error;
     }
   }
 
@@ -857,6 +866,7 @@ VITE_INACTIVITY_TIMEOUT=600000
   }
 
   async verifySupabaseConnection() {
+    // CLI 3.0.0 link ignores the DB password; verify it only during database access.
     while (true) {
       try {
         await this.runOrThrow(
@@ -864,8 +874,24 @@ VITE_INACTIVITY_TIMEOUT=600000
           "link", ["link", "--project-ref", projectRef(this.config.projectId)],
           "Supabase project linking failed. Check the project ref, access token and connectivity.",
         );
-        const linkedRef = fs.readFileSync(path.join(this.projectRoot, "supabase", ".temp", "project-ref"), "utf8").trim();
-        if (linkedRef !== this.config.projectId) throw new Error("The linked Supabase project could not be confirmed.");
+        break;
+      } catch (error) {
+        if (!this.ui || this.ui.signal.aborted || error.cliOperation !== "link") throw error;
+        const action = await this.ui.ask(
+          `${error.message} Linking does not verify the database password. Retry the same project after checking the reported issue, or stop and rerun setup to reauthenticate.`,
+          { kind: "select", options: [
+            { value: "retry", label: "Retry linking the same project" },
+            { value: "stop", label: "Stop setup" },
+          ] },
+        );
+        if (action !== "retry") throw error;
+      }
+    }
+    const linkedRef = fs.readFileSync(path.join(this.projectRoot, "supabase", ".temp", "project-ref"), "utf8").trim();
+    if (linkedRef !== this.config.projectId) throw new Error("The linked Supabase project could not be confirmed.");
+
+    while (true) {
+      try {
         await this.runOrThrow(
           "Verify Supabase database connection",
           "list", ["migration", "list", `--remote=${linkedRef}`],
@@ -874,17 +900,20 @@ VITE_INACTIVITY_TIMEOUT=600000
         this.status.linked = true;
         return linkedRef;
       } catch (error) {
-        if (!this.ui || this.ui.signal.aborted || !/^(?:Link Supabase project|Verify Supabase database connection) failed/.test(error.message)) throw error;
+        if (!this.ui || this.ui.signal.aborted || error.cliOperation !== "list") throw error;
+        const options = [{ value: "retry", label: "Retry database connection" }];
+        if (!error.cliDiagnostic || ["unknown", "database-auth"].includes(error.cliDiagnostic)) {
+          options.push({ value: "password", label: "Enter the current database password" });
+        }
+        options.push({ value: "stop", label: "Stop setup" });
         const action = await this.ui.ask(
-          `${error.message}. Check network access and authorization. If the password may be incorrect, retry with the current password for ${this.config.projectId}.`,
-          { kind: "select", options: [
-            { value: "retry", label: "Enter the current database password" },
-            { value: "stop", label: "Stop setup" },
-          ] },
+          `${error.message} Retry the same database, correct its password if needed, or stop setup.`,
+          { kind: "select", options },
         );
-        if (action !== "retry") throw error;
-        delete this.config.supabaseDbPassword;
-        await this.collectDatabasePassword(false);
+        if (action === "password" && options.some(option => option.value === "password")) {
+          delete this.config.supabaseDbPassword;
+          await this.collectDatabasePassword(false);
+        } else if (action !== "retry") throw error;
       }
     }
   }

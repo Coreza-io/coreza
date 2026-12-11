@@ -148,11 +148,12 @@ If you prefer manual setup or the automated setup fails:
 
 ### Supabase setup (for `node setup/setup.js`)
 
-Run `node setup/setup.js --wizard` in an interactive terminal. On a fresh setup,
+Run `node setup/setup.js --wizard` in a terminal. On a fresh setup,
 choose **Supabase CLI browser login** and approve the setup token's broad account
-access. Open the official sign-in link printed in your terminal, then copy the
-verification code from Supabase and paste it into the terminal. In the wizard,
-select an existing project or approve a new project after reviewing costs. Save
+access. Click **Sign in to Supabase** in the wizard, authorize the login, then
+paste the verification code into the wizard and continue. If the optional
+interactive bridge is unavailable, choose **Supabase CLI terminal login (fallback)**.
+Select an existing project or approve a new project after reviewing costs. Save
 the database password in your password manager.
 
 The wizard removes the temporary local CLI token. After setup, revoke the named

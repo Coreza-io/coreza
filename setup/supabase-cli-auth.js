@@ -39,6 +39,13 @@ function cliEnvironment(directory) {
   };
 }
 
+function cliArguments(operation, args) {
+  const globals = operation === "version" ? [] : ["--profile", "supabase", "--workdir", "."];
+  // npm-level consent only: --no changed command routing on Windows with CLI 3.0.0.
+  // Supabase mutation approval remains separate from npm package installation.
+  return ["--yes", CLI_PACKAGE, ...globals, ...args];
+}
+
 async function runSupabaseCommand(root, operation, args, { signal, accessToken, password, stage, onDiagnostic } = {}) {
   signal?.throwIfAborted();
   return withCliHome(root, operation, async home => {
@@ -49,10 +56,7 @@ async function runSupabaseCommand(root, operation, args, { signal, accessToken, 
       fs.writeFileSync(path.join(cwd, "package.json"), "{}\n", { flag: "wx", mode: 0o600 });
     }
     stage?.(cwd);
-    const globals = operation === "version" ? [] : ["--profile", "supabase", "--workdir", "."];
-    // npm-level consent only: --no changed command routing on Windows with CLI 3.0.0.
-    // Supabase mutation approval remains separate from npm package installation.
-    const npxArgs = ["--yes", CLI_PACKAGE, ...globals, ...args];
+    const npxArgs = cliArguments(operation, args);
     if (accessToken !== undefined) env.SUPABASE_ACCESS_TOKEN = accessToken;
     if ((operation === "list" || operation === "push") && password !== undefined) env.SUPABASE_DB_PASSWORD = password;
     return runSetupCli(npxArgs, { ...COMMANDS[operation], home, cwd, env, signal, onDiagnostic });
@@ -80,7 +84,7 @@ async function loginWithSupabaseCli(root, signal, verify, announce, browser) {
     closeQuestions();
     announce(tokenName);
     if (!browser) console.log(`Open the official Supabase link printed below and paste the verification code into this terminal. Revoke ${tokenName} at ${TOKEN_DASHBOARD} after setup or if login fails.`);
-    const args = ["--yes", CLI_PACKAGE, "--profile", "supabase", "--workdir", ".", "login", "--no-browser", "--name", tokenName];
+    const args = cliArguments("login", ["login", "--no-browser", "--name", tokenName]);
     const options = { ...COMMANDS.login, home, cwd: directory, env: cliEnvironment(directory), signal };
     const status = browser
       ? await runBrowserLogin(pty, args, { ...options, ...browser })
@@ -94,4 +98,4 @@ async function loginWithSupabaseCli(root, signal, verify, announce, browser) {
   });
 }
 
-module.exports = { TOKEN_DASHBOARD, loginWithSupabaseCli, runSupabaseCommand };
+module.exports = { TOKEN_DASHBOARD, loginWithSupabaseCli, runSupabaseCommand, cliArguments };

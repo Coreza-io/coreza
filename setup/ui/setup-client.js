@@ -19,6 +19,7 @@ function renderPrompt(prompt) {
   if (promptId === prompt?.id) return;
   promptId = prompt?.id;
   form.replaceChildren();
+  form.onsubmit = null;
   form.hidden = !prompt;
   if (!prompt) return;
   const label = document.createElement("label");
@@ -36,8 +37,14 @@ function renderPrompt(prompt) {
       try { url = new URL(prompt.url); } catch { return; }
       if (url.origin !== "https://supabase.com" || url.pathname !== "/dashboard/cli/login") return;
     }
-    form.append(link);
-    if (prompt.kind === "connect") return;
+    if (prompt.kind === "verification") {
+      // Place the sign-in action before the code label and input.
+      link.classList.add("verification-link");
+      form.insertBefore(link, label);
+    } else {
+      form.append(link);
+      return;
+    }
   }
   let input;
   if (prompt.kind === "password" || prompt.kind === "verification" || prompt.kind === "text" || prompt.kind === "select") {
@@ -78,7 +85,7 @@ function renderPrompt(prompt) {
     event.preventDefault();
     submit.disabled = true;
     if (decline) decline.disabled = true;
-    const value = input ? input.value : event.submitter !== decline;
+    const value = input ? (prompt.kind === "verification" ? input.value.trim() : input.value) : event.submitter !== decline;
     if (input?.type === "password") input.value = "";
     try {
       if (!(await post("/answer", { id: prompt.id, value })).ok) throw new Error();

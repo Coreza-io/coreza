@@ -44,7 +44,7 @@ and `flock`.
 
 ### Authentication modes and precedence
 
-Set `COREZA_SETUP_SUPABASE_AUTH_MODE=cli`, `pat` or `oauth` to select an
+Set `COREZA_SETUP_SUPABASE_AUTH_MODE=cli`, `cli-terminal`, `pat` or `oauth` to select an
 authentication mode explicitly. A `SUPABASE_ACCESS_TOKEN` supplied in the shell
 or `--replace-supabase-token` selects PAT and conflicts with an explicit CLI or
 OAuth mode. Without a mode or supplied PAT, the wizard prioritizes a saved
@@ -450,3 +450,9 @@ only fixed diagnostic messages are displayed, not raw subprocess output that
 may include secrets. An unknown category means the precise cause is not known,
 not that the password is incorrect. Report the category, operation, exit code
 and OS/version; do not share PATs, passwords or connection strings.
+
+The optional native bridge is prepared only after approving browser login. If the
+expected login prompt does not appear within 90 seconds, the installer stops the
+owned CLI process and offers terminal login when cleanup is confirmed. The
+five-minute overall authentication limit still applies. All pinned CLI invocations
+use npm-level `--yes`; this does not authorize a Supabase mutation.

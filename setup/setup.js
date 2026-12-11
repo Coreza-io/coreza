@@ -150,17 +150,21 @@ class CorezaSetup {
       }
     }
     console.log("✅ Dependencies installed successfully");
-    if (this.ui) {
-      // Setup-only optional native dependency; terminal/PAT/OAuth remain usable.
-      this.ui.signal.throwIfAborted();
-      try {
-        const result = await this.runNpmWithCacheRetry("npm install --no-audit --no-fund", path.join(this.projectRoot, "setup"));
-        if (result.code !== 0) console.warn("Optional browser login bridge installation failed. Terminal login and manual PAT remain available.");
-      } catch {
-        console.warn("Optional browser login bridge installation failed. Terminal login and manual PAT remain available.");
-      }
-      this.ui.signal.throwIfAborted();
-    }
+  }
+
+  async prepareBrowserLoginBridge() {
+    const { loadPty } = require("./supabase-cli-browser-login");
+    try { loadPty(); return; } catch { /* optional dependency not installed */ }
+    this.ui.signal.throwIfAborted();
+    this.ui.progress(1, "Preparing the optional interactive Supabase login bridge…");
+    // Install only after the user chooses and approves browser login. Native
+    // install scripts need ordinary OS/build variables, not Coreza credentials.
+    const env = Object.fromEntries(Object.entries(this.npmEnv).filter(([key]) =>
+      /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|TEMP|TMP|TMPDIR|LANG|LC_ALL|TERM|PROGRAMFILES(?:\(X86\))?|PROGRAMDATA|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|CC|CXX|MAKE|PYTHON|NODE_EXTRA_CA_CERTS|NODE_USE_SYSTEM_CA|SSL_CERT_FILE|SSL_CERT_DIR|npm_config_cache)$/i.test(key)));
+    const result = await this.runNpmCommand("npm install --include=optional --no-audit --no-fund --package-lock=false", path.join(this.projectRoot, "setup"), env);
+    this.ui.signal.throwIfAborted();
+    if (result.code !== 0) throw new Error("Could not install the optional browser login bridge. Choose terminal login or manual PAT.");
+    loadPty();
   }
 
   async runNpmWithCacheRetry(command, cwd = this.projectRoot) {
@@ -412,8 +416,8 @@ class CorezaSetup {
     const explicit = process.env.COREZA_SETUP_SUPABASE_AUTH_MODE;
     const suppliedPat = Boolean(process.env.SUPABASE_ACCESS_TOKEN?.trim());
     const forcePat = suppliedPat || this.options.replaceToken;
-    if (explicit !== undefined && !["cli", "pat", "oauth"].includes(explicit)) {
-      throw new Error("Set COREZA_SETUP_SUPABASE_AUTH_MODE to cli, pat or oauth.");
+    if (explicit !== undefined && !["cli", "cli-terminal", "pat", "oauth"].includes(explicit)) {
+      throw new Error("Set COREZA_SETUP_SUPABASE_AUTH_MODE to cli, cli-terminal, pat or oauth.");
     }
     if (forcePat && explicit && explicit !== "pat") {
       throw new Error("A supplied PAT or --replace-supabase-token requires PAT authentication.");
@@ -446,6 +450,7 @@ class CorezaSetup {
           continue;
         }
         try {
+          if (browserLogin) await this.prepareBrowserLoginBridge();
           const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
             token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
               this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);

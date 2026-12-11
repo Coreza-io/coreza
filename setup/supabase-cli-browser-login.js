@@ -1,10 +1,18 @@
+const path = require("node:path");
 const { safeNpxCommand, stopTree, waitForGroup } = require("./setup-child-process");
 const { createLoginPromptParser, validVerificationCode } = require("./supabase-cli-login-prompt");
 
 const windows = process.platform === "win32";
 const STOP_TIMEOUT = 5_000;
 function loadPty() {
-  try { return require("node-pty"); }
+  try {
+    // Do not accidentally load an incompatible copy from an ancestor project.
+    const local = path.join(__dirname, "node_modules", "node-pty");
+    if (require(path.join(local, "package.json")).version !== "1.1.0") throw new Error();
+    const module = require(local);
+    if (typeof module.spawn !== "function") throw new Error();
+    return module;
+  }
   catch { throw new Error("Browser code entry is unavailable on this system. Choose Supabase CLI terminal login instead."); }
 }
 
@@ -17,7 +25,10 @@ async function runBrowserLogin(ptyModule, args, { home, cwd, env, signal, timeou
   home.starting();
   let terminal;
   try {
-    signal?.throwIfAborted();
+    if (signal?.aborted) {
+      home.stopped(); // no process was spawned
+      throw signal.reason;
+    }
     // Windows node-pty accepts a verbatim command line string. All args are
     // fixed or validated by safeNpxCommand; no secrets appear in the command.
     terminal = ptyModule.spawn(executable, windows ? argv.join(" ") : argv, {
@@ -36,6 +47,7 @@ async function runBrowserLogin(ptyModule, args, { home, cwd, env, signal, timeou
   let failure;
   let stopTimer;
   let timer;
+  let promptTimer;
   let dataSubscription;
   let exitSubscription;
   let stopConfirmed = true;
@@ -47,6 +59,7 @@ async function runBrowserLogin(ptyModule, args, { home, cwd, env, signal, timeou
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(promptTimer);
         clearTimeout(stopTimer);
         signal?.removeEventListener("abort", abort);
         process.removeListener("SIGINT", interrupt);
@@ -66,6 +79,9 @@ async function runBrowserLogin(ptyModule, args, { home, cwd, env, signal, timeou
       const abort = () => stop(signal.reason);
       const interrupt = () => stop(new Error("Supabase CLI browser login was interrupted."));
       timer = setTimeout(() => stop(new Error("Supabase CLI browser login timed out. Retry sign-in.")), timeout);
+      // Do not leave the wizard on a spinner for five minutes if the PTY or
+      // pinned CLI text contract fails. The entire login still has its own limit.
+      promptTimer = setTimeout(() => stop(new Error("The interactive CLI did not present the expected sign-in prompt. Choose terminal login.")), Math.min(90_000, timeout));
       signal?.addEventListener("abort", abort, { once: true });
       process.on("SIGINT", interrupt);
       process.on("SIGTERM", interrupt);
@@ -77,6 +93,7 @@ async function runBrowserLogin(ptyModule, args, { home, cwd, env, signal, timeou
         if (settled || failure || pending) return;
         const prompt = parser.feed(chunk);
         if (!prompt) return;
+        clearTimeout(promptTimer);
         pending = true;
         (async () => {
           let value;
@@ -89,6 +106,8 @@ async function runBrowserLogin(ptyModule, args, { home, cwd, env, signal, timeou
           pending = false;
           progress("Verifying your Supabase code…");
           terminal.write(value.trim() + "\r");
+          // A valid code can take time for the official CLI to verify. The
+          // overall login timeout still applies, including subsequent retries.
           value = undefined;
         })().catch(() => {
           if (!settled && !failure) stop(new Error("Supabase verification-code entry was interrupted."));

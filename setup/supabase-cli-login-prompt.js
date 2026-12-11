@@ -16,7 +16,7 @@ function createLoginPromptParser(tokenName) {
       tail = (tail + chunk).slice(-MAX_OUTPUT);
       // Clack and ConPTY can surround text with ANSI styling and cursor controls.
       const text = tail.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-        .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "");
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
       if (!url) {
         const match = loginPattern.exec(text);
         if (match && match[2] === tokenName) {
@@ -40,6 +40,6 @@ function createLoginPromptParser(tokenName) {
 // Restrict terminal input to printable verification-code characters; never
 // permit terminal controls, newlines, shell commands, or pasted PATs.
 function validVerificationCode(value) {
-  return typeof value === "string" && /^[a-zA-Z0-9]{1,32}$/.test(value.trim());
+  return typeof value === "string" && value.length <= 64 && /^ *[a-zA-Z0-9]{1,32} *$/.test(value) && !/[\r\n]/.test(value);
 }
 module.exports = { createLoginPromptParser, validVerificationCode };

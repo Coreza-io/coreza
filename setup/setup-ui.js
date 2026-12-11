@@ -4,6 +4,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { setTimeout: delay } = require("node:timers/promises");
+const { validVerificationCode } = require("./supabase-cli-login-prompt");
 
 const random = () => randomBytes(32).toString("base64url");
 const assets = {
@@ -98,6 +99,7 @@ async function startSetupUi() {
       if (!answer || data?.id !== status.prompt?.id ||
           (typeof data.value !== "string" && typeof data.value !== "boolean") ||
           (typeof data.value === "string" && data.value.length > 4096)) return send(400, {});
+      if (status.prompt.kind === "verification" && !validVerificationCode(data.value)) return send(400, {});
       const current = answer;
       answer = undefined;
       status.prompt = null;

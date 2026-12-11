@@ -61,10 +61,8 @@ completion record, run explicit setup once to verify it. If publication was
 interrupted or the runtime binding or contract changed, rerun explicit setup
 against the same installed project before launching.
 
-Close the backend and market-stream services before maintenance. The launcher
-holds the same local lock as setup until the services start listening. The lock
-covers one checkout. If you start services directly with npm or administer the
-project from another machine, coordinate that work before running setup.
+Close the backend and market-stream services before maintenance. The setup lock
+covers one checkout.
 
 Backend environment defaults come from `coreza-backend/.env.example`, including
 Redis/BullMQ, ports, workflow attempts, listener/polling limits, backtest mode,
@@ -214,14 +212,10 @@ source and deployment steps have been removed from the repository.
   is still untouched, set `COREZA_SETUP_RETRY_FRESH_BOOTSTRAP` to that exact
   project reference for an explicit retry. Setup requires the original manifest
   and checks for an empty `public` schema and absent migration ledger again.
-- For a `publishing` record, keep the private `.env.coreza-setup-stage` files.
-  Setup matches each file against the recorded original or staged contents and
-  resumes with the same keys and journal identity. If a file differs or a stage
-  is missing, recover the matching private copy before rerunning. If staging
-  stopped at `schema-verified`, no runtime file was replaced. After confirming
-  that phase and stopping setup, remove orphaned `.env.coreza-setup-stage` and
-  `.env.coreza-setup-stage.setup.tmp` files and rerun maintenance. Keep the
-  existing runtime env files and journal record.
+- If publication is interrupted, leave the committed runtime files and journal
+  record in place. Rerun explicit setup for the same project to verify the
+  database and publish fresh configuration from the existing files. Startup
+  stays blocked until setup finishes.
 
 ## Frontend production delivery
 

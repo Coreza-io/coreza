@@ -29,13 +29,8 @@ function validState(state) {
   } else if (state.manifest !== undefined || ["migration-intent", "recovery-required"].includes(state.phase)) {
     return false;
   }
-  if (state.phase !== "publishing" && Object.hasOwn(state, "publication")) return false;
-  if (state.phase === "publishing") {
-    return Array.isArray(state.publication) && state.publication.length === 3 &&
-      state.publication.every(entry => isDigest(entry?.before) && isDigest(entry?.after));
-  }
   if (state.phase === "complete") return isDigest(state.binding);
-  return ["migration-intent", "schema-verified", "recovery-required"].includes(state.phase);
+  return ["migration-intent", "schema-verified", "publishing", "recovery-required"].includes(state.phase);
 }
 
 function readSetupState(root) {
@@ -67,7 +62,7 @@ function writeSetupState(root, previous, state) {
 
 function acquireSetupLock(root) {
   const file = path.join(root, lockName);
-  const busy = "Setup or launcher startup is active or was interrupted. Remove .coreza-setup.lock only after confirming both have stopped.";
+  const busy = "Setup is already running or was interrupted. Remove .coreza-setup.lock only after confirming setup has stopped.";
   if (fs.existsSync(file)) throw new Error(busy);
   const owner = JSON.stringify({ pid: process.pid, nonce: randomUUID() });
   let fd;
@@ -191,8 +186,8 @@ function runtimeBinding(root, version = 2) {
   return { project, contract: contractDigest(root), binding };
 }
 
-function validateStartup(root, ownsLock = false) {
-  if (!ownsLock && fs.existsSync(path.join(root, lockName))) {
+function validateStartup(root) {
+  if (fs.existsSync(path.join(root, lockName))) {
     throw new Error(`Setup is in progress or was interrupted. ${maintenance}`);
   }
   const { state } = readSetupState(root);

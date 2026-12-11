@@ -40,40 +40,27 @@ class CorezaSetup {
       }
       this.retainCredentials = retain !== "false";
       releaseLock = acquireSetupLock(this.projectRoot);
-      const { assertServicesStopped } = require("./service-ports");
-      await assertServicesStopped(this.projectRoot, { allowMissingDotenv: true });
       await this.checkPrerequisites();
       await this.installDependencies();
-      await assertServicesStopped(this.projectRoot);
       this.installation = readSetupState(this.projectRoot);
-      const { readPublication, stageEnvironment } = require("./environment-publication");
-      const state = this.installation.state;
-      const pending = state?.version === 2 && state.phase === "publishing";
-      this.publication = pending ? readPublication(this.projectRoot, state.publication) : undefined;
       await this.collectSupabaseCredentials();
       const initialState = await this.inspectDatabase();
       const verifier = createRuntimeVerifier(this.config.projectId, this.config.supabasePublishableKey, this.config.supabaseSecretKey);
       await verifier.verifyKeys();
       await this.generateEncryptionKey();
       const environment = await this.prepareEnvironmentFiles();
-      const { assertEnvUnchanged, parseEnv } = require("./backendEnv");
-      const values = pending
-        ? new Map(Object.entries(this.publication.desired).map(([file, env]) => [file, env.values]))
-        : new Map(environment.files.map(([file, snapshot, contents]) => {
-          assertEnvUnchanged(file, snapshot);
-          const relative = path.relative(this.projectRoot, file).split(path.sep).join("/");
-          return [relative, parseEnv(contents, relative !== ".env" && process.platform === "win32")];
-        }));
+      const { assertEnvUnchanged, parseEnv, publishPrivateEnv } = require("./backendEnv");
+      const values = new Map(environment.files.map(([file, snapshot, contents]) => {
+        assertEnvUnchanged(file, snapshot);
+        const relative = path.relative(this.projectRoot, file).split(path.sep).join("/");
+        return [relative, parseEnv(contents, relative !== ".env" && process.platform === "win32")];
+      }));
       validateRuntimeEnvs(this.projectRoot, file => values.get(file));
       await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
       await verifier.verifyContractAccess();
-      if (!this.publication) {
-        this.recordPhase("schema-verified");
-        const publication = stageEnvironment(this.projectRoot, environment.files);
-        this.recordPhase("publishing", { publication });
-        this.publication = readPublication(this.projectRoot, publication);
-      }
-      this.publication.publish();
+      for (const [file, snapshot] of environment.files) assertEnvUnchanged(file, snapshot);
+      this.recordPhase("publishing");
+      for (const [file, snapshot, contents] of environment.files) publishPrivateEnv(file, snapshot, contents);
       environment.completeHistory();
       await this.checkAndStartRedis();
       await this.validateSetup();
@@ -86,7 +73,6 @@ class CorezaSetup {
       this.cleanupNpmCache();
       delete this.config.supabaseAccessToken;
       delete this.config.supabaseDbPassword;
-      this.publication = undefined;
       this.setupLocalSnapshot = undefined;
       this.frontendEnvSnapshot = undefined;
       this.backendEnvSnapshot = undefined;
@@ -202,11 +188,10 @@ class CorezaSetup {
     if (this.loadedExistingCredentials) return;
 
     const { readEnv, readRuntimeEnv, assertPrivateSetupFile } = require("./backendEnv");
-    const desired = this.publication?.desired;
-    this.frontendEnvSnapshot = desired?.[".env"] ?? readRuntimeEnv(path.join(this.projectRoot, ".env"), false);
+    this.frontendEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, ".env"), false);
     const frontendEnv = this.frontendEnvSnapshot.values;
     const frontendOverrides = readFrontendOverrides(this.projectRoot);
-    this.backendEnvSnapshot = desired?.["coreza-backend/.env"] ?? readRuntimeEnv(
+    this.backendEnvSnapshot = readRuntimeEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
@@ -217,8 +202,7 @@ class CorezaSetup {
       const literal = /^SUPABASE_DB_PASSWORD=(.*)$/m.exec(this.setupLocalSnapshot.contents)?.[1]?.trim();
       if (literal) setupLocal.SUPABASE_DB_PASSWORD = literal.replace(/^"(.*)"$/, "$1");
     }
-    this.streamEnvSnapshot = desired?.["coreza-backend/market-stream-service/.env"] ??
-      readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
+    this.streamEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
     const streamEnv = this.streamEnvSnapshot.values;
 
     const pick = (...candidates) =>
@@ -262,13 +246,13 @@ class CorezaSetup {
     }
     this.config.projectId = selected?.ref;
     this.config.supabasePublishableKey = pick(
-      desired ? undefined : process.env.SUPABASE_PUBLISHABLE_KEY,
-      desired ? undefined : process.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+      process.env.SUPABASE_PUBLISHABLE_KEY,
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY,
       backendEnv.SUPABASE_PUBLISHABLE_KEY,
       frontendEnv.VITE_SUPABASE_PUBLISHABLE_KEY,
     );
     this.config.supabaseSecretKey = pick(
-      desired ? undefined : process.env.SUPABASE_SECRET_KEY,
+      process.env.SUPABASE_SECRET_KEY,
       backendEnv.SUPABASE_SECRET_KEY,
       streamEnv.SUPABASE_SECRET_KEY,
     );
@@ -401,20 +385,6 @@ VITE_INACTIVITY_TIMEOUT=600000
     const { readEnv, parseEnv, renderEnv, renderServiceEnv, renderBackendEnv, validateHistory } = require("./backendEnv");
     const { provisionHistory } = require("./historyProvisioning");
     const backendRoot = path.join(this.projectRoot, "coreza-backend");
-    if (this.publication) {
-      const { values } = this.backendEnvSnapshot;
-      validateHistory(this.backendEnvSnapshot.contents, values, values);
-      const hasSpool = values.BACKTEST_HISTORY_SPOOL_DIR || values.BACKTEST_HISTORY_SPOOL_ID;
-      const history = hasSpool && await provisionHistory(backendRoot, values, this.config.projectId, question, process.stdin.isTTY);
-      if (hasSpool && !history) throw new Error("Resume the original journal configuration before finishing publication.");
-      return {
-        requiresArchiveContract: requiresArchiveContract(values),
-        completeHistory: () => {
-          if (history) history.complete();
-          this.status.historyProvisioned = Boolean(history);
-        },
-      };
-    }
     const frontendFile = path.join(this.projectRoot, ".env");
     const frontendSnapshot = this.frontendEnvSnapshot ?? readEnv(frontendFile, false);
     const frontendEnv = renderEnv(frontendSnapshot.contents || frontendTemplate, {
@@ -803,35 +773,11 @@ VITE_INACTIVITY_TIMEOUT=600000
   }
 }
 
-async function startup(holdGuard) {
-  const setup = new CorezaSetup();
-  const release = acquireSetupLock(setup.projectRoot);
-  try {
-    validateStartup(setup.projectRoot, true);
-    if (!holdGuard) {
-      await setup.checkAndStartRedis();
-      return;
-    }
-    const { assertServicesStopped } = require("./service-ports");
-    const ports = await assertServicesStopped(setup.projectRoot);
-    await setup.checkAndStartRedis();
-    // The launcher closes stdin after the child services have reached their listeners.
-    const closed = new Promise(resolve => {
-      process.stdin.once("end", resolve);
-      process.stdin.once("close", resolve);
-      process.stdin.resume();
-    });
-    console.log(`COREZA_STARTUP_READY ${ports.join(" ")}`);
-    await closed;
-  } finally {
-    release();
-  }
-}
-
 if (require.main === module) {
   const args = process.argv.slice(2);
-  if (args.length === 1 && ["--startup", "--launcher-guard"].includes(args[0])) {
-    startup(args[0] === "--launcher-guard").catch(error => {
+  if (args.length === 1 && args[0] === "--startup") {
+    const setup = new CorezaSetup();
+    Promise.resolve().then(() => validateStartup(setup.projectRoot)).then(() => setup.checkAndStartRedis()).catch(error => {
       console.error(`Startup validation failed: ${error.message}`);
       process.exitCode = 1;
     });

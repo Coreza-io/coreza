@@ -32,7 +32,8 @@ function validRequest(record) {
 function requestActive(root, record, now = Date.now()) {
   if (!validRequest(record)) return false;
   const age = now - record.createdAt;
-  return age >= 0 && age <= REQUEST_TTL && sameRecord(batchFile(root), record);
+  return age >= 0 && age <= REQUEST_TTL && sameRecord(batchFile(root), record) &&
+    (!record.editor || pidAlive(record.editor.callerPid));
 }
 function queueRequests(root, now = Date.now(), editor) {
   const record = { batch: randomUUID(), createdAt: now, ...(editor ? { editor } : {}) };

@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { parentPids, validPid } = require("./process-ancestry");
 const TTL = 10 * 60_000;
 const ids = [["backend", "Coreza Backend"], ["market-stream", "Coreza Market Stream"]];
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -12,11 +13,11 @@ function read(file) {
 }
 function validEditorRequest(record, pids, now = Date.now()) {
   const editor = record?.editor;
-  return !!editor && editor.version === 1 && typeof record.batch === "string" && uuid.test(record.batch) &&
+  return !!editor && editor.version === 2 && typeof record.batch === "string" && uuid.test(record.batch) &&
     Number.isSafeInteger(record.createdAt) && now >= record.createdAt && now - record.createdAt <= TTL &&
-    Number.isSafeInteger(editor.callerPid) && editor.callerPid > 0 &&
+    validPid(editor.callerPid) &&
     Array.isArray(editor.terminalPids) && editor.terminalPids.length > 0 && editor.terminalPids.length <= 24 &&
-    editor.terminalPids.every(pid => Number.isSafeInteger(pid) && pid > 0 && pid !== editor.callerPid) &&
+    editor.terminalPids.every(pid => validPid(pid) && pid !== editor.callerPid) &&
     editor.terminalPids.some(pid => pids.includes(pid)) &&
     typeof editor.node === "string" && path.isAbsolute(editor.node) &&
     /^node(?:\.exe)?$/i.test(path.basename(editor.node));
@@ -38,11 +39,14 @@ function activate(context) {
   if (vscode.env.remoteName) return;
   let busy = false;
   const seen = new Map();
+  const declined = new Map();
+  const verified = new Map();
   async function scan() {
     if (busy || !vscode.workspace.isTrusted || !vscode.workspace.workspaceFolders?.length) return;
     busy = true;
     try {
-      for (const [key, expires] of seen) if (expires < Date.now()) seen.delete(key);
+      for (const map of [seen, declined]) for (const [key, expires] of map) if (expires < Date.now()) map.delete(key);
+      for (const [key, value] of verified) if (value.expires < Date.now()) verified.delete(key);
       const folders = vscode.workspace.workspaceFolders.filter(folder => folder.uri.scheme === "file");
       const pids = (await Promise.all(vscode.window.terminals.map(async terminal => {
         try { return await Promise.race([terminal.processId, new Promise(resolve => setTimeout(resolve, 500))]); }
@@ -53,17 +57,48 @@ function activate(context) {
         const marker = path.join(root, ".coreza-service-request-batch");
         const record = read(marker);
         if (!validEditorRequest(record, pids) || !alive(record.editor.callerPid)) continue;
+        const keyForBatch = root + "\0" + record.batch;
+        if (declined.has(keyForBatch)) continue;
+        // Workspace records are not authoritative process identity. Independently
+        // resolve the live caller's ancestry and compare against this window.
+        let verification = verified.get(keyForBatch);
+        if (!verification || verification.until < Date.now()) {
+          const liveParents = await parentPids(record.editor.callerPid);
+          verification = { liveParents, until: Date.now() + 3000, expires: record.createdAt + TTL };
+          verified.set(keyForBatch, verification);
+        }
+        const matches = verification.liveParents.filter(pid => pids.includes(pid) && record.editor.terminalPids.includes(pid));
+        if (matches.length !== 1 || !alive(record.editor.callerPid)) continue;
         const runner = path.join(root, "setup", "launch-services.js");
         try {
           if (!fs.lstatSync(runner).isFile() || !fs.statSync(record.editor.node).isFile()) continue;
         } catch { continue; }
+        // Installation approval is not permission to execute marker files in
+        // every trusted folder. Authorize this exact workspace and Node path
+        // once in the originating VS Code window, using extension-owned state.
+        const approvalKey = "coreza-terminal-approval-v2:" + root;
+        if (context.workspaceState.get(approvalKey) !== record.editor.node) {
+          const choice = await vscode.window.showWarningMessage(
+            "Allow Coreza to launch backend and market-stream terminals in this workspace using " + record.editor.node + "?",
+            { modal: true, detail: root }, "Allow this workspace");
+          if (choice !== "Allow this workspace") {
+            declined.set(keyForBatch, record.createdAt + TTL);
+            continue;
+          }
+          // The user may have responded after the installer timed out.
+          const fresh = read(marker);
+          if (!validEditorRequest(fresh, pids) || fresh.batch !== record.batch ||
+              !alive(fresh.editor.callerPid) || fresh.editor.node !== record.editor.node) continue;
+          await context.workspaceState.update(approvalKey, record.editor.node);
+        }
         for (const [id, title] of ids) {
           const key = root + "\0" + record.batch + "\0" + id;
           if (seen.has(key)) continue;
           const current = read(marker);
           const request = read(path.join(root, ".coreza-service-request-" + id));
           if (!validEditorRequest(current, pids) || current.batch !== record.batch ||
-              !alive(current.editor.callerPid) || request?.batch !== record.batch ||
+              !alive(current.editor.callerPid) || current.editor.node !== record.editor.node ||
+              current.editor.callerPid !== record.editor.callerPid || !current.editor.terminalPids.includes(matches[0]) || request?.batch !== record.batch ||
               fs.existsSync(path.join(root, ".coreza-service-lock-" + id))) continue;
           // This window owns an ancestor terminal PID of the requesting Node
           // process. Fixed executable/arguments; no shell text interpolation.
@@ -82,7 +117,12 @@ function activate(context) {
     } finally { busy = false; }
   }
   const interval = setInterval(() => void scan(), 750);
-  context.subscriptions.push({ dispose() { clearInterval(interval); } });
+  context.subscriptions.push({ dispose() { clearInterval(interval); } },
+    vscode.commands.registerCommand("corezaTerminalBridge.activate", async () => {
+      if (!vscode.workspace.isTrusted) return;
+      await scan();
+      vscode.window.showInformationMessage("Coreza Terminal Bridge is active in this window. Run node setup/setup.js --start-services from its integrated terminal.");
+    }));
   void scan();
 }
 module.exports = { activate, validEditorRequest, terminalEnv };

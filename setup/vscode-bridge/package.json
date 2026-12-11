@@ -3,14 +3,15 @@
   "displayName": "Coreza Terminal Bridge",
   "description": "Starts Coreza services in the installation window only.",
   "publisher": "coreza-local",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "engines": {
     "vscode": "^1.85.0"
   },
   "main": "./extension.js",
   "activationEvents": [
     "onStartupFinished",
-    "workspaceContains:setup/launch-services.js"
+    "workspaceContains:setup/launch-services.js",
+    "onCommand:corezaTerminalBridge.activate"
   ],
   "extensionKind": [
     "workspace"
@@ -26,5 +27,13 @@
       "supported": false
     }
   },
-  "license": "AGPL-3.0-only"
+  "license": "AGPL-3.0-only",
+  "contributes": {
+    "commands": [
+      {
+        "command": "corezaTerminalBridge.activate",
+        "title": "Coreza: Activate Terminal Bridge"
+      }
+    ]
+  }
 }

@@ -149,32 +149,42 @@ async function launchServices(root, { signal, progress = () => {}, approveBridge
   for (const [name, port] of ports) await ensureFreePort(name, port);
   const mode = startupMode();
   const executable = mode === "vscode" ? resolveCode() : undefined;
-  const editor = mode === "vscode" ? editorTarget() : undefined;
+  const editor = mode === "vscode" ? await editorTarget() : undefined;
   progress("Checking configured Redis queue and cache connections…");
   await verifyRedis(root, signal);
   signal?.throwIfAborted();
   if (editor) await ensureBridge(executable, root, env, { signal, approve: approveBridge, progress });
   signal?.throwIfAborted();
   const request = queueRequests(root, Date.now(), editor);
+  const controller = new AbortController();
+  const relayAbort = () => controller.abort(signal.reason);
+  const upstream = signal;
+  upstream?.addEventListener("abort", relayAbort, { once: true });
+  if (upstream?.aborted) relayAbort();
+  signal = controller.signal;
+  let monitoring = true;
   try {
     if (editor) {
       // The installed bridge sees this batch in the exact existing window.
       // Start frontend in the current terminal only after both new terminal
       // runners acknowledge their startup; no code --new-window/reuse-window.
       progress("Opening backend and market-stream terminals in the original VS Code window…");
-      const deadline = Date.now() + 45_000;
+      const deadline = Date.now() + 120_000;
       while (!["backend", "market-stream"].every(id => acknowledged(root, id, request.batch))) {
         signal?.throwIfAborted();
-        if (Date.now() >= deadline) throw new Error("The original VS Code window did not acknowledge both service terminals. Trust this folder and enable the local Coreza Terminal Bridge; reload only if VS Code requires it, then rerun --start-services after stopping any partial startup. No new window was opened.");
+        if (Date.now() >= deadline) throw new Error("The original VS Code window did not acknowledge both service terminals. Approve this workspace in VS Code, or enable the local Coreza Terminal Bridge in the current profile and run Coreza: Activate Terminal Bridge. If necessary use Install from VSIX (see setup guide). Stop any partial startup before retrying. No new window was opened.");
         await delay(500, undefined, { signal });
       }
       signal?.throwIfAborted();
       console.log("Starting Coreza frontend in this terminal. Use Ctrl+C to stop it.");
       // Keep this process attached to the frontend for its entire lifetime.
       // The UI/readiness monitor finishes independently of the service.
-      void runService("frontend", true).catch(error => {
+      void runService("frontend", true).then(() => {
+        if (monitoring) controller.abort(new Error("Frontend stopped before startup was confirmed. Check the original terminal."));
+      }, error => {
         console.error("Frontend startup failed: " + error.message);
         process.exitCode = 1;
+        if (monitoring) controller.abort(new Error("Frontend failed to start. Check the original terminal."));
       });
     } else await externalTerminals(root, env, signal);
     await waitForServices(root, ports, request.batch, { signal, progress });
@@ -190,6 +200,8 @@ async function launchServices(root, { signal, progress = () => {}, approveBridge
   } finally {
     // Do not replay an expired/cancelled/failed request on a later workspace open.
     // Already running services are not killed on a monitor failure.
+    monitoring = false;
+    upstream?.removeEventListener("abort", relayAbort);
     clearRequests(root, request);
   }
 }

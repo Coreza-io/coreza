@@ -63,6 +63,13 @@ function buildVsix(destination) {
   fs.writeFileSync(destination, zip([
     ["[Content_Types].xml", types], ["extension.vsixmanifest", xml],
     ["extension/package.json", manifest], ["extension/extension.js", fs.readFileSync(path.join(__dirname, "extension.js"))],
+    ["extension/process-ancestry.js", fs.readFileSync(path.join(__dirname, "process-ancestry.js"))],
   ]), { flag: "wx", mode: 0o600 });
+}
+if (require.main === module) {
+  const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "coreza-vsix-manual-"));
+  const file = path.join(directory, "coreza-terminal-bridge.vsix");
+  buildVsix(file);
+  console.log("Install from VSIX in your current VS Code profile: " + file);
 }
 module.exports = { buildVsix, zip, crc32 };

@@ -434,7 +434,7 @@ test("Redis readiness uses dedicated and fallback URLs, TLS and Sentinel setting
 test("local editor bridge accepts only a current request matching a terminal ancestor", () => {
   const { validEditorRequest, terminalEnv } = require("../vscode-bridge/extension");
   const record = { batch: randomUUID(), createdAt: 1000, editor: {
-    version: 1, callerPid: 123, terminalPids: [456, 789], node: process.execPath,
+    version: 2, callerPid: 123, terminalPids: [456, 789], node: process.execPath,
   } };
   assert.equal(validEditorRequest(record, [456], 2000), true);
   assert.equal(validEditorRequest(record, [999], 2000), false);
@@ -460,6 +460,22 @@ test("local VSIX contains only the fixed extension package and manifest entries"
     entries.push(name);
     offset += 30 + length + size;
   }
-  assert.deepEqual(entries, ["[Content_Types].xml", "extension.vsixmanifest", "extension/package.json", "extension/extension.js"]);
+  assert.deepEqual(entries, ["[Content_Types].xml", "extension.vsixmanifest", "extension/package.json", "extension/extension.js", "extension/process-ancestry.js"]);
   assert.equal(bytes.readUInt32LE(offset), 0x02014b50);
+});
+
+
+test("editor ancestry is derived from the live process table and bounded against cycles", () => {
+  const { ancestorsFromTable } = require("../vscode-bridge/process-ancestry");
+  assert.deepEqual(ancestorsFromTable(123, "123 456\n456 789\n789 0\n"), [456, 789]);
+  assert.deepEqual(ancestorsFromTable(123, "123 456\n456 123\n"), [456]);
+  assert.deepEqual(ancestorsFromTable(123, "999 456\n"), []);
+});
+test("editor startup records become inactive when their requesting process is gone", t => {
+  const { queueRequests, requestActive, clearRequests } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-editor-request-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const record = queueRequests(root, Date.now(), { callerPid: 0 });
+  assert.equal(requestActive(root, record), false);
+  clearRequests(root, record);
 });

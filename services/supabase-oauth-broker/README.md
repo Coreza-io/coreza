@@ -20,19 +20,20 @@ The broker still listens only on 127.0.0.1. Use the scopes below and register
 with owner approval and **All projects** for new project creation. **Let them
 choose** can block authorization of an empty organization and cannot be switched
 back to All projects on the same app. A GitHub repository URL can be used as
-the application website. No website hosting or cloud broker is needed. Set
-`SUPABASE_OAUTH_CLIENT_ID` and `SUPABASE_OAUTH_CLIENT_SECRET` privately in the
-setup process environment (not a runtime `.env`, frontend, source or artifact).
-For PowerShell, enter the values without echoing the secret:
+the application website. No website hosting or cloud broker is needed.
+Leave `COREZA_SETUP_OAUTH_BROKER_URL` unset and run:
 
-```powershell
-$env:SUPABASE_OAUTH_CLIENT_ID = Read-Host "OAuth client ID"
-$secret = Read-Host "OAuth client secret" -AsSecureString
-$env:SUPABASE_OAUTH_CLIENT_SECRET = [System.Net.NetworkCredential]::new("", $secret).Password
-Remove-Variable secret
-Remove-Item Env:COREZA_SETUP_OAUTH_BROKER_URL -ErrorAction SilentlyContinue
+```sh
 node setup/setup.js --wizard
 ```
+
+Paste the Client ID and Client Secret into the local browser wizard. The
+secret field is masked and the prompted app credentials are not written to disk
+or the parent environment. To skip prompts, optionally supply
+`SUPABASE_OAUTH_CLIENT_ID` and `SUPABASE_OAUTH_CLIENT_SECRET` privately in the
+setup process environment (not a runtime `.env`, frontend, source or artifact).
+Use the same credentials for later maintenance; non-wizard OAuth maintenance
+still requires them in the environment.
 
 The installer automatically starts its broker on 127.0.0.1:8787 (must be free),
 authenticates local POST requests with a per-process capability and keeps session

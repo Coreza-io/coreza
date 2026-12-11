@@ -30,11 +30,14 @@ async function startLocalBroker(origin) {
     throw new Error("Register a local Supabase OAuth app and set SUPABASE_OAUTH_CLIENT_ID and SUPABASE_OAUTH_CLIENT_SECRET privately before running --wizard. See the broker README.");
   }
   const capability = randomBytes(32).toString("base64url");
+  // The broker needs OS/TLS settings, not the user's database or trading credentials.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    /^(?:PATH|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|HOME|USERPROFILE|NODE_EXTRA_CA_CERTS|NODE_USE_SYSTEM_CA|SSL_CERT_FILE|SSL_CERT_DIR)$/i.test(name)));
   const child = fork(path.join(__dirname, "..", "services", "supabase-oauth-broker", "server.cjs"), [], {
     execArgv: [],
     stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: {
-      ...require("./setup-secrets").environmentWithoutSupabaseSetupSecrets(process.env),
+      ...env,
       COREZA_OAUTH_PUBLIC_ORIGIN: localOrigin,
       COREZA_OAUTH_PORT: "8787",
       COREZA_OAUTH_LOCAL_MODE: "true",
@@ -46,28 +49,49 @@ async function startLocalBroker(origin) {
   });
   const stop = async () => {
     if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
-    await new Promise(resolve => {
-      child.once("exit", resolve);
-      // The local broker also exits automatically if its parent IPC channel closes.
-      if (child.connected) child.disconnect();
-      child.kill();
+    await new Promise((resolve, reject) => {
+      const finish = error => {
+        clearTimeout(timer);
+        child.removeListener("exit", exited);
+        child.removeListener("error", failed);
+        if (error) reject(error);
+        else resolve();
+      };
+      const exited = () => finish();
+      const failed = () => {
+        // Closing IPC also asks the broker to exit; do not strand setup cleanup.
+        try { if (child.connected) child.disconnect(); } catch { /* Already closing. */ }
+        child.unref();
+        finish(new Error("Could not stop the local OAuth broker."));
+      };
+      const timer = setTimeout(failed, 5000);
+      child.once("exit", exited);
+      child.once("error", failed);
+      // Terminate only our own child; parent IPC disconnect is the crash fallback.
+      try { child.kill(); } catch { failed(); }
     });
   };
+  // Keep a listener for late child-process errors after the readiness handshake.
+  child.on("error", () => {});
   try {
     await new Promise((resolve, reject) => {
-      const failed = () => reject(new Error("Could not start the local OAuth broker. Check Node.js 22.13+ and whether port 8787 is already in use."));
-      const timer = setTimeout(failed, 10_000);
-      const ready = message => {
-        if (message !== "coreza-oauth-ready") return;
+      const finish = error => {
         clearTimeout(timer);
-        resolve();
+        child.removeListener("message", ready);
+        child.removeListener("error", failed);
+        child.removeListener("exit", failed);
+        if (error) reject(error);
+        else resolve();
       };
+      const failed = () => finish(new Error("Could not start the local OAuth broker. Check Node.js 22.13+ and whether port 8787 is already in use."));
+      const ready = message => { if (message === "coreza-oauth-ready") finish(); };
+      const timer = setTimeout(failed, 10_000);
       child.on("message", ready);
-      child.on("error", failed);
-      child.once("exit", () => { clearTimeout(timer); failed(); });
+      child.once("error", failed);
+      child.once("exit", failed);
     });
   } catch (error) {
-    await stop();
+    await stop().catch(() => {});
     throw error;
   }
   return {

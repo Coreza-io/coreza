@@ -98,7 +98,12 @@ class CorezaSetup {
       process.exitCode = 1;
     } finally {
       await this.oauthHandoff?.cancel().catch(() => {});
-      await this.localBroker?.stop();
+      try { await this.localBroker?.stop(); } catch {
+        process.exitCode = 1;
+        const message = "Could not stop the local OAuth broker. Close setup and check port 8787 before retrying.";
+        console.error(message);
+        outcome = { success: false, message };
+      }
       this.oauth = undefined;
       this.cleanupNpmCache();
       delete this.config.supabaseAccessToken;

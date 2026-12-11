@@ -22,7 +22,7 @@ const port = Number(process.env.COREZA_OAUTH_PORT ?? 8787);
 const clientId = process.env.SUPABASE_OAUTH_CLIENT_ID;
 const clientSecret = process.env.SUPABASE_OAUTH_CLIENT_SECRET;
 const encryptionKey = Buffer.from(process.env.COREZA_OAUTH_SESSION_KEY ?? "", "base64");
-if ((local ? base.origin !== "http://127.0.0.1:8787" || port !== 8787 || !capability(localCapability) || !process.send
+if ((local ? base.origin !== "http://localhost:8787" || port !== 8787 || !capability(localCapability) || !process.send
     : base.protocol !== "https:") || base.href !== base.origin + "/" || base.username || base.password ||
     !/^[\da-f-]{36}$/i.test(clientId ?? "") || !token(clientSecret) || encryptionKey.length !== 32) {
   throw new Error("Invalid OAuth broker origin, local capability, app credentials or session key.");

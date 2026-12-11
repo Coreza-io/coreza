@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { snapshotTypedExpressionContext, pickTypedJsonSource } from "../../../../coreza-backend/src/nodes/logic/typedExpressionContext";
 import { TYPED_EXPRESSION_FEATURES } from "../../../../coreza-backend/src/nodes/logic/safeExpression";
 import { useStableNodes } from "@/contexts/StableNodeContext";
@@ -442,7 +443,7 @@ const RepeaterNodeLayout: React.FC<RepeaterNodeLayoutProps> = ({
   const rowKeys = useRef(new WeakMap<object, string>());
   const rowKey = (row: object) => {
     let key = rowKeys.current.get(row);
-    if (!key) { key = crypto.randomUUID(); rowKeys.current.set(row, key); }
+    if (!key) { key = generateUUID(); rowKeys.current.set(row, key); }
     return key;
   };
   const editedRow = (row: object, changes: Record<string, unknown>) => {
@@ -540,15 +541,7 @@ const RepeaterNodeLayout: React.FC<RepeaterNodeLayoutProps> = ({
     setSourceMap((sm) => (Array.isArray(sm) ? [...sm, {}] : [{}]));
   };
 
-  const createRepeaterRowId = () => {
-    if (
-      typeof crypto !== "undefined" &&
-      typeof crypto.randomUUID === "function"
-    ) {
-      return crypto.randomUUID();
-    }
-    return `row-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  };
+  const createRepeaterRowId = generateUUID;
 
   const addOverlay = () => {
     const defaultRow =

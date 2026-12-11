@@ -4,7 +4,7 @@ const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 
 const connectPath = "/v1/supabase/connect";
-const localOrigin = "http://127.0.0.1:8787";
+const localOrigin = "http://localhost:8787";
 const baseScopes = ["organizations:read", "projects:read", "database:read", "secrets:read"];
 const token = value => typeof value === "string" && /^[\x21-\x7e]{1,4096}$/.test(value);
 
@@ -13,7 +13,7 @@ function brokerOrigin(value = process.env.COREZA_SETUP_OAUTH_BROKER_URL || local
   try { url = new URL(value); } catch { /* Explain the public configuration below. */ }
   if (!url || (url.protocol !== "https:" && url.origin !== localOrigin) ||
       url.href !== url.origin + "/" || url.username || url.password) {
-    throw new Error("Use the local OAuth broker at http://127.0.0.1:8787 or set COREZA_SETUP_OAUTH_BROKER_URL to a trusted HTTPS broker origin.");
+    throw new Error("Use the local OAuth broker at http://localhost:8787 or set COREZA_SETUP_OAUTH_BROKER_URL to a trusted HTTPS broker origin.");
   }
   return url.origin;
 }

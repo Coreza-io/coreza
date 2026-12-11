@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import type { NodeExecutionData } from "./executionContext";
 
 export interface StreamReplayEvent {
@@ -86,7 +87,7 @@ export function createStreamPreviewControls(options: {
 }) {
   const { nodeId, workflowId, executionStore, replaySessionRef, controlsAreCurrent,
     notifyStoreUpdate, request, publish, setCanStepNext, setCanStepPrevious,
-    newRequestId = () => crypto.randomUUID(),
+    newRequestId = () => generateUUID(),
     onError = (error) => console.error("Failed to replay stream events:", error),
   } = options;
   // Replay results return to this panel, never through the user's shared socket.

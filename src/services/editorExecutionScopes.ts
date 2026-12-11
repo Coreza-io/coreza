@@ -1,3 +1,5 @@
+import { generateUUID } from "@/utils/generateUUID";
+
 /** Runtime identity is separate from the editor document/session identity. */
 export interface EditorExecutionScope {
   sessionId: string;
@@ -20,7 +22,7 @@ export function bindEditorExecutionScope(token: symbol, sessionId: string): void
 }
 export function selectEditorBatchExecutionScope(token: symbol, sessionId: string): void {
   if (locks.get(token)?.sessionId !== sessionId) throw new Error("Execution scope is no longer active");
-  locks.set(token, { sessionId, mode: "batch", batchId: crypto.randomUUID(), createdAt: Date.now() });
+  locks.set(token, { sessionId, mode: "batch", batchId: generateUUID(), createdAt: Date.now() });
 }
 export function selectedEditorExecutionScope(sessionId: string, token?: symbol): EditorExecutionScope {
   if (!token) return editorSessionExecutionScope(sessionId);

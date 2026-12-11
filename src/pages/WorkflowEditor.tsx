@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { useUserPreferences } from "@/contexts/UserPreferencesContext";
 import { selectEditorBatchExecution } from "@/services/editorNodeExecution";
 import { activateEditorSessionVariables, releaseEditorVariableLock } from "@/services/editorVariableScopes";
@@ -303,7 +304,7 @@ const WorkflowEditorContent = () => {
   const projectId = searchParams.get("project"); // Get project ID from URL parameters
 
   const [workflowId, setWorkflowId] = useState<string | null>(() =>
-    isNewWorkflow ? crypto.randomUUID() : (id ?? null),
+    isNewWorkflow ? generateUUID() : (id ?? null),
   );
   const workflowLoadKey = `${authUser?.id ?? ""}:${workflowId ?? ""}`;
   const [hasLoadedWorkflowId, setHasLoadedWorkflowId] = useState<string | null>(
@@ -314,7 +315,7 @@ const WorkflowEditorContent = () => {
   const workflowSessionId = useMemo(() => {
     // Tie lifecycle to workflowId changes (new workflow => new session scope).
     void workflowId;
-    return crypto.randomUUID();
+    return generateUUID();
   }, [workflowId, importGeneration, authUser?.id]);
   const currentWorkflowSessionRef = useRef(workflowSessionId);
   const workflowFileInputRef = useRef<HTMLInputElement>(null);
@@ -331,7 +332,7 @@ const WorkflowEditorContent = () => {
   useEffect(() => {
     if (isNewWorkflow && previousRouteId.current !== id) {
       hasPersistedRef.current = false;
-      setWorkflowId(crypto.randomUUID());
+      setWorkflowId(generateUUID());
       setHasLoadedWorkflowId(null);
     }
     previousRouteId.current = id;
@@ -876,7 +877,7 @@ const WorkflowEditorContent = () => {
   const createClusterFromSelection = useCallback((requestedIds?: readonly string[]) => {
     if (!canMutateDocument()) return;
     const selectedIds = requestedIds?.length ? [...new Set(requestedIds)] : resolveVisibleCanonicalSelection();
-    const candidate: NodeCluster = { id: crypto.randomUUID(), title: nextClusterTitle, memberNodeIds: [] };
+    const candidate: NodeCluster = { id: generateUUID(), title: nextClusterTitle, memberNodeIds: [] };
     const nested = selectedClusterIds.size > 0 || clusters.some(c=>c.memberNodeIds.some(id=>selectedIds.includes(id)));
     if (nested && !hierarchySupported) { toast({title:'Nested clusters unavailable', description:'The server must confirm hierarchy write support before creating nested clusters.'}); return; }
     const result = groupSelectionInDocument({nodes, edges, clusters}, selectedIds, selectedClusterIds, candidate);
@@ -1513,7 +1514,7 @@ const WorkflowEditorContent = () => {
     (params: Connection) => {
       const canonicalConnection = resolveProjectedConnection(params, clusterProjection, nodesRef.current, canonicalEdgesRef.current);
       if (!canonicalConnection) return;
-      const id = `edge_${crypto.randomUUID()}`;
+      const id = `edge_${generateUUID()}`;
       const newEdge: Edge = {
         id,
         ...canonicalConnection,
@@ -2327,7 +2328,7 @@ const WorkflowEditorContent = () => {
 
   const menuValidation = useMemo(() => {
     if (!canvasMenu || canvasMenu.kind !== "selection") return null;
-    const result = groupSelectionInDocument({nodes, edges, clusters}, canvasMenu.nodeIds, selectedClusterIds, {id:crypto.randomUUID(), title:nextClusterTitle, memberNodeIds:[]});
+    const result = groupSelectionInDocument({nodes, edges, clusters}, canvasMenu.nodeIds, selectedClusterIds, {id:generateUUID(), title:nextClusterTitle, memberNodeIds:[]});
     return result.ok === false ? {valid:false, violations:[{message:result.message}]} : {valid:true, violations:[]};
   }, [canvasMenu, clusters, edges, nextClusterTitle, nodes, selectedClusterIds]);
 

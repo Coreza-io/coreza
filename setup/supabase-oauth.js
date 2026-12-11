@@ -19,16 +19,36 @@ function brokerOrigin(value = process.env.COREZA_SETUP_OAUTH_BROKER_URL || local
 }
 
 // A local confidential OAuth app is configured by its owner, never shipped with Coreza.
-async function startLocalBroker(origin) {
+async function startLocalBroker(origin, { ask, signal } = {}) {
   if (origin !== localOrigin) return undefined;
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 13)) {
     throw new Error("The local OAuth wizard requires Node.js 22.13 or higher. Use terminal PAT setup otherwise.");
   }
-  const { SUPABASE_OAUTH_CLIENT_ID: clientId, SUPABASE_OAUTH_CLIENT_SECRET: clientSecret } = process.env;
-  if (!/^[\da-f-]{36}$/i.test(clientId ?? "") || !token(clientSecret)) {
-    throw new Error("Register a local Supabase OAuth app and set SUPABASE_OAUTH_CLIENT_ID and SUPABASE_OAUTH_CLIENT_SECRET privately before running --wizard. See the broker README.");
+  let { SUPABASE_OAUTH_CLIENT_ID: clientId, SUPABASE_OAUTH_CLIENT_SECRET: clientSecret } = process.env;
+  const validClientId = value => typeof value === "string" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
+  // Browser prompts are local, password-masked and pasteable. Keep values in
+  // memory only; never assign prompted secrets to the parent environment.
+  const promptCredential = async (label, secret, valid) => {
+    let message = label;
+    while (true) {
+      signal?.throwIfAborted();
+      const answer = await ask(message, secret);
+      const value = typeof answer === "string" ? answer.trim() : "";
+      if (valid(value)) return value;
+      message = "Invalid value. " + label;
+    }
+  };
+  if (!clientId && ask) {
+    clientId = await promptCredential("Paste the Supabase Management OAuth Client ID (register your app with callback http://localhost:8787/v1/supabase/connect/callback).", false, validClientId);
   }
+  if (!clientSecret && ask) {
+    clientSecret = await promptCredential("Paste the Supabase Management OAuth Client Secret (hidden, not saved).", true, token);
+  }
+  if (!validClientId(clientId) || !token(clientSecret)) {
+    throw new Error("Register a local Supabase OAuth app and run --wizard to enter its Client ID and Client Secret, or privately supply valid SUPABASE_OAUTH_CLIENT_ID and SUPABASE_OAUTH_CLIENT_SECRET environment variables. See the broker README.");
+  }
+  signal?.throwIfAborted();
   const capability = randomBytes(32).toString("base64url");
   // The broker needs OS/TLS settings, not the user's database or trading credentials.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>

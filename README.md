@@ -148,10 +148,12 @@ If you prefer manual setup or the automated setup fails:
 
 ### Supabase setup (for `node setup/setup.js`)
 
-For a single-user local OAuth setup, register your own Supabase OAuth app and
-privately configure its client ID/secret (see [setup instructions](docs/SETUP.md)).
-With Node.js 22.13+, run `node setup/setup.js --wizard` to start a temporary
-loopback broker, connect Supabase in your browser and choose a database password.
+For a single-user local OAuth setup, register your own Supabase OAuth app
+(see [setup instructions](docs/SETUP.md)). With Node.js 22.13+, run
+`node setup/setup.js --wizard` and paste the app's Client ID and Client Secret
+when prompted in the local browser. Setup starts a temporary loopback broker,
+connects Supabase in your browser and asks you to choose a database password.
+Private environment variables remain optional for supplying the app credentials.
 No public website or hosted service is needed for this local mode. Setup asks you
 to confirm the organization, region, and costs before creation. The wizard is
 opt-in pending release verification. The terminal still supports PAT-based

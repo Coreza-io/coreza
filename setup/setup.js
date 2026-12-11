@@ -45,8 +45,11 @@ class CorezaSetup {
       releaseLock = acquireSetupLock(this.projectRoot);
       if (this.options.wizard) {
         this.oauthOrigin = brokerOrigin();
-        this.localBroker = await startLocalBroker(this.oauthOrigin);
         this.ui = await require("./setup-ui").startSetupUi();
+        this.localBroker = await startLocalBroker(this.oauthOrigin, {
+          ask: (label, secret) => this.ask(label, secret),
+          signal: this.ui.signal,
+        });
       }
       await this.checkPrerequisites();
       await this.installDependencies();

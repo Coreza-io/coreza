@@ -12,14 +12,23 @@ class SetupValidator {
   async validate() {
     console.log("🔍 Validating Coreza setup...\n");
 
-    this.checkEnvironmentFiles();
+    const offline = process.argv.includes("--offline-history");
+    if (offline) {
+      this.checkEnvironmentFiles();
+    } else {
+      try {
+        require("./setup-state").validateStartup(process.cwd());
+        console.log("✅ Environment files configured consistently");
+      } catch (error) {
+        this.errors.push(error.message);
+      }
+    }
     const backendRoot = path.resolve("coreza-backend");
     const backendEnv = path.join(backendRoot, ".env");
     if (fs.existsSync(backendEnv)) {
       try {
         const { readEnv } = require("./backendEnv");
         const { validateConfiguredHistory } = require("./historyProvisioning");
-        const offline = process.argv.includes("--offline-history");
         if (validateConfiguredHistory(backendRoot, readEnv(backendEnv).values, offline)) {
           console.log(offline ? "✅ Local journal opened and closed offline" : "✅ Journal configuration checked");
         }

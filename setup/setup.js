@@ -7,12 +7,14 @@ const crypto = require("crypto");
 const os = require("os");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
+const { acquireSetupLock, readSetupState, writeSetupState, runtimeBinding, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
 
 // Pin the CLI target/flag contract used by this installer.
 const SUPABASE_CLI = "npx --yes supabase@3.0.0";
 
 class CorezaSetup {
-  constructor() {
+  constructor(options = {}) {
+    this.options = options;
     this.config = {};
     this.npmEnv = environmentWithoutSupabaseSetupSecrets(process.env);
     this.npmRetryCache = undefined;
@@ -28,19 +30,31 @@ class CorezaSetup {
     console.log("\n🚀 Welcome to Coreza Trading Platform Setup");
     console.log("==========================================\n");
 
+    let releaseLock;
     try {
+      const retain = process.env.COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS;
+      if (retain !== undefined && retain !== "true" && retain !== "false") {
+        throw new Error("Set COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS to true or false.");
+      }
+      this.retainCredentials = retain !== "false";
       await this.checkPrerequisites();
       await this.installDependencies();
+      releaseLock = acquireSetupLock(this.projectRoot);
+      this.installation = readSetupState(this.projectRoot);
       await this.collectSupabaseCredentials();
       const initialState = await this.inspectDatabase();
+      if (this.installation.state && initialState.public_objects === 0 && !initialState.history_present) {
+        throw new Error("The previously configured project appears empty. Verify the database before running setup again.");
+      }
       await this.generateEncryptionKey();
       const environment = await this.prepareEnvironmentFiles();
       environment.assertUnchanged();
       await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
+      this.installation = writeSetupState(this.projectRoot, this.installation, { phase: "publishing", project: this.config.projectId });
       environment.publish();
       await this.checkAndStartRedis();
       await this.validateSetup();
-      this.retainSupabaseCredentials();
+      writeSetupState(this.projectRoot, this.installation, { phase: "complete", ...runtimeBinding(this.projectRoot) });
       await this.showCompletionMessage();
     } catch (error) {
       console.error("\n❌ Setup failed:", error.message);
@@ -55,6 +69,10 @@ class CorezaSetup {
       this.streamEnvSnapshot = undefined;
       this.loadedExistingCredentials = false;
       closeQuestions();
+      try { releaseLock?.(); } catch {
+        process.exitCode = 1;
+        console.error("Could not release the setup lock. Verify setup has stopped before removing .coreza-setup.lock.");
+      }
     }
   }
 
@@ -159,25 +177,30 @@ class CorezaSetup {
   loadExistingCredentials() {
     if (this.loadedExistingCredentials) return;
 
-    const { readEnv } = require("./backendEnv");
-    this.frontendEnvSnapshot = readEnv(path.join(this.projectRoot, ".env"), false);
+    const { readEnv, readRuntimeEnv, assertPrivateSetupFile } = require("./backendEnv");
+    this.frontendEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, ".env"), false);
     const frontendEnv = this.frontendEnvSnapshot.values;
-    this.backendEnvSnapshot = readEnv(
+    const frontendOverrides = readFrontendOverrides(this.projectRoot);
+    this.backendEnvSnapshot = readRuntimeEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
-    this.setupLocalSnapshot = readEnv(path.join(this.projectRoot, ".env.setup.local"));
+    this.setupLocalSnapshot = readEnv(path.join(this.projectRoot, ".env.setup.local"), undefined, assertPrivateSetupFile);
     const setupLocal = this.setupLocalSnapshot.values;
     // Older installers wrote the password as an unquoted literal, including '#'.
     if (this.setupLocalSnapshot.contents.startsWith("# Setup/CI-only — never commit")) {
       const literal = /^SUPABASE_DB_PASSWORD=(.*)$/m.exec(this.setupLocalSnapshot.contents)?.[1]?.trim();
       if (literal) setupLocal.SUPABASE_DB_PASSWORD = literal.replace(/^"(.*)"$/, "$1");
     }
-    this.streamEnvSnapshot = readEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
+    this.streamEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
     const streamEnv = this.streamEnvSnapshot.values;
 
     const pick = (...candidates) =>
       candidates.find((c) => typeof c === "string" && c.trim().length > 0);
+
+    if (pick(setupLocal.SUPABASE_ACCESS_TOKEN, setupLocal.SUPABASE_DB_PASSWORD) && !pick(setupLocal.SUPABASE_PROJECT_ID)) {
+      throw new Error("Saved setup credentials have no project reference. Verify their original project and supply SUPABASE_PROJECT_ID in .env.setup.local before reuse.");
+    }
 
     const linkedRefFile = path.join(this.projectRoot, "supabase", ".temp", "project-ref");
     const linkedRef = fs.existsSync(linkedRefFile) ? fs.readFileSync(linkedRefFile, "utf8") : undefined;
@@ -187,6 +210,7 @@ class CorezaSetup {
     const configuredRef = /^project_id\s*=\s*"([a-z0-9]{20})"\s*(?:#.*)?$/m.exec(cliConfig.split(/^\[/m, 1)[0])?.[1];
     const candidates = [
       ["frontend .env", frontendEnv.VITE_SUPABASE_PROJECT_ID, frontendEnv.VITE_SUPABASE_URL],
+      ["Vite environment files", frontendOverrides.VITE_SUPABASE_PROJECT_ID, frontendOverrides.VITE_SUPABASE_URL],
       ["backend .env", backendEnv.SUPABASE_PROJECT_ID, backendEnv.SUPABASE_URL],
       ["market-stream .env", streamEnv.SUPABASE_PROJECT_ID, streamEnv.SUPABASE_URL],
       [".env.setup.local", setupLocal.SUPABASE_PROJECT_ID],
@@ -194,6 +218,7 @@ class CorezaSetup {
         process.env.VITE_SUPABASE_PROJECT_ID, process.env.VITE_SUPABASE_URL],
       ["Supabase CLI link", linkedRef],
       ["supabase/config.toml", configuredRef],
+      ["setup state", this.installation?.state?.project],
     ];
     let selected;
     for (const [source, ...values] of candidates) {
@@ -221,11 +246,11 @@ class CorezaSetup {
     );
     this.config.supabaseAccessToken = pick(
       process.env.SUPABASE_ACCESS_TOKEN,
-      setupLocal.SUPABASE_ACCESS_TOKEN,
+      this.options.replaceToken ? undefined : setupLocal.SUPABASE_ACCESS_TOKEN,
     );
     this.config.supabaseDbPassword = pick(
       process.env.SUPABASE_DB_PASSWORD,
-      setupLocal.SUPABASE_DB_PASSWORD,
+      this.options.replacePassword ? undefined : setupLocal.SUPABASE_DB_PASSWORD,
     );
     this.config.encryptionKey = pick(
       backendEnv.COREZA_ENCRYPTION_KEY,
@@ -238,6 +263,9 @@ class CorezaSetup {
   async collectSupabaseCredentials() {
     console.log("\n🔑 Supabase Configuration");
     console.log("Provide your Supabase project credentials.");
+    console.log(this.retainCredentials
+      ? "Setup saves the PAT and database password as local plaintext in the private .env.setup.local file. A PAT can grant broad access. Set COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false to opt out."
+      : "Credential retention is disabled for this setup. Any existing setup credential file is preserved.");
     console.log(
       "Note: Do not paste anon, service_role, publishable, or secret keys as SUPABASE_ACCESS_TOKEN.",
     );
@@ -342,7 +370,7 @@ VITE_WS_URL=ws://localhost:8081
 VITE_INACTIVITY_TIMEOUT=600000
 `;
 
-    const { readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishPrivateEnv, assertEnvUnchanged, validateHistory } = require("./backendEnv");
+    const { readEnv, parseEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishPrivateEnv, assertEnvUnchanged, validateHistory } = require("./backendEnv");
     const { provisionHistory } = require("./historyProvisioning");
     const frontendFile = path.join(this.projectRoot, ".env");
     const frontendSnapshot = this.frontendEnvSnapshot ?? readEnv(frontendFile, false);
@@ -400,8 +428,9 @@ VITE_INACTIVITY_TIMEOUT=600000
     const assertUnchanged = () => {
       for (const [file, before] of files) assertEnvUnchanged(file, before);
     };
+    const configuredHistory = parseEnv(backendEnv, process.platform === "win32");
     return {
-      requiresArchiveContract: Boolean(history || (snapshot.values.BACKTEST_HISTORY_SPOOL_DIR && snapshot.values.BACKTEST_HISTORY_SPOOL_ID)),
+      requiresArchiveContract: requiresArchiveContract(configuredHistory),
       assertUnchanged,
       publish: () => {
         assertUnchanged();
@@ -414,8 +443,8 @@ VITE_INACTIVITY_TIMEOUT=600000
   }
 
   retainSupabaseCredentials() {
-    if (process.env.COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS !== "true") return;
-    const { renderEnv, publishPrivateEnv } = require("./backendEnv");
+    if (!this.retainCredentials) return;
+    const { renderEnv, publishPrivateEnv, assertPrivateSetupFile } = require("./backendEnv");
     const setupFile = path.join(this.projectRoot, ".env.setup.local");
     const snapshot = this.setupLocalSnapshot;
     try {
@@ -429,9 +458,9 @@ VITE_INACTIVITY_TIMEOUT=600000
         SUPABASE_ACCESS_TOKEN: this.config.supabaseAccessToken,
         SUPABASE_DB_PASSWORD: this.config.supabaseDbPassword,
       }, process.platform === "win32");
-      publishPrivateEnv(setupFile, snapshot, retained, { replaceUnchanged: true });
+      publishPrivateEnv(setupFile, snapshot, retained, { beforeRead: assertPrivateSetupFile });
     } catch {
-      console.warn("Setup succeeded, but setup credentials could not be saved privately. Supply them again when rerunning setup.");
+      throw new Error("Could not save setup credentials privately. Check file ownership, staging files and permissions, or rerun with COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false.");
     }
   }
 
@@ -482,12 +511,20 @@ VITE_INACTIVITY_TIMEOUT=600000
     this.runOrThrow(
       "Link Supabase project",
       `${SUPABASE_CLI} link --project-ref ${this.config.projectId}`,
-      "Supabase project linking failed. Check project ref, access token and database password.",
+      "Supabase project linking failed. Check the project ref and access token.",
     );
+    const linkedRef = fs.readFileSync(path.join(this.projectRoot, "supabase", ".temp", "project-ref"), "utf8").trim();
+    if (linkedRef !== this.config.projectId) throw new Error("The linked Supabase project could not be confirmed.");
     this.status.linked = true;
+    this.runOrThrow(
+      "Verify Supabase database connection",
+      `${SUPABASE_CLI} migration list --remote=${linkedRef}`,
+      "Could not connect to the linked Supabase database. Check network access and supply the current database password before retrying.",
+    );
 
     if (initialState.public_objects > 0 || initialState.history_present) {
       this.verifyDatabaseContract(await this.inspectDatabase(), requiresArchiveContract);
+      this.retainSupabaseCredentials();
       console.log("Existing project: schema and migration history left unchanged. See docs/SETUP.md for upgrades.");
       return;
     }
@@ -498,7 +535,11 @@ VITE_INACTIVITY_TIMEOUT=600000
     try {
       const stagedSupabase = path.join(workDir, "supabase");
       const migrationsDir = path.join(stagedSupabase, "migrations");
+      const stagedLink = path.join(stagedSupabase, ".temp");
       fs.mkdirSync(migrationsDir, { recursive: true });
+      fs.mkdirSync(stagedLink);
+      // Scope the database password to the same verified project in the staged CLI checkout.
+      fs.writeFileSync(path.join(stagedLink, "project-ref"), linkedRef);
       fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
       fs.copyFileSync(
         path.join(this.projectRoot, "setup", "database-schema.sql"),
@@ -513,6 +554,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       if (beforePush.public_objects > 0 || beforePush.history_present) {
         throw new Error("Project changed during setup; refusing to apply the fresh-install schema. Rerun setup to inspect the existing project.");
       }
+      this.retainSupabaseCredentials();
       this.runOrThrow(
         "Apply current fresh-install schema",
         `${SUPABASE_CLI} db push --remote=${this.config.projectId} --yes --skip-vault`,
@@ -616,9 +658,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     console.log(
       "• Keep any retained access token or database password in private setup-only storage.",
     );
-    console.log(
-      "• SUPABASE_SECRET_KEY is in coreza-backend/.env only — never expose to frontend.",
-    );
+    console.log("• Keep SUPABASE_SECRET_KEY in the backend and market-stream environment files.");
     console.log(
       "• If a secret was pasted into logs/chat, rotate it from the Supabase dashboard.",
     );
@@ -675,8 +715,19 @@ VITE_INACTIVITY_TIMEOUT=600000
 }
 
 if (require.main === module) {
-  const setup = new CorezaSetup();
-  setup.run();
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === "--startup") {
+    const setup = new CorezaSetup();
+    Promise.resolve().then(() => validateStartup(setup.projectRoot)).then(() => setup.checkAndStartRedis()).catch(error => {
+      console.error(`Startup validation failed: ${error.message}`);
+      process.exitCode = 1;
+    });
+  } else if (args.every(arg => ["--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {
+    new CorezaSetup({ replaceToken: args.includes("--replace-supabase-token"), replacePassword: args.includes("--replace-supabase-password") }).run();
+  } else {
+    console.error("Use node setup/setup.js [--startup | --replace-supabase-token | --replace-supabase-password].");
+    process.exitCode = 1;
+  }
 }
 
 module.exports = CorezaSetup;

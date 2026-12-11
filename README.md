@@ -166,6 +166,12 @@ project reference, or select your project in the Supabase dashboard.
 
 > `SUPABASE_ACCESS_TOKEN` is an **account access token**, not a publishable/anon/service-role/secret key.
 
+Setup keeps the verified token and database password in a private local plaintext
+file (`.env.setup.local`) by default. Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false`
+to opt out for an invocation. On Windows, use `setup.exe --setup-only` for
+installation or maintenance, then `setup.exe` to launch without setup credentials.
+[Installation and credential maintenance](docs/SETUP.md)
+
 ## 📁 Project Structure
 
 ```

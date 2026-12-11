@@ -46,7 +46,7 @@ function closeQuestions() {
 
 function environmentWithoutSupabaseSetupSecrets(env) {
   return Object.fromEntries(Object.entries(env).filter(([key]) =>
-    !["SUPABASE_ACCESS_TOKEN", "SUPABASE_DB_PASSWORD"].includes(key.toUpperCase())));
+    !/^(?:VITE_)?SUPABASE_(?:ACCESS_TOKEN|DB_PASSWORD)$/i.test(key)));
 }
 
 module.exports = { question, closeQuestions, environmentWithoutSupabaseSetupSecrets };

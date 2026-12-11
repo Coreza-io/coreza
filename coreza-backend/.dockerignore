@@ -5,3 +5,7 @@ dist
 Dockerfile
 .dockerignore
 .env
+**/.env.setup.local*
+**/.env.setup.tmp
+**/.coreza-setup-state.json*
+**/.coreza-setup.lock

@@ -5,3 +5,7 @@ __pycache__/
 .venv
 node_modules
 dist
+**/.env.setup.local*
+**/.env.setup.tmp
+**/.coreza-setup-state.json*
+**/.coreza-setup.lock

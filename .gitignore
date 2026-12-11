@@ -50,4 +50,7 @@ frontend/.env
 frontend/dist/
 
 .env.setup.local
-.env.setup.local.setup.tmp
+.env.setup.local.*
+!setup/.env.setup.local.example
+.coreza-setup-state.json*
+.coreza-setup.lock

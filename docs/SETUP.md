@@ -1,7 +1,7 @@
 # Installing and upgrading Coreza
 
-Run `node setup/setup.js` from the repository root. The Windows launcher runs this
-same installer before starting the services. Setup uses Supabase CLI **3.0.0**,
+For first-time setup or maintenance, run `node setup/setup.js` from the repository
+root or run `setup.exe --setup-only` on Windows. Setup uses Supabase CLI **3.0.0**,
 with an explicit remote target for database changes. Supply the project URL,
 publishable key, secret key, personal access token, and database password when
 prompted. Existing environment-file values are reused, including the backend
@@ -12,18 +12,43 @@ values through the process environment or the optional root `.env.setup.local`.
 Setup stops if frontend, backend, market-stream, local setup, or CLI link
 settings point to different hosted projects. Review and align those settings
 before rerunning the installer. Setup prepares the service env files in memory
-and publishes them only after the database contract passes. An existing history
-spool or freshly bootstrapped database also requires the archive contract.
+and publishes them only after the database contract passes. The archive contract
+is required for a freshly bootstrapped database, a configured history spool,
+or `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`, including cleanup without a spool.
 
-The personal access token and database password authorize setup commands. The
-installer saves them only when `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=true`
-is set for that invocation and local validation succeeds. It reuses existing
-setup credentials and leaves that file alone unless retention is requested. The
-Windows launcher currently runs the installer on startup, so it will ask for
-setup credentials again if none are retained or supplied. The standalone
-`node setup/validate.js` check can run without either credential. Review the access
-granted by the personal access token and revoke it when you no longer need it.
+### Setup credentials
+
+The installer verifies access to the selected project and its database before
+saving the personal access token and database password in the repository-root
+`.env.setup.local`. The default storage is local plaintext protected by file
+permissions, with owner-only access on Linux/macOS or a current-user ACL on
+Windows. Use the least-privileged token that can perform setup because a personal
+access token can grant broad account access. Keep this file out of shared folders,
+builds, images, and artifact or cache uploads.
 [Supabase personal access tokens](https://supabase.com/docs/guides/platform/personal-access-tokens)
+
+Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` for ephemeral CI or to opt out
+for an invocation. Existing saved credentials stay in place. Use your password
+manager for the database password and explicitly remove the local setup file to
+remove saved credentials. Revoke an unused or replaced token in your Supabase
+account.
+
+During maintenance, values supplied through `SUPABASE_ACCESS_TOKEN` and
+`SUPABASE_DB_PASSWORD` override saved credentials for the same project. To prompt
+for a replacement, pass `--replace-supabase-token` or `--replace-supabase-password`
+to the setup script, or pass the same flag with `setup.exe --setup-only`. Enter
+the current database password if you rotated it in Supabase. Setup verifies the
+replacement before saving it.
+
+### Starting Coreza
+
+After setup completes, run `setup.exe` to start the services on Windows.
+`node setup/validate.js` checks the installation locally. Normal launcher startup
+checks the local completion record and runtime environment files without the
+setup credentials or the Supabase CLI. For an existing installation without a
+completion record, run explicit setup once to verify it. If publication was
+interrupted or the runtime binding or contract changed, rerun explicit setup
+against the same installed project before launching.
 
 Backend environment defaults come from `coreza-backend/.env.example`, including
 Redis/BullMQ, ports, workflow attempts, listener/polling limits, backtest mode,
@@ -70,14 +95,13 @@ runs and financial reports remain available independently of journal readiness.
   `BACKTEST_HISTORY_BATCH_PROFILE` and `BACKTEST_HISTORY_ADMISSION`.
   The runtime no longer reads these settings. A valid journal configuration is
   required for detailed history regardless of any leftover values. For remote
-  cleanup without a local spool, explicitly set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`. 
+  cleanup without a local spool, explicitly set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`.
   Existing explicit settings are preserved. For an existing or adopted spool,
   unset retention remains unset; setup does not introduce an expiry policy
   during an upgrade. To change retention, configure it explicitly.
 - For an existing Supabase project that lacks the archive schema, inspect its
   schema and migration ledger before applying the [archive migration](../supabase/migrations/20261209090000_backtest_history_archive.sql)
-  through the existing-project procedure. Setup checks the archive contract when
-  provisioning history. After startup, check `backtestHistory` in `/health` for
+  through the existing-project procedure. After startup, check `backtestHistory` in `/health` for
   journal readiness, local recovery and remote cleanup. Local preflight verifies
   the spool and leaves remote publication to the running backend.
 - Docker Compose reads the journal UUID and limits from the root `.env` and maps

@@ -60,6 +60,7 @@ import {
 } from "@/components/nodes/listeningStop";
 import { ExecutionControl } from "@/components/workflow/ExecutionIconButton";
 import { resolveManualExecution } from "@/nodes/manualExecution";
+import type { NodeConfig } from "@/nodes/manifest";
 import { getEditorExecutionTarget, subscribeEditorExecution } from "@/services/editorNodeExecution";
 import type { SemanticEdge, SemanticNode } from "@/contexts/canonicalGraphStore";
 
@@ -80,6 +81,7 @@ export interface BaseNodeRenderProps {
   loadingSelect: Record<string, boolean>;
   selectOptions: Record<string, any[]>;
   showAuth: boolean;
+  authDefinition?: NodeConfig;
   previousNodes: readonly SemanticNode[];
   referenceNodes?: readonly SemanticNode[];
   selectedPrevNodeId: string;
@@ -113,7 +115,7 @@ export interface BaseNodeRenderProps {
   ) => void;
   handleDragStart: (e: React.DragEvent, keyPath: string, value: string) => void;
   getFieldPreview: (fieldKey: string) => string | null;
-  setShowAuth: (show: boolean) => void;
+  setShowAuth: (show: boolean, target?: NodeConfig) => void;
   setSelectedPrevNodeId: (id: string) => void;
   handlePanelSave: (newData: any) => void;
   handlePanelPinToggle: () => void;
@@ -244,7 +246,11 @@ const BaseNode: React.FC<BaseNodeProps> = ({
   }, [referenceEdges, nodeId]);
 
   // State for selected previous node and auth modal
-  const [showAuth, setShowAuth] = useState(false);
+  const [authDefinition, setAuthDefinition] = useState<NodeConfig | null>(null);
+  const showAuth = authDefinition !== null;
+  const setShowAuth = useCallback((show: boolean, target?: NodeConfig) => {
+    setAuthDefinition(show ? target ?? null : null);
+  }, []);
   const [selectedPrevNodeId, setSelectedPrevNodeId] = useState<string>("");
   const [canStepNext, setCanStepNext] = useState(true);
   const [canStepPrevious, setCanStepPrevious] = useState(true);
@@ -494,6 +500,7 @@ const BaseNode: React.FC<BaseNodeProps> = ({
     loadingSelect: credentialsHook.loadingSelect,
     selectOptions: credentialsHook.selectOptions,
     showAuth,
+    authDefinition: authDefinition ?? undefined,
     previousNodes,
     referenceNodes,
     selectedPrevNodeId: readOnly ? resolvedPrevNodeId ?? "" : selectedPrevNodeId,

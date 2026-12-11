@@ -21,6 +21,7 @@ const BasicNodeLayout: React.FC<BasicNodeLayoutProps> = ({
   loadingSelect,
   selectOptions,
   showAuth,
+  authDefinition,
   selectedInputData,
   selectedPrevNodeId,
   incomingEdgeCount,
@@ -197,6 +198,7 @@ const BasicNodeLayout: React.FC<BasicNodeLayoutProps> = ({
 
       <LayoutAuthModal
         definition={definition}
+        authDefinition={authDefinition}
         showAuth={showAuth}
         readOnly={readOnly}
         setShowAuth={setShowAuth}

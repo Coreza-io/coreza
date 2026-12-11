@@ -367,6 +367,7 @@ const RepeaterNodeLayout: React.FC<RepeaterNodeLayoutProps> = ({
   loadingSelect,
   selectOptions,
   showAuth,
+  authDefinition,
   handleChange,
   handleFieldStateBatch,
   handleSubmit,
@@ -1534,6 +1535,7 @@ const RepeaterNodeLayout: React.FC<RepeaterNodeLayoutProps> = ({
       {/* Auth Modal */}
       <LayoutAuthModal
         definition={definition}
+        authDefinition={authDefinition}
         showAuth={showAuth}
         readOnly={readOnly}
         setShowAuth={setShowAuth}

@@ -226,6 +226,7 @@ async function provisionSupabase(root, record, config, persistCredentials, {
 
   const slug = record.state.org;
   let projects;
+  let existingProjectChecked = false;
   if (!record.state.project && ui) {
     projects = await api.listProjects(slug);
     const eligible = projects.filter(project => !project.is_branch);
@@ -243,7 +244,12 @@ async function provisionSupabase(root, record, config, persistCredentials, {
           confirmed.name !== listed.name || confirmed.region !== listed.region) {
         throw new Error("The selected Supabase project changed. Review the current project in the dashboard.");
       }
+      ui.progress(2, `Checking selected Supabase project ${confirmed.ref}…`);
+      await waitUntilReady(api, confirmed.ref, slug, ui.signal);
+      await checkExistingProject?.(confirmed.ref);
+      ui.signal.throwIfAborted();
       save({ project: confirmed.ref, name: confirmed.name, region: confirmed.region, adopted: true });
+      existingProjectChecked = true;
     }
   }
   let passwordCollected = false;
@@ -298,10 +304,12 @@ async function provisionSupabase(root, record, config, persistCredentials, {
   config.projectId = ref;
   config.supabaseUrl = `https://${ref}.supabase.co`;
   await persistCredentials(record.state.id, ref);
-  console.log(`Waiting for Supabase project ${ref} to be ready.`);
-  ui?.progress(4, `Waiting for Supabase project ${ref} to be ready…`);
-  await waitUntilReady(api, ref, slug, ui?.signal);
-  if (record.state.adopted) await checkExistingProject?.();
+  if (!existingProjectChecked) {
+    console.log(`Waiting for Supabase project ${ref} to be ready.`);
+    ui?.progress(4, `Waiting for Supabase project ${ref} to be ready…`);
+    await waitUntilReady(api, ref, slug, ui?.signal);
+    if (record.state.adopted) await checkExistingProject?.(ref);
+  }
   if (!passwordCollected) await collectPassword?.(false);
   ui?.progress(4, `Retrieving API keys for ${ref}…`);
   for (const type of keyTypes) {

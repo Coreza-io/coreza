@@ -21,7 +21,9 @@ browser. Login has a five-minute limit. After a failure, retry or choose manual
 PAT in the wizard.
 
 Select an existing project and supply its current postgres password. Setup
-checks the project and its database before continuing. For a new project,
+checks the project and its database before saving the selection. If you select
+an unused project, the wizard asks whether to apply the initial Coreza schema.
+For a new project,
 review the organization, region, plan, default compute and possible charges
 before approving. Choose and confirm a strong password and save it in your
 password manager. Existing bindings and pending provisioning records are
@@ -262,6 +264,9 @@ as it can be present on an otherwise unused Supabase project. This exception
 does not drop or modify the helper, permit other public objects, or bypass
 the migration-history check. If the inspection fails or returns an unknown
 format, setup stops before attempting schema changes.
+When connecting a project created outside the installer, the preflight also
+checks for Auth users, Storage buckets and custom schemas before treating the
+database as unused.
 
 For an empty project, setup records its migration intent and stages
 `00000000000000_coreza_initial_schema.sql` and

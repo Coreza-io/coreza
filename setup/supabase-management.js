@@ -245,6 +245,27 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       }
       return state;
     },
+    async hasExistingProjectData(ref) {
+      // The public schema and migration ledger are checked by the regular installer preflight.
+      // A project can still contain an app in another schema or have Auth and Storage data.
+      const rows = await queryDatabase(ref, `
+        SELECT EXISTS (SELECT 1 FROM auth.users) OR EXISTS (SELECT 1 FROM storage.buckets)
+          OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_namespace
+            WHERE left(nspname, 3) <> 'pg_' AND left(nspname, 13) <> '_timescaledb_'
+              AND nspname NOT IN (
+                'public', 'information_schema', 'auth', 'storage', 'extensions', 'pgbouncer',
+                'realtime', '_realtime', 'supabase_functions', 'supabase_migrations', 'etl',
+                'cron', 'dbdev', 'graphql', 'graphql_public', 'net', 'pgmq', 'pgsodium',
+                'pgsodium_masks', 'pgtle', 'repack', 'tiger', 'tiger_data', 'topology', 'vault'
+              )
+          ) AS existing_data
+      `);
+      if (!Array.isArray(rows) || rows.length !== 1 || typeof rows[0]?.existing_data !== "boolean") {
+        throw invalidPreflightResponse();
+      }
+      return rows[0].existing_data;
+    },
     async migrationVersions(ref) {
       const rows = await queryDatabase(ref, "SELECT version FROM supabase_migrations.schema_migrations ORDER BY version");
       if (!Array.isArray(rows) || rows.some(row => !row || Object.keys(row).length !== 1 ||

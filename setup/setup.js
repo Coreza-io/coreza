@@ -345,13 +345,13 @@ class CorezaSetup {
       if (answer && !["advanced", "automatic"].includes(answer)) throw new Error("Enter advanced or automatic.");
       mode = answer || "advanced";
     }
+    if (mode === "automatic" && !pending && (this.config.supabasePublishableKey || this.config.supabaseSecretKey)) {
+      throw new Error("Runtime Supabase keys are already configured. Use Advanced setup to identify and verify their project.");
+    }
     await this.configureAuthentication(retention, configured);
     if (mode === "automatic") {
-      if (!pending && (this.config.supabasePublishableKey || this.config.supabaseSecretKey)) {
-        throw new Error("Runtime Supabase keys are already configured. Use Advanced setup to identify and verify their project.");
-      }
       if (!this.ui) await this.collectDatabasePassword(!pending?.project && pending?.intent?.type !== "project");
-      this.ui?.progress(3, "Review your Supabase organization and project.");
+      this.ui?.progress(2, "Review your Supabase organization and project.");
       await provisionSupabase(this.projectRoot, this.provisioning, this.config, async (id, project, beforeKeyCreation) => {
         if (!project) {
           this.retainSupabaseCredentials(id);
@@ -367,8 +367,8 @@ class CorezaSetup {
       }, {
         auth: this.oauth, ui: this.ui, organizations: this.verifiedOrganizations,
         collectPassword: this.ui && (newProject => this.collectDatabasePassword(newProject)),
-        checkExistingProject: async () => {
-          const state = await this.inspectDatabase();
+        checkExistingProject: async ref => {
+          const state = await this.inspectDatabase(ref, true);
           if (state.public_objects > 0 || state.history_present) this.verifyDatabaseContract(state, false);
         },
       });
@@ -545,6 +545,7 @@ class CorezaSetup {
   }
 
   async collectSupabaseCredentials() {
+    this.ui?.progress(3, "Verify the runtime keys and database password for this project.");
     // 1. Project ID (also accept a full project URL for compatibility)
     const projectId = this.config.projectId ?? projectRef(await this.ask("Supabase Project ID: "));
     this.config.projectId = projectId;
@@ -601,6 +602,9 @@ class CorezaSetup {
   }
 
   async collectDatabasePassword(newProject) {
+    this.ui?.progress(3, this.retainCredentials
+      ? "Setup saves the database password in your private .env.setup.local for future setup runs."
+      : "Keep the database password in your password manager for future setup runs.");
     if (this.config.supabaseDbPassword) {
       console.log("Using existing Supabase DB password: ********");
     } else {
@@ -791,12 +795,20 @@ VITE_INACTIVITY_TIMEOUT=600000
     }
   }
 
-  async inspectDatabase() {
+  async inspectDatabase(ref = this.config.projectId, existingProject = this.usesExistingProject()) {
     const query = fs.readFileSync(path.join(this.projectRoot, "setup", "database-contract.sql"), "utf8");
     const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
-    const state = await management.inspectDatabase(this.config.projectId, query);
-    const versions = state.history_present ? await management.migrationVersions(this.config.projectId) : [];
+    const state = await management.inspectDatabase(ref, query);
+    if (existingProject && state.public_objects === 0 && !state.history_present && await management.hasExistingProjectData(ref)) {
+      throw new Error(`Supabase project ${ref} already has Auth users, Storage buckets or custom schemas. Choose an unused project or an existing Coreza installation.`);
+    }
+    const versions = state.history_present ? await management.migrationVersions(ref) : [];
     return { ...state, versions };
+  }
+
+  usesExistingProject() {
+    const state = this.provisioning?.state;
+    return !state?.project || state.adopted === true;
   }
 
   recordPhase(phase, details = {}) {
@@ -913,6 +925,10 @@ VITE_INACTIVITY_TIMEOUT=600000
       return;
     }
 
+    if (this.ui && this.usesExistingProject() &&
+        await this.ui.ask(`Apply the initial Coreza schema to the unused Supabase project ${linkedRef}?`, { kind: "confirm" }) !== true) {
+      throw new Error("Setup stopped before applying the Coreza schema.");
+    }
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-setup-"));
     try {
       const stagedSupabase = path.join(workDir, "supabase");

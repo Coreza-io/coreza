@@ -3,8 +3,7 @@ const path = require("node:path");
 const os = require("node:os");
 const { createHash, randomUUID } = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
-const { readFileSnapshot } = require("./backendEnv");
-const { openPrivateTemp, assertPrivateSetupFile, createPrivateDirectory, assertPrivateDirectory } = require("./private-files");
+const { openPrivateTemp, assertPrivateSetupFile, readFileSnapshot, createPrivateDirectory, assertPrivateDirectory } = require("./private-files");
 const { isPersonalAccessToken } = require("./supabase-management");
 const { closeQuestions } = require("./setup-secrets");
 
@@ -19,7 +18,7 @@ const uuid = "[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}";
 
 function cliEnvironment(directory) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|TMP|TEMP|TMPDIR|LANG|LC_ALL|TERM|COLORTERM|NO_PROXY|NODE_EXTRA_CA_CERTS|NODE_USE_SYSTEM_CA|SSL_CERT_FILE|SSL_CERT_DIR)$/i.test(key)));
+    /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|LANG|LC_ALL|TERM|COLORTERM|NO_PROXY|NODE_EXTRA_CA_CERTS|NODE_USE_SYSTEM_CA|SSL_CERT_FILE|SSL_CERT_DIR)$/i.test(key)));
   for (const [key, value] of Object.entries(process.env)) {
     if (!/^(?:HTTPS?|ALL)_PROXY$/i.test(key)) continue;
     let url;
@@ -28,8 +27,11 @@ function cliEnvironment(directory) {
   }
   return {
     ...env,
+    ...(windows ? { TEMP: directory, TMP: directory } : { TMPDIR: directory }),
     npm_config_userconfig: path.join(directory, "user.npmrc"),
     npm_config_globalconfig: path.join(directory, "global.npmrc"),
+    npm_config_strict_ssl: "true",
+    npm_config_ignore_scripts: "true",
     SUPABASE_HOME: directory,
     SUPABASE_NO_KEYRING: "1",
     SUPABASE_TELEMETRY_DISABLED: "1",
@@ -91,8 +93,15 @@ function recoverDirectories(base, prefix) {
 
 function runLogin(directory, tokenName, owner, signal) {
   signal?.throwIfAborted();
-  const args = [...CLI_ARGS, "login", "--no-browser", "--name", tokenName];
+  const args = [...CLI_ARGS, "--profile", "supabase", "--workdir", ".", "login", "--no-browser", "--name", tokenName];
   const env = cliEnvironment(directory);
+  // The CLI's verification prompt can leave the terminal in raw mode after a forced stop.
+  const terminalMode = windows ? undefined : spawnSync("stty", ["-g"], {
+    cwd: directory, env, encoding: "utf8", stdio: ["inherit", "pipe", "ignore"], timeout: 2_000,
+  });
+  if (terminalMode && (terminalMode.status !== 0 || !terminalMode.stdout?.trim())) {
+    throw new Error("Could not read the terminal settings for CLI login. Choose manual PAT.");
+  }
   const system32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
   // cmd.exe is required for npx.cmd. Every argument is fixed or generated here.
   const child = spawn(windows ? path.join(system32, "cmd.exe") : "npx", windows
@@ -131,6 +140,11 @@ function runLogin(directory, tokenName, owner, signal) {
       signal?.removeEventListener("abort", abort);
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
+      if (terminalMode && spawnSync("stty", [terminalMode.stdout.trim()], {
+        cwd: directory, env, stdio: ["inherit", "ignore", "ignore"], timeout: 2_000,
+      }).status !== 0) {
+        console.warn("Could not restore terminal settings. Run stty sane in the terminal if input is affected.");
+      }
       if (failure || code !== 0) reject(failure ?? new Error("Supabase CLI login failed. Check the terminal."));
       else resolve();
     });
@@ -181,6 +195,8 @@ async function loginWithSupabaseCli(root, signal, verify, announce) {
   let keepDirectory = false;
   try {
     createPrivateDirectory(directory);
+    // Keep npm in the private directory even if an ancestor contains a package or .npmrc.
+    fs.writeFileSync(path.join(directory, "package.json"), "{}\n", { flag: "wx", mode: 0o600 });
     // Reserve an owner-only token file, including on Windows where Node's mode is ignored.
     fs.closeSync(openPrivateTemp(file));
     privateFile(file, fs.lstatSync(file, { bigint: true }));

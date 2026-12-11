@@ -27,11 +27,7 @@ import (
 	"time"
 )
 
-const (
-	defaultFrontendPort = 8080
-	backendPort         = 8000
-	marketStreamPort    = 8090
-)
+const defaultFrontendPort = 8080
 
 func main() {
 	setupOnly := flag.Bool("setup-only", false, "Run setup only; do not launch services")
@@ -73,17 +69,12 @@ func main() {
 		pause()
 		return
 	}
-	if err := runSetup(root, "--startup"); err != nil {
-		fail("Startup validation failed: %v. Use setup.exe --setup-only to install or verify an existing project.", err)
+	ports, err := launchWithGuard(root)
+	if err != nil {
+		fail("Startup failed: %v", err)
 	}
 
 	port := detectFrontendPort(root)
-
-	fmt.Println("\n=== Launching dev servers ===")
-	launchService("Coreza Frontend", root, "npm run dev")
-	launchService("Coreza Backend", filepath.Join(root, "coreza-backend"), "npm run dev")
-	launchService("Coreza Market Stream",
-		filepath.Join(root, "coreza-backend", "market-stream-service"), "npm run dev")
 
 	url := fmt.Sprintf("http://localhost:%d", port)
 	fmt.Printf("\nWaiting for frontend at %s ...\n", url)
@@ -98,8 +89,8 @@ func main() {
 
 	fmt.Println("\n=== Coreza is running ===")
 	fmt.Printf("  Frontend:      %s\n", url)
-	fmt.Printf("  Backend:       http://localhost:%d\n", backendPort)
-	fmt.Printf("  Market stream: ws://localhost:%d\n", marketStreamPort)
+	fmt.Printf("  Backend:       http://localhost:%d\n", ports[0])
+	fmt.Printf("  Market stream: ws://localhost:%d\n", ports[1])
 	fmt.Println("\nClose any of the three console windows to stop that service.")
 	fmt.Println("Re-run setup.exe to start everything again.")
 	pause()
@@ -135,10 +126,85 @@ func runSetup(root string, args ...string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if len(args) == 1 && args[0] == "--startup" {
-		cmd.Env = runtimeEnvironment()
-	}
 	return cmd.Run()
+}
+
+func launchWithGuard(root string) (ports [2]int, result error) {
+	guard := exec.Command("node", filepath.Join("setup", "setup.js"), "--launcher-guard")
+	guard.Dir = root
+	guard.Env = runtimeEnvironment()
+	guard.Stderr = os.Stderr
+	stdin, err := guard.StdinPipe()
+	if err != nil {
+		return ports, err
+	}
+	defer stdin.Close()
+	stdout, err := guard.StdoutPipe()
+	if err != nil {
+		return ports, err
+	}
+	if err := guard.Start(); err != nil {
+		return ports, err
+	}
+	defer func() {
+		_ = stdin.Close()
+		if err := guard.Wait(); err != nil && result == nil {
+			result = err
+		}
+	}()
+
+	reader := bufio.NewScanner(stdout)
+	for reader.Scan() {
+		line := reader.Text()
+		if _, err := fmt.Sscanf(line, "COREZA_STARTUP_READY %d %d", &ports[0], &ports[1]); err == nil {
+			break
+		}
+		fmt.Println(line)
+	}
+	if ports[0] == 0 || ports[1] == 0 {
+		return ports, fmt.Errorf("local validation failed. See setup.exe --setup-only and docs/SETUP.md")
+	}
+
+	started := false
+	defer func() {
+		if result != nil && started {
+			fmt.Fprintf(os.Stderr, "%v. Close the Coreza service windows before releasing the startup lock.\n", result)
+			pause()
+		}
+	}()
+	fmt.Println("\n=== Launching dev servers ===")
+	services := []struct{ title, dir string }{
+		{"Coreza Frontend", root},
+		{"Coreza Backend", filepath.Join(root, "coreza-backend")},
+		{"Coreza Market Stream", filepath.Join(root, "coreza-backend", "market-stream-service")},
+	}
+	for _, service := range services {
+		if err := launchService(service.title, service.dir, "npm run dev"); err != nil {
+			return ports, fmt.Errorf("could not launch %s: %w", service.title, err)
+		}
+		started = true
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for _, port := range ports {
+		if !waitForLocalPort(port, deadline) {
+			return ports, fmt.Errorf("port %d did not become ready", port)
+		}
+	}
+	return ports, nil
+}
+
+func waitForLocalPort(port int, deadline time.Time) bool {
+	for time.Now().Before(deadline) {
+		for _, host := range []string{"127.0.0.1", "::1"} {
+			conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), time.Second)
+			if err == nil {
+				_ = conn.Close()
+				return true
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return false
 }
 
 func runtimeEnvironment() []string {
@@ -156,25 +222,24 @@ func runtimeEnvironment() []string {
 
 // launchService opens a new cmd.exe window running the given npm command in cwd.
 // `cmd /k` keeps the window open after the process exits so users can read errors.
-func launchService(title, cwd, command string) {
+func launchService(title, cwd, command string) error {
 	if runtime.GOOS != "windows" {
 		// Fallback for non-Windows dev/testing of the launcher.
 		fmt.Printf("[launch] %s :: cd %s && %s\n", title, cwd, command)
 		c := exec.Command("sh", "-c", command)
 		c.Dir = cwd
 		c.Env = runtimeEnvironment()
-		_ = c.Start()
-		return
+		return c.Start()
 	}
 	// `start "title" /D "<cwd>" cmd /k "<command>"`
 	args := []string{"/c", "start", title, "/D", cwd, "cmd", "/k", command}
 	c := exec.Command("cmd", args...)
 	c.Env = runtimeEnvironment()
 	if err := c.Start(); err != nil {
-		fmt.Printf("Failed to launch %s: %v\n", title, err)
-		return
+		return err
 	}
 	fmt.Printf("  -> %s\n", title)
+	return nil
 }
 
 // detectFrontendPort parses vite.config.ts for `port: <n>`; falls back to 8080.

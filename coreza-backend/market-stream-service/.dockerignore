@@ -9,3 +9,4 @@ README.md
 **/.env.setup.tmp
 **/.coreza-setup-state.json*
 **/.coreza-setup.lock
+**/.env.coreza-setup-stage*

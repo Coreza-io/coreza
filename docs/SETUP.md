@@ -40,6 +40,17 @@ to the setup script, or pass the same flag with `setup.exe --setup-only`. Enter
 the current database password if you rotated it in Supabase. Setup verifies the
 replacement before saving it.
 
+To replace runtime keys, supply `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SECRET_KEY`
+from the same project through the setup process environment. Resolve any
+conflicting Vite overrides before running maintenance. Setup checks each key
+against `GET /auth/v1/settings` on the selected hosted project with the `apikey`
+header. It requires HTTP 401 for missing and invalid keys and a recognized Auth
+settings response for each supplied key. A legacy backend `service_role` JWT is
+also sent as a Bearer token. After schema verification, setup checks frontend
+Auth again and uses a backend-key `HEAD /rest/v1/users?select=id&limit=0` request
+to verify read access without returning user data.
+[Supabase API keys](https://supabase.com/docs/guides/getting-started/api-keys)
+
 ### Starting Coreza
 
 After setup completes, run `setup.exe` to start the services on Windows.
@@ -49,6 +60,11 @@ setup credentials or the Supabase CLI. For an existing installation without a
 completion record, run explicit setup once to verify it. If publication was
 interrupted or the runtime binding or contract changed, rerun explicit setup
 against the same installed project before launching.
+
+Close the backend and market-stream services before maintenance. The launcher
+holds the same local lock as setup until the services start listening. The lock
+covers one checkout. If you start services directly with npm or administer the
+project from another machine, coordinate that work before running setup.
 
 Backend environment defaults come from `coreza-backend/.env.example`, including
 Redis/BullMQ, ports, workflow attempts, listener/polling limits, backtest mode,
@@ -127,12 +143,13 @@ does not drop or modify the helper, permit other public objects, or bypass
 the migration-history check. If the inspection fails or returns an unknown
 format, setup stops before attempting schema changes.
 
-For an empty project, setup stages `setup/database-schema.sql` as
-`00000000000000_coreza_initial_schema.sql` and the current backtest history archive
-migration in a temporary workspace. It rechecks that the project is empty before
-pushing those two files and checks the resulting contract in
-`setup/database-contract.sql`. Existing installations use the read-only contract
-check.
+For an empty project, setup records its migration intent and stages
+`00000000000000_coreza_initial_schema.sql` and
+`20261209090000_backtest_history_archive.sql` in a temporary workspace. It
+rechecks that the project is empty immediately before pushing. It requires both
+versions in the remote ledger and verifies the base and archive contracts, even
+if detailed history and cleanup are disabled. Existing projects on a separate
+migration lineage use the read-only contract check.
 
 `node_executions` is no longer created or required by setup; existing copies are
 left in place. Per-node SQL history endpoints retain their empty response shape.
@@ -180,6 +197,31 @@ Upgrade existing projects explicitly before rerunning setup:
 
 Already-deployed legacy Edge Functions are not deleted by this installer. Their
 source and deployment steps have been removed from the repository.
+
+### Interrupted setup
+
+- Keep `.coreza-setup-state.json`. If `.coreza-setup.lock` remains after a crash,
+  confirm all installer and launcher processes have exited and services have
+  stopped before removing the lock. Then rerun explicit setup for the same
+  project. Remove a stale `.coreza-setup-state.json.setup.tmp` only after checking
+  that the committed state record is intact.
+- If both bootstrap versions are applied, setup verifies the schema and resumes
+  without replaying SQL. For a partly applied bootstrap, inspect the actual
+  ledger and schema and apply only the missing forward migration after review.
+  Follow the existing-project procedure above. Keep the bootstrap files from the
+  recorded installer version until recovery finishes.
+- If an outstanding `migration-intent` refers to a project you have confirmed
+  is still untouched, set `COREZA_SETUP_RETRY_FRESH_BOOTSTRAP` to that exact
+  project reference for an explicit retry. Setup requires the original manifest
+  and checks for an empty `public` schema and absent migration ledger again.
+- For a `publishing` record, keep the private `.env.coreza-setup-stage` files.
+  Setup matches each file against the recorded original or staged contents and
+  resumes with the same keys and journal identity. If a file differs or a stage
+  is missing, recover the matching private copy before rerunning. If staging
+  stopped at `schema-verified`, no runtime file was replaced. After confirming
+  that phase and stopping setup, remove orphaned `.env.coreza-setup-stage` and
+  `.env.coreza-setup-stage.setup.tmp` files and rerun maintenance. Keep the
+  existing runtime env files and journal record.
 
 ## Frontend production delivery
 

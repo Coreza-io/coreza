@@ -5,9 +5,11 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const crypto = require("crypto");
 const os = require("os");
+const { createRuntimeVerifier } = require("./supabase-runtime-validation");
+const { bootstrapManifest, versions: bootstrapVersions } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
-const { acquireSetupLock, readSetupState, writeSetupState, runtimeBinding, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
+const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
 
 // Pin the CLI target/flag contract used by this installer.
 const SUPABASE_CLI = "npx --yes supabase@3.0.0";
@@ -37,24 +39,45 @@ class CorezaSetup {
         throw new Error("Set COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS to true or false.");
       }
       this.retainCredentials = retain !== "false";
+      releaseLock = acquireSetupLock(this.projectRoot);
+      const { assertServicesStopped } = require("./service-ports");
+      await assertServicesStopped(this.projectRoot, { allowMissingDotenv: true });
       await this.checkPrerequisites();
       await this.installDependencies();
-      releaseLock = acquireSetupLock(this.projectRoot);
+      await assertServicesStopped(this.projectRoot);
       this.installation = readSetupState(this.projectRoot);
+      const { readPublication, stageEnvironment } = require("./environment-publication");
+      const state = this.installation.state;
+      const pending = state?.version === 2 && state.phase === "publishing";
+      this.publication = pending ? readPublication(this.projectRoot, state.publication) : undefined;
       await this.collectSupabaseCredentials();
       const initialState = await this.inspectDatabase();
-      if (this.installation.state && initialState.public_objects === 0 && !initialState.history_present) {
-        throw new Error("The previously configured project appears empty. Verify the database before running setup again.");
-      }
+      const verifier = createRuntimeVerifier(this.config.projectId, this.config.supabasePublishableKey, this.config.supabaseSecretKey);
+      await verifier.verifyKeys();
       await this.generateEncryptionKey();
       const environment = await this.prepareEnvironmentFiles();
-      environment.assertUnchanged();
+      const { assertEnvUnchanged, parseEnv } = require("./backendEnv");
+      const values = pending
+        ? new Map(Object.entries(this.publication.desired).map(([file, env]) => [file, env.values]))
+        : new Map(environment.files.map(([file, snapshot, contents]) => {
+          assertEnvUnchanged(file, snapshot);
+          const relative = path.relative(this.projectRoot, file).split(path.sep).join("/");
+          return [relative, parseEnv(contents, relative !== ".env" && process.platform === "win32")];
+        }));
+      validateRuntimeEnvs(this.projectRoot, file => values.get(file));
       await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
-      this.installation = writeSetupState(this.projectRoot, this.installation, { phase: "publishing", project: this.config.projectId });
-      environment.publish();
+      await verifier.verifyContractAccess();
+      if (!this.publication) {
+        this.recordPhase("schema-verified");
+        const publication = stageEnvironment(this.projectRoot, environment.files);
+        this.recordPhase("publishing", { publication });
+        this.publication = readPublication(this.projectRoot, publication);
+      }
+      this.publication.publish();
+      environment.completeHistory();
       await this.checkAndStartRedis();
       await this.validateSetup();
-      writeSetupState(this.projectRoot, this.installation, { phase: "complete", ...runtimeBinding(this.projectRoot) });
+      this.recordPhase("complete", runtimeBinding(this.projectRoot));
       await this.showCompletionMessage();
     } catch (error) {
       console.error("\n❌ Setup failed:", error.message);
@@ -63,6 +86,7 @@ class CorezaSetup {
       this.cleanupNpmCache();
       delete this.config.supabaseAccessToken;
       delete this.config.supabaseDbPassword;
+      this.publication = undefined;
       this.setupLocalSnapshot = undefined;
       this.frontendEnvSnapshot = undefined;
       this.backendEnvSnapshot = undefined;
@@ -178,10 +202,11 @@ class CorezaSetup {
     if (this.loadedExistingCredentials) return;
 
     const { readEnv, readRuntimeEnv, assertPrivateSetupFile } = require("./backendEnv");
-    this.frontendEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, ".env"), false);
+    const desired = this.publication?.desired;
+    this.frontendEnvSnapshot = desired?.[".env"] ?? readRuntimeEnv(path.join(this.projectRoot, ".env"), false);
     const frontendEnv = this.frontendEnvSnapshot.values;
     const frontendOverrides = readFrontendOverrides(this.projectRoot);
-    this.backendEnvSnapshot = readRuntimeEnv(
+    this.backendEnvSnapshot = desired?.["coreza-backend/.env"] ?? readRuntimeEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
@@ -192,7 +217,8 @@ class CorezaSetup {
       const literal = /^SUPABASE_DB_PASSWORD=(.*)$/m.exec(this.setupLocalSnapshot.contents)?.[1]?.trim();
       if (literal) setupLocal.SUPABASE_DB_PASSWORD = literal.replace(/^"(.*)"$/, "$1");
     }
-    this.streamEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
+    this.streamEnvSnapshot = desired?.["coreza-backend/market-stream-service/.env"] ??
+      readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
     const streamEnv = this.streamEnvSnapshot.values;
 
     const pick = (...candidates) =>
@@ -236,13 +262,15 @@ class CorezaSetup {
     }
     this.config.projectId = selected?.ref;
     this.config.supabasePublishableKey = pick(
+      desired ? undefined : process.env.SUPABASE_PUBLISHABLE_KEY,
+      desired ? undefined : process.env.VITE_SUPABASE_PUBLISHABLE_KEY,
       backendEnv.SUPABASE_PUBLISHABLE_KEY,
       frontendEnv.VITE_SUPABASE_PUBLISHABLE_KEY,
-      process.env.SUPABASE_PUBLISHABLE_KEY,
     );
     this.config.supabaseSecretKey = pick(
+      desired ? undefined : process.env.SUPABASE_SECRET_KEY,
       backendEnv.SUPABASE_SECRET_KEY,
-      process.env.SUPABASE_SECRET_KEY,
+      streamEnv.SUPABASE_SECRET_KEY,
     );
     this.config.supabaseAccessToken = pick(
       process.env.SUPABASE_ACCESS_TOKEN,
@@ -252,10 +280,10 @@ class CorezaSetup {
       process.env.SUPABASE_DB_PASSWORD,
       this.options.replacePassword ? undefined : setupLocal.SUPABASE_DB_PASSWORD,
     );
-    this.config.encryptionKey = pick(
-      backendEnv.COREZA_ENCRYPTION_KEY,
-      process.env.COREZA_ENCRYPTION_KEY,
-    );
+    const encryptionKeys = new Set([backendEnv.COREZA_ENCRYPTION_KEY, streamEnv.COREZA_ENCRYPTION_KEY,
+      process.env.COREZA_ENCRYPTION_KEY].filter(value => pick(value)));
+    if (encryptionKeys.size > 1) throw new Error("Existing service encryption keys disagree. Restore the original shared key before setup.");
+    [this.config.encryptionKey] = encryptionKeys;
 
     this.loadedExistingCredentials = true;
   }
@@ -370,8 +398,23 @@ VITE_WS_URL=ws://localhost:8081
 VITE_INACTIVITY_TIMEOUT=600000
 `;
 
-    const { readEnv, parseEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishPrivateEnv, assertEnvUnchanged, validateHistory } = require("./backendEnv");
+    const { readEnv, parseEnv, renderEnv, renderServiceEnv, renderBackendEnv, validateHistory } = require("./backendEnv");
     const { provisionHistory } = require("./historyProvisioning");
+    const backendRoot = path.join(this.projectRoot, "coreza-backend");
+    if (this.publication) {
+      const { values } = this.backendEnvSnapshot;
+      validateHistory(this.backendEnvSnapshot.contents, values, values);
+      const hasSpool = values.BACKTEST_HISTORY_SPOOL_DIR || values.BACKTEST_HISTORY_SPOOL_ID;
+      const history = hasSpool && await provisionHistory(backendRoot, values, this.config.projectId, question, process.stdin.isTTY);
+      if (hasSpool && !history) throw new Error("Resume the original journal configuration before finishing publication.");
+      return {
+        requiresArchiveContract: requiresArchiveContract(values),
+        completeHistory: () => {
+          if (history) history.complete();
+          this.status.historyProvisioned = Boolean(history);
+        },
+      };
+    }
     const frontendFile = path.join(this.projectRoot, ".env");
     const frontendSnapshot = this.frontendEnvSnapshot ?? readEnv(frontendFile, false);
     const frontendEnv = renderEnv(frontendSnapshot.contents || frontendTemplate, {
@@ -380,7 +423,6 @@ VITE_INACTIVITY_TIMEOUT=600000
       VITE_SUPABASE_PUBLISHABLE_KEY: this.config.supabasePublishableKey,
     }, false);
 
-    const backendRoot = path.join(this.projectRoot, "coreza-backend");
     const backendEnvFile = path.join(backendRoot, ".env");
     const snapshot = this.backendEnvSnapshot ?? readEnv(backendEnvFile);
     const backendUpdates = {
@@ -425,19 +467,13 @@ VITE_INACTIVITY_TIMEOUT=600000
       [frontendFile, frontendSnapshot, frontendEnv],
       [streamFile, streamSnapshot, streamEnv],
     ];
-    const assertUnchanged = () => {
-      for (const [file, before] of files) assertEnvUnchanged(file, before);
-    };
     const configuredHistory = parseEnv(backendEnv, process.platform === "win32");
     return {
+      files,
       requiresArchiveContract: requiresArchiveContract(configuredHistory),
-      assertUnchanged,
-      publish: () => {
-        assertUnchanged();
-        for (const [file, before, contents] of files) publishPrivateEnv(file, before, contents);
+      completeHistory: () => {
         history?.complete();
         this.status.historyProvisioned = Boolean(history);
-        console.log("✅ Environment files created (secrets redacted in logs)");
       },
     };
   }
@@ -489,7 +525,20 @@ VITE_INACTIVITY_TIMEOUT=600000
 
   async inspectDatabase() {
     const query = fs.readFileSync(path.join(this.projectRoot, "setup", "database-contract.sql"), "utf8");
-    return createSupabaseManagement(this.config.supabaseAccessToken).inspectDatabase(this.config.projectId, query);
+    const management = createSupabaseManagement(this.config.supabaseAccessToken);
+    const state = await management.inspectDatabase(this.config.projectId, query);
+    const versions = state.history_present ? await management.migrationVersions(this.config.projectId) : [];
+    return { ...state, versions };
+  }
+
+  recordPhase(phase, details = {}) {
+    this.installation = writeSetupState(this.projectRoot, this.installation, {
+      phase,
+      project: this.config.projectId,
+      contract: contractDigest(this.projectRoot),
+      ...this.lineage,
+      ...details,
+    });
   }
 
   verifyDatabaseContract(state, requiresArchiveContract) {
@@ -505,6 +554,33 @@ VITE_INACTIVITY_TIMEOUT=600000
 
   async runSupabaseCli(initialState, requiresArchiveContract) {
     console.log("\n🏗️  Configuring Supabase...");
+    const previous = this.installation.state;
+    const empty = state => state.public_objects === 0 && !state.history_present;
+    const fresh = previous?.lineage === "fresh-bootstrap" || initialState.versions.includes(bootstrapVersions[0]) ||
+      (!previous && empty(initialState));
+    const manifest = fresh ? bootstrapManifest(this.projectRoot) : undefined;
+    this.lineage = fresh ? { lineage: "fresh-bootstrap", manifest: previous?.manifest ?? manifest.identity }
+      : { lineage: "existing-project" };
+
+    const pendingFresh = ["migration-intent", "recovery-required"].includes(previous?.phase);
+    const pendingPublication = previous?.phase === "publishing";
+    if ((pendingFresh || pendingPublication || previous?.phase === "schema-verified") && previous?.manifest &&
+        (previous.manifest.digest !== manifest.identity.digest ||
+          previous.manifest.versions.join(",") !== manifest.identity.versions.join(","))) {
+      throw new Error("The bootstrap manifest changed during setup. Restore the original installer and review docs/SETUP.md.");
+    }
+    if (empty(initialState) && previous &&
+        (previous.phase !== "migration-intent" || process.env.COREZA_SETUP_RETRY_FRESH_BOOTSTRAP !== this.config.projectId)) {
+      throw new Error("The previously configured project appears empty. Review the recovery instructions in docs/SETUP.md.");
+    }
+    if (empty(initialState) && previous && previous.contract !== contractDigest(this.projectRoot)) {
+      throw new Error("The database contract changed since bootstrap intent was recorded. Restore the original installer before retrying.");
+    }
+    if (previous?.version === 1 && pendingPublication && !fresh &&
+        !initialState.versions.some(version => !bootstrapVersions.includes(version))) {
+      throw new Error("The previous publication has no verified migration lineage. Review the database and docs/SETUP.md before continuing.");
+    }
+
     const template = fs.readFileSync(path.join(this.projectRoot, "supabase", "config.template.toml"), "utf8");
     const config = template.replace(/\{\{PROJECT_ID\}\}/g, this.config.projectId);
     fs.writeFileSync(path.join(this.projectRoot, "supabase", "config.toml"), config);
@@ -522,15 +598,32 @@ VITE_INACTIVITY_TIMEOUT=600000
       "Could not connect to the linked Supabase database. Check network access and supply the current database password before retrying.",
     );
 
-    if (initialState.public_objects > 0 || initialState.history_present) {
-      this.verifyDatabaseContract(await this.inspectDatabase(), requiresArchiveContract);
+    const verifyFresh = (state, exact) => {
+      const missing = bootstrapVersions.filter(version => !state.versions.includes(version));
+      try {
+        if (missing.length) throw new Error(`Missing bootstrap migrations: ${missing.join(", ")}.`);
+        if (exact && state.versions.length !== bootstrapVersions.length) throw new Error("Unexpected entries in the bootstrap migration ledger.");
+        this.verifyDatabaseContract(state, true);
+      } catch (error) {
+        if (!pendingPublication && previous?.phase !== "complete") this.recordPhase("recovery-required");
+        throw new Error(`${error.message} Review forward recovery in docs/SETUP.md before rerunning setup.`);
+      }
+    };
+
+    if (!empty(initialState)) {
+      const current = await this.inspectDatabase();
+      if (fresh) verifyFresh(current, pendingFresh);
+      else {
+        if (current.versions.includes(bootstrapVersions[0])) {
+          throw new Error("The migration lineage changed during setup. Rerun setup to verify the bootstrap ledger.");
+        }
+        this.verifyDatabaseContract(current, requiresArchiveContract);
+      }
       this.retainSupabaseCredentials();
       console.log("Existing project: schema and migration history left unchanged. See docs/SETUP.md for upgrades.");
       return;
     }
 
-    // Only an empty project receives the bootstrap and the current archive contract.
-    // Existing projects are checked without replaying their migrations.
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-setup-"));
     try {
       const stagedSupabase = path.join(workDir, "supabase");
@@ -538,31 +631,27 @@ VITE_INACTIVITY_TIMEOUT=600000
       const stagedLink = path.join(stagedSupabase, ".temp");
       fs.mkdirSync(migrationsDir, { recursive: true });
       fs.mkdirSync(stagedLink);
-      // Scope the database password to the same verified project in the staged CLI checkout.
       fs.writeFileSync(path.join(stagedLink, "project-ref"), linkedRef);
       fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
-      fs.copyFileSync(
-        path.join(this.projectRoot, "setup", "database-schema.sql"),
-        path.join(migrationsDir, "00000000000000_coreza_initial_schema.sql"),
-      );
-      const archiveMigration = "20261209090000_backtest_history_archive.sql";
-      fs.copyFileSync(
-        path.join(this.projectRoot, "supabase", "migrations", archiveMigration),
-        path.join(migrationsDir, archiveMigration),
-      );
-      const beforePush = await this.inspectDatabase();
-      if (beforePush.public_objects > 0 || beforePush.history_present) {
-        throw new Error("Project changed during setup; refusing to apply the fresh-install schema. Rerun setup to inspect the existing project.");
+      for (const [name, sql] of manifest.files) fs.writeFileSync(path.join(migrationsDir, name), sql);
+
+      if (!empty(await this.inspectDatabase())) {
+        throw new Error("Project changed during setup. Rerun setup to inspect the existing project.");
       }
       this.retainSupabaseCredentials();
+      this.recordPhase("migration-intent");
+      if (!empty(await this.inspectDatabase())) {
+        this.recordPhase("recovery-required");
+        throw new Error("Project changed after bootstrap intent was recorded. Review docs/SETUP.md before continuing.");
+      }
       this.runOrThrow(
         "Apply current fresh-install schema",
-        `${SUPABASE_CLI} db push --remote=${this.config.projectId} --yes --skip-vault`,
+        `${SUPABASE_CLI} db push --remote=${linkedRef} --yes --skip-vault`,
         "Fresh schema application failed. Inspect the database and docs/SETUP.md; verify what applied before retrying.",
         workDir,
       );
       this.status.migrated = true;
-      this.verifyDatabaseContract(await this.inspectDatabase(), true);
+      verifyFresh(await this.inspectDatabase(), true);
     } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
     }
@@ -714,11 +803,35 @@ VITE_INACTIVITY_TIMEOUT=600000
   }
 }
 
+async function startup(holdGuard) {
+  const setup = new CorezaSetup();
+  const release = acquireSetupLock(setup.projectRoot);
+  try {
+    validateStartup(setup.projectRoot, true);
+    if (!holdGuard) {
+      await setup.checkAndStartRedis();
+      return;
+    }
+    const { assertServicesStopped } = require("./service-ports");
+    const ports = await assertServicesStopped(setup.projectRoot);
+    await setup.checkAndStartRedis();
+    // The launcher closes stdin after the child services have reached their listeners.
+    const closed = new Promise(resolve => {
+      process.stdin.once("end", resolve);
+      process.stdin.once("close", resolve);
+      process.stdin.resume();
+    });
+    console.log(`COREZA_STARTUP_READY ${ports.join(" ")}`);
+    await closed;
+  } finally {
+    release();
+  }
+}
+
 if (require.main === module) {
   const args = process.argv.slice(2);
-  if (args.length === 1 && args[0] === "--startup") {
-    const setup = new CorezaSetup();
-    Promise.resolve().then(() => validateStartup(setup.projectRoot)).then(() => setup.checkAndStartRedis()).catch(error => {
+  if (args.length === 1 && ["--startup", "--launcher-guard"].includes(args[0])) {
+    startup(args[0] === "--launcher-guard").catch(error => {
       console.error(`Startup validation failed: ${error.message}`);
       process.exitCode = 1;
     });

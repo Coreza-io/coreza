@@ -1,6 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { openPrivateTemp, assertPrivateSetupFile, syncParentDirectory } = require("./private-files");
 const { createRequire } = require("node:module");
 
 const backendRoot = path.resolve(__dirname, "../coreza-backend");
@@ -181,58 +181,6 @@ function renderBackendEnv(snapshot, template, updates, removeRetired) {
   return rendered;
 }
 
-function runPrivateFileScript(file, script) {
-  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-  const powershell = path.join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-  return spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64")], {
-    env: { SystemRoot: systemRoot, COREZA_SETUP_PRIVATE_TEMP: file },
-    timeout: 10_000, windowsHide: true, stdio: "ignore",
-  }).status === 0;
-}
-
-function assertPrivateSetupFile(file, stat) {
-  const isPrivate = windows ? runPrivateFileScript(file, `
-    $ErrorActionPreference = 'Stop'
-    $item = Get-Item -LiteralPath $env:COREZA_SETUP_PRIVATE_TEMP -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
-    $sidType = [System.Security.Principal.SecurityIdentifier]
-    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = Get-Acl -LiteralPath $item.FullName
-    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne $sid.Value) { exit 1 }
-    $rules = $acl.GetAccessRules($true, $true, $sidType)
-    if ($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -ne $sid.Value }) { exit 1 }
-    exit 0
-  `) : stat.uid === BigInt(process.getuid()) && (stat.mode & 0o077n) === 0n;
-  if (!isPrivate) throw new Error("Setup credentials are not private. Restrict .env.setup.local to your account or move it to private storage and rerun setup.");
-}
-
-function openPrivateTemp(file) {
-  if (fs.existsSync(file)) {
-    throw new Error("A private setup staging file already exists. If setup was interrupted, remove it after all setup instances have stopped.");
-  }
-  if (process.platform !== "win32") return fs.openSync(file, "wx", 0o600);
-
-  // Windows ignores the POSIX mode passed to open. Apply the DACL at creation.
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = [System.Security.AccessControl.FileSecurity]::new()
-    $acl.SetOwner($sid)
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
-    $file = [System.IO.FileStream]::new($env:COREZA_SETUP_PRIVATE_TEMP, 'CreateNew', 'Write', 'None', 4096, 'None', $acl)
-    $file.Dispose()
-  `;
-  if (!runPrivateFileScript(file, script)) throw new Error("Could not create a private setup staging file. Check permissions and whether another setup is running.");
-  try {
-    return fs.openSync(file, "r+");
-  } catch (error) {
-    fs.unlinkSync(file);
-    throw error;
-  }
-}
-
 function assertEnvUnchanged(file, snapshot, beforeRead) {
   const current = readFileSnapshot(file, beforeRead);
   if (current.contents !== snapshot.contents || current.stat?.dev !== snapshot.stat?.dev
@@ -263,6 +211,7 @@ function publishPrivateEnv(file, snapshot, rendered, { beforeRead } = {}) {
     assertEnvUnchanged(file, snapshot, beforeRead);
     fs.renameSync(temp, file);
     ownsTemp = false;
+    syncParentDirectory(file);
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
     if (ownsTemp) fs.unlinkSync(temp);

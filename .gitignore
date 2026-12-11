@@ -54,3 +54,4 @@ frontend/dist/
 !setup/.env.setup.local.example
 .coreza-setup-state.json*
 .coreza-setup.lock
+.env.coreza-setup-stage*

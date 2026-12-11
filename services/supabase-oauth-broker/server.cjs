@@ -27,7 +27,7 @@ const redirectUri = base.origin + prefix + "/callback";
 const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
 
 process.umask(0o077);
-const dataDir = resolve(process.env.COREZA_OAUTH_DATA_DIR ?? "./data");
+const dataDir = resolve(process.env.COREZA_OAUTH_DATA_DIR || resolve(__dirname, "data"));
 mkdirSync(dataDir, { mode: 0o700, recursive: true });
 const dbPath = resolve(dataDir, "sessions.sqlite");
 const dirStat = lstatSync(dataDir);

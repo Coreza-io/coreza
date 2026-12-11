@@ -38,6 +38,22 @@ An advanced, open-source trading platform that combines powerful workflow automa
 
 <img width="1912" height="1080" alt="Backtest" src="https://github.com/user-attachments/assets/43018d86-b282-4277-802c-1f58080659fc" />
 
+## ✨ Core Features
+
+- **Multi-broker support** (Alpaca, Biance, more coming)
+- **Real-Time Market Data & Streaming**
+- **Technical indicators** (RSI, MACD, Bollinger Bands, etc.)
+- **Workflow automation** Visual Workflow & Strategy Builder
+- **Risk management** tools
+
+## 💡 Why Open Source?
+
+Coreza is built in the open to give traders and firms full control of their automation stack:
+
+- **Transparency by default**: Inspect, audit, and verify every component of the platform
+- **Security-first**: AGPL-3.0 ensures improvements to credential handling remain shared with the community
+- **Community velocity**: Shared workflows, connectors, and strategies accelerate what everyone can build
+
 ## 🚀 Quick Start
 
 Install Coreza locally with the browser-based setup wizard. You do not need to manually create a Supabase project, generate an access token, copy API keys, register an OAuth application, or edit environment files.
@@ -71,11 +87,6 @@ Run the command in VS Code's integrated terminal if you want Coreza to start in 
 ### 4. Start trading workflows
 
 Coreza automatically opens [http://localhost:8080](http://localhost:8080) (or the configured frontend port) after startup checks pass.
-
-- **Inside VS Code:** the bundled local terminal bridge is installed automatically if needed. The frontend runs in your original terminal; backend and market-stream run in two new integrated terminals in the same window. VS Code may ask for one-time workspace authorization.
-- **Outside VS Code:** Coreza opens three separate service terminals (CMD on Windows, supported native terminals on macOS/Linux).
-
-If Redis cannot start or VS Code requires extension activation/reload, follow the startup instructions shown by setup. Installation remains complete even if automatic service startup fails.
 
 After setup, revoke the named temporary token shown by the wizard or terminal in [Supabase access tokens](https://supabase.com/dashboard/account/tokens). Keep your database password and encryption key secure. See the [setup guide](docs/SETUP.md) for details.
 
@@ -126,22 +137,6 @@ To install without launching services, run `node setup/setup.js --wizard --no-st
 - **Auth/session model**: JWT auth (global token checks without per-request DB lookups)
 - **Data isolation**: Supabase Row Level Security policies
 - **Key handling**: User-scoped encryption keys derived in the backend from `COREZA_ENCRYPTION_KEY`
-
-## ✨ Core Features
-
-- **Multi-broker support** (Alpaca, Biance, more coming)
-- **Real-Time Market Data & Streaming**
-- **Technical indicators** (RSI, MACD, Bollinger Bands, etc.)
-- **Workflow automation** Visual Workflow & Strategy Builder
-- **Risk management** tools
-
-## 💡 Why Open Source?
-
-Coreza is built in the open to give traders and firms full control of their automation stack:
-
-- **Transparency by default**: Inspect, audit, and verify every component of the platform
-- **Security-first**: AGPL-3.0 ensures improvements to credential handling remain shared with the community
-- **Community velocity**: Shared workflows, connectors, and strategies accelerate what everyone can build
 
 ## 🛠️ Advanced Setup
 

@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { hasStreamingData, isFailedResult, type NodeResult } from "./nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -870,7 +871,7 @@ export class WorkflowExecutor {
           if (id === streamTrigger?.id && !streamEvent) {
             if (unsubscribeListenerStop) continue;
             this.highlightEdges(id, [], true);
-            streamRegistrationId = crypto.randomUUID();
+            streamRegistrationId = generateUUID();
             await this.invokeNormalNode(id, listenerController.signal, streamRegistrationId);
             if (signal.aborted) break;
             const definition = node.data.definition as { streamingConfig?: { listeningFlag?: string } } | undefined;

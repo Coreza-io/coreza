@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { selectedEditorExecutionScope } from "@/services/editorExecutionScopes";
 import { selectedEditorVariableScope, openEditorVariables, renewEditorVariables, variableQueryKey, bindEditorVariableOwner } from "@/services/editorVariableScopes";
 import { readNodeResult, isNodeResult, isFailedResult, toPublicNodeResult, resultFailure, resultSuccess, type ResultErrorDetails, type ResultMeta } from "@/utils/nodeResult";
@@ -545,7 +546,7 @@ export function useNodeExecution({
         payload.nodeName = definition.name;
         payload.node_type = definition.node_type;
         payload.workflowId = workflowId;
-        if (definition?.name === "Edit Fields" && payload.persistent === true) payload.variableInvocationId = crypto.randomUUID();
+        if (definition?.name === "Edit Fields" && payload.persistent === true) payload.variableInvocationId = generateUUID();
         payload.workflowSessionId = executionSessionId;
         payload.executionId = executionSessionId;
         payload.category = definition.category;
@@ -555,7 +556,7 @@ export function useNodeExecution({
         if (definition?.name === "Consolidator") {
           payload.contextMode = "editor";
           payload.nodeId = nodeId;
-          payload.operationId = globalThis.crypto.randomUUID();
+          payload.operationId = generateUUID();
           payload.configFingerprint = buildConsolidatorConfigFingerprint({
             symbol: String(payload.symbol ?? ""),
             sourceTimeframe: String(payload.source_timeframe ?? ""),

@@ -11,12 +11,16 @@ password or project runtime keys.
 Register your own Supabase Management OAuth app with the exact redirect URL:
 
 ```text
-http://127.0.0.1:8787/v1/supabase/connect/callback
+http://localhost:8787/v1/supabase/connect/callback
 ```
 
-Use the same scopes below. Supabase documents HTTP localhost redirects for
-development; acceptance of this exact loopback callback and grant must be
-verified with the registered app. No website or cloud broker is needed. Set
+Use the literal hostname `localhost` in the callback: the Supabase
+authorization endpoint rejected HTTP with `127.0.0.1` during local validation.
+The broker still listens only on 127.0.0.1. Use the scopes below and register
+with owner approval and **All projects** for new project creation. **Let them
+choose** can block authorization of an empty organization and cannot be switched
+back to All projects on the same app. A GitHub repository URL can be used as
+the application website. No website hosting or cloud broker is needed. Set
 `SUPABASE_OAUTH_CLIENT_ID` and `SUPABASE_OAUTH_CLIENT_SECRET` privately in the
 setup process environment (not a runtime `.env`, frontend, source or artifact).
 For PowerShell, enter the values without echoing the secret:

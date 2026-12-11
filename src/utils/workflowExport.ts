@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { allocateNodeName } from "@/domain/nodeNaming";
 import { mapNodeReferences, remapNodeReferenceMap } from "@/utils/remapNodeReferences";
 import { nodeReferenceName, resolveNodeIdentity, withUniqueInstanceAliases } from "@/utils/referenceResolution";
@@ -163,7 +164,7 @@ export async function importWorkflow(file: File): Promise<{
       return undefined;
     });
   }
-  const idMap = Object.fromEntries(normalizedNodes.map((node) => [node.id, crypto.randomUUID()]));
+  const idMap = Object.fromEntries(normalizedNodes.map((node) => [node.id, generateUUID()]));
   const reservations = new Set<string>();
   const familyNames = normalizedNodes.map((node) => node.displayName?.trim() ? node.displayName : node.id);
   const freshNodes = normalizedNodes.map((node, index) => {
@@ -178,7 +179,7 @@ export async function importWorkflow(file: File): Promise<{
     normalizedNodes.map((node, index) => [node.id, nodeReferenceName(freshNodes[index], freshNodes)]),
   ), normalizedNodes);
   const freshEdges = importedEdges.map((edge) => ({
-    ...edge, id: crypto.randomUUID(), source: idMap[edge.source], target: idMap[edge.target],
+    ...edge, id: generateUUID(), source: idMap[edge.source], target: idMap[edge.target],
   }));
   const freshClusters = parsedClusters.clusters.map((cluster) => ({
     ...cluster, memberNodeIds: cluster.memberNodeIds.map((id) => idMap[id]),

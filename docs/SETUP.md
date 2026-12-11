@@ -8,7 +8,7 @@ values are reused, including the backend encryption key.
 ### Connect Supabase in your browser
 
 For a single-user local install, register your own Supabase OAuth app with callback
-`http://127.0.0.1:8787/v1/supabase/connect/callback`. Use Node.js 22.13+ and
+`http://localhost:8787/v1/supabase/connect/callback`. Use Node.js 22.13+ and
 privately set `SUPABASE_OAUTH_CLIENT_ID` and `SUPABASE_OAUTH_CLIENT_SECRET` in the
 setup shell. Leave `COREZA_SETUP_OAUTH_BROKER_URL` unset and run
 `node setup/setup.js --wizard`. Setup starts and stops the loopback-only broker;
@@ -17,7 +17,9 @@ credentials for later explicit OAuth maintenance. Do not distribute these secret
 Alternatively set `COREZA_SETUP_OAUTH_BROKER_URL` to a trusted hosted HTTPS broker
 origin before launching the wizard.
 Click **Connect Supabase** and authorize Coreza in the system browser. For a new
-project, authorize the organization and all current and future projects. Return
+project, register the app with owner approval and **All projects** (not **Let them
+choose**); the latter can block authorization when the organization is empty.
+Authorize the organization and all current and future projects. Return
 to the original setup tab without reloading it, then enter and confirm the
 database password you chose. Approve the organization, project name, region,
 and costs before Coreza creates the project.
@@ -184,6 +186,11 @@ runs and financial reports remain available independently of journal readiness.
   trusted parent. Use `COREZA_SETUP_HISTORY=off` to skip local preflight and keep
   detailed history off. Native macOS can use a supported Linux container for
   detailed history.
+- For a second local checkout on Windows, the default history directory may
+  already belong to another installation. Choose a new, nonexistent directory
+  (for example `$env:COREZA_SETUP_HISTORY_DIR = "$env:LOCALAPPDATA\CorezaBacktestHistory-Dev"`
+  in PowerShell) and rerun setup. Do not delete or reuse another installation's
+  spool. Keep the existing Supabase provisioning record to resume its project.
 - Stop the backend before setup or `node setup/validate.js --offline-history`.
   To adopt an existing manually configured spool, confirm its original project
   interactively or set `COREZA_SETUP_ADOPT_HISTORY` to that project reference.

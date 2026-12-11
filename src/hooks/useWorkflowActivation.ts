@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiClient } from "@/lib/apiClient";
 import { toast } from "@/hooks/use-toast";
@@ -51,7 +52,7 @@ export function useWorkflowActivation(scopeKey?: string) {
     try {
       priorSessionId = localStorage.getItem(sessionStorageKey);
       // Generate session ID only when activating
-      executionId = newStatus ? crypto.randomUUID() : undefined;
+      executionId = newStatus ? generateUUID() : undefined;
 
       // Optimistically set the new session so the live page resets immediately
       if (newStatus && executionId) {

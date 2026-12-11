@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { apiClient } from "@/lib/apiClient";
 import { beginAgentActivity, receiveAgentActivity, receiveAgentActivitySnapshot,
   interruptAgentActivity, reconcileAgentActivity } from "@/stores/agentActivityStore";
@@ -7,7 +8,7 @@ import type { AgentActivitySummary } from "../../coreza-backend/src/agents/activ
 export async function startManualAgentActivity(payload: Record<string, any>, token: string,
   signal?: AbortSignal, isCurrent = () => true, abortExecution?: () => void, editorSessionId?: string) {
   if (import.meta.env.VITE_AGENT_ACTIVITY_ENABLED === "false" || signal?.aborted || !isCurrent()) return undefined;
-  const clientInvocationId = crypto.randomUUID();
+  const clientInvocationId = generateUUID();
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
   if (signal?.aborted || !isCurrent()) return undefined;
   const activityRevision = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");

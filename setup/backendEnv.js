@@ -55,7 +55,10 @@ function readFileSnapshot(file, beforeRead) {
     if (!stat.isFile()) throw new Error("Setup environment files must be regular files.");
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const opened = fs.fstatSync(fd, { bigint: true });
-    if (!opened.isFile() || stat.dev !== opened.dev || stat.ino !== opened.ino) {
+    // Windows lstat may report an unknown device (0) while fstat reports
+    // the real volume ID. Still require the same inode and a regular file.
+    const deviceMismatch = stat.dev !== opened.dev && !(windows && stat.dev === 0n);
+    if (!opened.isFile() || deviceMismatch || stat.ino !== opened.ino) {
       throw new Error("A setup file changed while it was being opened.");
     }
     beforeRead?.(file, opened);

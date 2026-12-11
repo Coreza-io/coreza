@@ -1,3 +1,4 @@
+import { generateUUID } from "@/utils/generateUUID";
 import { resolveClusterHierarchy } from "./hierarchy";
 import { withUniqueInstanceAliases } from "@/utils/referenceResolution";
 import type { Edge, Node } from "@xyflow/react";
@@ -198,7 +199,7 @@ export function pasteNodesInDocument(
     ...request.copiedClusters.map(({ title }) => titleKey(title)),
   ]);
   const clusterIds = new Map(
-    request.copiedClusters.map((c) => [c.id, crypto.randomUUID()]),
+    request.copiedClusters.map((c) => [c.id, generateUUID()]),
   );
   const clusters = request.copiedClusters.map((cluster) => {
     const requestedTitle = cluster.title.trim();

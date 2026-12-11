@@ -2,10 +2,57 @@
 
 For first-time setup or maintenance, run `node setup/setup.js` from the repository
 root or run `setup.exe --setup-only` on Windows. Setup uses Supabase CLI **3.0.0**,
-with an explicit remote target for database changes. Supply the project URL,
-publishable key, secret key, personal access token, and database password when
-prompted. Existing environment-file values are reused, including the backend
-encryption key.
+with an explicit remote target for database changes. Existing environment-file
+values are reused, including the backend encryption key.
+
+### Automatic and Advanced setup
+
+For a new hosted project, choose **Automatic** at the prompt or set
+`COREZA_SETUP_SUPABASE_MODE=automatic`. Provide a Supabase personal access token
+and a database password you choose. Coreza requires at least 12 characters and
+three of uppercase, lowercase, number and symbol for a new password. The wizard
+asks you to confirm a password entered interactively. You choose an organization
+and a currently available region. Setup asks before creating an organization,
+project, or missing modern API key. It waits for project services, retrieves the
+keys, and runs the same database and environment verification as Advanced setup.
+
+Use the dashboard to verify available quota and project costs. The API exposes
+the organization's plan and supported regions, while availability and the
+smallest default compute do not establish the final price. Setup requests the
+smallest default compute and keeps the organization's current plan. A result
+with zero visible organizations can also indicate limited token scope.
+
+**Advanced** remains the default while release verification is pending and is
+the maintenance path for a configured project. Supply the existing project ref
+or hosted URL, publishable and secret keys, PAT, and current database password.
+If a project was confirmed by Automatic setup but key discovery is unavailable,
+use `COREZA_SETUP_SUPABASE_MODE=advanced` to supply keys for that same project.
+
+For noninteractive Automatic setup, supply `SUPABASE_ACCESS_TOKEN` and
+`SUPABASE_DB_PASSWORD` through a trusted secret source. A matching private setup
+file can resume a previous invocation. Set the following in the setup process:
+
+| Variable | Value |
+| --- | --- |
+| `COREZA_SETUP_SUPABASE_MODE` | `automatic` |
+| `COREZA_SETUP_ORG_SLUG` | A visible organization slug. |
+| `COREZA_SETUP_ORG_NAME` | Name for a new organization if none are visible. Use this in place of the slug. |
+| `COREZA_SETUP_PROJECT_NAME` | Project name, default `Coreza`. |
+| `COREZA_SETUP_REGION` | A region code available to the organization. |
+| `COREZA_SETUP_APPROVE_CREATE` | `true` to authorize the supplied creation inputs, including any required modern keys. |
+| `COREZA_SETUP_APPROVE_COST` | `dashboard-verified` after reviewing quota and pricing. |
+
+Use a PAT with the fewest permissions that work for the selected organization
+and project. Automatic setup needs organization and project discovery, project
+creation, health and secret-key reads, and writes for missing keys. Organization
+creation requires its own account permission. A token restricted to one project
+cannot create or access a different project. If supported scopes are insufficient,
+use Advanced for a manually created project or explicitly provide a suitable PAT
+after reviewing its access. The provider documents [PAT permissions](https://supabase.com/docs/guides/platform/personal-access-tokens)
+and the [Management API](https://supabase.com/docs/reference/api/introduction).
+
+The automatic installer remains opt-in pending disposable hosted-project,
+Windows/Linux, and restart verification. See the [release gates](plans/supabase-automated-setup-remaining-phases.md#9-verification-and-release-gates).
 
 The installer hides credential input. For noninteractive setup, supply missing
 values through the process environment or the optional root `.env.setup.local`.
@@ -18,9 +65,11 @@ or `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`, including cleanup without a spool.
 
 ### Setup credentials
 
-The installer verifies access to the selected project and its database before
-saving the personal access token and database password in the repository-root
-`.env.setup.local`. The default storage is local plaintext protected by file
+By default, Automatic setup saves the PAT and database password before its first
+approved cloud creation. It binds those credentials to the local provisioning
+record, then adds the confirmed project ref. Advanced setup verifies the selected
+project and database before saving credentials. The repository-root
+`.env.setup.local` uses local plaintext protected by file
 permissions, with owner-only access on Linux/macOS or a current-user ACL on
 Windows. Use the least-privileged token that can perform setup because a personal
 access token can grant broad account access. Keep this file out of shared folders,
@@ -61,8 +110,10 @@ completion record, run explicit setup once to verify it. If publication was
 interrupted or the runtime binding or contract changed, rerun explicit setup
 against the same installed project before launching.
 
-Close the backend and market-stream services before maintenance. The setup lock
-covers one checkout.
+Stop the frontend, backend, and market-stream before setup or maintenance. The
+installer lock covers one checkout, and the launcher checks it at startup. Direct
+`npm` starts bypass launcher validation. Wait for maintenance to finish before
+launching any service.
 
 Backend environment defaults come from `coreza-backend/.env.example`, including
 Redis/BullMQ, ports, workflow attempts, listener/polling limits, backtest mode,
@@ -198,6 +249,14 @@ source and deployment steps have been removed from the repository.
 
 ### Interrupted setup
 
+- Keep `.coreza-supabase-provisioning.json` during Automatic setup. If Supabase
+  confirmed the project, rerun setup to continue with the same ref. If a creation
+  request timed out or returned an uncertain result, first locate the resource in
+  the Supabase dashboard. Rerun with `COREZA_SETUP_RECONCILE_ORG_SLUG`,
+  `COREZA_SETUP_RECONCILE_PROJECT_REF`, or `COREZA_SETUP_RECONCILE_KEY_ID` set to
+  the confirmed resource identifier for that operation. Setup checks it against
+  the saved intent. If you cannot identify the resource, stop and resolve the
+  request with Supabase before making another creation attempt.
 - Keep `.coreza-setup-state.json`. If `.coreza-setup.lock` remains after a crash,
   confirm all installer and launcher processes have exited and services have
   stopped before removing the lock. Then rerun explicit setup for the same

@@ -10,3 +10,4 @@ Dockerfile
 **/.coreza-setup-state.json*
 **/.coreza-setup.lock
 **/.env.coreza-setup-stage*
+**/.coreza-supabase-provisioning.json*

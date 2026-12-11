@@ -11,3 +11,4 @@ dist
 **/.coreza-setup.lock
 **/.env
 **/.env.coreza-setup-stage*
+**/.coreza-supabase-provisioning.json*

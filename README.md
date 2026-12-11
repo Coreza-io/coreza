@@ -146,9 +146,14 @@ If you prefer manual setup or the automated setup fails:
 - A Supabase account and project (required for authentication and database)
 - Git
 
-### Required Credentials (for `node setup/setup.js`)
+### Supabase setup (for `node setup/setup.js`)
 
-The setup wizard requires these Supabase credentials and runtime values:
+Choose **Automatic** in setup to create a hosted project using your personal
+access token and a database password you choose. Setup asks you to confirm the
+organization, region, and costs before creation. Automatic mode is opt-in
+while release verification is pending. Use **Advanced** for an existing project.
+
+Advanced setup uses the credentials and runtime values below.
 
 Project links use `YOUR_PROJECT_REF` as a placeholder. Replace it with your
 project reference, or select your project in the Supabase dashboard.

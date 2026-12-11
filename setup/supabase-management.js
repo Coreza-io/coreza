@@ -88,8 +88,17 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
     const endpoint = ORIGIN + path;
     let refreshed = false;
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const accessToken = oauth ? await auth.getAccessToken() : auth;
-      signal?.throwIfAborted();
+      let accessToken;
+      try {
+        signal?.throwIfAborted();
+        accessToken = oauth ? await auth.getAccessToken() : auth;
+        signal?.throwIfAborted();
+      } catch (cause) {
+        // The provider has not received this request. An intent can be cleared safely.
+        const error = new Error(cause.message, { cause });
+        error.requestNotSent = true;
+        throw error;
+      }
       let response;
       let rows;
       try {

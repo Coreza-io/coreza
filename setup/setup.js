@@ -85,6 +85,7 @@ class CorezaSetup {
       environment.completeHistory();
       await this.checkAndStartRedis();
       await this.validateSetup();
+      this.ui?.signal.throwIfAborted();
       this.recordPhase("complete", runtimeBinding(this.projectRoot));
       await this.showCompletionMessage();
       outcome = { success: true, message: `Supabase project ${this.config.projectId} is ready. Close setup and start Coreza normally.` };
@@ -676,17 +677,11 @@ VITE_INACTIVITY_TIMEOUT=600000
   }
 
   supabaseEnv(accessToken) {
-    const env = {
+    return {
       ...this.npmEnv,
       SUPABASE_ACCESS_TOKEN: accessToken,
       SUPABASE_DB_PASSWORD: this.config.supabaseDbPassword,
     };
-    if (this.oauth) {
-      for (const key of Object.keys(env)) {
-        if (key.toUpperCase() === "SUPABASE_WORKDIR") delete env[key];
-      }
-    }
-    return env;
   }
 
   async runOrThrow(label, command, friendlyError, cwd = this.projectRoot) {
@@ -694,7 +689,8 @@ VITE_INACTIVITY_TIMEOUT=600000
     const accessToken = this.oauth ? await this.oauth.getAccessToken() : this.config.supabaseAccessToken;
     this.ui?.signal.throwIfAborted();
     console.log(`\n▶  ${label}`);
-    const cliCommand = this.oauth ? command.replace(SUPABASE_CLI, `${SUPABASE_CLI} --profile supabase`) : command;
+    // Force the hosted profile and this invocation's checkout or staged migration directory.
+    const cliCommand = command.replace(SUPABASE_CLI, `${SUPABASE_CLI} --profile supabase --workdir .`);
     const result = await new Promise(resolve => {
       const child = spawn(cliCommand, {
         shell: true,

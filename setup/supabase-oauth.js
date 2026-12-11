@@ -49,12 +49,16 @@ async function post(origin, action, payload, fetchImpl = fetch) {
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     });
   } catch {
-    throw new Error("The Coreza OAuth broker is unavailable. Try again or use PAT setup.");
+    const error = new Error("The Coreza OAuth broker is unavailable. Try again or use PAT setup.");
+    error.transient = true;
+    throw error;
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    throw new Error(action === "refresh" ? "OAuth refresh failed. Reconnect to the same Supabase project using --wizard."
+    const error = new Error(action === "refresh" ? "OAuth refresh failed. Reconnect to the same Supabase project using --wizard."
       : `The OAuth broker could not complete ${action} (HTTP ${response.status}). Reconnect using --wizard.`);
+    error.transient = response.status === 429 || response.status >= 500;
+    throw error;
   }
   return response.json().catch(() => { throw new Error("Invalid OAuth broker response. Reconnect using --wizard."); });
 }
@@ -84,9 +88,19 @@ async function connectSupabase(origin, ui, org, fetchImpl = fetch) {
       throw new Error("Invalid Supabase authorization URL from the Coreza broker.");
     }
     ui.showConnection(authorization.href);
+    let interrupted = 0;
     while (Date.now() < result.expiresAt) {
       ui.signal.throwIfAborted();
-      const reply = await post(origin, "result", credentials, fetchImpl);
+      let reply;
+      try {
+        reply = await post(origin, "result", credentials, fetchImpl);
+        interrupted = 0;
+      } catch (error) {
+        if (!error.transient || ++interrupted > 3) throw error;
+        // The broker retains an unacknowledged result for this same session.
+        await delay(2000, undefined, { signal: ui.signal });
+        continue;
+      }
       ui.signal.throwIfAborted();
       if (reply.status === "ready") {
         return {

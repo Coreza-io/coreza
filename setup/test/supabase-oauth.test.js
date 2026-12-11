@@ -79,3 +79,46 @@ test("a 401 refreshes one read but does not replay project creation", async () =
   assert.equal(refreshed, 1);
   assert.equal(writes, 1);
 });
+
+test("cancellation while acquiring OAuth credentials is classified before a mutation is sent", async () => {
+  const controller = new AbortController();
+  const api = createSupabaseManagement({
+    mode: "oauth",
+    async getAccessToken() {
+      controller.abort(new Error("Setup was cancelled"));
+      return "fixture-token";
+    },
+  }, {
+    signal: controller.signal,
+    fetchImpl: async () => { assert.fail("A cancelled mutation must not reach the provider"); },
+  });
+  await assert.rejects(
+    api.createProject({ slug: "example-org", name: "Coreza", region: "us-east-1", password: "fixture" }),
+    { message: "Setup was cancelled", requestNotSent: true },
+  );
+});
+
+test("a transient handoff failure polls the existing session again", async () => {
+  const id = "a".repeat(43);
+  const provider = new URL("https://api.supabase.com/v1/oauth/authorize");
+  provider.search = new URLSearchParams({ response_type: "code",
+    redirect_uri: origin + "/v1/supabase/connect/callback",
+    client_id: "12345678-1234-1234-1234-123456789abc",
+    state: "b".repeat(43), code_challenge: "c".repeat(43), code_challenge_method: "S256" });
+  const requests = [];
+  const handoff = await connectSupabase(origin, {
+    signal: new AbortController().signal, showConnection() {}, clearPrompt() {},
+  }, undefined, async (url, { body }) => {
+    const action = new URL(url).pathname.split("/").pop();
+    requests.push({ action, ...JSON.parse(body) });
+    if (action === "start") {
+      return Response.json({ id, authorizationUrl: provider.href, expiresAt: Date.now() + 60_000 });
+    }
+    if (requests.length === 2) return new Response(null, { status: 503 });
+    return Response.json({ status: "ready", bundle: bundle() });
+  });
+  assert.equal(handoff.bundle.org, "example-org");
+  assert.deepEqual(requests.map(row => row.action), ["start", "result", "result"]);
+  assert.deepEqual(requests.slice(1).map(row => row.id), [id, id]);
+  assert.equal(new Set(requests.map(row => row.secret)).size, 1);
+});

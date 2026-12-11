@@ -5,13 +5,13 @@ const heading = document.querySelector("#heading");
 const form = document.querySelector("#prompt");
 const cancel = document.querySelector("#cancel");
 const steps = [...document.querySelectorAll("ol li")];
-let csrf;
+let session;
 let promptId;
 let stopped = false;
 
 function post(route, data = {}) {
   return fetch(route, { method: "POST", headers: { "Content-Type": "application/json",
-    "X-Coreza-Setup": csrf ?? "" }, body: JSON.stringify(data) });
+    "X-Coreza-Setup": session ?? "" }, body: JSON.stringify(data) });
 }
 
 function renderPrompt(prompt) {
@@ -66,10 +66,9 @@ function renderPrompt(prompt) {
 async function poll() {
   if (stopped) return;
   try {
-    const response = await fetch("/state", { cache: "no-store" });
+    const response = await fetch("/state", { cache: "no-store", headers: { "X-Coreza-Setup": session } });
     if (!response.ok) throw new Error();
     const state = await response.json();
-    csrf = state.csrf;
     heading.textContent = state.finished ? (state.success ? "Setup complete" : "Setup stopped")
       : steps[state.step - 1].textContent;
     steps.forEach((step, i) => i === state.step - 1 ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
@@ -88,13 +87,15 @@ async function poll() {
 (async () => {
   const token = location.hash.slice(1);
   history.replaceState(null, "", "/");
-  if (token) {
-    try {
-      if (!(await post("/bootstrap", { token })).ok) throw new Error();
-    } catch {
-      status.textContent = "This setup link expired. Open the latest link from the installer.";
-      return;
-    }
+  try {
+    if (!token) throw new Error();
+    const response = await post("/bootstrap", { token });
+    if (!response.ok) throw new Error();
+    ({ session } = await response.json());
+  } catch {
+    status.textContent = "This setup tab has no active connection. Restart the wizard to open a new tab.";
+    cancel.disabled = true;
+    return;
   }
   cancel.onclick = () => { form.reset(); post("/cancel").catch(() => {}); };
   await poll();

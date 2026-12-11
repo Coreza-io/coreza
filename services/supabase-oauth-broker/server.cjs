@@ -80,6 +80,12 @@ function send(res, status, data, html = false) {
   res.end(html ? `<!doctype html><meta charset="utf-8"><title>Coreza setup</title><p>${data}</p>` : JSON.stringify(data));
 }
 
+function returnToWizard(res, connected) {
+  const page = connected ? "connected" : "declined";
+  res.writeHead(303, { Location: `${prefix}/${page}`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+  res.end();
+}
+
 async function body(req) {
   if (req.headers["content-type"] !== "application/json") return null;
   const chunks = [];
@@ -148,9 +154,7 @@ async function callback(url, res) {
   const result = bundle && (!session.org || !bundle.org || session.org === bundle.org);
   const updated = db.prepare("UPDATE sessions SET stage = ?, result = ? WHERE id = ? AND stage = 'exchanging' AND expires > ?")
     .run(result ? "ready" : "failed", result ? seal(bundle, session.id) : null, session.id, Date.now());
-  const delivered = result && updated.changes === 1;
-  return send(res, delivered ? 200 : 400, delivered ? "Supabase connected. Return to the Coreza setup tab."
-    : "Supabase authorization did not complete. Return to Coreza setup to reconnect.", true);
+  return returnToWizard(res, result && updated.changes === 1);
 }
 
 async function handle(req, res) {
@@ -158,6 +162,12 @@ async function handle(req, res) {
   const route = url.pathname;
   if (req.method === "GET" && route === "/health") return send(res, 200, { ok: true });
   if (req.headers.host !== base.host) return send(res, 400, { error: "invalid_host" });
+  if (req.method === "GET" && route === prefix + "/connected") {
+    return send(res, 200, "Supabase connected. Return to the Coreza setup tab.", true);
+  }
+  if (req.method === "GET" && route === prefix + "/declined") {
+    return send(res, 200, "Supabase authorization did not complete. Return to Coreza setup to reconnect.", true);
+  }
   if (req.method === "GET" && route === prefix + "/callback") {
     if (limited(route, 90)) return send(res, 429, { error: "rate_limited" });
     return callback(url, res);

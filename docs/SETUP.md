@@ -11,8 +11,9 @@ Set `COREZA_SETUP_OAUTH_BROKER_URL` in your shell to the trusted HTTPS broker
 origin supplied by your Coreza maintainer, then run `node setup/setup.js --wizard`.
 Click **Connect Supabase** and authorize Coreza in the system browser. For a new
 project, authorize the organization and all current and future projects. Return
-to setup and enter and confirm the database password you chose. Approve the
-organization, project name, region, and costs before Coreza creates the project.
+to the original setup tab without reloading it, then enter and confirm the
+database password you chose. Approve the organization, project name, region,
+and costs before Coreza creates the project.
 The wizard runs locally and sends the database password directly to Supabase
 during provisioning. The OAuth broker handles only the authorization tokens.
 

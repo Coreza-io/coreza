@@ -44,7 +44,6 @@ function openBrowser(url) {
 async function startSetupUi() {
   let bootstrap = random();
   const session = random();
-  const csrf = random();
   const controller = new AbortController();
   const status = { step: 1, message: "Preparing Coreza setup…", prompt: null, finished: false };
   let answer;
@@ -73,16 +72,17 @@ async function startSetupUi() {
         const [name, type] = assets[req.url];
         return send(200, fs.readFileSync(path.join(__dirname, "ui", name)), type);
       }
-      const cookie = req.headers.cookie?.split(";").some(value => value.trim() === `coreza_setup=${session}`);
-      if (req.method === "GET" && req.url === "/state") return cookie ? send(200, { ...status, csrf }) : send(403, {});
+      const authenticated = !bootstrap && req.headers["x-coreza-setup"] === session;
+      if (req.method === "GET" && req.url === "/state") return authenticated ? send(200, status) : send(403, {});
       if (req.method !== "POST" || req.headers.origin !== origin) return send(403, {});
       if (req.url === "/bootstrap") {
         const data = await readBody(req);
         if (!bootstrap || data?.token !== bootstrap) return send(403, {});
         bootstrap = undefined;
-        return send(200, {}, "application/json", { "Set-Cookie": `coreza_setup=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600` });
+        // Browser cookies are shared across ports on 127.0.0.1. Keep this capability in the wizard tab instead.
+        return send(200, { session });
       }
-      if (!cookie || req.headers["x-coreza-setup"] !== csrf) return send(403, {});
+      if (!authenticated) return send(403, {});
       if (req.url === "/close" && status.finished) {
         send(200, {});
         server.close();

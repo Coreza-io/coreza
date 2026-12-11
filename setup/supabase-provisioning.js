@@ -123,15 +123,20 @@ async function provisionSupabase(root, record, config, persistCredentials, { aut
   async function mutate(intent, call, verify) {
     ui?.signal.throwIfAborted();
     save({ intent });
+    let result;
     try {
-      const changes = verify(await call());
-      save({ ...changes, intent: undefined });
+      result = await call();
     } catch (error) {
-      if ([400, 401, 402, 403, 404, 409, 422].includes(error.status)) {
+      if (error.requestNotSent || [400, 401, 402, 403, 404, 409, 422].includes(error.status)) {
         save({ intent: undefined });
         throw error;
       }
       throw new Error(`${error.message} Creation could not be confirmed. Keep the local intent and follow dashboard reconciliation in docs/SETUP.md.`);
+    }
+    try {
+      save({ ...verify(result), intent: undefined });
+    } catch (error) {
+      throw new Error(`${error.message} Keep the local intent and follow dashboard reconciliation in docs/SETUP.md.`);
     }
   }
 

@@ -49,7 +49,7 @@ access for those probes must be verified with the real grant.
    base64. Set the public client ID and use a private writable disk for
    `COREZA_OAUTH_DATA_DIR` outside the checkout. Run the process as a dedicated
    non-root user. See the environment example for names.
-3. Start `node services/supabase-oauth-broker/server.js` and probe `GET /health`.
+3. Start `node services/supabase-oauth-broker/server.cjs` and probe `GET /health`.
    The process listens on loopback and expects the reverse proxy for TLS. Use an
    origin-only URL in `COREZA_SETUP_OAUTH_BROKER_URL` for local installer runs.
 4. Disable callback query-string logging and body/header logging throughout the

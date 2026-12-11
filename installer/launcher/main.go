@@ -145,8 +145,12 @@ func runtimeEnvironment() []string {
 	var env []string
 	for _, value := range os.Environ() {
 		name, _, _ := strings.Cut(value, "=")
-		switch strings.ToUpper(name) {
-		case "SUPABASE_ACCESS_TOKEN", "SUPABASE_DB_PASSWORD", "VITE_SUPABASE_ACCESS_TOKEN", "VITE_SUPABASE_DB_PASSWORD":
+		name = strings.TrimPrefix(strings.ToUpper(name), "VITE_")
+		if strings.HasPrefix(name, "SUPABASE_OAUTH_") {
+			continue
+		}
+		switch name {
+		case "SUPABASE_ACCESS_TOKEN", "SUPABASE_DB_PASSWORD", "SUPABASE_SETUP_AUTH_MODE", "COREZA_OAUTH_SESSION_KEY":
 			continue
 		}
 		env = append(env, value)

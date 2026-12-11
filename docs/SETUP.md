@@ -5,6 +5,23 @@ root or run `setup.exe --setup-only` on Windows. Setup uses Supabase CLI **3.0.0
 with an explicit remote target for database changes. Existing environment-file
 values are reused, including the backend encryption key.
 
+### Connect Supabase in your browser
+
+Set `COREZA_SETUP_OAUTH_BROKER_URL` in your shell to the trusted HTTPS broker
+origin supplied by your Coreza maintainer, then run `node setup/setup.js --wizard`.
+Click **Connect Supabase** and authorize Coreza in the system browser. For a new
+project, authorize the organization and all current and future projects. Return
+to setup and enter and confirm the database password you chose. Approve the
+organization, project name, region, and costs before Coreza creates the project.
+The wizard runs locally and sends the database password directly to Supabase
+during provisioning. The OAuth broker handles only the authorization tokens.
+
+The browser wizard is opt-in while live OAuth, pinned CLI password and migration
+behavior, and supported platforms are unverified. Use terminal setup with a PAT
+for headless and CI environments or when the broker or your grant is unavailable.
+The existing Windows launcher continues to use the normal local startup path.
+[OAuth broker registration and deployment](../services/supabase-oauth-broker/README.md)
+
 ### Automatic and Advanced setup
 
 For a new hosted project, choose **Automatic** at the prompt or set
@@ -65,9 +82,9 @@ or `BACKTEST_HISTORY_ARCHIVE_CLEANUP=true`, including cleanup without a spool.
 
 ### Setup credentials
 
-By default, Automatic setup saves the PAT and database password before its first
-approved cloud creation. It binds those credentials to the local provisioning
-record, then adds the confirmed project ref. Advanced setup verifies the selected
+By default, Automatic setup saves the setup authorization and database password
+before its first approved cloud creation. It binds those credentials to the
+local provisioning record, then adds the confirmed project ref. Advanced setup verifies the selected
 project and database before saving credentials. The repository-root
 `.env.setup.local` uses local plaintext protected by file
 permissions, with owner-only access on Linux/macOS or a current-user ACL on
@@ -88,6 +105,16 @@ for a replacement, pass `--replace-supabase-token` or `--replace-supabase-passwo
 to the setup script, or pass the same flag with `setup.exe --setup-only`. Enter
 the current database password if you rotated it in Supabase. Setup verifies the
 replacement before saving it.
+
+A saved OAuth connection can refresh during explicit setup. A failed or
+interrupted refresh requires `--wizard` to reconnect to the same organization
+and project. To switch to PAT authentication, supply `SUPABASE_ACCESS_TOKEN` or
+use `--replace-supabase-token` in terminal setup. An opted-out run leaves the
+private file intact. A retained OAuth refresh token is a long-lived credential,
+so keep it private alongside the database password. Removing the file only
+removes the local copy. Revoke app access in the Supabase dashboard to disconnect
+the grant. Normal Coreza startup uses the runtime files without the broker.
+[Manage OAuth app access](https://supabase.com/docs/guides/integrations/build-a-supabase-oauth-integration/manage-oauth-app-access)
 
 To replace runtime keys, supply `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SECRET_KEY`
 from the same project through the setup process environment. Resolve any

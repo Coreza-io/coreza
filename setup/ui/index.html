@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Coreza setup</title>
+  <link rel="stylesheet" href="/setup.css">
+  <script defer src="/setup-client.js"></script>
+</head>
+<body>
+  <main>
+    <p class="product">Coreza setup</p>
+    <ol aria-label="Setup steps">
+      <li>Connect Supabase</li><li>Configure database</li><li>Review project</li><li>Finish setup</li>
+    </ol>
+    <h1 id="heading">Connect Supabase</h1>
+    <p id="status" role="status">Connecting to the local installer…</p>
+    <form id="prompt" hidden></form>
+    <footer><button id="cancel" type="button" class="secondary">Cancel setup</button></footer>
+    <details><summary>Advanced or headless setup</summary><p>Close this wizard and run <code>node setup/setup.js</code> in your terminal to use the manual PAT or existing-project flow.</p></details>
+  </main>
+</body>
+</html>

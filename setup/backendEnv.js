@@ -75,7 +75,7 @@ function readEnv(file, caseInsensitive = windows, beforeRead) {
 
 function readRuntimeEnv(file, caseInsensitive) {
   const snapshot = readEnv(file, caseInsensitive);
-  if (Object.keys(snapshot.values).some(key => /^(?:VITE_)?SUPABASE_(?:ACCESS_TOKEN|DB_PASSWORD)$/i.test(key))) {
+  if (Object.keys(snapshot.values).some(key => /^(?:VITE_)?(?:SUPABASE_(?:ACCESS_TOKEN|DB_PASSWORD|OAUTH_.*|SETUP_AUTH_MODE)|COREZA_OAUTH_SESSION_KEY)$/i.test(key))) {
     throw new Error("Remove setup-only Supabase credentials from runtime .env files before continuing. Use the setup process environment or private .env.setup.local.");
   }
   return snapshot;
@@ -122,6 +122,18 @@ function validateHistory(contents, previous, rendered) {
       }
     }
   }
+}
+
+function removeEnvKeys(contents, keys, caseInsensitive) {
+  const removed = new Set(keys.map(key => envKey(key, caseInsensitive)));
+  const expected = parseEnv(contents, caseInsensitive);
+  for (const key of removed) delete expected[key];
+  const rendered = normalize(contents).replace(assignment, (line, prefix, key, suffix) =>
+    removed.has(envKey(key, caseInsensitive)) ? prefix + suffix : line);
+  if (!sameAssignments(expected, parseEnv(rendered, caseInsensitive))) {
+    throw new Error("Removing replaced setup credentials would change other environment values.");
+  }
+  return contents.includes("\r\n") ? rendered.replace(/\n/g, "\r\n") : rendered;
 }
 
 function renderEnv(contents, updates, caseInsensitive) {
@@ -219,6 +231,6 @@ function publishPrivateEnv(file, snapshot, rendered, { beforeRead } = {}) {
 }
 
 module.exports = {
-  readEnv, renderEnv, renderServiceEnv, renderBackendEnv, publishBackendEnv: publishPrivateEnv, publishPrivateEnv, validateHistory,
+  readEnv, renderEnv, removeEnvKeys, renderServiceEnv, renderBackendEnv, publishBackendEnv: publishPrivateEnv, publishPrivateEnv, validateHistory,
   openPrivateTemp, assertEnvUnchanged, assertPrivateSetupFile, readFileSnapshot, readRuntimeEnv, parseEnv, retiredHistoryKeys,
 };

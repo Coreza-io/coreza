@@ -15,7 +15,7 @@ function projectRef(input) {
 }
 
 function isPersonalAccessToken(token) {
-  return typeof token === "string" && token.trim() === token && /^sbp_[\x21-\x7e]+$/.test(token);
+  return typeof token === "string" && token.trim() === token && !token.startsWith("sbp_oauth_") && /^sbp_[\x21-\x7e]+$/.test(token);
 }
 
 function retryDelay(value, attempt, now, random) {
@@ -24,11 +24,13 @@ function retryDelay(value, attempt, now, random) {
   return Number.isFinite(delayMs) ? Math.max(0, delayMs) : 250 * 2 ** attempt + Math.floor(random() * 100);
 }
 
-function managementError(status, operation) {
+function managementError(status, operation, oauth = false) {
   const message = {
-    401: "The Supabase PAT is invalid or expired. Supply a valid PAT for the same installation.",
+    401: oauth ? "The Supabase grant is invalid or expired. Reconnect to the same installation."
+      : "The Supabase PAT is invalid or expired. Supply a valid PAT for the same installation.",
     402: "Check the organization's billing and plan in the Supabase dashboard.",
-    403: "The PAT or account role lacks permission. Check its organization/project scopes in Supabase or use Advanced for an existing project.",
+    403: oauth ? "The Supabase grant or account role lacks permission. Reauthorize the same organization or use Advanced."
+      : "The PAT or account role lacks permission. Check its organization/project scopes in Supabase or use Advanced for an existing project.",
     409: "Supabase reports a conflict. Check existing resources in the dashboard.",
     422: "Supabase rejected the inputs. Check the password, available region and project quota in the dashboard.",
     429: "Supabase is rate limiting this operation. Wait before retrying.",
@@ -77,13 +79,17 @@ function invalidPreflightResponse() {
   return new Error("Unrecognized database preflight response; refusing schema changes.");
 }
 
-function createSupabaseManagement(accessToken, { fetchImpl = fetch, sleep = delay, now = Date.now, random = Math.random } = {}) {
-  if (!isPersonalAccessToken(accessToken)) throw new Error("A Supabase personal access token starting with sbp_ is required.");
+function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now = Date.now, random = Math.random, signal } = {}) {
+  const oauth = auth?.mode === "oauth";
+  if (!oauth && !isPersonalAccessToken(auth)) throw new Error("A Supabase personal access token starting with sbp_ is required.");
 
   async function request(path, { body, readOnly = body === undefined, operation } = {}) {
     const attempts = readOnly ? MAX_ATTEMPTS : 1;
     const endpoint = ORIGIN + path;
+    let refreshed = false;
     for (let attempt = 0; attempt < attempts; attempt++) {
+      const accessToken = oauth ? await auth.getAccessToken() : auth;
+      signal?.throwIfAborted();
       let response;
       let rows;
       try {
@@ -111,6 +117,15 @@ function createSupabaseManagement(accessToken, { fetchImpl = fetch, sleep = dela
         // The server response may contain SQL or credentials. Report only its status.
         const wait = retryDelay(response.headers.get("Retry-After"), attempt, now, random);
         await response.body?.cancel().catch(() => {});
+        if (oauth && readOnly && response.status === 401 && !refreshed) {
+          refreshed = true;
+          await auth.getAccessToken({ refresh: true });
+          attempt--;
+          continue;
+        }
+        if (oauth && [401, 403].includes(response.status)) {
+          throw managementError(response.status, operation ?? "Database preflight", true);
+        }
         if (!TRANSIENT.has(response.status) || attempt === attempts - 1 || wait > MAX_RETRY_DELAY_MS) {
           throw operation ? managementError(response.status, operation) : preflightError(response.status);
         }

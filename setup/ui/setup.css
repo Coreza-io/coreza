@@ -1,0 +1,16 @@
+:root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; background: #f2f5f8; color: #172534; }
+body { margin: 0; padding: clamp(16px, 6vw, 96px); }
+main { max-width: 640px; margin: auto; background: white; padding: clamp(20px, 5vw, 52px); border: 1px solid #c9d3de; border-radius: 14px; }
+.product { color: #365669; font-weight: 700; }
+h1 { margin: 24px 0 8px; line-height: 1.15; }
+ol { display: flex; flex-wrap: wrap; gap: 8px 22px; list-style: none; padding: 0; font-size: .9rem; color: #47576a; }
+[aria-current] { color: #13523f; font-weight: 700; text-decoration: underline; text-underline-offset: .3em; }
+form { margin-block: 24px; }
+label { display: block; font-weight: 650; }
+input, select { box-sizing: border-box; display: block; width: 100%; padding: .65rem; font: inherit; margin: .4em 0 1em; border: 1px solid #8597a8; border-radius: 6px; }
+button, a.action { display: inline-block; font: inherit; font-weight: 650; border: 1px solid #155845; border-radius: 6px; background: #155845; color: white; padding: .55em 1em; text-decoration: none; cursor: pointer; }
+button.secondary { background: white; border-color: #8597a8; color: #243648; }
+button:disabled { opacity: .6; cursor: wait; }
+:focus-visible { outline: 3px solid #246cc0; outline-offset: 3px; }
+details { margin-top: 1.5em; font-size: .9rem; }
+[hidden] { display: none !important; }

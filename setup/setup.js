@@ -5,6 +5,7 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 const crypto = require("crypto");
 const os = require("os");
+const { brokerOrigin, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
 const { bootstrapManifest, versions: bootstrapVersions } = require("./bootstrap-manifest");
@@ -34,6 +35,7 @@ class CorezaSetup {
     console.log("==========================================\n");
 
     let releaseLock;
+    let outcome;
     try {
       const retain = process.env.COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS;
       if (retain !== undefined && retain !== "true" && retain !== "false") {
@@ -41,11 +43,17 @@ class CorezaSetup {
       }
       this.retainCredentials = retain !== "false";
       releaseLock = acquireSetupLock(this.projectRoot);
+      if (this.options.wizard) {
+        this.oauthOrigin = brokerOrigin();
+        this.ui = await require("./setup-ui").startSetupUi();
+      }
       await this.checkPrerequisites();
       await this.installDependencies();
       this.installation = readSetupState(this.projectRoot);
       this.provisioning = readProvisioning(this.projectRoot);
       await this.configureSupabase();
+      this.ui?.signal.throwIfAborted();
+      this.ui?.progress(4, "Verifying the selected database and API keys…");
       const initialState = await this.inspectDatabase();
       if (this.provisioning.state?.project && !this.installation.state &&
           (initialState.public_objects > 0 || initialState.history_present) &&
@@ -63,8 +71,14 @@ class CorezaSetup {
         return [relative, parseEnv(contents, relative !== ".env" && process.platform === "win32")];
       }));
       validateRuntimeEnvs(this.projectRoot, file => values.get(file));
+      this.ui?.signal.throwIfAborted();
+      this.ui?.progress(4, "Verifying the database login and checking migrations…");
       await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
+      await this.acknowledgeOAuth();
+      this.ui?.signal.throwIfAborted();
+      this.ui?.progress(4, "Checking schema and publishing local configuration…");
       await verifier.verifyContractAccess();
+      this.ui?.signal.throwIfAborted();
       for (const [file, snapshot] of environment.files) assertEnvUnchanged(file, snapshot);
       this.recordPhase("publishing");
       for (const [file, snapshot, contents] of environment.files) publishPrivateEnv(file, snapshot, contents);
@@ -73,10 +87,16 @@ class CorezaSetup {
       await this.validateSetup();
       this.recordPhase("complete", runtimeBinding(this.projectRoot));
       await this.showCompletionMessage();
+      outcome = { success: true, message: `Supabase project ${this.config.projectId} is ready. Close setup and start Coreza normally.` };
     } catch (error) {
-      console.error("\n❌ Setup failed:", error.message);
+      const message = this.ui?.signal.aborted ? this.ui.signal.reason.message : error.message;
+      const ref = this.config.projectId;
+      outcome = { success: false, message: ref ? `${message} Supabase project: ${ref}.` : message };
+      console.error("\n❌ Setup failed:", message);
       process.exitCode = 1;
     } finally {
+      await this.oauthHandoff?.cancel().catch(() => {});
+      this.oauth = undefined;
       this.cleanupNpmCache();
       delete this.config.supabaseAccessToken;
       delete this.config.supabaseDbPassword;
@@ -88,8 +108,11 @@ class CorezaSetup {
       closeQuestions();
       try { releaseLock?.(); } catch {
         process.exitCode = 1;
-        console.error("Could not release the setup lock. Verify setup has stopped before removing .coreza-setup.lock.");
+        const message = "Could not release the setup lock. Verify setup has stopped before removing .coreza-setup.lock.";
+        console.error(message);
+        outcome = { success: false, message };
       }
+      if (this.ui) await this.ui.finish(outcome?.message ?? "Setup stopped.", outcome?.success);
     }
   }
 
@@ -219,7 +242,7 @@ class CorezaSetup {
     if (pendingId && setupLocal.COREZA_SETUP_PENDING_ID && setupLocal.COREZA_SETUP_PENDING_ID !== pendingId) {
       throw new Error("Saved setup credentials belong to a different Supabase provisioning record.");
     }
-    if (pick(setupLocal.SUPABASE_ACCESS_TOKEN, setupLocal.SUPABASE_DB_PASSWORD) && !pick(setupLocal.SUPABASE_PROJECT_ID) &&
+    if (pick(setupLocal.SUPABASE_ACCESS_TOKEN, setupLocal.SUPABASE_OAUTH_ACCESS_TOKEN, setupLocal.SUPABASE_DB_PASSWORD) && !pick(setupLocal.SUPABASE_PROJECT_ID) &&
         (!pendingId || setupLocal.COREZA_SETUP_PENDING_ID !== pendingId)) {
       throw new Error("Saved setup credentials have no verified project or matching provisioning record. Check .env.setup.local before reuse.");
     }
@@ -271,7 +294,7 @@ class CorezaSetup {
     );
     this.config.supabaseAccessToken = pick(
       process.env.SUPABASE_ACCESS_TOKEN,
-      this.options.replaceToken ? undefined : setupLocal.SUPABASE_ACCESS_TOKEN,
+      this.options.replaceToken || setupLocal.SUPABASE_SETUP_AUTH_MODE === "oauth" ? undefined : setupLocal.SUPABASE_ACCESS_TOKEN,
     );
     this.config.supabaseDbPassword = pick(
       process.env.SUPABASE_DB_PASSWORD,
@@ -287,9 +310,10 @@ class CorezaSetup {
 
   async configureSupabase() {
     console.log("\n🔑 Supabase Configuration");
-    console.log(this.retainCredentials
-      ? "Setup saves the PAT and database password as local plaintext in the private .env.setup.local file. A PAT can grant broad access. Set COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false to opt out."
-      : "Credential retention is disabled for this setup. Any existing setup credential file is preserved.");
+    const retention = this.retainCredentials
+      ? "Setup saves the database password and setup authorization as private local plaintext. A PAT or OAuth refresh token can grant broad access. Set COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false to opt out."
+      : "Credential retention is disabled. The existing setup credential file is preserved.";
+    console.log(retention);
     this.loadExistingCredentials();
 
     const pending = this.provisioning.state;
@@ -307,38 +331,138 @@ class CorezaSetup {
     if (requested === "advanced" && pending && (!pending.project || pending.intent)) {
       throw new Error("Automatic Supabase creation is pending. Resume and reconcile it before switching to Advanced.");
     }
+    if (this.ui && requested === "advanced" && !configured) {
+      throw new Error("Use terminal Advanced setup to specify an existing project before connecting with --wizard.");
+    }
     let mode = requested ?? (pending && this.installation.state?.phase !== "complete" ? "automatic" : "advanced");
-    if (requested === undefined && !pending && !configured && process.stdin.isTTY && process.stdout.isTTY) {
+    if (!this.ui && requested === undefined && !pending && !configured && process.stdin.isTTY && process.stdout.isTTY) {
       const answer = (await question("Supabase setup mode [advanced/automatic, default advanced]: ")).trim().toLowerCase();
       if (answer && !["advanced", "automatic"].includes(answer)) throw new Error("Enter advanced or automatic.");
       mode = answer || "advanced";
+    }
+    const savedOAuth = this.setupLocalSnapshot.values.SUPABASE_SETUP_AUTH_MODE === "oauth";
+    if (this.ui || (savedOAuth && !this.config.supabaseAccessToken && !this.options.replaceToken)) {
+      await this.configureOAuth(retention, configured);
+      if (this.ui && (!configured || (pending?.project && this.installation.state?.phase !== "complete" && requested !== "advanced"))) {
+        mode = "automatic";
+      }
     }
     if (mode === "automatic") {
       if (!pending && (this.config.supabasePublishableKey || this.config.supabaseSecretKey)) {
         throw new Error("Runtime Supabase keys are already configured. Use Advanced setup to identify and verify their project.");
       }
       await this.collectSetupAuthentication(!pending?.project && pending?.intent?.type !== "project");
-      await provisionSupabase(this.projectRoot, this.provisioning, this.config, (id, project) => {
+      this.ui?.progress(3, `Review the project to create in Supabase organization ${this.oauth.org}.`);
+      await provisionSupabase(this.projectRoot, this.provisioning, this.config, async (id, project, beforeKeyCreation) => {
         if (!project) {
           this.retainSupabaseCredentials(id);
+          await this.acknowledgeOAuth();
+        } else if (beforeKeyCreation && this.oauth) {
+          // Save the verified grant while keeping any previously verified database password.
+          this.writeSetupCredentials({ ...this.oauthSettings(), SUPABASE_PROJECT_ID: project, COREZA_SETUP_PENDING_ID: id });
+          await this.acknowledgeOAuth();
         } else if (this.setupLocalSnapshot.values.COREZA_SETUP_PENDING_ID === id &&
                    !this.setupLocalSnapshot.values.SUPABASE_PROJECT_ID) {
           this.writeSetupCredentials({ SUPABASE_PROJECT_ID: project });
         }
-      });
+      }, { auth: this.oauth, ui: this.ui });
       this.provisioning = readProvisioning(this.projectRoot);
       return;
     }
     await this.collectSupabaseCredentials();
     if (pending?.project && this.installation.state?.phase !== "complete") {
-      const api = createSupabaseManagement(this.config.supabaseAccessToken);
-      await waitUntilReady(api, pending.project, pending.org);
+      const api = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken);
+      await waitUntilReady(api, pending.project, pending.org, this.ui?.signal);
     }
+  }
+
+  async configureOAuth(retention, project) {
+    const saved = this.setupLocalSnapshot.values;
+    const pendingOrg = this.provisioning.state?.org;
+    const expectedOrg = pendingOrg ?? saved.SUPABASE_OAUTH_ORG_SLUG;
+    const origin = this.oauthOrigin ?? brokerOrigin();
+    let bundle;
+    let org;
+    if (this.ui) {
+      this.ui.progress(1, retention);
+      this.oauthHandoff = await connectSupabase(origin, this.ui, expectedOrg);
+      bundle = this.oauthHandoff.bundle;
+      assertGrant(bundle, project);
+      const api = createSupabaseManagement({ mode: "oauth", getAccessToken: async options => {
+        if (options?.refresh) throw new Error("The new OAuth authorization could not be verified. Reconnect.");
+        return bundle.accessToken;
+      } });
+      const organizations = await api.listOrganizations();
+      org = bundle.org ?? (organizations.length === 1 ? organizations[0].slug : undefined);
+      if (!org || !organizations.some(row => row.slug === org)) {
+        throw new Error("Could not confirm the authorized organization. Create or select an organization in Supabase and reconnect.");
+      }
+    } else {
+      if (saved.SUPABASE_OAUTH_BROKER_ORIGIN !== origin || saved.SUPABASE_OAUTH_REFRESH_PENDING === "true") {
+        throw new Error("Reconnect to the same Supabase organization with --wizard before continuing.");
+      }
+      try {
+        bundle = validateBundle({
+          accessToken: saved.SUPABASE_OAUTH_ACCESS_TOKEN, refreshToken: saved.SUPABASE_OAUTH_REFRESH_TOKEN,
+          expiresAt: Date.parse(saved.SUPABASE_OAUTH_EXPIRES_AT), scope: saved.SUPABASE_OAUTH_SCOPE,
+          projects: JSON.parse(saved.SUPABASE_OAUTH_PROJECT_REFS ?? ""),
+          org: saved.SUPABASE_OAUTH_ORG_SLUG,
+        });
+      } catch {
+        throw new Error("Could not read the saved OAuth grant. Reconnect to the same organization with --wizard.");
+      }
+      org = bundle.org;
+    }
+    if (!org || (expectedOrg && org !== expectedOrg)) {
+      throw new Error("Choose the same Supabase organization as the saved installation.");
+    }
+    this.oauthOrigin = origin;
+    this.oauth = createOAuthAuth({
+      origin, bundle, org, project,
+      canRefresh: current => this.retainCredentials &&
+        this.setupLocalSnapshot.values.SUPABASE_OAUTH_REFRESH_TOKEN === current.refreshToken &&
+        this.setupLocalSnapshot.values.SUPABASE_OAUTH_REFRESH_PENDING !== "true",
+      beforeRefresh: () => this.writeSetupCredentials({ SUPABASE_OAUTH_REFRESH_PENDING: "true" }),
+      onRefresh: updated => this.writeSetupCredentials(this.oauthSettings(updated)),
+    });
+    const api = createSupabaseManagement(this.oauth);
+    if (project) {
+      const selected = await api.getProject(project);
+      if (selected.ref !== project || selected.organization_slug !== org) {
+        throw new Error("The OAuth grant does not match the configured Supabase project and organization.");
+      }
+    }
+    this.ui?.progress(2, `Supabase authorized for ${org}. Enter your database password.`);
+  }
+
+  oauthSettings(bundle = this.oauth.bundle) {
+    return {
+      SUPABASE_SETUP_AUTH_MODE: "oauth",
+      SUPABASE_OAUTH_ORG_SLUG: this.oauth.org,
+      SUPABASE_OAUTH_BROKER_ORIGIN: this.oauthOrigin,
+      SUPABASE_OAUTH_ACCESS_TOKEN: bundle.accessToken,
+      SUPABASE_OAUTH_REFRESH_TOKEN: bundle.refreshToken,
+      SUPABASE_OAUTH_EXPIRES_AT: new Date(bundle.expiresAt).toISOString(),
+      SUPABASE_OAUTH_SCOPE: bundle.scope,
+      SUPABASE_OAUTH_PROJECT_REFS: JSON.stringify(bundle.projects),
+      SUPABASE_OAUTH_REFRESH_PENDING: "false",
+    };
+  }
+
+  async acknowledgeOAuth() {
+    if (!this.oauthHandoff) return;
+    const handoff = this.oauthHandoff;
+    this.oauthHandoff = undefined;
+    await handoff.acknowledge().catch(() => {});
+  }
+
+  ask(label, secret = false) {
+    return this.ui ? this.ui.ask(label.trim(), { kind: secret ? "password" : "text" }) : question(label, secret);
   }
 
   async collectSupabaseCredentials() {
     // 1. Project ID (also accept a full project URL for compatibility)
-    const projectId = this.config.projectId ?? projectRef(await question("Supabase Project ID: "));
+    const projectId = this.config.projectId ?? projectRef(await this.ask("Supabase Project ID: "));
     this.config.projectId = projectId;
     this.config.supabaseUrl = `https://${projectId}.supabase.co`;
     console.log(`✅ Project ID: ${this.config.projectId}`);
@@ -349,7 +473,7 @@ class CorezaSetup {
       console.log("Using existing publishable key.");
     } else {
       this.config.supabasePublishableKey = (
-        await question("Supabase Publishable Key (sb_publishable_...) [hidden]: ", true)
+        await this.ask("Supabase Publishable Key (sb_publishable_...) [hidden]: ", true)
       ).trim();
     }
     if (!this.config.supabasePublishableKey.startsWith("sb_publishable_")) {
@@ -363,7 +487,7 @@ class CorezaSetup {
       console.log("Using existing Secret Key: ********");
     } else {
       this.config.supabaseSecretKey = (
-        await question("Supabase Secret Key [hidden, backend only]: ", true)
+        await this.ask("Supabase Secret Key [hidden, backend only]: ", true)
       ).trim();
     }
     if (!this.config.supabaseSecretKey?.trim()) {
@@ -377,14 +501,14 @@ class CorezaSetup {
   }
 
   async collectSetupAuthentication(newProject) {
-    if (this.config.supabaseAccessToken) {
+    if (!this.oauth && this.config.supabaseAccessToken) {
       console.log("Using existing Access Token: ********");
-    } else {
+    } else if (!this.oauth) {
       this.config.supabaseAccessToken = (
-        await question("Supabase Access Token (sbp_...) [hidden, setup only]: ", true)
+        await this.ask("Supabase Access Token (sbp_...) [hidden, setup only]: ", true)
       ).trim();
     }
-    if (!isPersonalAccessToken(this.config.supabaseAccessToken)) {
+    if (!this.oauth && !isPersonalAccessToken(this.config.supabaseAccessToken)) {
       throw new Error(
         "Invalid Supabase access token. Expected personal access token starting with sbp_.\n" +
           "Do not use publishable, secret, anon, or service-role keys here.",
@@ -394,9 +518,9 @@ class CorezaSetup {
     if (this.config.supabaseDbPassword) {
       console.log("Using existing Supabase DB password: ********");
     } else {
-      this.config.supabaseDbPassword = await question(newProject ? "New database password [hidden]: "
+      this.config.supabaseDbPassword = await this.ask(newProject ? "New database password [hidden]: "
         : "Supabase DB Password (postgres role) [hidden]: ", true);
-      if (newProject && await question("Confirm database password [hidden]: ", true) !== this.config.supabaseDbPassword) {
+      if (newProject && await this.ask("Confirm database password [hidden]: ", true) !== this.config.supabaseDbPassword) {
         throw new Error("The database passwords did not match. Rerun setup to try again.");
       }
     }
@@ -472,7 +596,8 @@ VITE_INACTIVITY_TIMEOUT=600000
       }
     }
     validateHistory(snapshot.contents, snapshot.values, { ...snapshot.values, ...backendUpdates });
-    const history = await provisionHistory(backendRoot, snapshot.values, this.config.projectId, question, process.stdin.isTTY);
+    const history = await provisionHistory(backendRoot, snapshot.values, this.config.projectId,
+      label => this.ask(label), Boolean(this.ui || process.stdin.isTTY));
     const backendTemplate = fs.readFileSync(path.join(backendRoot, ".env.example"), "utf8");
     const backendEnv = renderBackendEnv(snapshot, backendTemplate, { ...backendUpdates, ...history?.history }, Boolean(history));
 
@@ -512,10 +637,11 @@ VITE_INACTIVITY_TIMEOUT=600000
   }
 
   retainSupabaseCredentials(pendingId) {
-    const updates = {
+    const authSettings = this.oauth ? this.oauthSettings() : {
+      SUPABASE_SETUP_AUTH_MODE: "pat",
       SUPABASE_ACCESS_TOKEN: this.config.supabaseAccessToken,
-      SUPABASE_DB_PASSWORD: this.config.supabaseDbPassword,
     };
+    const updates = { ...authSettings, SUPABASE_DB_PASSWORD: this.config.supabaseDbPassword };
     if (pendingId) updates.COREZA_SETUP_PENDING_ID = pendingId;
     else updates.SUPABASE_PROJECT_ID = this.config.projectId;
     this.writeSetupCredentials(updates);
@@ -523,7 +649,7 @@ VITE_INACTIVITY_TIMEOUT=600000
 
   writeSetupCredentials(updates) {
     if (!this.retainCredentials) return;
-    const { readEnv, renderEnv, publishPrivateEnv, assertPrivateSetupFile } = require("./backendEnv");
+    const { readEnv, renderEnv, removeEnvKeys, publishPrivateEnv, assertPrivateSetupFile } = require("./backendEnv");
     const setupFile = path.join(this.projectRoot, ".env.setup.local");
     const snapshot = this.setupLocalSnapshot;
     try {
@@ -535,6 +661,12 @@ VITE_INACTIVITY_TIMEOUT=600000
       if (updates.COREZA_SETUP_PENDING_ID && !snapshot.values.SUPABASE_PROJECT_ID) {
         source = source.replace(/^[ \t]*(?:export[ \t]+)?SUPABASE_PROJECT_ID[ \t]*=[^\r\n]*(?:\r?\n|$)/gmi, "");
       }
+      if (updates.SUPABASE_SETUP_AUTH_MODE === "oauth") {
+        source = removeEnvKeys(source, ["SUPABASE_ACCESS_TOKEN"], process.platform === "win32");
+      } else if (updates.SUPABASE_SETUP_AUTH_MODE === "pat") {
+        const oauthFields = Object.keys(snapshot.values).filter(key => /^SUPABASE_OAUTH_/i.test(key));
+        source = removeEnvKeys(source, oauthFields, process.platform === "win32");
+      }
       const retained = renderEnv(source, updates, process.platform === "win32");
       publishPrivateEnv(setupFile, snapshot, retained, { beforeRead: assertPrivateSetupFile });
       this.setupLocalSnapshot = readEnv(setupFile, undefined, assertPrivateSetupFile);
@@ -543,32 +675,46 @@ VITE_INACTIVITY_TIMEOUT=600000
     }
   }
 
-  supabaseEnv() {
-    return {
+  supabaseEnv(accessToken) {
+    const env = {
       ...this.npmEnv,
-      SUPABASE_ACCESS_TOKEN: this.config.supabaseAccessToken,
+      SUPABASE_ACCESS_TOKEN: accessToken,
       SUPABASE_DB_PASSWORD: this.config.supabaseDbPassword,
     };
+    if (this.oauth) {
+      for (const key of Object.keys(env)) {
+        if (key.toUpperCase() === "SUPABASE_WORKDIR") delete env[key];
+      }
+    }
+    return env;
   }
 
-  runOrThrow(label, command, friendlyError, cwd = this.projectRoot) {
+  async runOrThrow(label, command, friendlyError, cwd = this.projectRoot) {
+    this.ui?.signal.throwIfAborted();
+    const accessToken = this.oauth ? await this.oauth.getAccessToken() : this.config.supabaseAccessToken;
+    this.ui?.signal.throwIfAborted();
     console.log(`\n▶  ${label}`);
-    const result = spawnSync(command, {
-      shell: true,
-      cwd,
-      env: this.supabaseEnv(),
-      // The CLI can include a connection string in failure diagnostics.
-      stdio: "ignore",
+    const cliCommand = this.oauth ? command.replace(SUPABASE_CLI, `${SUPABASE_CLI} --profile supabase`) : command;
+    const result = await new Promise(resolve => {
+      const child = spawn(cliCommand, {
+        shell: true,
+        cwd,
+        env: this.supabaseEnv(accessToken),
+        // The CLI can include a connection string in failure diagnostics.
+        stdio: "ignore",
+      });
+      child.once("error", () => resolve(null));
+      child.once("close", code => resolve(code));
     });
-    if (result.status !== 0) {
+    if (result !== 0) {
       console.error(`\n❌ ${friendlyError}`);
-      throw new Error(`${label} failed${result.status == null ? "" : ` (exit code ${result.status})`}`);
+      throw new Error(`${label} failed${result == null ? "" : ` (exit code ${result})`}`);
     }
   }
 
   async inspectDatabase() {
     const query = fs.readFileSync(path.join(this.projectRoot, "setup", "database-contract.sql"), "utf8");
-    const management = createSupabaseManagement(this.config.supabaseAccessToken);
+    const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken);
     const state = await management.inspectDatabase(this.config.projectId, query);
     const versions = state.history_present ? await management.migrationVersions(this.config.projectId) : [];
     return { ...state, versions };
@@ -627,7 +773,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     const template = fs.readFileSync(path.join(this.projectRoot, "supabase", "config.template.toml"), "utf8");
     const config = template.replace(/\{\{PROJECT_ID\}\}/g, this.config.projectId);
     fs.writeFileSync(path.join(this.projectRoot, "supabase", "config.toml"), config);
-    this.runOrThrow(
+    await this.runOrThrow(
       "Link Supabase project",
       `${SUPABASE_CLI} link --project-ref ${this.config.projectId}`,
       "Supabase project linking failed. Check the project ref and access token.",
@@ -635,7 +781,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     const linkedRef = fs.readFileSync(path.join(this.projectRoot, "supabase", ".temp", "project-ref"), "utf8").trim();
     if (linkedRef !== this.config.projectId) throw new Error("The linked Supabase project could not be confirmed.");
     this.status.linked = true;
-    this.runOrThrow(
+    await this.runOrThrow(
       "Verify Supabase database connection",
       `${SUPABASE_CLI} migration list --remote=${linkedRef}`,
       "Could not connect to the linked Supabase database. Check network access and supply the current database password before retrying.",
@@ -687,7 +833,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         this.recordPhase("recovery-required");
         throw new Error("Project changed after bootstrap intent was recorded. Review docs/SETUP.md before continuing.");
       }
-      this.runOrThrow(
+      await this.runOrThrow(
         "Apply current fresh-install schema",
         `${SUPABASE_CLI} db push --remote=${linkedRef} --yes --skip-vault`,
         "Fresh schema application failed. Inspect the database and docs/SETUP.md; verify what applied before retrying.",
@@ -855,10 +1001,10 @@ if (require.main === module) {
       console.error(`Startup validation failed: ${error.message}`);
       process.exitCode = 1;
     });
-  } else if (args.every(arg => ["--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {
-    new CorezaSetup({ replaceToken: args.includes("--replace-supabase-token"), replacePassword: args.includes("--replace-supabase-password") }).run();
+  } else if (args.every(arg => ["--wizard", "--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {
+    new CorezaSetup({ wizard: args.includes("--wizard"), replaceToken: args.includes("--replace-supabase-token"), replacePassword: args.includes("--replace-supabase-password") }).run();
   } else {
-    console.error("Use node setup/setup.js [--startup | --replace-supabase-token | --replace-supabase-password].");
+    console.error("Use node setup/setup.js [--startup | --wizard | --replace-supabase-token | --replace-supabase-password].");
     process.exitCode = 1;
   }
 }

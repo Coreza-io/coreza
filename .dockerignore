@@ -12,3 +12,4 @@ dist
 **/.env
 **/.env.coreza-setup-stage*
 **/.coreza-supabase-provisioning.json*
+services/supabase-oauth-broker/

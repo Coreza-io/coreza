@@ -148,10 +148,11 @@ If you prefer manual setup or the automated setup fails:
 
 ### Supabase setup (for `node setup/setup.js`)
 
-Choose **Automatic** in setup to create a hosted project using your personal
-access token and a database password you choose. Setup asks you to confirm the
-organization, region, and costs before creation. Automatic mode is opt-in
-while release verification is pending. Use **Advanced** for an existing project.
+With a configured Coreza OAuth broker, run `node setup/setup.js --wizard` to
+connect Supabase in your browser and choose a database password. Setup asks you
+to confirm the organization, region, and costs before creation. The wizard is
+opt-in pending release verification. The terminal still supports PAT-based
+Automatic setup and Advanced setup for an existing project.
 
 Advanced setup uses the credentials and runtime values below.
 
@@ -171,7 +172,7 @@ project reference, or select your project in the Supabase dashboard.
 
 > `SUPABASE_ACCESS_TOKEN` is an **account access token**, not a publishable/anon/service-role/secret key.
 
-Setup keeps the verified token and database password in a private local plaintext
+Setup keeps the setup authorization and database password in a private local plaintext
 file (`.env.setup.local`) by default. Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false`
 to opt out for an invocation. On Windows, use `setup.exe --setup-only` for
 installation or maintenance, then `setup.exe` to launch without setup credentials.

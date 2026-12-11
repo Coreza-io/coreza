@@ -186,11 +186,16 @@ runs and financial reports remain available independently of journal readiness.
   trusted parent. Use `COREZA_SETUP_HISTORY=off` to skip local preflight and keep
   detailed history off. Native macOS can use a supported Linux container for
   detailed history.
-- For a second local checkout on Windows, the default history directory may
-  already belong to another installation. Choose a new, nonexistent directory
-  (for example `$env:COREZA_SETUP_HISTORY_DIR = "$env:LOCALAPPDATA\CorezaBacktestHistory-Dev"`
-  in PowerShell) and rerun setup. Do not delete or reuse another installation's
-  spool. Keep the existing Supabase provisioning record to resume its project.
+- Fresh native journal provisioning automatically selects
+  `CorezaBacktestHistory-<project-ref>-<spool-uuid>` under `LOCALAPPDATA` on
+  Windows or the user's home directory on Linux. Each new spool gets a unique
+  path, including independent checkouts using the same Supabase project.
+  Setup records the directory and UUID before creation and reuses that binding
+  on retries and upgrades, including older installations with the original
+  directory name. Explicit `COREZA_SETUP_HISTORY_DIR` overrides must still
+  point to a new, nonexistent directory for fresh provisioning. Setup never
+  automatically adopts, deletes or overwrites another installation's spool.
+  Keep existing Supabase and history provisioning records when retrying setup.
 - Stop the backend before setup or `node setup/validate.js --offline-history`.
   To adopt an existing manually configured spool, confirm its original project
   interactively or set `COREZA_SETUP_ADOPT_HISTORY` to that project reference.

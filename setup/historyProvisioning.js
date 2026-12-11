@@ -181,7 +181,14 @@ async function provisionHistory(backendRoot, existing, project, question, starti
     )).trim());
     if (!approved) return skip();
     const parent = windows ? process.env.LOCALAPPDATA : os.homedir();
-    const candidate = process.env.COREZA_SETUP_HISTORY_DIR || (parent && path.join(parent, "CorezaBacktestHistory"));
+    const spoolId = randomUUID();
+    // Allocate a separate directory per new spool, including when two checkouts
+    // use the same project. Never adopt a directory just because its name matches.
+    const override = process.env.COREZA_SETUP_HISTORY_DIR;
+    if (!override && !/^[a-z]{20}$/.test(project)) {
+      throw new Error("A valid Supabase project reference is required to allocate a history directory.");
+    }
+    const candidate = override || (parent && path.join(parent, `CorezaBacktestHistory-${project}-${spoolId}`));
     if (!candidate || !path.isAbsolute(candidate)) throw new Error("Set COREZA_SETUP_HISTORY_DIR to a dedicated absolute local directory.");
     const directory = path.resolve(candidate);
     const prohibited = [path.dirname(backendRoot), os.tmpdir()];
@@ -189,7 +196,6 @@ async function provisionHistory(backendRoot, existing, project, question, starti
     if (prohibited.some(root => isWithin(directory, root)) || fs.existsSync(directory)) {
       throw new Error("Choose a new dedicated history directory outside the checkout, temporary files and cloud-sync folders.");
     }
-    const spoolId = randomUUID();
     history.BACKTEST_HISTORY_ARCHIVE_CLEANUP ??= "true";
     history.BACKTEST_HISTORY_RETENTION_DAYS ??= "7";
     const proposed = { ...limits, ...history, [directoryKey]: directory, [idKey]: spoolId };

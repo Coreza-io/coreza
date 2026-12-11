@@ -114,7 +114,7 @@ function preflight(backendRoot, history, option) {
   );
 }
 
-async function provisionHistory(backendRoot, existing, project, question, startingFromTty) {
+async function provisionHistory(backendRoot, existing, project, question, startingFromTty, { useDefaults = false } = {}) {
   const platform = process.platform;
   const windows = platform === "win32";
   const requested = process.env.COREZA_SETUP_HISTORY;
@@ -145,7 +145,7 @@ async function provisionHistory(backendRoot, existing, project, question, starti
 
   if (record?.windowsExperimental && !Object.hasOwn(history, windowsKey)) history[windowsKey] = "experimental";
   if (windows && history[windowsKey] !== "experimental") {
-    const confirmed = requested === "experimental" || (startingFromTty &&
+    const confirmed = requested === "experimental" || (useDefaults && !hasBinding) || (startingFromTty &&
       /^y(es)?$/i.test((await question("Enable experimental Windows backtest history? [y/N] ")).trim()));
     if (!confirmed) {
       if (requested && !startingFromTty) {
@@ -176,10 +176,11 @@ async function provisionHistory(backendRoot, existing, project, question, starti
   }
 
   if (!record && !hasBinding) {
-    const approved = requested || /^y(es)?$/i.test((await question(
+    const approved = useDefaults || requested || /^y(es)?$/i.test((await question(
       "Provision a private journal with a 2 GiB spool, 512 MiB per run, 256 MiB free-space reserve and 4 GiB per-user archive quota, remote cleanup enabled and 7-day history retention? [y/N] ",
     )).trim());
     if (!approved) return skip();
+    if (useDefaults) console.log("Applying default backtest history policy: 2 GiB local spool, 512 MiB per run, 256 MiB free-space reserve, 4 GiB per-user archive quota, remote cleanup and 7-day retention." + (windows ? " Windows native journal is experimental." : ""));
     const parent = windows ? process.env.LOCALAPPDATA : os.homedir();
     const spoolId = randomUUID();
     // Allocate a separate directory per new spool, including when two checkouts

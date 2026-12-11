@@ -307,18 +307,24 @@ test("browser PTY forwards only submitted codes, handles CLI retry and dismisses
 
 
 test("automatic service launch uses distinct service folders and an allowlisted environment", () => {
-  const { services, launchEnvironment, windowsLaunchSpec } = require("../launch-services");
+  const { services, launchEnvironment } = require("../launch-services");
   assert.deepEqual(services.map(service => service.directory), [".", "coreza-backend", "coreza-backend/market-stream-service"]);
   assert.deepEqual(launchEnvironment({
     PATH: "/bin", HOME: "/home/user", SUPABASE_ACCESS_TOKEN: "sbp_example",
     SUPABASE_DB_PASSWORD: "secret", SUPABASE_SECRET_KEY: "secret",
     COREZA_ENCRYPTION_KEY: "secret", VITE_SUPABASE_SECRET_KEY: "secret", NPM_TOKEN: "secret",
   }), { PATH: "/bin", HOME: "/home/user" });
+  const workspace = JSON.parse(fs.readFileSync(path.join(__dirname, "../../Coreza.code-workspace"), "utf8"));
+  const tasks = workspace.tasks.tasks;
+  assert.deepEqual(tasks.find(task => task.label === "Coreza: Start all services").dependsOn, services.map(service => service.title));
+  const automatic = tasks.find(task => task.runOptions?.runOn === "folderOpen");
+  assert.equal(automatic.dependsOn.length, 3);
   for (const service of services) {
-    const spec = windowsLaunchSpec(service, "C:\\Windows");
-    assert.deepEqual(spec.args.slice(0, 3), ["/d", "/s", "/c"]);
-    assert.ok(spec.args[3].includes('start "' + service.title + '"'));
-    assert.ok(spec.args[3].includes('"npm run dev"'));
+    const manual = tasks.find(task => task.label === service.title);
+    assert.deepEqual(manual.args.slice(-2), ["--service", service.id]);
+    assert.equal(manual.presentation.panel, "dedicated");
+    const requested = tasks.find(task => task.label === service.title + " (requested startup)");
+    assert.deepEqual(requested.args.slice(-2), ["--requested-service", service.id]);
   }
 });
 
@@ -365,4 +371,20 @@ test("wizard defaults directly to CLI consent even with saved alternative creden
   } finally {
     keys.forEach((key, i) => previous[i] === undefined ? delete process.env[key] : process.env[key] = previous[i]);
   }
+});
+
+
+test("VS Code automatic startup requests are per-service, one-shot and expire", t => {
+  const { queueRequests, consumeRequest, services } = require("../launch-services");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-vscode-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  assert.equal(consumeRequest(root, "frontend", now), false);
+  queueRequests(root, now);
+  for (const service of services) {
+    assert.equal(consumeRequest(root, service.id, now + 1000), true);
+    assert.equal(consumeRequest(root, service.id, now + 1000), false);
+  }
+  queueRequests(root, now);
+  assert.equal(consumeRequest(root, "backend", now + 11 * 60_000), false);
 });

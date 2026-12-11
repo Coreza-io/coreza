@@ -22,7 +22,8 @@ function sameRecord(file, expected) {
   catch { return false; }
 }
 function removeOwned(file, expected) {
-  if (sameRecord(file, expected)) fs.unlinkSync(file);
+  if (!sameRecord(file, expected)) return;
+  try { fs.unlinkSync(file); } catch (error) { if (error.code !== "ENOENT") throw error; }
 }
 function validRequest(record) {
   return record && validUuid(record.batch) && Number.isSafeInteger(record.createdAt);

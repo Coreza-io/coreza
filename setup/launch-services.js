@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
 const { spawn, spawnSync } = require("node:child_process");
-const { queueRequests, consumeRequest, clearRequests, acquireServiceLock, verifyRedis, waitForServices } = require("./service-startup");
+const { queueRequests, consumeRequest, clearRequests, acquireServiceLock, verifyRedis, waitForServices, acknowledged, serviceReadiness } = require("./service-startup");
 
 const services = [
   { id: "frontend", title: "Coreza Frontend", directory: "." },
@@ -172,6 +172,9 @@ async function launchServices(root, { signal, progress = () => {} } = {}) {
     signal?.throwIfAborted();
     // Recheck the actual saved Redis endpoints after all services acknowledge startup.
     await verifyRedis(root, signal);
+    const finalHealth = await serviceReadiness(ports);
+    const missing = services.filter(service => !finalHealth[service.id] || !acknowledged(root, service.id, request.batch));
+    if (missing.length) throw new Error("Service readiness changed before opening the browser: " + missing.map(service => service.title).join(", ") + ".");
     signal?.throwIfAborted();
     await openFrontend(ports[0][1], root, env);
     return { mode, frontendPort: ports[0][1], ready: true };
@@ -218,7 +221,8 @@ async function runService(id, requested) {
       let spawnFailed = false;
       const interrupt = () => { interruption = true; };
       process.on("SIGINT", interrupt);
-      process.on("SIGTERM", interrupt);
+      // Leave SIGTERM at its default: if the terminal kills the runner, its
+      // lock remains for explicit recovery. Do not trap and ignore SIGTERM.
       child.once("error", () => { spawnFailed = !child.pid; });
       child.once("spawn", () => {
         try { lock.started(child.pid, pending?.batch); console.log("Starting " + service.title); }
@@ -226,7 +230,6 @@ async function runService(id, requested) {
       });
       child.once("close", (code, signal) => {
         process.removeListener("SIGINT", interrupt);
-        process.removeListener("SIGTERM", interrupt);
         resolve({ code, signal, interruption, spawnFailed });
       });
     });

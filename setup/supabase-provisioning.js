@@ -89,7 +89,7 @@ function selectKey(keys, type, id) {
 }
 
 async function provisionSupabase(root, record, config, persistCredentials, {
-  auth, ui, organizations, collectPassword, checkExistingProject,
+  auth, ui, organizations, collectPassword, checkProject,
 } = {}) {
   const api = createSupabaseManagement(auth ?? config.supabaseAccessToken, { signal: ui?.signal });
   const env = process.env;
@@ -246,7 +246,7 @@ async function provisionSupabase(root, record, config, persistCredentials, {
       }
       ui.progress(2, `Checking selected Supabase project ${confirmed.ref}…`);
       await waitUntilReady(api, confirmed.ref, slug, ui.signal);
-      await checkExistingProject?.(confirmed.ref);
+      await checkProject?.(confirmed.ref, true);
       ui.signal.throwIfAborted();
       save({ project: confirmed.ref, name: confirmed.name, region: confirmed.region, adopted: true });
       existingProjectChecked = true;
@@ -308,7 +308,7 @@ async function provisionSupabase(root, record, config, persistCredentials, {
     console.log(`Waiting for Supabase project ${ref} to be ready.`);
     ui?.progress(4, `Waiting for Supabase project ${ref} to be ready…`);
     await waitUntilReady(api, ref, slug, ui?.signal);
-    if (record.state.adopted) await checkExistingProject?.(ref);
+    await checkProject?.(ref, record.state.adopted === true);
   }
   if (!passwordCollected) await collectPassword?.(false);
   ui?.progress(4, `Retrieving API keys for ${ref}…`);

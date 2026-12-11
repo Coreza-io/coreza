@@ -1,4 +1,5 @@
 const { setTimeout: delay } = require("node:timers/promises");
+const { MAX_CREDENTIALS, MAX_CIPHERTEXT_TEXT, MAX_CREDENTIAL_RESPONSE, validateCredentialRows } = require("./supabase-encryption-verification");
 
 const ORIGIN = "https://api.supabase.com";
 const TRANSIENT = new Set([429, 500, 502, 503, 504]);
@@ -79,11 +80,34 @@ function invalidPreflightResponse() {
   return new Error("Unrecognized database preflight response; refusing schema changes.");
 }
 
+async function readBoundedJson(response, limit) {
+  const reader = response.body?.getReader();
+  if (!reader) throw invalidPreflightResponse();
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+      size += value.byteLength;
+      if (size > limit) {
+        const error = new Error("The encrypted credential inventory exceeded the setup response limit.");
+        error.responseTooLarge = true;
+        throw error;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now = Date.now, random = Math.random, signal } = {}) {
   const oauth = auth?.mode === "oauth";
   if (!oauth && !isPersonalAccessToken(auth)) throw new Error("A Supabase personal access token starting with sbp_ is required.");
 
-  async function request(path, { body, readOnly = body === undefined, operation } = {}) {
+  async function request(path, { body, readOnly = body === undefined, operation, maxResponseBytes } = {}) {
     const attempts = readOnly ? MAX_ATTEMPTS : 1;
     const endpoint = ORIGIN + path;
     let refreshed = false;
@@ -102,15 +126,18 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       let response;
       let rows;
       try {
+        const timeout = AbortSignal.timeout(30_000);
         response = await fetchImpl(endpoint, {
           method: body === undefined ? "GET" : "POST",
           redirect: "manual",
           headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
           body: body === undefined ? undefined : JSON.stringify(body),
-          signal: AbortSignal.timeout(30_000),
+          signal: readOnly && signal && AbortSignal.any ? AbortSignal.any([timeout, signal]) : timeout,
         });
-        if (response.ok) rows = await response.json();
+        if (response.ok) rows = maxResponseBytes ? await readBoundedJson(response, maxResponseBytes) : await response.json();
       } catch (error) {
+        if (readOnly) signal?.throwIfAborted();
+        if (error.responseTooLarge) throw error;
         if (error instanceof SyntaxError) {
           if (!operation) throw invalidPreflightResponse();
           throw new Error(`${operation}: Supabase returned invalid JSON.`);
@@ -121,6 +148,7 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
         await sleep(retryDelay(null, attempt, now, random));
         continue;
       }
+      if (readOnly) signal?.throwIfAborted();
 
       if (!response.ok) {
         // The server response may contain SQL or credentials. Report only its status.
@@ -146,9 +174,9 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
     }
   }
 
-  function queryDatabase(ref, query) {
+  function queryDatabase(ref, query, options) {
     if (typeof query !== "string" || !query.trim()) throw new Error("Missing read-only database preflight query.");
-    return request(`/v1/projects/${projectRef(ref)}/database/query/read-only`, { body: { query }, readOnly: true });
+    return request(`/v1/projects/${projectRef(ref)}/database/query/read-only`, { body: { query }, readOnly: true, ...options });
   }
 
   return {
@@ -244,6 +272,33 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
         throw invalidPreflightResponse();
       }
       return state;
+    },
+    async inspectEncryptedCredentials(ref) {
+      // One database statement gives verification a single snapshot. The extra row detects overflow.
+      // Bound field lengths before aggregation and select no plaintext credential fields.
+      const snapshot = await queryDatabase(ref, `
+        WITH encrypted AS (
+          SELECT id, user_id, is_encrypted, enc_version,
+                 CASE WHEN octet_length(key_ref) <= 64 THEN key_ref END AS key_ref,
+                 CASE WHEN octet_length(key_algo) <= 64 THEN key_algo END AS key_algo,
+                 CASE WHEN octet_length(enc_payload::text) <= ${MAX_CIPHERTEXT_TEXT} THEN enc_payload::text END AS enc_payload,
+                 CASE WHEN octet_length(iv::text) <= 64 THEN iv::text END AS iv,
+                 CASE WHEN octet_length(auth_tag::text) <= 64 THEN auth_tag::text END AS auth_tag,
+                 COALESCE(octet_length(enc_payload::text) > ${MAX_CIPHERTEXT_TEXT}, false) AS oversized,
+                 dek_wrapped IS NOT NULL AS wrapped
+          FROM public.user_credentials
+          WHERE is_encrypted IS TRUE OR enc_payload IS NOT NULL OR iv IS NOT NULL OR auth_tag IS NOT NULL
+             OR dek_wrapped IS NOT NULL OR enc_version <> 1 OR key_ref <> 'env:v1'
+          ORDER BY id LIMIT ${MAX_CREDENTIALS + 1}
+        )
+        SELECT NOT pg_catalog.row_security_active('public.user_credentials'::regclass) AS all_rows_visible,
+               COALESCE(jsonb_agg(to_jsonb(encrypted) ORDER BY id), '[]'::jsonb) AS credential_rows
+        FROM encrypted
+      `, { maxResponseBytes: MAX_CREDENTIAL_RESPONSE });
+      if (!Array.isArray(snapshot) || snapshot.length !== 1 || snapshot[0]?.all_rows_visible !== true) {
+        throw new Error("The Supabase setup authorization could not confirm access to all encrypted credential records. Verify its database read access.");
+      }
+      return validateCredentialRows(snapshot[0].credential_rows);
     },
     async hasExistingProjectData(ref) {
       // The public schema and migration ledger are checked by the regular installer preflight.

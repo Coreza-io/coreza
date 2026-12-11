@@ -12,7 +12,8 @@ const { bootstrapManifest, versions: bootstrapVersions } = require("./bootstrap-
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
-const { SUPABASE_CLI, CACHED_SUPABASE_CLI, TOKEN_DASHBOARD, loginWithSupabaseCli, withCliHome } = require("./supabase-cli-auth");
+const { TOKEN_DASHBOARD, loginWithSupabaseCli, runSupabaseCommand } = require("./supabase-cli-auth");
+const { validMasterKey, verifyCredentialKey } = require("./supabase-encryption-verification");
 
 class CorezaSetup {
   constructor(options = {}) {
@@ -33,6 +34,7 @@ class CorezaSetup {
     console.log("==========================================\n");
 
     let releaseLock;
+    let keepLock = false;
     let outcome;
     try {
       const retain = process.env.COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS;
@@ -59,7 +61,7 @@ class CorezaSetup {
       }
       const verifier = createRuntimeVerifier(this.config.projectId, this.config.supabasePublishableKey, this.config.supabaseSecretKey);
       await verifier.verifyKeys();
-      await this.generateEncryptionKey();
+      await this.verifyProjectEncryption(this.config.projectId, initialState);
       const environment = await this.prepareEnvironmentFiles();
       const { assertEnvUnchanged, parseEnv, publishPrivateEnv } = require("./backendEnv");
       const values = new Map(environment.files.map(([file, snapshot, contents]) => {
@@ -73,9 +75,10 @@ class CorezaSetup {
       await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
       await this.acknowledgeOAuth();
       this.ui?.signal.throwIfAborted();
-      delete this.config.supabaseAccessToken;
       this.ui?.progress(4, "Checking schema and publishing local configuration…");
       await verifier.verifyContractAccess();
+      await this.verifyProjectEncryption(this.config.projectId, undefined, false);
+      delete this.config.supabaseAccessToken;
       this.ui?.signal.throwIfAborted();
       for (const [file, snapshot] of environment.files) assertEnvUnchanged(file, snapshot);
       this.recordPhase("publishing");
@@ -90,8 +93,12 @@ class CorezaSetup {
     } catch (error) {
       const message = this.ui?.signal.aborted && !error.cliCleanupFailed ? this.ui.signal.reason.message : error.message;
       const ref = this.config.projectId;
-      outcome = { success: false, message: ref ? `${message} Supabase project: ${ref}.` : message };
-      console.error("\n❌ Setup failed:", message);
+      keepLock = error.cliTreeUnconfirmed === true;
+      const recovery = keepLock ? " The setup lock was kept. Confirm the recorded processes have stopped before clearing it." : "";
+      const migration = error.migrationInterrupted ? " Bootstrap intent is saved. Inspect the schema and migration ledger before retrying." : "";
+      const target = ref ? ` Supabase project ${ref}.` : "";
+      outcome = { success: false, message: message + migration + recovery + target };
+      console.error("\n❌ Setup failed:", outcome.message);
       process.exitCode = 1;
     } finally {
       await this.oauthHandoff?.cancel().catch(() => {});
@@ -105,13 +112,14 @@ class CorezaSetup {
       this.cleanupNpmCache();
       delete this.config.supabaseAccessToken;
       delete this.config.supabaseDbPassword;
+      delete this.config.encryptionKey;
       this.setupLocalSnapshot = undefined;
       this.frontendEnvSnapshot = undefined;
       this.backendEnvSnapshot = undefined;
       this.streamEnvSnapshot = undefined;
       this.loadedExistingCredentials = false;
       closeQuestions();
-      try { releaseLock?.(); } catch {
+      try { if (!keepLock) releaseLock?.(); } catch {
         process.exitCode = 1;
         const message = "Could not release the setup lock. Verify setup has stopped before removing .coreza-setup.lock.";
         console.error(message);
@@ -211,9 +219,9 @@ class CorezaSetup {
       );
     }
 
-    const result = await this.runNpmWithCacheRetry(`${SUPABASE_CLI} --version`);
-    if (result.code !== 0) {
-      throw new Error("Supabase CLI 3.0.0 is unavailable. See the npm error above and check npm/network access.");
+    const result = await runSupabaseCommand(this.projectRoot, "version", ["--version"], { signal: this.ui?.signal });
+    if (result !== 0) {
+      throw new Error("Supabase CLI 3.0.0 is unavailable. Check npm and network access.");
     }
 
     console.log("✅ Prerequisites check passed");
@@ -309,6 +317,9 @@ class CorezaSetup {
       process.env.COREZA_ENCRYPTION_KEY].filter(value => pick(value)));
     if (encryptionKeys.size > 1) throw new Error("Existing service encryption keys disagree. Restore the original shared key before setup.");
     [this.config.encryptionKey] = encryptionKeys;
+    if (this.config.encryptionKey && !validMasterKey(this.config.encryptionKey)) {
+      throw new Error("The configured COREZA_ENCRYPTION_KEY must be a 32-byte base64 key. Restore a valid original key before setup.");
+    }
 
     this.loadedExistingCredentials = true;
   }
@@ -367,9 +378,10 @@ class CorezaSetup {
       }, {
         auth: this.oauth, ui: this.ui, organizations: this.verifiedOrganizations,
         collectPassword: this.ui && (newProject => this.collectDatabasePassword(newProject)),
-        checkExistingProject: async ref => {
-          const state = await this.inspectDatabase(ref, true);
-          if (state.public_objects > 0 || state.history_present) this.verifyDatabaseContract(state, false);
+        checkProject: async (ref, adopted) => {
+          const state = await this.inspectDatabase(ref, adopted);
+          if (adopted && (state.public_objects > 0 || state.history_present)) this.verifyDatabaseContract(state, false);
+          await this.verifyProjectEncryption(ref, state);
         },
       });
       this.provisioning = readProvisioning(this.projectRoot);
@@ -427,7 +439,7 @@ class CorezaSetup {
           this.verifiedOrganizations = login.organizations;
           break;
         } catch (error) {
-          if (error.cliCleanupFailed && this.ui.signal.aborted) throw error;
+          if (error.cliCleanupFailed) throw error;
           this.ui.signal.throwIfAborted();
           console.error(error.message);
           this.ui.progress(1, error.message);
@@ -632,14 +644,39 @@ class CorezaSetup {
     }
   }
 
-  async generateEncryptionKey() {
-    console.log("\n🔐 Setting up encryption key...");
-    if (this.config.encryptionKey) {
-      console.log("✅ Using existing encryption key from environment files.");
+  async verifyProjectEncryption(ref, state, allowInput = true) {
+    const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
+    const unused = state?.public_objects === 0 && state.history_present === false &&
+      state.missing.includes("table:public.user_credentials");
+    const rows = unused ? [] : await management.inspectEncryptedCredentials(ref);
+    const key = this.config.encryptionKey;
+    if (key && verifyCredentialKey(rows, key)) return;
+
+    if (!rows.length && !key && allowInput) {
+      if (!unused) {
+        const label = "No encrypted credentials were found in this project. Generate a new Coreza encryption key?";
+        const approved = this.ui ? await this.ui.ask(label, { kind: "confirm" }) === true
+          : process.stdin.isTTY && process.stdout.isTTY && /^y(es)?$/i.test((await question(`${label} [y/N] `)).trim());
+        if (!approved) throw new Error("Supply COREZA_ENCRYPTION_KEY or approve key generation in interactive setup after confirming the project has no encrypted credentials.");
+      }
+      this.config.encryptionKey = crypto.randomBytes(32).toString("base64");
       return;
     }
-    this.config.encryptionKey = crypto.randomBytes(32).toString("base64");
-    console.log("✅ Encryption key generated");
+
+    const failure = "Restore the original 32-byte base64 COREZA_ENCRYPTION_KEY for this project. If the original key fails, recover the encrypted records before rerunning setup.";
+    if (!allowInput || !rows.length || process.env.COREZA_ENCRYPTION_KEY?.trim() ||
+        (!this.ui && !(process.stdin.isTTY && process.stdout.isTTY))) {
+      throw new Error(failure);
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const retry = key || attempt > 0 ? "Credential verification failed. " : "";
+      const candidate = (await this.ask(`${retry}Enter the original COREZA_ENCRYPTION_KEY for this project (masked): `, true)).trim();
+      if (verifyCredentialKey(rows, candidate)) {
+        this.config.encryptionKey = candidate;
+        return;
+      }
+    }
+    throw new Error(failure);
   }
 
   async prepareEnvironmentFiles() {
@@ -768,27 +805,14 @@ VITE_INACTIVITY_TIMEOUT=600000
     }
   }
 
-  async runOrThrow(label, command, friendlyError, cwd = this.projectRoot) {
+  async runOrThrow(label, operation, args, friendlyError, stage) {
     this.ui?.signal.throwIfAborted();
     const accessToken = this.oauth ? await this.oauth.getAccessToken() : this.config.supabaseAccessToken;
     this.ui?.signal.throwIfAborted();
     console.log(`\n▶  ${label}`);
-    // Force the hosted profile and this invocation's checkout or staged migration directory.
-    const scoped = this.authMode === "cli";
-    const cli = scoped ? CACHED_SUPABASE_CLI : SUPABASE_CLI;
-    const cliCommand = command.replace(SUPABASE_CLI, `${cli} --profile supabase --workdir .`);
-    const run = env => new Promise(resolve => {
-      const child = spawn(cliCommand, {
-        shell: true,
-        cwd,
-        env: { ...env, SUPABASE_ACCESS_TOKEN: accessToken, SUPABASE_DB_PASSWORD: this.config.supabaseDbPassword },
-        // The CLI can include a connection string in failure diagnostics.
-        stdio: "ignore",
-      });
-      child.once("error", () => resolve(null));
-      child.once("close", code => resolve(code));
+    const result = await runSupabaseCommand(this.projectRoot, operation, args, {
+      signal: this.ui?.signal, accessToken, password: this.config.supabaseDbPassword, stage,
     });
-    const result = await (scoped ? withCliHome(run) : run(this.npmEnv));
     if (result !== 0) {
       console.error(`\n❌ ${friendlyError}`);
       throw new Error(`${label} failed${result == null ? "" : ` (exit code ${result})`}`);
@@ -837,14 +861,14 @@ VITE_INACTIVITY_TIMEOUT=600000
       try {
         await this.runOrThrow(
           "Link Supabase project",
-          `${SUPABASE_CLI} link --project-ref ${this.config.projectId}`,
+          "link", ["link", "--project-ref", projectRef(this.config.projectId)],
           "Supabase project linking failed. Check the project ref, access token and connectivity.",
         );
         const linkedRef = fs.readFileSync(path.join(this.projectRoot, "supabase", ".temp", "project-ref"), "utf8").trim();
         if (linkedRef !== this.config.projectId) throw new Error("The linked Supabase project could not be confirmed.");
         await this.runOrThrow(
           "Verify Supabase database connection",
-          `${SUPABASE_CLI} migration list --remote=${linkedRef}`,
+          "list", ["migration", "list", `--remote=${linkedRef}`],
           "Could not connect to the linked database. Check network access or retry with the current database password.",
         );
         this.status.linked = true;
@@ -929,8 +953,16 @@ VITE_INACTIVITY_TIMEOUT=600000
         await this.ui.ask(`Apply the initial Coreza schema to the unused Supabase project ${linkedRef}?`, { kind: "confirm" }) !== true) {
       throw new Error("Setup stopped before applying the Coreza schema.");
     }
-    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-setup-"));
-    try {
+    if (!empty(await this.inspectDatabase())) {
+      throw new Error("Project changed during setup. Rerun setup to inspect the existing project.");
+    }
+    this.retainSupabaseCredentials();
+    this.recordPhase("migration-intent");
+    if (!empty(await this.inspectDatabase())) {
+      this.recordPhase("recovery-required");
+      throw new Error("Project changed after bootstrap intent was recorded. Review docs/SETUP.md before continuing.");
+    }
+    const stage = workDir => {
       const stagedSupabase = path.join(workDir, "supabase");
       const migrationsDir = path.join(stagedSupabase, "migrations");
       const stagedLink = path.join(stagedSupabase, ".temp");
@@ -939,27 +971,20 @@ VITE_INACTIVITY_TIMEOUT=600000
       fs.writeFileSync(path.join(stagedLink, "project-ref"), linkedRef);
       fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
       for (const [name, sql] of manifest.files) fs.writeFileSync(path.join(migrationsDir, name), sql);
-
-      if (!empty(await this.inspectDatabase())) {
-        throw new Error("Project changed during setup. Rerun setup to inspect the existing project.");
-      }
-      this.retainSupabaseCredentials();
-      this.recordPhase("migration-intent");
-      if (!empty(await this.inspectDatabase())) {
-        this.recordPhase("recovery-required");
-        throw new Error("Project changed after bootstrap intent was recorded. Review docs/SETUP.md before continuing.");
-      }
+    };
+    try {
       await this.runOrThrow(
         "Apply current fresh-install schema",
-        `${SUPABASE_CLI} db push --remote=${linkedRef} --yes --skip-vault`,
+        "push", ["db", "push", `--remote=${linkedRef}`, "--yes", "--skip-vault"],
         "Fresh schema application failed. Inspect the database and docs/SETUP.md; verify what applied before retrying.",
-        workDir,
+        stage,
       );
-      this.status.migrated = true;
-      verifyFresh(await this.inspectDatabase(), true);
-    } finally {
-      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch (error) {
+      error.migrationInterrupted = true;
+      throw error;
     }
+    this.status.migrated = true;
+    verifyFresh(await this.inspectDatabase(), true);
   }
 
   async validateSetup() {

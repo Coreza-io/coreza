@@ -129,11 +129,6 @@ shared folders, builds, images, artifacts and cache uploads.
 
 Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` to leave the private file
 untouched for this run. Keep the database password in a password manager.
-If temporary cleanup fails, wait until the setup and CLI login processes
-have stopped, remove the exact directory printed in the error, and revoke
-its named token. For an interrupted setup, follow the setup lock message
-before retrying. Setup recovers private CLI directories whose recorded
-processes have stopped.
 
 During maintenance, values supplied through `SUPABASE_ACCESS_TOKEN` and
 `SUPABASE_DB_PASSWORD` override saved credentials for the same project. To prompt
@@ -162,6 +157,27 @@ also sent as a Bearer token. After schema verification, setup checks frontend
 Auth again and uses a backend-key `HEAD /rest/v1/users?select=id&limit=0` request
 to verify read access without returning user data.
 [Supabase API keys](https://supabase.com/docs/guides/getting-started/api-keys)
+
+### Interrupted CLI commands
+
+CLI login has a five-minute timeout. The version check, project link and
+migration list have three minutes each. The migration push has fifteen minutes.
+These limits apply to CLI, PAT and OAuth setup. Cancel in the wizard or
+interrupt the terminal command to stop the owned CLI process tree. An
+interrupted migration push preserves its local bootstrap intent. Inspect
+the remote schema and ledger before following the setup recovery steps below.
+
+Each CLI command runs with a private, checkout-scoped temporary home. Setup
+removes it after confirming the command stopped and recovers confirmed inactive
+homes on a later run. If the installer reports ambiguous ownership, a surviving
+child, or a cleanup failure, keep the printed directory and any retained
+`.coreza-setup.lock` until you confirm the recorded setup and CLI processes
+have stopped. Then remove only the printed directory and the inactive setup
+lock. On Windows an interrupted tree may require this manual confirmation.
+Revoke the named login token if one was created. Older unmarked
+`coreza-cli-<UUID>` directories may belong to other checkouts. Inspect them
+individually and remove only directories you can identify after all relevant
+setup and CLI processes have stopped.
 
 ### Starting Coreza
 
@@ -297,6 +313,24 @@ no schema or migration-history changes. Compatible projects can proceed to
 service startup. Missing tables, columns, functions, constraints, enabled triggers,
 RLS, grants, the partial schedule-key index or Realtime membership stop setup with a list of missing requirements.
 This catalog check does not exercise application behavior or prove owner isolation.
+
+Have the original 32-byte base64 `COREZA_ENCRYPTION_KEY` available when adopting
+or maintaining a populated Coreza project. Setup checks the backend and
+market-stream configuration for conflicts. If encrypted credentials exist, it
+verifies the original key against every encrypted record before creating missing
+API keys and again before publishing runtime configuration. The wizard and
+interactive terminal mask key entry. For headless setup, supply the original
+key in the environment or restore it to the protected service environment files.
+If the correct key fails or the project has mixed keys, malformed records or
+unsupported formats, recover the original key or compatible records before retrying.
+
+An unused project can receive a new key automatically. For a populated project
+with no encrypted records, use the existing key or explicitly approve generation
+in interactive setup. Headless setup for that project requires a key supplied
+through the environment or the protected runtime files. Verification needs
+Supabase read-only SQL access that can see every credential row. Setup stops
+when it cannot confirm visibility or when the inventory exceeds 256 encrypted
+records or 32 KiB of encoded ciphertext per record.
 
 Upgrade existing projects explicitly before rerunning setup:
 

@@ -7,8 +7,15 @@ values are reused, including the backend encryption key.
 
 ### Connect Supabase in your browser
 
-Set `COREZA_SETUP_OAUTH_BROKER_URL` in your shell to the trusted HTTPS broker
-origin supplied by your Coreza maintainer, then run `node setup/setup.js --wizard`.
+For a single-user local install, register your own Supabase OAuth app with callback
+`http://127.0.0.1:8787/v1/supabase/connect/callback`. Use Node.js 22.13+ and
+privately set `SUPABASE_OAUTH_CLIENT_ID` and `SUPABASE_OAUTH_CLIENT_SECRET` in the
+setup shell. Leave `COREZA_SETUP_OAUTH_BROKER_URL` unset and run
+`node setup/setup.js --wizard`. Setup starts and stops the loopback-only broker;
+no website or hosting is needed. Port 8787 must be free. Use the same app
+credentials for later explicit OAuth maintenance. Do not distribute these secrets.
+Alternatively set `COREZA_SETUP_OAUTH_BROKER_URL` to a trusted hosted HTTPS broker
+origin before launching the wizard.
 Click **Connect Supabase** and authorize Coreza in the system browser. For a new
 project, authorize the organization and all current and future projects. Return
 to the original setup tab without reloading it, then enter and confirm the

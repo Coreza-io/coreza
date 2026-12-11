@@ -1,11 +1,45 @@
 # Coreza Supabase OAuth broker
 
-This setup-only service runs on a POSIX host with Node.js 22.13+ and built-in SQLite. Trading
+This setup-only service runs locally on Windows or POSIX, or on a hosted POSIX
+server, with Node.js 22.13+ and built-in SQLite. Trading
 processes do not use it. It holds the OAuth client secret, exchanges and refreshes
 tokens, and hands them back to the local installer. It never receives the database
 password or project runtime keys.
 
-## Register the apps
+## Single-user local setup
+
+Register your own Supabase Management OAuth app with the exact redirect URL:
+
+```text
+http://127.0.0.1:8787/v1/supabase/connect/callback
+```
+
+Use the same scopes below. Supabase documents HTTP localhost redirects for
+development; acceptance of this exact loopback callback and grant must be
+verified with the registered app. No website or cloud broker is needed. Set
+`SUPABASE_OAUTH_CLIENT_ID` and `SUPABASE_OAUTH_CLIENT_SECRET` privately in the
+setup process environment (not a runtime `.env`, frontend, source or artifact).
+For PowerShell, enter the values without echoing the secret:
+
+```powershell
+$env:SUPABASE_OAUTH_CLIENT_ID = Read-Host "OAuth client ID"
+$secret = Read-Host "OAuth client secret" -AsSecureString
+$env:SUPABASE_OAUTH_CLIENT_SECRET = [System.Net.NetworkCredential]::new("", $secret).Password
+Remove-Variable secret
+Remove-Item Env:COREZA_SETUP_OAUTH_BROKER_URL -ErrorAction SilentlyContinue
+node setup/setup.js --wizard
+```
+
+The installer automatically starts its broker on 127.0.0.1:8787 (must be free),
+authenticates local POST requests with a per-process capability and keeps session
+SQLite data in memory. It stops the broker on completion, failure or parent exit.
+The existing setup-only token retention and refresh logic is unchanged; supply
+the same app credentials for explicit maintenance of a local OAuth installation.
+Normal Coreza startup needs neither the broker nor its credentials. Do not share
+or distribute a local confidential client secret. Hosted mode remains available
+for future public distribution.
+
+## Register the apps for hosted mode
 
 Register separate staging and production apps under Supabase **Organization
 Settings → OAuth Apps**. Configure the authorization-code grant with PKCE S256,

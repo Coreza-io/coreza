@@ -1162,7 +1162,7 @@ test("setup page has five matching navigation steps and renders actual dependenc
 
 test("Windows automatic service recovery detects surviving descendants and orphaned service commands", () => {
   const { windowsServiceProcessesClear } = require("../service-startup");
-  const root = "C:\\Users\\Iceberg\\Desktop\\coreza";
+  const root = "C:\\work\\coreza";
   const record = { pid: 100, childPid: 101 };
   const row = (ProcessId, ParentProcessId, Name, CommandLine) => ({ ProcessId, ParentProcessId, Name, CommandLine });
   const baseline = [

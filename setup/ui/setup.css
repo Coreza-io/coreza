@@ -32,3 +32,12 @@ details { margin-top: 1.5em; font-size: .9rem; }
 #redis-log { margin: .5rem 0; padding-left: 1.25rem; color: #47576a; font-size: .9rem; }
 #redis-log li { padding: .25em 0; }
 #redis-log li:last-child { color: #245b86; font-weight: 650; }
+
+#redis-meter { display: block; width: 100%; height: .65rem; accent-color: #155845; }
+#redis-count { font-size: .85rem; color: #47576a; margin: .4em 0 .8em; }
+#redis-tasks { list-style: none; padding: 0; margin: 0 0 1em; }
+#redis-tasks li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4em 1em; padding: .5em 0; border-bottom: 1px solid #e0e6eb; }
+#redis-tasks span { font-size: .85rem; color: #47576a; }
+#redis-tasks [data-phase="complete"] span { color: #13523f; font-weight: 650; }
+#redis-tasks [data-phase="running"] span { color: #245b86; font-weight: 650; }
+#redis-tasks [data-phase="stopped"] span { color: #a12d2d; font-weight: 650; }

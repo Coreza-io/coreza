@@ -81,8 +81,8 @@ function verifyDockerContainer(profile, container) {
       mapped[0].HostIp !== "127.0.0.1" || mapped[0].HostPort !== String(profile.port) ||
       mounts?.length !== 1 || mounts[0].Type !== "volume" || mounts[0].Name !== profile.volume ||
       mounts[0].Destination !== "/data" || !mounts[0].RW) throw new Error(invalid);
-  return container.State?.Running === true && container.State?.Paused !== true &&
-    container.State?.Restarting !== true;
+  if (typeof container.State?.Running !== "boolean" || container.State.Paused || container.State.Restarting) throw new Error(invalid);
+  return container.State.Running;
 }
 
 async function inspectDocker(profile, signal) {
@@ -191,17 +191,23 @@ async function lockProfile(profile, signal) {
 async function startRedis(endpoint, signal) {
   const profile = profileFor(this.projectRoot, endpoint.options);
   if (!profile) throw new Error(unavailable);
-  await new Promise((resolve, reject) => {
+  const ensureFreePort = () => new Promise((resolve, reject) => {
     const server = net.createServer();
     server.once("error", () => reject(new Error("Managed Redis port occupied. Verify its owner and credentials.")));
     server.listen({ host: "127.0.0.1", port: profile.port, exclusive: true }, () => server.close(resolve));
   });
   signal?.throwIfAborted();
   if (profile.kind === "docker-desktop") {
-    // Recheck the exact container immediately before start. Do not stop or
-    // replace it on failure; an independently authorized start may have raced.
+    // A running container can already own its published port while Redis is
+    // loading the AOF. Wait for that exact container instead of treating its
+    // own port as a conflict. Check a free port only before starting a stopped
+    // container; recheck identity after the port probe.
     if (!await inspectDocker(profile, signal)) {
-      await dockerCommand(profile, ["container", "start", profile.containerId], signal);
+      await ensureFreePort();
+      signal?.throwIfAborted();
+      if (!await inspectDocker(profile, signal)) {
+        await dockerCommand(profile, ["container", "start", profile.containerId], signal);
+      }
     }
     const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
@@ -211,6 +217,8 @@ async function startRedis(endpoint, signal) {
     }
     throw new Error("Managed Docker Redis readiness unverified. Check the approved container; no Coreza services launched.");
   }
+  await ensureFreePort();
+  signal?.throwIfAborted();
   let child;
   try {
     child = spawn(profile.binary, [profile.config], {

@@ -217,7 +217,7 @@ async function provision(root, port, { signal, progress = console.log } = {}) {
     created = true;
     let installed = await findInstalled(root, signal);
     if (!installed) {
-      if (!windows) throw new Error("Install or upgrade Redis to 7.4.12+ using your OS package manager, then rerun setup.");
+      if (!windows) throw new Error("Install or upgrade Redis to 7.4.12+ using your OS package manager, then choose Manual or retry native Redis.");
       progress("Downloading checksum-pinned native Windows Redis…");
       installed = await installWindows(stage, signal, progress);
     }
@@ -263,8 +263,9 @@ async function prepareRedis(root, backend, stream, options = {}) {
     const profile = JSON.parse(privateText(path.join(dir, "profile.json")));
     const kind = provider?.kind || "native";
     if ((profile.kind || "native") === kind && profile.project === fs.realpathSync(root) && profile.port === port &&
-        compatibleVersion(profile.version) && fs.existsSync(path.join(dir, "connection.url"))) {
-      const saved = parseLocal(privateText(path.join(dir, "connection.url")));
+        compatibleVersion(profile.version)) {
+      const connectionFile = path.join(dir, "connection.url");
+      const saved = fs.existsSync(connectionFile) ? parseLocal(privateText(connectionFile)) : local;
       if (!saved || Number(saved.port) !== port || !saved.password) throw new Error("Invalid private Redis connection record.");
       if (!await freePort(port)) {
         const report = await audit(root, saved.href);

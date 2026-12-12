@@ -731,6 +731,10 @@ test("legacy master keys authenticate existing HKDF credentials but cannot seed 
     assert.equal(verifyCredentialKey(rows, legacy), false);
     assert.equal(verifyCredentialKey(rows, legacy, { allowLegacy: true }), true);
     assert.equal(verifyCredentialKey([], legacy, { allowLegacy: true }), false);
+    const oldSpelling = legacy.slice(0, 4) + "!" + legacy.slice(4);
+    assert.equal(isLegacyMasterKey(oldSpelling), true);
+    assert.equal(verifyCredentialKey(rows, oldSpelling, { allowLegacy: true }), true);
+    assert.equal(verifyCredentialKey([], oldSpelling, { allowLegacy: true }), false);
     assert.equal(verifyCredentialKey(rows, randomBytes(length).toString("base64"), { allowLegacy: true }), false);
     const other = await credential(randomBytes(length), 2, false);
     assert.throws(() => verifyCredentialKey([rows[0], other], legacy, { allowLegacy: true }), /mixed keys or corrupted data/);

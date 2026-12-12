@@ -166,12 +166,11 @@ async function inspectRedis(client) {
     // COMMAND INFO only proves availability. DRYRUN also checks command and key permissions.
     const key = `strategy:userId:${randomUUID()}:workflowId:${randomUUID()}:stream`;
     const group = "strategy-group:" + randomUUID();
-    const reply = "md:delivery:" + randomUUID();
     for (const args of [
       ["EXISTS", key], ["XADD", key, "*", "event", "{}"], ["XLEN", key], ["XINFO", "GROUPS", key],
       ["XRANGE", key, "1-0", "1-0"], ["XTRIM", key, "MINID", "1-0"], ["EVALSHA", "0".repeat(40), 1, key],
       ["XGROUP", "CREATE", key, group, "0", "MKSTREAM"], ["XGROUP", "CREATECONSUMER", key, group, "consumer"],
-      ["RPUSH", reply, "ready"], ["EXPIRE", reply, 5], ["BLPOP", reply, 2],
+      ["XGROUP", "DESTROY", key, group],
       ["XREADGROUP", "GROUP", group, "consumer", "BLOCK", 5000, "COUNT", 10, "STREAMS", key, ">"],
       ["XPENDING", key, group], ["XAUTOCLAIM", key, group, "consumer", 60000, "0-0", "COUNT", 10],
       ["XACK", key, group, "1-0"], ["DEL", key], ["EVAL", "return 1", 1, key],

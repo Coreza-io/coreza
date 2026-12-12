@@ -981,3 +981,96 @@ test("fatal Windows npm permission failure retries only once and still fails clo
   await assert.rejects(setup.installDependencies(), /Dependency installation failed for frontend.*Close running Coreza services/);
   assert.equal(calls, 2);
 });
+
+
+test("service lock recovery distinguishes safe, live and uncertain records", () => {
+  const { serviceLockRecoveryState } = require("../service-startup");
+  const owner = { nonce: randomUUID(), pid: 12345, createdAt: Date.now() };
+  const legacy = { ...owner, phase: "started", childPid: 12346, batch: null };
+  const current = { ...owner, version: 2, phase: "prepared", ports: [8000, 8081] };
+  const windows = { platform: "win32", isAlive: () => false };
+  assert.equal(serviceLockRecoveryState(legacy, windows), "uncertain");
+  assert.equal(serviceLockRecoveryState({ ...owner, phase: "starting" }, windows), "uncertain");
+  assert.equal(serviceLockRecoveryState(current, windows), "safe");
+  assert.equal(serviceLockRecoveryState({ ...current, phase: "starting" }, windows), "uncertain");
+  assert.equal(serviceLockRecoveryState({ ...current, phase: "stopped" }, windows), "safe");
+  assert.equal(serviceLockRecoveryState({ ...current, phase: "started", childPid: 12346, batch: null }, windows), "uncertain");
+  assert.equal(serviceLockRecoveryState(legacy, { ...windows, isAlive: pid => pid === 12346 }), "active");
+  assert.equal(serviceLockRecoveryState(legacy, { ...windows, isAlive: pid => pid === 12345 }), "active");
+  assert.equal(serviceLockRecoveryState(legacy, { ...windows, platform: "linux", groupStopped: () => true }), "safe");
+  assert.equal(serviceLockRecoveryState(legacy, { ...windows, platform: "linux", groupStopped: () => false }), "active");
+  assert.equal(serviceLockRecoveryState({ ...legacy, childPid: -1 }, windows), "invalid");
+});
+
+test("stale service lock recovery checks configured and recorded ports and preserves live or changed locks", async t => {
+  const { acquireServiceLock, recoverServiceLock } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-service-recovery-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, ".coreza-service-lock-backend");
+  const deadPid = 2147483647;
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid === deadPid && signal === 0) throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    return realKill(pid, signal);
+  });
+  const owner = { version: 2, nonce: randomUUID(), pid: deadPid, createdAt: Date.now(), phase: "prepared", ports: [8001] };
+  const write = record => fs.writeFileSync(file, JSON.stringify(record));
+  write(owner);
+  const checked = [];
+  const options = { checkPort: async (id, port) => { assert.equal(id, "backend"); checked.push(port); } };
+  await assert.rejects(recoverServiceLock(root, "backend", [8000, 8081], {
+    checkPort: async () => { throw new Error("occupied port"); },
+  }), /occupied port/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), owner);
+  assert.equal(await recoverServiceLock(root, "backend", [8000, 8081], options), true);
+  assert.deepEqual(checked, [8000, 8081, 8001, 8000, 8081, 8001]);
+  assert.equal(fs.existsSync(file), false);
+  const lock = acquireServiceLock(root, "backend", [8000, 8081]);
+  await assert.rejects(recoverServiceLock(root, "backend", [8000, 8081], options), /live or uncertain/);
+  lock.starting();
+  lock.started(process.pid, randomUUID());
+  lock.stopped();
+  lock.release();
+  write({ ...owner, phase: "starting" });
+  await assert.rejects(recoverServiceLock(root, "backend", [8000], options), /Confirm/);
+  assert.equal(fs.existsSync(file), true);
+  await assert.rejects(recoverServiceLock(root, "backend", [8000], {
+    ...options, confirm: async () => { write({ ...owner, nonce: randomUUID(), pid: process.pid }); return true; },
+  }), /live or uncertain/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pid, process.pid);
+  write({ ...owner, phase: "starting" });
+  assert.equal(await recoverServiceLock(root, "backend", [8000], { ...options, confirm: async () => false }).catch(() => false), false);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(await recoverServiceLock(root, "backend", [8000], { ...options, confirm: async () => true }), true);
+  assert.equal(fs.existsSync(file + ".recovery"), false);
+});
+
+test("concurrent stale service recovery cannot remove a replacement lock", async t => {
+  const { acquireServiceLock, recoverServiceLock } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-service-race-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, ".coreza-service-lock-frontend");
+  const deadPid = 2147483647;
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid === deadPid && signal === 0) throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    return realKill(pid, signal);
+  });
+  fs.writeFileSync(file, JSON.stringify({ version: 2, nonce: randomUUID(), pid: deadPid, createdAt: Date.now(), phase: "prepared", ports: [8080] }));
+  let unblock, entered;
+  const paused = new Promise(resolve => { entered = resolve; });
+  const resume = new Promise(resolve => { unblock = resolve; });
+  let count = 0;
+  const first = recoverServiceLock(root, "frontend", [8080], {
+    checkPort: async () => { if (++count === 2) { entered(); await resume; } },
+  });
+  await paused;
+  try {
+    await assert.rejects(recoverServiceLock(root, "frontend", [8080], { checkPort: async () => {} }), /interrupted lock recovery/);
+    assert.throws(() => acquireServiceLock(root, "frontend", [8080]), /startup lock/);
+  } finally { unblock(); }
+  assert.equal(await first, true);
+  const next = acquireServiceLock(root, "frontend", [8080]);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pid, process.pid);
+  next.release();
+});

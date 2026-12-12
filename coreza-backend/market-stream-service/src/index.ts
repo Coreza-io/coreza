@@ -83,10 +83,14 @@ async function startMarketStreamService() {
       const cacheStats = workflowCacheInstance?.getStats() || { size: 0, entries: [] };
       const bufferStats = RedisBuffer.getInstance().getStats();
 
-      let paused = subscriberStats.pausedLiveWorkflows.length > 0;
-      try { marketStreamRoute(); } catch { paused = true; }
-      res.status(paused ? 503 : 200).json({
-        status: paused ? 'delivery_paused' : 'healthy',
+      // A paused individual workflow is not a failed service startup. Allow
+      // the frontend and recovery controls to open while surfacing the pause.
+      let routeAvailable = true;
+      try { marketStreamRoute(); } catch { routeAvailable = false; }
+      res.status(routeAvailable ? 200 : 503).json({
+        status: routeAvailable ? 'healthy' : 'delivery_unavailable',
+        deliveryStatus: !routeAvailable ? 'route_unavailable' :
+          subscriberStats.pausedLiveWorkflows.length ? 'reconciliation_required' : 'available',
         service: 'market-stream-service',
         timestamp: new Date().toISOString(),
         stats: {

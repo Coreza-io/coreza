@@ -18,8 +18,9 @@ services:
       - NODE_ENV=production
       - PORT=8000
       - WEBSOCKET_PORT=8081
-      - REDIS_QUEUE_URL=redis://redis-queue:6379
+      - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:?Set a shared Redis stream URL after reviewing docs/redis.md}
       - DATABASE_URL=${DATABASE_URL}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY}
@@ -36,12 +37,13 @@ services:
       - BACKTEST_HISTORY_ARCHIVE_CLEANUP=${BACKTEST_HISTORY_ARCHIVE_CLEANUP:-false}
       - BACKTEST_HISTORY_RETENTION_DAYS=${BACKTEST_HISTORY_RETENTION_DAYS:-}
     depends_on:
-      redis-queue:
+      redis-durable:
         condition: service_healthy
       redis-cache:
         condition: service_healthy
     networks:
       - coreza-network
+      - redis-private
     volumes:
       - ./logs:/app/logs
       - backtest-history:/app/backtest-history
@@ -74,18 +76,20 @@ services:
     environment:
       - NODE_ENV=production
       - MARKET_STREAM_PORT=8090
-      - REDIS_QUEUE_URL=redis://redis-queue:6379
+      - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:?Set a shared Redis stream URL after reviewing docs/redis.md}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY}
       - COREZA_ENCRYPTION_KEY=${COREZA_ENCRYPTION_KEY}
     depends_on:
-      redis-queue:
+      redis-durable:
         condition: service_healthy
       redis-cache:
         condition: service_healthy
     networks:
       - coreza-network
+      - redis-private
     volumes:
       - ./logs:/app/logs
     healthcheck:
@@ -107,14 +111,18 @@ services:
   # =============================================================================
   # Redis Services
   # =============================================================================
-  # QUEUE REDIS - Latency Critical (NO PERSISTENCE)
-  redis-queue:
-    image: redis:7-alpine
-    container_name: coreza-redis-queue
+  # A distinct service and container leave the old volatile redis-queue running for export.
+  redis-durable:
+    image: redis:7.4.12-alpine
+    container_name: coreza-redis-durable
     restart: unless-stopped
-    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: ["redis-server", "--dir", "/data", "--save", "", "--appendonly", "yes",
+              "--appendfsync", "always", "--no-appendfsync-on-rewrite", "no",
+              "--aof-load-truncated", "no", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-durable-data:/data
     networks:
-      - coreza-network
+      - redis-private
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 30s
@@ -123,14 +131,14 @@ services:
 
   # CACHE REDIS - Medium Latency (Optional Persistence)
   redis-cache:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine
     container_name: coreza-redis-cache
     restart: unless-stopped
     command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy volatile-lru
     volumes:
       - redis-cache-data:/data
     networks:
-      - coreza-network
+      - redis-private
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 30s
@@ -151,13 +159,15 @@ services:
       - "9229:9229"  # Debug port
     environment:
       - NODE_ENV=development
-      - REDIS_QUEUE_URL=redis://redis-queue:6379
+      - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:?Set a shared Redis stream URL after reviewing docs/redis.md}
     depends_on:
-      - redis-queue
+      - redis-durable
       - redis-cache
     networks:
       - coreza-network
+      - redis-private
     volumes:
       - ./coreza-backend/src:/app/coreza-backend/src
       - /app/coreza-backend/node_modules
@@ -257,11 +267,15 @@ services:
 # Networks and Volumes
 # =============================================================================
 networks:
+  redis-private:
+    internal: true
   coreza-network:
     driver: bridge
 
 volumes:
   backtest-history:
+  redis-durable-data:
+    name: ${COREZA_REDIS_QUEUE_VOLUME:?Choose a new or migrated queue volume as described in docs/redis.md}
   redis-cache-data:
   prometheus-data:
   grafana-data:

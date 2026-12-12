@@ -188,7 +188,7 @@ function validateRuntimeEnvs(root, readValues, version = 2, env = process.env) {
     }
     if (needsRedis) {
       const effective = key => (env[key] ?? values[key])?.trim();
-      if ((!effective("REDIS_QUEUE_URL") || !effective("REDIS_CACHE_URL")) && !effective("REDIS_URL")) {
+      if (!effective("REDIS_SENTINEL_HOSTS") && (!effective("REDIS_QUEUE_URL") || !effective("REDIS_CACHE_URL")) && !effective("REDIS_URL")) {
         throw new Error(`Redis queue or cache connection settings are missing in ${file}. ${maintenance}`);
       }
     }

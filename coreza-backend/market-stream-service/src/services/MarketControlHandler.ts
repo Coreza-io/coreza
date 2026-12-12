@@ -7,7 +7,7 @@
 import Redis from "ioredis";
 import { createHash } from "crypto";
 import { Mutex } from "async-mutex";
-import { createRedisPubSub } from "../config/redis";
+import { createRedisPubSub, marketStreamRoute } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { GATEWAY_CONFIGS } from "../marketGateways";
 import { MarketDataGateway } from "./MarketDataGateway";
@@ -308,6 +308,8 @@ export class MarketControlHandler {
     onlyClosedBars?: boolean;
     interval?: string;
     isLive?: boolean;
+    marketRoute?: string;
+    activationId?: string;
     registrationId?: string;
     listenerExpiresAt?: number;
     subscriptionWorkflowId?: string;
@@ -429,11 +431,13 @@ export class MarketControlHandler {
         msg.expiresAt,
         msg.readinessChecks ? () => liveChecks.every(check => check()) : undefined,
         testListener,
+        msg.marketRoute,
+        msg.activationId,
       );
 
       if (msg.requestId && Date.now() < (msg.expiresAt ?? Infinity)) {
         await this.redisPub.set(`md:registration:result:${userId}:${msg.requestId}`,
-          JSON.stringify({ success: true }), "EX", 30);
+          JSON.stringify({ success: true, marketRoute: isLive ? marketStreamRoute() : undefined }), "EX", 30);
       }
 
       console.log(

@@ -7,7 +7,7 @@ import { MarketDataSubscriber } from './services/MarketDataSubscriber';
 import { RedisPubSubSubscriber } from './services/RedisPubSubSubscriber';
 import WorkflowCache from './services/WorkflowCache';
 import { RedisBuffer } from './services/RedisBuffer';
-import { getRedisCache, getRedisQueue } from './config/redis';
+import { getMarketStreamRedis, initializeMarketStream, getRedisQueue, marketStreamRoute, verifyMarketReader } from './config/redis';
 import { startLiveClockChecks } from './utils/liveClockHealth';
 import { redisPublishBreaker } from './utils/redisCircuitBreaker';
 import { runStartupValidation } from './utils/startupValidation';
@@ -28,7 +28,8 @@ async function startMarketStreamService() {
   try {
     // Run startup validation (Redis, Supabase, env vars)
     await runStartupValidation();
-    startLiveClockChecks(getRedisCache);
+    await initializeMarketStream();
+    startLiveClockChecks(getMarketStreamRedis, verifyMarketReader);
 
 
     for (const [gatewayName, gatewayConfig] of Object.entries(GATEWAY_CONFIGS)) {
@@ -82,8 +83,14 @@ async function startMarketStreamService() {
       const cacheStats = workflowCacheInstance?.getStats() || { size: 0, entries: [] };
       const bufferStats = RedisBuffer.getInstance().getStats();
 
-      res.json({
-        status: 'healthy',
+      // A paused individual workflow is not a failed service startup. Allow
+      // the frontend and recovery controls to open while surfacing the pause.
+      let routeAvailable = true;
+      try { marketStreamRoute(); } catch { routeAvailable = false; }
+      res.status(routeAvailable ? 200 : 503).json({
+        status: routeAvailable ? 'healthy' : 'delivery_unavailable',
+        deliveryStatus: !routeAvailable ? 'route_unavailable' :
+          subscriberStats.pausedLiveWorkflows.length ? 'reconciliation_required' : 'available',
         service: 'market-stream-service',
         timestamp: new Date().toISOString(),
         stats: {

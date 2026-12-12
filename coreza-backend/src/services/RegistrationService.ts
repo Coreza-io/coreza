@@ -20,7 +20,7 @@
  */
 
 import { randomUUID } from "crypto";
-import { getRedisQueue, getRedisCache } from "../config/redis";
+import { getRedisQueue, getRedisCache, marketStreamRoute } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import {
   MAX_LISTENERS_PER_USER,
@@ -338,6 +338,7 @@ export class RegistrationService {
     onlyClosedBars?: boolean;
     interval?: string;
     isLive?: boolean;
+    activationId?: string;
     registrationId?: string;
     listenerExpiresAt?: number;
     subscriptionWorkflowId?: string;
@@ -360,6 +361,8 @@ export class RegistrationService {
       onlyClosedBars: params.onlyClosedBars ?? true, // Default to true
       interval: params.interval,
       isLive: params.isLive ?? false,
+      activationId: params.activationId,
+      marketRoute: params.isLive ? marketStreamRoute() : undefined,
       registrationId: params.registrationId,
       listenerExpiresAt: params.listenerExpiresAt,
       subscriptionWorkflowId: params.subscriptionWorkflowId,
@@ -393,6 +396,9 @@ export class RegistrationService {
             await bounded(connection.del(resultKey));
             const result = JSON.parse(raw);
             if (!result.success) throw new Error(result.error || "Listener registration failed");
+            if (params.isLive && result.marketRoute !== marketStreamRoute()) {
+              throw new Error("Market service did not confirm the live Redis route.");
+            }
             return;
           }
           await bounded(new Promise(resolve => setTimeout(resolve, 100)));

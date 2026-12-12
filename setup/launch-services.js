@@ -144,6 +144,13 @@ function portsForService(ports, id) {
   return id === "frontend" ? ports.slice(0, 1) : id === "backend" ? ports.slice(1, 3) : ports.slice(3);
 }
 
+async function prepareRedis(root, options) {
+  const CorezaSetup = require("./setup");
+  const setup = new CorezaSetup();
+  setup.projectRoot = root;
+  await setup.checkAndStartRedis(options);
+}
+
 async function launchServices(root, { signal, progress = () => {} } = {}) {
   const { validateStartup } = require("./setup-state");
   const env = launchEnvironment();
@@ -160,8 +167,8 @@ async function launchServices(root, { signal, progress = () => {} } = {}) {
   const mode = startupMode();
   const executable = mode === "vscode" ? resolveCode() : undefined;
   const editor = mode === "vscode" ? await editorTarget() : undefined;
-  progress("Checking configured Redis queue and cache connections…");
-  await verifyRedis(root, signal);
+  progress("Checking configured Redis connections and market stream capabilities…");
+  await prepareRedis(root, { signal, progress });
   signal?.throwIfAborted();
   if (editor) await ensureBridge(executable, root, env, { signal, progress });
   signal?.throwIfAborted();
@@ -245,7 +252,8 @@ async function runService(id, requested) {
     if (JSON.stringify(portsForService(servicePorts(root), id)) !== JSON.stringify(selected)) {
       throw new Error("Service port configuration changed during startup. Retry with the current configuration.");
     }
-    if (id !== "frontend") await verifyRedis(root, undefined, [id]);
+    if (!requested) await prepareRedis(root, { ids: id === "frontend" ? undefined : [id] });
+    else if (id !== "frontend") await verifyRedis(root, undefined, [id]);
     for (const [name, port] of selected) await ensureFreePort(name, port);
     // A claimed request can be cancelled while Redis/ports are checked. Do
     // not turn a cancelled automatic request into a standalone launch.

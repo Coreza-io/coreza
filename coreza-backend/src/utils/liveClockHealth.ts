@@ -30,7 +30,7 @@ export function liveClocksHealthy(): boolean {
   return false;
 }
 
-export function startLiveClockChecks(getStreamRedis: () => Redis): void {
+export function startLiveClockChecks(getStreamRedis: () => Redis, verify?: (client: Redis) => Promise<void>): void {
   if (!enabled || started) return;
   if (!Number.isFinite(toleranceMs) || toleranceMs < 1 || toleranceMs > 1000) {
     report("invalid_tolerance");
@@ -76,7 +76,10 @@ export function startLiveClockChecks(getStreamRedis: () => Redis): void {
           reject(new Error("Clock probe timed out"));
         }, 1000).unref();
       });
-      if (connection.status === "wait") await Promise.race([connection.connect(), deadline]);
+      if (connection.status === "wait") {
+        await Promise.race([connection.connect(), deadline]);
+        if (verify) await Promise.race([verify(connection), deadline]);
+      }
       const before = Date.now();
       const start = performance.now();
       const [seconds, micros] = (await Promise.race([connection.time(), deadline])).map(Number);

@@ -23,6 +23,7 @@ services:
         fromDatabase:
           name: coreza-redis
           property: connectionString
+      # Opt in to REDIS_MARKET_STREAM_URL on both services only after the checks in docs/redis.md.
       # Fallback for backward compatibility (deprecated, use explicit URLs above)
       - key: REDIS_URL
         fromDatabase:
@@ -71,6 +72,7 @@ services:
         fromDatabase:
           name: coreza-redis
           property: connectionString
+      # Opt in to REDIS_MARKET_STREAM_URL on both services only after the checks in docs/redis.md.
       # Fallback for backward compatibility (deprecated)
       - key: REDIS_URL
         fromDatabase:

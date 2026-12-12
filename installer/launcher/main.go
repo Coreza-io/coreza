@@ -59,7 +59,7 @@ func main() {
 		fail("%v\n\nInstall Node.js 18+ from https://nodejs.org and re-run setup.exe.", err)
 	}
 	if *setupOnly {
-		var args []string
+		args := []string{"--no-start"}
 		if *replaceToken {
 			args = append(args, "--replace-supabase-token")
 		}

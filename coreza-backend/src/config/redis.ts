@@ -9,6 +9,19 @@
  */
 
 import Redis, { RedisOptions } from "ioredis";
+const { marketRole, connectorOptions, sentinelHost, checkEndpoint } = require("../../market-stream-service/redis-market.cjs");
+const market = marketRole(Redis);
+
+export const verifyMarketReader: (client: Redis) => Promise<void> = market.verifyReader;
+export const hasMarketStream: boolean = market.configured;
+export const marketGeneration: () => number = market.generation;
+export const marketStreamRoute: () => string | undefined = market.route;
+export function initializeMarketStream(): Promise<void> {
+  return market.initialize(getRedisQueue);
+}
+export function getMarketStreamRedis(legacy = getRedisCache): Redis {
+  return market.get(legacy);
+}
 
 // ========== SENTINEL CONFIGURATION ==========
 // Environment variables for Redis Sentinel high-availability:
@@ -33,10 +46,7 @@ function parseSentinelConfig(masterEnvVar: string): SentinelConfig {
     return { enabled: false, sentinels: [], masterName: "" };
   }
 
-  const sentinels = sentinelHosts.split(",").map((host) => {
-    const [hostname, port] = host.trim().split(":");
-    return { host: hostname, port: parseInt(port, 10) || 26379 };
-  });
+  const sentinels = sentinelHosts.split(",").map(host => sentinelHost(host));
 
   const masterName =
     process.env[masterEnvVar] ||
@@ -99,7 +109,7 @@ const normalizeRedisInput = (rawValue: string | undefined) => {
     return { url: undefined, hasTlsFlag: false };
   }
 
-  const normalizedValue = rawValue.replace(/%20/g, " ").trim();
+  const normalizedValue = rawValue.replace(/%20(?=--tls(?:\s|$))/g, " ").trim();
   const hasTlsFlag = /(^|\s)--tls(\s|$)/.test(normalizedValue);
   const urlMatch = normalizedValue.match(/(rediss?:\/\/\S+)/);
 
@@ -131,6 +141,7 @@ const getRedisOrThrow = (
     );
   }
 
+  checkEndpoint(resolveResult.url);
   return { redisUrl: resolveResult.url, hasTlsFlag: resolveResult.hasTlsFlag };
 };
 
@@ -203,6 +214,7 @@ const buildSentinelOptions = (
   return {
     ...baseRedisOptions,
     sentinels: sentinelConfig.sentinels,
+    ...connectorOptions(Redis, sentinelConfig),
     name: sentinelConfig.masterName,
     sentinelPassword: sentinelConfig.sentinelPassword,
     password: sentinelConfig.password,
@@ -221,6 +233,7 @@ const buildSentinelOptions = (
             rejectUnauthorized:
               process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== "false",
           },
+          sentinelTLS: { rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== "false" },
           enableTLSForSentinelMode: true,
         }
       : {}),
@@ -278,7 +291,7 @@ export function createRedisInstance(
       ? buildQueueOptions(redisUrl, hasTlsFlag)
       : buildCacheOptions(redisUrl, hasTlsFlag);
 
-  const redis = new Redis(redisUrl, options);
+  const redis = new Redis(redisUrl, { ...options, ...connectorOptions(Redis, checkEndpoint(redisUrl)) });
 
   // Add connection event handlers
   redis.on("connect", () => {
@@ -357,7 +370,8 @@ export function createDedicatedCacheConnection(label: string): Redis {
  * Uses queue options (maxRetriesPerRequest: null, enableOfflineQueue: true)
  * for long-lived blocking operations like XREADGROUP BLOCK.
  */
-export function createDedicatedStreamConnection(label: string): Redis {
+export function createDedicatedStreamConnection(label: string, live = false): Redis {
+  if (live && market.configured) return market.blocking();
   return createRedisInstance("queue", `Stream (${label})`);
 }
 
@@ -374,7 +388,7 @@ export function createActivationRegistryConnection(): Redis {
   if (sentinel.enabled) client = new Redis({ ...buildSentinelOptions(sentinel, bounded), ...bounded });
   else {
     const { redisUrl, hasTlsFlag } = getRedisOrThrow(resolveRedisConfig("REDIS_QUEUE_URL"), "Activation registry");
-    client = new Redis(redisUrl, { ...buildQueueOptions(redisUrl, hasTlsFlag), ...bounded });
+    client = new Redis(redisUrl, { ...buildQueueOptions(redisUrl, hasTlsFlag), ...bounded, ...connectorOptions(Redis, checkEndpoint(redisUrl)) });
   }
   client.on("error", () => { /* Commands report bounded failures without values. */ });
   return client;
@@ -424,6 +438,7 @@ export function getRedisConfigInfo(): {
 }
 
 export async function closeRedis(): Promise<void> {
+  market.close();
   const closePromises: Promise<void>[] = [];
 
   if (redisQueueInstance) {

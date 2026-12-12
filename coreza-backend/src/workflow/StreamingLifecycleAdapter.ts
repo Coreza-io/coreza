@@ -1,6 +1,6 @@
 import { resolveSymbols } from "../brokers/helpers";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { getRedisCache } from "../config/redis";
+import { getRedisCache, getMarketStreamRedis, hasMarketStream } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { createError } from "../middleware/errorHandler";
 import { getSourceMapping, MarketSource } from "../brokers";
@@ -88,12 +88,13 @@ export class StreamingLifecycleAdapter {
   private async clearSessionData(
     userId: string,
     workflowId: string,
+    streaming = false,
   ): Promise<void> {
-    const redis = getRedisCache();
-    // Reporting writes and operational fill streams outlive the runner. Never
-    // destroy an old activation's snapshots or unconsumed fills during handoff.
     await FillSyncWorker.flushWorkflow(userId, workflowId);
-    await redis.del(RedisKeys.strategyStream(userId, workflowId));
+    // A stop request does not prove the writer quiesced. Retain the stream and
+    // order evidence, even when the pending count happens to be zero.
+    if (hasMarketStream && streaming) return;
+    await getRedisCache().del(RedisKeys.strategyStream(userId, workflowId));
     await this.deleteByPattern(RedisKeys.order(userId, workflowId, "*"));
     await this.deleteByPattern(RedisKeys.orderReverse(userId, workflowId, "*"));
   }
@@ -106,7 +107,7 @@ export class StreamingLifecycleAdapter {
     allEdges: WorkflowEdge[],
     executionId?: string,
   ): Promise<string> {
-    await this.clearSessionData(userId, workflowId);
+    await this.clearSessionData(userId, workflowId, true);
     const redis = getRedisCache();
     const nodeValues = ((
       triggerNode as WorkflowNode & {
@@ -328,6 +329,47 @@ export class StreamingLifecycleAdapter {
             : undefined,
       });
 
+      if (hasMarketStream) {
+        if (!executionId) throw new Error("Live Redis requires a fresh activation ID.");
+        // Reuse a fully drained stream on ordinary stop/start, but do not delete
+        // unread or pending input. Replacing the group atomically rejects later
+        // appends/reads from the old activation. Full ownership is L1A-3.
+        const reserved = await getMarketStreamRedis().eval(`
+          local key = KEYS[1]
+          if redis.call('EXISTS', key) ~= 0 then
+            local groups = redis.call('XINFO', 'GROUPS', key)
+            if #groups ~= 1 then return 0 end
+            local group = {}
+            for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
+            if not group.name or not string.match(group.name, '^strategy%-group:') or group.name == ARGV[1] then return 0 end
+            -- An empty PEL alone cannot distinguish an interrupted producer or
+            -- runner from a clean stop. Both lifecycle proofs must exist.
+            local producerStopped = false
+            local runnerStopped = false
+            for _, fields in ipairs(redis.call('XINFO', 'CONSUMERS', key, group.name)) do
+              for i = 1, #fields, 2 do
+                if fields[i] == 'name' then
+                  if fields[i+1] == 'coreza:producer-stopped' then producerStopped = true end
+                  if fields[i+1] == 'coreza:runner-stopped' then runnerStopped = true end
+                end
+              end
+            end
+            if not producerStopped or not runnerStopped then return 0 end
+            local pending = redis.call('XPENDING', key, group.name)
+            local cursor = group['last-delivered-id']
+            if pending[1] ~= 0 or not cursor then return 0 end
+            if cursor ~= '0-0' and #redis.call('XRANGE', key, cursor, cursor) ~= 1 then return 0 end
+            if #redis.call('XRANGE', key, '(' .. cursor, '+', 'COUNT', 1) ~= 0 then return 0 end
+            -- Preserve the key and acknowledged input; initialize a new group at
+            -- the old cursor so acknowledged entries are not replayed.
+            redis.call('XGROUP', 'CREATE', key, ARGV[1], group['last-delivered-id'])
+            redis.call('XGROUP', 'DESTROY', key, group.name)
+            return 1
+          end
+          redis.call('XGROUP', 'CREATE', key, ARGV[1], '0', 'MKSTREAM')
+          return 1`, 1, RedisKeys.strategyStream(userId, workflowId), "strategy-group:" + executionId);
+        if (reserved !== 1) throw new Error("Pending, unread or unverified live stream requires reconciliation before reactivation. See docs/redis.md.");
+      }
       // 3. NOW register the workflow (subscriptions are materialized)
       await RegistrationService.publishRegisterWorkflow({
         readinessChecks: [
@@ -348,6 +390,7 @@ export class StreamingLifecycleAdapter {
         onlyClosedBars: nodeValues.onlyClosedBars ?? true,
         interval: nodeValues.interval,
         isLive: true,
+        activationId: hasMarketStream ? executionId : undefined,
         symbols: symbols,
         streamTypes: streamType,
       });
@@ -488,7 +531,7 @@ export class StreamingLifecycleAdapter {
   ): Promise<void> {
     await RegistrationService.publishUnregisterWorkflow({ userId, workflowId });
     await jobQueue.stopWorkflowRunner(workflowId);
-    await this.clearSessionData(userId, workflowId);
+    await this.clearSessionData(userId, workflowId, true);
   }
 
   private async cleanupWorkflowListeners(
@@ -552,7 +595,9 @@ export class StreamingLifecycleAdapter {
       }
     }
 
-    await OrderOwnerRegistry.cleanupByWorkflow(workflowId);
+    if (!hasMarketStream || !nodes.some(node => classifyTrigger(node) === "streaming")) {
+      await OrderOwnerRegistry.cleanupByWorkflow(workflowId);
+    }
 
     await this.cleanupWorkflowListeners(userId, workflowId);
 
@@ -561,7 +606,7 @@ export class StreamingLifecycleAdapter {
     }
 
     if (!sessionDataCleared) {
-      await this.clearSessionData(userId, workflowId);
+      await this.clearSessionData(userId, workflowId, nodes.some(node => classifyTrigger(node) === "streaming"));
     }
   }
 }

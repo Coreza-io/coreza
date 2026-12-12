@@ -88,12 +88,13 @@ export class StreamingLifecycleAdapter {
   private async clearSessionData(
     userId: string,
     workflowId: string,
+    streaming = false,
   ): Promise<void> {
     await FillSyncWorker.flushWorkflow(userId, workflowId);
     // A stop request does not prove the writer quiesced. Retain the stream and
     // order evidence, even when the pending count happens to be zero.
-    if (hasMarketStream) return;
-    await getMarketStreamRedis().del(RedisKeys.strategyStream(userId, workflowId));
+    if (hasMarketStream && streaming) return;
+    await getRedisCache().del(RedisKeys.strategyStream(userId, workflowId));
     await this.deleteByPattern(RedisKeys.order(userId, workflowId, "*"));
     await this.deleteByPattern(RedisKeys.orderReverse(userId, workflowId, "*"));
   }
@@ -106,7 +107,7 @@ export class StreamingLifecycleAdapter {
     allEdges: WorkflowEdge[],
     executionId?: string,
   ): Promise<string> {
-    await this.clearSessionData(userId, workflowId);
+    await this.clearSessionData(userId, workflowId, true);
     const redis = getRedisCache();
     const nodeValues = ((
       triggerNode as WorkflowNode & {
@@ -330,13 +331,29 @@ export class StreamingLifecycleAdapter {
 
       if (hasMarketStream) {
         if (!executionId) throw new Error("Live Redis requires a fresh activation ID.");
-        // Never attach a new reader to an earlier activation, including an empty
-        // group with unknown continuity. The producer also checks this group on append.
+        // Reuse a fully drained stream on ordinary stop/start, but do not delete
+        // unread or pending input. Replacing the group atomically rejects later
+        // appends/reads from the old activation. Full ownership is L1A-3.
         const reserved = await getMarketStreamRedis().eval(`
-          if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
-          redis.call('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0', 'MKSTREAM')
+          local key = KEYS[1]
+          if redis.call('EXISTS', key) ~= 0 then
+            local groups = redis.call('XINFO', 'GROUPS', key)
+            if #groups ~= 1 then return 0 end
+            local group = {}
+            for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
+            if not group.name or not string.match(group.name, '^strategy%-group:') or group.name == ARGV[1] then return 0 end
+            local pending = redis.call('XPENDING', key, group.name)
+            if pending[1] ~= 0 or not group['last-delivered-id'] then return 0 end
+            if #redis.call('XRANGE', key, '(' .. group['last-delivered-id'], '+', 'COUNT', 1) ~= 0 then return 0 end
+            -- Preserve the key and acknowledged input; initialize a new group at
+            -- the old cursor so acknowledged entries are not replayed.
+            redis.call('XGROUP', 'CREATE', key, ARGV[1], group['last-delivered-id'])
+            redis.call('XGROUP', 'DESTROY', key, group.name)
+            return 1
+          end
+          redis.call('XGROUP', 'CREATE', key, ARGV[1], '0', 'MKSTREAM')
           return 1`, 1, RedisKeys.strategyStream(userId, workflowId), "strategy-group:" + executionId);
-        if (reserved !== 1) throw new Error("Reconcile the retained live stream before reactivation. See docs/redis.md.");
+        if (reserved !== 1) throw new Error("Pending, unread or unverified live stream requires reconciliation before reactivation. See docs/redis.md.");
       }
       // 3. NOW register the workflow (subscriptions are materialized)
       await RegistrationService.publishRegisterWorkflow({
@@ -499,7 +516,7 @@ export class StreamingLifecycleAdapter {
   ): Promise<void> {
     await RegistrationService.publishUnregisterWorkflow({ userId, workflowId });
     await jobQueue.stopWorkflowRunner(workflowId);
-    await this.clearSessionData(userId, workflowId);
+    await this.clearSessionData(userId, workflowId, true);
   }
 
   private async cleanupWorkflowListeners(
@@ -574,7 +591,7 @@ export class StreamingLifecycleAdapter {
     }
 
     if (!sessionDataCleared) {
-      await this.clearSessionData(userId, workflowId);
+      await this.clearSessionData(userId, workflowId, nodes.some(node => classifyTrigger(node) === "streaming"));
     }
   }
 }

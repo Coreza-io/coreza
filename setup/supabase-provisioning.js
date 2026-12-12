@@ -244,7 +244,7 @@ async function provisionSupabase(root, record, config, persistCredentials, {
           confirmed.name !== listed.name || confirmed.region !== listed.region) {
         throw new Error("The selected Supabase project changed. Review the current project in the dashboard.");
       }
-      ui.progress(2, `Checking selected Supabase project ${confirmed.ref}…`);
+      ui.progress(3, `Checking selected Supabase project ${confirmed.ref}…`);
       await waitUntilReady(api, confirmed.ref, slug, ui.signal);
       await checkProject?.(confirmed.ref, true);
       ui.signal.throwIfAborted();

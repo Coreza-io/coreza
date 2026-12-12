@@ -46,7 +46,7 @@ async function startSetupUi() {
   let bootstrap = random();
   const session = random();
   const controller = new AbortController();
-  const status = { step: 1, message: "Preparing Coreza setup…", prompt: null, finished: false };
+  const status = { step: 1, message: "Preparing dependency installation…", dependencyCompleted: 0, prompt: null, finished: false };
   let answer;
   let origin;
   let host;
@@ -137,7 +137,16 @@ async function startSetupUi() {
       status.tokenRevocation ??= { names: [], url };
       status.tokenRevocation.names.push(name);
     },
-    progress(step, message) { status.step = step; status.message = message; },
+    progress(step, message, dependencyCompleted) {
+      if (!Number.isInteger(step) || step < 1 || step > 5) throw new Error("Invalid setup step.");
+      if (dependencyCompleted !== undefined) {
+        if (step !== 1 || !Number.isInteger(dependencyCompleted) ||
+            dependencyCompleted < 0 || dependencyCompleted > 4) throw new Error("Invalid dependency progress.");
+        status.dependencyCompleted = dependencyCompleted;
+      }
+      status.step = step;
+      status.message = message;
+    },
     ask(label, { kind = "text", options, url, placeholder } = {}) {
       controller.signal.throwIfAborted();
       status.prompt = { id: random(), kind, label, options, url, placeholder };

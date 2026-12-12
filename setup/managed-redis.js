@@ -22,7 +22,7 @@ const invalid = "Managed Redis profile or server identity not verified. Check do
 const dockerArgs = ["redis-server", "--bind", "0.0.0.0", "--protected-mode", "yes",
   "--port", "6379", "--dir", "/data", "--aclfile", "/data/users.acl",
   "--appendonly", "yes", "--appendfsync", "always", "--no-appendfsync-on-rewrite", "no",
-  "--aof-load-truncated", "no", "--maxmemory-policy", "noeviction", "--save", ""];
+  "--aof-load-truncated", "no", "--maxmemory-policy", "noeviction"];
 const dockerHost = "npipe:////./pipe/dockerDesktopLinuxEngine";
 
 function windowsProfile(root, options) {
@@ -69,7 +69,8 @@ function verifyDockerContainer(profile, container) {
   const bindings = host?.PortBindings;
   const mapped = bindings?.["6379/tcp"];
   const mounts = container?.Mounts;
-  if (container?.Id !== profile.containerId || container.Image !== profile.imageId ||
+  if (!Number.isInteger(profile.port) || profile.port < 1024 || profile.port > 65535 || profile.port === 6380 ||
+      container?.Id !== profile.containerId || container.Image !== profile.imageId ||
       cfg?.Image !== "redis:" + VERSION + "-alpine" ||
       JSON.stringify(cfg.Cmd) !== JSON.stringify(dockerArgs) ||
       JSON.stringify(cfg.Entrypoint) !== JSON.stringify(["docker-entrypoint.sh"]) ||

@@ -21,7 +21,6 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
   fs.mkdirSync(root);
   fs.mkdirSync(local);
   const originalLocal = process.env.LOCALAPPDATA;
-  const originalPath = process.env.PATH;
   const children = [];
   let client;
   // This is an isolated runner only. Do not probe or alter a user instance.
@@ -49,8 +48,7 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
   }
   try {
     process.env.LOCALAPPDATA = local;
-    process.env.PATH = path.join(process.env.SystemRoot, "System32");
-    const [backend, stream] = await install.prepareRedis(root, {}, {}, { approveInstall: async () => true });
+    const [backend, stream] = await install.prepareRedis(root, {}, {}, { approveInstall: async () => true, findBinary: async () => null });
     assert.deepEqual(backend, stream);
     assert.equal(new URL(backend.REDIS_URL).port, String(port));
     const profile = JSON.parse(install.privateText(path.join(install.profileDirectory(port), "profile.json")));
@@ -70,6 +68,9 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     await client.connect();
     const report = await inspectRedis(client);
     assert.equal(report.candidate, true);
+    assert.equal(report.credentialsConfigured, true);
+    const owner = await require("../windows-redis-identity").windowsConnectionOwner(port, client.connector.stream);
+    assert.equal(owner.pid, children[0].pid);
     assert.equal(report.fsync, "always");
     assert.equal(report.eviction, "noeviction");
     assert.equal(report.capabilities.xautoclaim, true);
@@ -92,6 +93,7 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     client = undefined;
     console.log("Durable stream verified; restarting owned Redis");
     await stopOwned(children[0]);
+    console.log("Owned Windows process terminated; verifying restart and AOF recovery");
     assert.equal((await managed.checkAndStartRedis.call(setup)).started, 1);
     assert.equal(children.length, 2);
     client = openRedis(Redis, backend, "market_stream");
@@ -105,7 +107,6 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     client?.disconnect();
     for (const child of children.reverse()) await stopOwned(child);
     process.env.LOCALAPPDATA = originalLocal;
-    process.env.PATH = originalPath;
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   }
 });

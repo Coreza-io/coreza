@@ -6,10 +6,9 @@ import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { randomUUID } from "crypto";
 import {
-  createActivationRegistryConnection, createDedicatedStreamConnection, getRedisQueue,
+  createDedicatedStreamConnection, getRedisQueue,
   hasMarketStream, marketGeneration, marketStreamRoute, verifyMarketReader,
 } from "../config/redis";
-import { REDIS_CHANNELS } from "../config/redisChannels";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowEngine } from "../engine";
 import { PortfolioManager } from "../simulation/PortfolioManager";
@@ -69,7 +68,6 @@ export class WorkflowRunner {
   private readonly streamKey: string;
   private readonly group: string;
   private readonly generation = hasMarketStream ? marketGeneration() : 0;
-  private readonly deliveryControl = hasMarketStream ? createActivationRegistryConnection() : undefined;
   private readonly executionId: string;
   private running = false;
   private startup?: Promise<void>;
@@ -158,8 +156,6 @@ export class WorkflowRunner {
     if (!hasMarketStream) return;
     await this.streamRedisClient.connect();
     await verifyMarketReader(this.streamRedisClient);
-    await this.deliveryControl!.connect();
-    await this.confirmDelivery();
     const created = await this.streamRedisClient.xgroup("CREATECONSUMER", this.streamKey, this.group, this.consumerName);
     if (created !== 1) throw new Error("Live activation already consumed. Reconcile before restarting.");
     // A previous read may have reached Redis without its reply reaching the runner.
@@ -168,22 +164,14 @@ export class WorkflowRunner {
     if (pending !== 0) throw new Error("Pending live events require reconciliation before starting.");
   }
 
-  // A fresh positive reply is required even for the next item of a batch. Publishing
-  // the request alone proves nothing about producer health or registration continuity.
-  private async confirmDelivery(messageId?: string): Promise<void> {
-    if (!this.deliveryControl) return;
-    const nonce = randomUUID();
+  // Local route continuity only. Full producer gap/admission fencing is L1A-3.
+  private verifyRoute(messageId?: string): void {
+    if (!hasMarketStream) return;
     try {
       marketStreamRoute();
-      const receivers = await this.deliveryControl.publish(REDIS_CHANNELS.controlDelivery, JSON.stringify({
-        userId: this.userId, workflowId: this.workflowId, activationId: this.executionId, nonce,
-      }));
-      if (receivers !== 1) throw new Error();
-      const reply = await this.streamRedisClient.blpop("md:delivery:" + nonce, 2);
-      marketStreamRoute();
-      if (reply?.[1] === this.executionId && this.generation === marketGeneration()) return;
-    } catch { /* Missing, ambiguous or mismatched responses all interrupt admission. */ }
-    if (!this.abortController.signal.aborted) this.recoveryRequired("Producer continuity unverified", messageId);
+      if (this.generation === marketGeneration()) return;
+    } catch { /* Unverified route. */ }
+    this.recoveryRequired("Market Redis route interrupted", messageId);
   }
 
   private recoveryRequired(reason: string, messageId?: string, runId?: string): never {
@@ -276,18 +264,15 @@ export class WorkflowRunner {
         observeStage("stream_read", readStartedAt, readOutcome);
       }
 
-      if (!results?.length) {
-        if (this.running && hasMarketStream) await this.confirmDelivery();
-        continue;
-      }
+      if (this.running) this.verifyRoute();
+      if (!results?.length) continue;
 
       for (const [, messages] of results) {
         const parsed = this.parseAndSortMessages(messages, readTiming);
 
         for (const item of parsed) {
           if (!this.running) break;
-          if (hasMarketStream) await this.confirmDelivery(item.messageId);
-          if (!this.running) break;
+          this.verifyRoute(item.messageId);
           await this.processMessage(item);
         }
       }
@@ -496,7 +481,7 @@ export class WorkflowRunner {
   ): StreamMessageWithSequence[] {
     const parseStartedAt = timingNow();
     // Secondary ordering safety only:
-    // Explicit activations serialize per workflow, legacy routes per ordering domain.
+    // Subscriber ingress serializes per workflow and ordering domain.
     // This sort protects reclaimed/mixed batches and malformed edge cases.
     const parsed = messages.map(([messageId, fields], index) => {
       const rawPayload = this.extractPayload(fields);
@@ -671,7 +656,6 @@ export class WorkflowRunner {
   private async stopRunner(): Promise<void> {
     this.running = false;
     this.abortController.abort();
-    this.deliveryControl?.disconnect();
     if (this.activeMessage) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {

@@ -32,6 +32,59 @@ function assertPrivateSetupFile(file, stat) {
   }
 }
 
+// Only the initial read of the retained setup file may repair permissions.
+// All other credential reads and publication checks remain strict.
+function repairPrivateSetupFile(file, stat, fd) {
+  if (!stat.isFile() || stat.nlink !== 1n) {
+    throw new Error("The setup credential file must be a regular file with no other hard links.");
+  }
+  try {
+    assertPrivateSetupFile(file, stat);
+    return;
+  } catch (error) {
+    if (path.basename(file) !== ".env.setup.local") throw error;
+  }
+
+  const fail = () => new Error("Could not restrict .env.setup.local to your account automatically. Verify its ownership and permissions, then rerun setup.");
+  if (windows) {
+    const repaired = runPrivateFileScript(file, `
+      $ErrorActionPreference = 'Stop'
+      $item = Get-Item -LiteralPath $env:COREZA_SETUP_PRIVATE_TEMP -Force
+      if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
+      $sidType = [System.Security.Principal.SecurityIdentifier]
+      $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+      # Operate on an open handle and deny deletion while changing the DACL.
+      $rights = [System.Security.AccessControl.FileSystemRights]::ReadPermissions -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+      $handle = [System.IO.FileStream]::new($item.FullName, [System.IO.FileMode]::Open, $rights, [System.IO.FileShare]::ReadWrite, 4096, [System.IO.FileOptions]::None)
+      try {
+        $old = $handle.GetAccessControl()
+        if ($old.GetOwner($sidType).Value -ne $sid.Value) { exit 1 }
+        $acl = [System.Security.AccessControl.FileSecurity]::new()
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
+        # Mark the access section modified on the original descriptor so
+        # SetAccessControl replaces the existing explicit and inherited rules.
+        $old.SetSecurityDescriptorBinaryForm($acl.GetSecurityDescriptorBinaryForm(), [System.Security.AccessControl.AccessControlSections]::Access)
+        $handle.SetAccessControl($old)
+      } finally { $handle.Dispose() }
+    `);
+    if (!repaired) throw fail();
+  } else {
+    if (stat.uid !== BigInt(process.getuid()) || fd === undefined) throw fail();
+    try { fs.fchmodSync(fd, 0o600); } catch { throw fail(); }
+  }
+  const updated = fs.fstatSync(fd, { bigint: true });
+  const named = fs.lstatSync(file, { bigint: true });
+  if (!named.isFile() || named.ino !== updated.ino ||
+      (named.dev !== updated.dev && !(windows && named.dev === 0n)) ||
+      updated.ino !== stat.ino || updated.dev !== stat.dev ||
+      updated.nlink !== 1n || named.nlink !== 1n ||
+      updated.mtimeNs !== stat.mtimeNs || updated.size !== stat.size) throw fail();
+  assertPrivateSetupFile(file, updated);
+  console.log("Restricted existing .env.setup.local to the current account.");
+  return updated;
+}
+
 function assertPrivateDirectory(directory) {
   const stat = fs.lstatSync(directory, { bigint: true });
   if (!stat.isDirectory() || fs.realpathSync(directory) !== directory ||
@@ -94,14 +147,14 @@ function readFileSnapshot(file, beforeRead, maxBytes) {
     if (!stat.isFile()) throw new Error("Setup environment files must be regular files.");
     const nonblocking = maxBytes === undefined ? 0 : fs.constants.O_NONBLOCK ?? 0;
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | nonblocking);
-    const opened = fs.fstatSync(fd, { bigint: true });
+    let opened = fs.fstatSync(fd, { bigint: true });
     // Windows lstat may report an unknown device (0) while fstat reports
     // the real volume ID. Still require the same inode and a regular file.
     const deviceMismatch = stat.dev !== opened.dev && !(windows && stat.dev === 0n);
     if (!opened.isFile() || deviceMismatch || stat.ino !== opened.ino) {
       throw new Error("A setup file changed while it was being opened.");
     }
-    beforeRead?.(file, opened);
+    opened = beforeRead?.(file, opened, fd) ?? opened;
     if (maxBytes !== undefined) {
       const bytes = Buffer.alloc(maxBytes + 1);
       let length = 0;
@@ -133,4 +186,4 @@ function syncParentDirectory(file) {
   }
 }
 
-module.exports = { openPrivateTemp, assertPrivateSetupFile, readFileSnapshot, syncParentDirectory, createPrivateDirectory, assertPrivateDirectory };
+module.exports = { openPrivateTemp, assertPrivateSetupFile, repairPrivateSetupFile, readFileSnapshot, syncParentDirectory, createPrivateDirectory, assertPrivateDirectory };

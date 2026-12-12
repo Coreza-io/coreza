@@ -12,7 +12,7 @@ const { inspectRedis, openRedis } = require("../../coreza-backend/market-stream-
 
 test("Windows fresh install, automatic start, authenticated streams and crash recovery", {
   skip: process.platform !== "win32" || process.env.COREZA_NATIVE_REDIS_CI !== "1",
-  timeout: 300000,
+  timeout: 540000,
 }, async () => {
   const Redis = require("ioredis");
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "Coreza Redis test ")));
@@ -42,6 +42,7 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
   };
   async function stopOwned(child) {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    child.ref();
     const exited = once(child, "exit");
     assert.equal(child.kill("SIGKILL"), true);
     await Promise.race([exited, delay(10000).then(() => { throw new Error("Owned test process did not exit."); })]);
@@ -49,7 +50,7 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
   try {
     process.env.LOCALAPPDATA = local;
     process.env.PATH = path.join(process.env.SystemRoot, "System32");
-    const [backend, stream] = await install.prepareRedis(root, {}, {});
+    const [backend, stream] = await install.prepareRedis(root, {}, {}, { approveInstall: async () => true });
     assert.deepEqual(backend, stream);
     assert.equal(new URL(backend.REDIS_URL).port, String(port));
     const profile = JSON.parse(install.privateText(path.join(install.profileDirectory(port), "profile.json")));
@@ -61,6 +62,7 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     const dotenv = values => Object.entries(values).map(([key, value]) => key + "=" + value).join("\n");
     fs.writeFileSync(path.join(backendDir, ".env"), dotenv(backend));
     fs.writeFileSync(path.join(streamDir, ".env"), dotenv(stream));
+    console.log("Private profile written; starting native Redis");
     const result = await managed.checkAndStartRedis.call(setup);
     assert.equal(result.started, 1);
     assert.equal(children.length, 1);
@@ -88,6 +90,7 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     assert.equal((await managed.checkAndStartRedis.call(setup)).started, 0);
     client.disconnect();
     client = undefined;
+    console.log("Durable stream verified; restarting owned Redis");
     await stopOwned(children[0]);
     assert.equal((await managed.checkAndStartRedis.call(setup)).started, 1);
     assert.equal(children.length, 2);

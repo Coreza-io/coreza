@@ -16,3 +16,13 @@ details { margin-top: 1.5em; font-size: .9rem; }
 [hidden] { display: none !important; }
 
 .verification-link { margin-bottom: 1rem; }
+
+#dependency-progress { margin: 1.2em 0 1.5em; }
+#dependency-meter { display: block; width: 100%; height: .65rem; accent-color: #155845; }
+#dependency-count { font-size: .85rem; color: #47576a; margin: .4em 0 .8em; }
+#dependency-tasks { list-style: none; padding: 0; margin: 0; }
+#dependency-tasks li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4em 1em; padding: .5em 0; border-bottom: 1px solid #e0e6eb; }
+#dependency-tasks span { font-size: .85rem; color: #47576a; }
+#dependency-tasks [data-phase="complete"] span { color: #13523f; font-weight: 650; }
+#dependency-tasks [data-phase="running"] span { color: #245b86; font-weight: 650; }
+#dependency-tasks [data-phase="stopped"] span { color: #a12d2d; font-weight: 650; }

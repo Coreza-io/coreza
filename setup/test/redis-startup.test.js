@@ -109,3 +109,16 @@ test("Windows owner must match approved absolute executable, hash and spawned Wi
   assert.throws(() => verifyWindowsOwner(owner, profile, undefined, { ...deps, digest: () => "b".repeat(64) }), /executable mismatch/);
   assert.throws(() => verifyWindowsOwner(null, profile, undefined, deps), /process ID mismatch/);
 });
+
+test("managed Redis requires the loaded ACL to have exactly its approved password", () => {
+  const { verifyManagedAcl } = require("../managed-redis");
+  const { createHash } = require("node:crypto");
+  const password = "fixture-only";
+  const hash = createHash("sha256").update(password).digest("hex");
+  assert.doesNotThrow(() => verifyManagedAcl(["flags", ["on"], "passwords", [hash]], password));
+  assert.throws(() => verifyManagedAcl(["flags", ["on", "nopass"], "passwords", []], password), /authentication mismatch/);
+  assert.throws(() => verifyManagedAcl(["flags", ["off"], "passwords", [hash]], password), /authentication mismatch/);
+  assert.throws(() => verifyManagedAcl(["flags", ["on"], "passwords", [hash, "b".repeat(64)]], password), /authentication mismatch/);
+  assert.throws(() => verifyManagedAcl(["flags", ["on"], "passwords", ["b".repeat(64)]], password), /authentication mismatch/);
+  assert.throws(() => verifyManagedAcl(null, password), /ACL unavailable/);
+});

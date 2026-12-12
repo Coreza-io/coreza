@@ -13,7 +13,7 @@ const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = req
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
 const { TOKEN_DASHBOARD, loginWithSupabaseCli, runSupabaseCommand } = require("./supabase-cli-auth");
-const { validMasterKey, verifyCredentialKey } = require("./supabase-encryption-verification");
+const { validMasterKey, isLegacyMasterKey, verifyCredentialKey } = require("./supabase-encryption-verification");
 
 class CorezaSetup {
   constructor(options = {}) {
@@ -113,6 +113,7 @@ class CorezaSetup {
       delete this.config.supabaseAccessToken;
       delete this.config.supabaseDbPassword;
       delete this.config.encryptionKey;
+      this.legacyEncryptionKeys = undefined;
       this.setupLocalSnapshot = undefined;
       this.frontendEnvSnapshot = undefined;
       this.backendEnvSnapshot = undefined;
@@ -359,6 +360,7 @@ class CorezaSetup {
     ];
     const invalidSources = localKeys.filter(([, value]) => pick(value) && !validMasterKey(value)).map(([source]) => source);
     this.invalidEncryptionKeySources = invalidSources;
+    this.legacyEncryptionKeys = [...new Set(localKeys.map(([, value]) => value).filter(isLegacyMasterKey))];
     if (invalidSources.length) {
       console.warn(`Invalid COREZA_ENCRYPTION_KEY in ${invalidSources.join(" and ")}. Setup will verify the selected project's credential inventory before recovering configuration.`);
     }
@@ -695,7 +697,20 @@ class CorezaSetup {
       state.missing.includes("table:public.user_credentials");
     const rows = unused ? [] : await management.inspectEncryptedCredentials(ref);
     const key = this.config.encryptionKey;
-    if (key && verifyCredentialKey(rows, key)) return;
+    if (key && verifyCredentialKey(rows, key, { allowLegacy: true })) return;
+
+    // A legacy master key is not a new-key candidate. It can only be reused
+    // when the actual stored credential inventory authenticates in full.
+    // Never replace an explicit process override or switch keys at final verification.
+    if (allowInput && rows.length && process.env.COREZA_ENCRYPTION_KEY === undefined) {
+      for (const candidate of this.legacyEncryptionKeys ?? []) {
+        if (verifyCredentialKey(rows, candidate, { allowLegacy: true })) {
+          this.config.encryptionKey = candidate;
+          console.warn("Reusing the authenticated legacy Coreza encryption key. Plan a separate coordinated key rotation to a new 32-byte master key.");
+          return;
+        }
+      }
+    }
 
     if (!rows.length && !key && allowInput) {
       if (!unused || this.invalidEncryptionKeySources?.length) {
@@ -708,7 +723,7 @@ class CorezaSetup {
       return;
     }
 
-    const failure = "Restore the original 32-byte base64 COREZA_ENCRYPTION_KEY for this project. If a legacy key decodes to a different length or the original key fails, recover the encrypted records with the original installation before rerunning setup.";
+    const failure = "Restore the original base64 COREZA_ENCRYPTION_KEY for this project. A legacy key may be reused only if it authenticates every stored credential. If the original key fails, recover the encrypted records with the original installation before rerunning setup.";
     if (!allowInput || !rows.length || process.env.COREZA_ENCRYPTION_KEY?.trim() ||
         (!this.ui && !(process.stdin.isTTY && process.stdout.isTTY))) {
       throw new Error(failure);
@@ -716,8 +731,9 @@ class CorezaSetup {
     for (let attempt = 0; attempt < 3; attempt++) {
       const retry = key || attempt > 0 ? "Credential verification failed. " : "";
       const candidate = (await this.ask(`${retry}Enter the original COREZA_ENCRYPTION_KEY for this project (masked): `, true)).trim();
-      if (verifyCredentialKey(rows, candidate)) {
+      if (verifyCredentialKey(rows, candidate, { allowLegacy: true })) {
         this.config.encryptionKey = candidate;
+        if (!validMasterKey(candidate)) console.warn("Reusing the authenticated legacy Coreza encryption key. Plan a separate coordinated key rotation to a new 32-byte master key.");
         return;
       }
     }

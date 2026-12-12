@@ -658,6 +658,7 @@ export class WorkflowRunner {
 
   private async stopRunner(): Promise<void> {
     const wasRunning = this.running;
+    const hadActiveMessage = !!this.activeMessage;
     this.running = false;
     this.abortController.abort();
     if (this.activeMessage) {
@@ -677,7 +678,9 @@ export class WorkflowRunner {
     // One lifecycle write, not a per-event handshake. Only a settled, normally
     // stopped runner may attest its side of the group handoff. A failed write
     // leaves reactivation conservative; the group and all input are retained.
-    if (hasMarketStream && wasRunning && !this.interrupted && !this.stopIncomplete) {
+    // Aborting an active execution may leave uncertain external effects even
+    // if a terminal run record is subsequently written. Do not attest that stop.
+    if (hasMarketStream && wasRunning && !hadActiveMessage && !this.interrupted && !this.stopIncomplete) {
       try {
         this.verifyRoute();
         await getMarketStreamRedis().xgroup("CREATECONSUMER", this.streamKey, this.group, "coreza:runner-stopped");

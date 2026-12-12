@@ -75,6 +75,9 @@ const conflictingFixtureDispositions = [...offered].filter(id =>
   [appendedFixtures, retired, deliveryFailed].filter(stage => stage.has(id)).length > 1);
 const unreadAcks = excluding(acked, delivered);
 const undeliveredDispositions = excluding(new Set([...outcomes, ...invalid, ...duplicates]), delivered);
+const pendingWithoutDelivery = excluding(pendingAfter, delivered);
+// Publication requires evidence of a recorded outcome, including carried-in pending entries.
+const historyWithoutOutcome = excluding(new Set([...published, ...awaitingPublication]), id => outcomes.has(id));
 const ackedWithoutDisposition = excluding(acked, terminal);
 const ackedWithoutHistoryStatus = [...acked].filter(id => outcomes.has(id) && !publicationCovered(id));
 const inconsistentStartBacklog = [...unreadBefore].filter(id => pendingBefore.has(id));
@@ -83,7 +86,8 @@ const inconsistentFinalBacklog = [...entries].filter(id =>
 const conflictingHistoryStatus = [...published].filter(id => awaitingPublication.has(id));
 
 const discrepancies = { inconsistentAppends, unaccountedOffered, unknownFixtureIds, conflictingFixtureDispositions,
-  unknownEntries, unaccountedEntries, unreadAcks, undeliveredDispositions, ackedWithoutDisposition,
+  unknownEntries, unaccountedEntries, unreadAcks, undeliveredDispositions, pendingWithoutDelivery,
+  historyWithoutOutcome, ackedWithoutDisposition,
   ackedWithoutHistoryStatus, inconsistentStartBacklog, inconsistentFinalBacklog, conflictingHistoryStatus,
   repeatedOutcomes: repeated(capture.outcomes), repeatedAcks: repeated(capture.acked) };
 console.log(JSON.stringify({

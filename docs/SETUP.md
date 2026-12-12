@@ -122,6 +122,31 @@ use Advanced for a manually created project or explicitly provide a suitable PAT
 after reviewing its access. The provider documents [PAT permissions](https://supabase.com/docs/guides/platform/personal-access-tokens)
 and the [Management API](https://supabase.com/docs/reference/api/introduction).
 
+For an existing project, Advanced setup checks the selected project's
+read-only SQL endpoint, database contract, migration history and (when present)
+encrypted credential inventory before requesting runtime credentials. A successful
+browser login or organization listing alone is not sufficient. The Management
+API [read-only query endpoint](https://supabase.com/docs/reference/api/v1-read-only-query)
+requires the fine-grained PAT permission `database_read` (Database read) or
+OAuth scope `database:read`, and access to the selected project. The account
+role must also permit the required reads.
+
+On HTTP 401 or 403, the interactive existing-project wizard offers up to two
+recovery attempts: sign in again using the correct account (when using CLI
+login), enter a new PAT in masked input, or stop. The project reference,
+existing runtime keys, database password and encryption key are retained.
+A PAT must be scoped to the same project and have any additional permissions
+required for CLI linking and setup. Only known permission identifiers from
+provider error responses are displayed; raw error bodies are never shown.
+Revoke any CLI-generated tokens named in the wizard after setup or failure.
+
+Explicit process PATs, OAuth grants, unattended runs and automatic provisioning
+do not switch authorization silently. For these modes, or if authorization
+changes later during setup, correct the token/role and rerun with the same
+project. No database privilege, RLS or encryption check is bypassed. A 403
+without permission identifiers may still mean project scope, role or database
+access is insufficient; retrying does not grant missing privileges.
+
 The browser wizard is the recommended interactive installer. Terminal automatic
 provisioning remains explicit; cross-platform and restart verification remain
 release gates. See the [release gates](plans/supabase-automated-setup-remaining-phases.md#9-verification-and-release-gates).

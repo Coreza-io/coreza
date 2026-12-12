@@ -46,12 +46,16 @@ class CorezaSetup {
       if (this.options.wizard) {
         this.ui = await require("./setup-ui").startSetupUi();
       }
+      releaseLock.markPhase("work");
       await this.checkPrerequisites();
       await this.installDependencies();
       this.installation = readSetupState(this.projectRoot);
       this.provisioning = readProvisioning(this.projectRoot);
       await this.configureSupabase();
       this.ui?.signal.throwIfAborted();
+      // Configuration/authentication has returned and its child commands stopped.
+      // The next checks only read Supabase and local configuration.
+      releaseLock.markPhase("quiescent");
       this.ui?.progress(4, "Verifying the selected database and API keys…");
       const initialState = await this.inspectDatabase();
       if (this.provisioning.state?.project && !this.provisioning.state.adopted && !this.installation.state &&
@@ -62,6 +66,7 @@ class CorezaSetup {
       const verifier = createRuntimeVerifier(this.config.projectId, this.config.supabasePublishableKey, this.config.supabaseSecretKey);
       await verifier.verifyKeys();
       await this.verifyProjectEncryption(this.config.projectId, initialState);
+      releaseLock.markPhase("work");
       const environment = await this.prepareEnvironmentFiles();
       const { assertEnvUnchanged, parseEnv, publishPrivateEnv } = require("./backendEnv");
       const values = new Map(environment.files.map(([file, snapshot, contents]) => {
@@ -120,7 +125,12 @@ class CorezaSetup {
       this.streamEnvSnapshot = undefined;
       this.loadedExistingCredentials = false;
       closeQuestions();
-      try { if (!keepLock) releaseLock?.(); } catch {
+      try {
+        if (!keepLock && releaseLock) {
+          releaseLock.markPhase("quiescent");
+          releaseLock();
+        }
+      } catch {
         process.exitCode = 1;
         const message = "Could not release the setup lock. Verify setup has stopped before removing .coreza-setup.lock.";
         console.error(message);
@@ -159,10 +169,21 @@ class CorezaSetup {
 
     for (const [name, cwd] of targets) {
       console.log(`Installing ${name} dependencies...`);
-      const result = await this.runNpmWithCacheRetry("npm install", cwd);
+      let result = await this.runNpmWithCacheRetry("npm install", cwd);
+      if (process.platform === "win32" && result.code !== 0 && result.permissionError && !result.signal) {
+        console.warn(`npm encountered a Windows file access error for ${name}. Retrying once; close any running Coreza services or programs holding dependency files.`);
+        this.ui?.signal.throwIfAborted();
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        this.ui?.signal.throwIfAborted();
+        result = await this.runNpmWithCacheRetry("npm install", cwd);
+      }
+      if (result.code === 0 && result.cleanupPermissionWarning) {
+        console.warn(`npm installed ${name} successfully but Windows could not remove some old dependency files. Close running services before reinstalling if this recurs.`);
+      }
       if (result.code !== 0) {
         const status = result.signal ? `signal ${result.signal}` : `exit code ${result.code}`;
-        throw new Error(`Dependency installation failed for ${name} (npm ${status}). See the npm error above.`);
+        const hint = result.permissionError ? " Close running Coreza services and any programs holding dependency files, then retry. Check filesystem permissions if it persists." : "";
+        throw new Error(`Dependency installation failed for ${name} (npm ${status}).${hint} See the npm error above.`);
       }
     }
     console.log("✅ Dependencies installed successfully");
@@ -229,7 +250,9 @@ class CorezaSetup {
         const cacheFileMissing =
           /npm (?:error|ERR!) code ENOENT\b/i.test(stderrTail) &&
           /npm (?:error|ERR!) (?:path|enoent) [^\r\n]*[\\/]_cacache[\\/]/i.test(stderrTail);
-        resolve({ code, signal, cacheFileMissing });
+        const permissionError = /npm (?:error|ERR!) code (?:EPERM|EBUSY|EACCES)\\b/i.test(stderrTail);
+        const cleanupPermissionWarning = /npm warn cleanup/i.test(stderrTail) && /\\b(?:EPERM|EBUSY|EACCES)\\b/i.test(stderrTail);
+        resolve({ code, signal, cacheFileMissing, permissionError, cleanupPermissionWarning });
       });
     });
   }

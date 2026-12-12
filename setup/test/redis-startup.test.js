@@ -6,7 +6,7 @@ const dns = require("node:dns").promises;
 const { EventEmitter } = require("node:events");
 const { checkEndpoint, destination, compatibleVersion, streamIdentity, redisOptions, connectorOptions } =
   require("../../coreza-backend/market-stream-service/redis-market.cjs");
-const { checkAndStartRedis, startRedisInstances } = require("../managed-redis");
+const { checkAndStartRedis, startRedisInstances, verifyDockerContainer, dockerArgs } = require("../managed-redis");
 
 test("Compose requires one shared stream and retains a separate migration target", () => {
   const compose = fs.readFileSync(path.join(__dirname, "../../docker-compose.yml"), "utf8");
@@ -66,4 +66,23 @@ test("no-start, reachable and offline external endpoints never start a local pro
   assert.equal(result.started, 0);
   FakeRedis.prototype.connect = async () => { throw new Error("offline"); };
   await assert.rejects(startRedisInstances.call(setup, [endpoint]), /unavailable/);
+});
+
+// Pure inspect fixture: no Docker process, Redis connection or actual service.
+test("approved Windows Docker container must match exact identity, loopback port and persistent volume", () => {
+  const profile = { containerId: "a".repeat(64), imageId: "sha256:" + "b".repeat(64), volume: "coreza-fixture", port: 6381 };
+  const container = {
+    Id: profile.containerId, Image: profile.imageId,
+    Config: { Image: "redis:7.4.12-alpine", Cmd: dockerArgs, Entrypoint: ["docker-entrypoint.sh"], Labels: { "com.coreza.managed-redis": "true" } },
+    HostConfig: { NetworkMode: "default", PortBindings: { "6379/tcp": [{ HostIp: "127.0.0.1", HostPort: "6381" }] } },
+    Mounts: [{ Type: "volume", Name: profile.volume, Destination: "/data", RW: true }],
+    State: { Running: false },
+  };
+  assert.equal(verifyDockerContainer(profile, container), false);
+  assert.equal(verifyDockerContainer(profile, { ...container, State: { Running: true } }), true);
+  assert.throws(() => verifyDockerContainer(profile, { ...container, Id: "c".repeat(64) }));
+  assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, Privileged: true } }));
+  assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, PortBindings: { "6379/tcp": [{ HostIp: "0.0.0.0", HostPort: "6381" }] } } }));
+  assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, PortBindings: { "6379/tcp": [{ HostIp: "127.0.0.1", HostPort: "6380" }] } } }));
+  assert.throws(() => verifyDockerContainer(profile, { ...container, Mounts: [] }));
 });

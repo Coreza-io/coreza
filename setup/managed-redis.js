@@ -121,7 +121,7 @@ async function probe(endpoint, profile, pid) {
     return true;
   }
   try {
-    const timeout = process.platform === "win32" && profile && !["docker-desktop", "wsl"].includes(profile.kind) ? 25000 : 5000;
+    const timeout = process.platform === "win32" && profile && !["docker-desktop", "wsl"].includes(profile.kind) ? 35000 : 5000;
     return await Promise.race([inspect(), new Promise((resolve, reject) => { timer = setTimeout(() => {
       deadline.abort();
       if (profile && client.status === "ready") reject(identityError("connected Redis verification timed out"));
@@ -175,7 +175,7 @@ async function startRedis(endpoint, signal) {
     exitReason = Number.isInteger(code) ? "exit code " + code : signal === "SIGTERM" || signal === "SIGKILL" ? signal : "process exited";
   });
   child.unref();
-  const deadline = Date.now() + (process.platform === "win32" ? 30000 : 15000);
+  const deadline = Date.now() + (process.platform === "win32" ? 45000 : 15000);
   try {
     while (child.pid && !exited && Date.now() < deadline) {
       await delay(200, undefined, { signal });

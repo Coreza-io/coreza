@@ -23,6 +23,16 @@ function validMasterKey(value) {
   return valid;
 }
 
+// Older runtime releases accepted any nonempty canonical Base64 master
+// material and used HKDF to derive the AES key. This is a recovery-only
+// candidate: it must authenticate a nonempty inventory, never a fresh key.
+function isLegacyMasterKey(value) {
+  const key = decodeBase64(value, 128);
+  const valid = !!key?.length && key.length !== 32;
+  key?.fill(0);
+  return valid;
+}
+
 function decodeTripletField(value, limit) {
   if (typeof value !== "string" || value.length > limit) return undefined;
   if (value.startsWith("\\x")) {
@@ -74,10 +84,10 @@ function authenticates(row, master) {
   }
 }
 
-function verifyCredentialKey(rows, value) {
+function verifyCredentialKey(rows, value, { allowLegacy = false } = {}) {
   const master = decodeBase64(value, 128);
   try {
-    if (master?.length !== 32) return false;
+    if (master?.length !== 32 && !(allowLegacy && rows.length > 0 && master?.length)) return false;
     let verified = 0;
     for (const row of rows) {
       if (authenticates(row, master)) verified++;
@@ -93,5 +103,5 @@ function verifyCredentialKey(rows, value) {
 
 module.exports = {
   MAX_CREDENTIALS, MAX_CIPHERTEXT_TEXT, MAX_CREDENTIAL_RESPONSE,
-  validateCredentialRows, validMasterKey, verifyCredentialKey,
+  validateCredentialRows, validMasterKey, isLegacyMasterKey, verifyCredentialKey,
 };

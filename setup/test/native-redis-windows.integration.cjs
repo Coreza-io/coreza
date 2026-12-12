@@ -15,8 +15,10 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
   timeout: 300000,
 }, async () => {
   const Redis = require("ioredis");
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "Coreza Redis test ")));
-  const local = path.join(root, "local");
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "Coreza Redis test ")));
+  const root = path.join(base, "project");
+  const local = path.join(base, "local");
+  fs.mkdirSync(root);
   fs.mkdirSync(local);
   const originalLocal = process.env.LOCALAPPDATA;
   const originalPath = process.env.PATH;
@@ -101,6 +103,6 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     for (const child of children.reverse()) await stopOwned(child);
     process.env.LOCALAPPDATA = originalLocal;
     process.env.PATH = originalPath;
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   }
 });

@@ -578,11 +578,17 @@ runner with a recorded pre-spawn or confirmed-stopped phase can be recovered
 automatically after checking the current and recorded service ports. On POSIX,
 a dead runner and npm child with a stopped owned process group can also be
 recovered. A live runner/child, occupied port, malformed record or unconfirmed
-process query blocks recovery. Windows cannot prove that a dead wrapper has no
-orphaned descendants. For such legacy or uncertain locks, the interactive
-wizard or terminal asks you to confirm that every previous service process and
-descendant has stopped; only then does setup recheck the lock and ports and
-remove it. Unattended runs do not assume that confirmation. If a lock recovery
+process query blocks recovery. For legacy or uncertain Windows locks, setup
+automatically inspects the local process inventory using a bounded CIM query.
+It checks surviving parent links and potential orphaned Node/npm/Vite/tsx/ts-node
+service commands, then repeats the process and port checks under the recovery
+guard before removing the unchanged stale lock. No approval prompt is shown.
+This is a conservative process inventory check, not an OS-level guarantee that
+all possible descendants are gone. If the scan is unavailable or finds a
+possible surviving process (including a potentially unrelated service command),
+setup preserves the lock and asks you to close old service terminals and retry.
+Uncertain non-Windows pre-spawn records remain blocked. No process is killed
+automatically. If a lock recovery
 itself was interrupted, inspect the exact .coreza-service-lock-<service>.recovery
 file and confirm recovery processes have stopped before manually removing it.
 No unrelated process is terminated, and locks coordinate installer-managed

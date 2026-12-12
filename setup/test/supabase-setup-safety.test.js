@@ -593,7 +593,7 @@ test("reinstall repairs only an owned regular retained setup file, preserves byt
   fs.writeFileSync(file, contents);
   if (process.platform === "win32") {
     // Ensure inheritance is enabled even when the CI temp directory is private.
-    const script = `$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath $env:COREZA_TEST_FILE; $acl.SetAccessRuleProtection($false, $false); Set-Acl -LiteralPath $env:COREZA_TEST_FILE -AclObject $acl`;
+    const script = `$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath $env:COREZA_TEST_FILE; $acl.SetOwner([System.Security.Principal.WindowsIdentity]::GetCurrent().User); $acl.SetAccessRuleProtection($false, $false); Set-Acl -LiteralPath $env:COREZA_TEST_FILE -AclObject $acl`;
     const result = require("node:child_process").spawnSync(
       path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe"),
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
@@ -614,6 +614,15 @@ test("reinstall repairs only an owned regular retained setup file, preserves byt
   const alias = path.join(root, "alias");
   fs.linkSync(file, alias);
   assert.throws(() => readFileSnapshot(file, repairPrivateSetupFile), /hard links/);
+  assert.throws(() => readFileSnapshot(file, assertPrivateSetupFile), /hard links/);
+  fs.unlinkSync(alias);
+  if (process.platform !== "win32") {
+    const target = path.join(root, "target");
+    fs.renameSync(file, target);
+    fs.symlinkSync(target, file);
+    assert.throws(() => readFileSnapshot(file, repairPrivateSetupFile), /regular files/);
+    assert.equal(fs.readFileSync(target, "utf8"), contents);
+  }
 });
 
 test("reinstall invalid local keys defer to credential inventory, preserve valid originals, and never silently rotate", async t => {
@@ -670,6 +679,25 @@ test("reinstall invalid local keys defer to credential inventory, preserve valid
   assert.notEqual(denied.config.encryptionKey, key);
   assert.equal(fs.readFileSync(backendFile, "utf8"), "COREZA_ENCRYPTION_KEY=legacy-invalid\n");
   assert.throws(() => load(key, wrong), /valid service encryption keys disagree/);
-  process.env.COREZA_ENCRYPTION_KEY = "bad-override";
-  assert.throws(() => load("legacy-invalid", key), /process environment/);
+  const equivalent = key.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+  const sameKey = load(key, equivalent);
+  assert.equal(sameKey.config.encryptionKey, key);
+  process.env.COREZA_ENCRYPTION_KEY = equivalent;
+  assert.equal(load(key, equivalent).config.encryptionKey, equivalent);
+  for (const override of ["bad-override", "", "   "]) {
+    process.env.COREZA_ENCRYPTION_KEY = override;
+    assert.throws(() => load("legacy-invalid", key), /process environment/);
+  }
+  delete process.env.COREZA_ENCRYPTION_KEY;
+  if (process.platform !== "win32") {
+    const setupFile = path.join(root, ".env.setup.local");
+    fs.writeFileSync(setupFile, "# synthetic fixture\n", { mode: 0o644 });
+    fs.chmodSync(setupFile, 0o644);
+    const optedOut = new CorezaSetup();
+    optedOut.projectRoot = root;
+    optedOut.provisioning = {};
+    optedOut.retainCredentials = false;
+    assert.throws(() => optedOut.loadExistingCredentials(), /Restrict/);
+    assert.equal(fs.statSync(setupFile).mode & 0o777, 0o644);
+  }
 });

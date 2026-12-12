@@ -4,7 +4,9 @@ Set the existing `LOG_LEVEL=debug` in the API and market-stream service, then re
 both. This enables application logging and latency diagnostics together; there is
 no separate timing-enable setting. Metrics use the existing Prometheus scrape
 endpoints. Unset/non-debug log levels keep both logging and timing observations off;
-collection requires no additional network calls. One correlation generation is
+collection adds no broker API calls. Optional clock verification adds periodic
+Redis `TIME` probes on dedicated connections outside the event execution path;
+these probes do not run with `LOG_LEVEL=silent`. One correlation generation is
 allocated per gateway, alongside the existing sequence/domain.
 
 ## Measurements
@@ -201,11 +203,18 @@ these arrays, using empty arrays for observed empty stages.
   `acked`, `published` and `awaitingPublication`.
 
 Record `acked` for successful ACK replies and `outcomes` for recorded terminal
-outcomes (`outcomeRecorded: true`). Include each observation in those two arrays
-so the helper can detect repeats. Use `retired` and `deliveryFailed` for final
-dispositions without an append. Record duplicates, invalid events and pending
-publication only when there is evidence for the disposition. The helper reports
-unmatched IDs, repeats and conflicting dispositions and exits nonzero for discrepancies.
+outcomes (`outcomeRecorded: true`). Include each terminal-outcome and successful
+ACK observation in those two arrays so the helper can detect repeats. Multiple
+read/reclaim attempts for the same entry are allowed. Use `retired` and
+`deliveryFailed` for final dispositions without an append. Record duplicates,
+invalid events and pending publication only when there is evidence for the
+disposition. Each `pendingAfter` entry must have delivery evidence (`read`,
+`reclaimed` or `pendingBefore`). Each `published` or `awaitingPublication` entry
+must have recorded-outcome evidence in `outcomes`; for carried-in pending entries,
+include an already recorded outcome once if supported by pre-capture evidence.
+Do not include publication for entries ACKed before the capture that are outside
+its entry universe. The helper reports unmatched IDs, missing delivery/outcome
+evidence, repeats and conflicting dispositions and exits nonzero for discrepancies.
 This accounts for evidence within the capture.
 Durability and safe replay require the separate L1 validation.
 

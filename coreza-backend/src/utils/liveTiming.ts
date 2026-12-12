@@ -116,6 +116,7 @@ export function countLive(stage: string, outcome: string): void {
   try { liveEvents.inc({ stage, outcome }); } catch { /* Observer isolation. */ }
 }
 export function countOrderHttp(labels: Record<(typeof brokerHttpLabels)[number], string>): void {
+  if (!LIVE_TIMING_ENABLED) return;
   try { orderHttpRequests.inc(labels); } catch { /* Observer isolation. */ }
 }
 export function observeStage(stage: string, startedAt: number, outcome = "success"): void {

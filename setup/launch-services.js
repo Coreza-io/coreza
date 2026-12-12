@@ -6,7 +6,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { editorTarget, ensureBridge } = require("./vscode-terminal-bridge");
 const { processIdentity, groupStopped } = require("./supabase-cli-home");
 const { stopTree, waitForGroup } = require("./setup-child-process");
-const { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, verifyRedis, waitForServices, acknowledged, serviceReadiness } = require("./service-startup");
+const { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, recoverServiceLock, verifyRedis, waitForServices, acknowledged, serviceReadiness } = require("./service-startup");
 
 const services = [
   { id: "frontend", title: "Coreza Frontend", directory: "." },
@@ -140,13 +140,32 @@ async function openFrontend(port, root, env) {
   }
 }
 
-async function launchServices(root, { signal, progress = () => {} } = {}) {
+function portsForService(ports, id) {
+  return id === "frontend" ? ports.slice(0, 1) : id === "backend" ? ports.slice(1, 3) : ports.slice(3);
+}
+
+async function confirmStoppedInTerminal(id, details) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
+  const { question, closeQuestions } = require("./setup-secrets");
+  try {
+    return /^y(?:es)?$/i.test((await question(
+      `Previous ${id} runner PID ${details.pid} and recorded child ${details.childPid ?? "unknown"} are gone; ports ${details.ports.join(", ")} are free. Confirm ALL previous service descendants have stopped [y/N]: `
+    )).trim());
+  } finally { closeQuestions(); }
+}
+
+async function launchServices(root, { signal, progress = () => {}, confirmStopped = confirmStoppedInTerminal } = {}) {
   const { validateStartup } = require("./setup-state");
   const env = launchEnvironment();
   validateStartup(root, env);
   signal?.throwIfAborted();
   const ports = servicePorts(root);
   for (const [name, port] of ports) await ensureFreePort(name, port);
+  for (const { id } of services) {
+    await recoverServiceLock(root, id, portsForService(ports, id).map(([, port]) => port), {
+      checkPort: ensureFreePort, confirm: confirmStopped, signal,
+    });
+  }
   const mode = startupMode();
   const executable = mode === "vscode" ? resolveCode() : undefined;
   const editor = mode === "vscode" ? await editorTarget() : undefined;
@@ -172,7 +191,7 @@ async function launchServices(root, { signal, progress = () => {} } = {}) {
       const deadline = Date.now() + 120_000;
       while (!["backend", "market-stream"].every(id => acknowledged(root, id, request.batch))) {
         signal?.throwIfAborted();
-        if (Date.now() >= deadline) throw new Error("The original VS Code window did not acknowledge both service terminals. Approve this workspace in VS Code, or enable the local Coreza Terminal Bridge in the current profile and run Coreza: Activate Terminal Bridge. If necessary use Install from VSIX (see setup guide). Stop any partial startup before retrying. No new window was opened.");
+        if (Date.now() >= deadline) throw new Error("The original VS Code window did not acknowledge both service terminals. Check Workspace Trust in VS Code, or enable the local Coreza Terminal Bridge in the current profile and run Coreza: Activate Terminal Bridge. If necessary use Install from VSIX (see setup guide). Stop any partial startup before retrying. No new window was opened.");
         await delay(500, undefined, { signal });
       }
       signal?.throwIfAborted();
@@ -211,11 +230,20 @@ async function runService(id, requested) {
   if (!service) throw new Error("Unknown Coreza service.");
   const root = path.resolve(__dirname, "..");
   const env = launchEnvironment();
+  // Validate the installation and configured ports before recovery. A manual
+  // start uses the same guarded recovery policy as the automatic launcher.
+  require("./setup-state").validateStartup(root, env);
+  const selected = portsForService(servicePorts(root), id);
+  const portNumbers = selected.map(([, port]) => port);
+  if (!requested) {
+    await recoverServiceLock(root, id, portNumbers, {
+      checkPort: ensureFreePort, confirm: confirmStoppedInTerminal,
+    });
+  }
   // Automatic tasks without a request must not start anything.
-  const lock = acquireServiceLock(root, id);
+  const lock = acquireServiceLock(root, id, portNumbers);
   let child;
   let release = true;
-  let selected = [];
   try {
     const pending = consumeRequest(root, id);
     if (requested && !pending) {
@@ -223,8 +251,9 @@ async function runService(id, requested) {
       return;
     }
     require("./setup-state").validateStartup(root, env);
-    const ports = servicePorts(root);
-    selected = id === "frontend" ? ports.slice(0, 1) : id === "backend" ? ports.slice(1, 3) : ports.slice(3);
+    if (JSON.stringify(portsForService(servicePorts(root), id)) !== JSON.stringify(selected)) {
+      throw new Error("Service port configuration changed during startup. Retry with the current configuration.");
+    }
     if (id !== "frontend") await verifyRedis(root, undefined, [id]);
     for (const [name, port] of selected) await ensureFreePort(name, port);
     // A claimed request can be cancelled while Redis/ports are checked. Do
@@ -237,12 +266,14 @@ async function runService(id, requested) {
     const command = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe") : "npm";
     const npmArgs = id === "frontend" ? ["run", "dev", "--", "--strictPort"] : ["run", "dev"];
     const args = windows ? ["/d", "/s", "/c", '"npm.cmd ' + npmArgs.join(" ") + '"'] : npmArgs;
+    lock.starting();
+    // Preserve the uncertain phase if spawn throws before its outcome is known.
+    release = false;
     child = spawn(command, args, { cwd: path.resolve(root, service.directory), env,
       // POSIX owns a separate service process group, with logs in the visible
       // terminal. Ctrl+C is forwarded by the runner. No job-control stdin.
       stdio: windows ? "inherit" : ["ignore", "inherit", "inherit"],
       detached: !windows, windowsVerbatimArguments: windows, windowsHide: true });
-    release = false;
     const result = await new Promise(resolve => {
       let interruption = false;
       let spawnFailed = false;
@@ -305,7 +336,7 @@ async function runService(id, requested) {
     }
     process.exitCode = result.code ?? 1;
   } finally {
-    if (release) lock.release();
+    if (release) { lock.stopped(); lock.release(); }
     else console.error("Service lock retained. Confirm this service and all descendants have stopped before removing .coreza-service-lock-" + id + ".");
   }
 }

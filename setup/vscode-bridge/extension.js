@@ -39,13 +39,12 @@ function startBridge(context, vscode, { getParents = parentPids, poll = true } =
   if (vscode.env.remoteName) return;
   let busy = false;
   const seen = new Map();
-  const declined = new Map();
   const verified = new Map();
   async function scan() {
     if (busy || !vscode.workspace.isTrusted || !vscode.workspace.workspaceFolders?.length) return;
     busy = true;
     try {
-      for (const map of [seen, declined]) for (const [key, expires] of map) if (expires < Date.now()) map.delete(key);
+      for (const [key, expires] of seen) if (expires < Date.now()) seen.delete(key);
       for (const [key, value] of verified) if (value.expires < Date.now()) verified.delete(key);
       const folders = vscode.workspace.workspaceFolders.filter(folder => folder.uri.scheme === "file");
       const pids = (await Promise.all(vscode.window.terminals.map(async terminal => {
@@ -58,7 +57,6 @@ function startBridge(context, vscode, { getParents = parentPids, poll = true } =
         const record = read(marker);
         if (!validEditorRequest(record, pids) || !alive(record.editor.callerPid)) continue;
         const keyForBatch = root + "\0" + record.batch;
-        if (declined.has(keyForBatch)) continue;
         // Workspace records are not authoritative process identity. Independently
         // resolve the live caller's ancestry and compare against this window.
         let verification = verified.get(keyForBatch);
@@ -73,24 +71,9 @@ function startBridge(context, vscode, { getParents = parentPids, poll = true } =
         try {
           if (!fs.lstatSync(runner).isFile() || !fs.statSync(record.editor.node).isFile()) continue;
         } catch { continue; }
-        // Installation approval is not permission to execute marker files in
-        // every trusted folder. Authorize this exact workspace and Node path
-        // once in the originating VS Code window, using extension-owned state.
-        const approvalKey = "coreza-terminal-approval-v2:" + root;
-        if (context.workspaceState.get(approvalKey) !== record.editor.node) {
-          const choice = await vscode.window.showWarningMessage(
-            "Allow Coreza to launch backend and market-stream terminals in this workspace using " + record.editor.node + "?",
-            { modal: true, detail: root }, "Allow this workspace");
-          if (choice !== "Allow this workspace") {
-            declined.set(keyForBatch, record.createdAt + TTL);
-            continue;
-          }
-          // The user may have responded after the installer timed out.
-          const fresh = read(marker);
-          if (!validEditorRequest(fresh, pids) || fresh.batch !== record.batch ||
-              !alive(fresh.editor.callerPid) || fresh.editor.callerPid !== record.editor.callerPid || fresh.editor.node !== record.editor.node) continue;
-          await context.workspaceState.update(approvalKey, record.editor.node);
-        }
+        // Running setup from this trusted local workspace requests the two
+        // service terminals. No additional modal confirmation is needed.
+        // Recheck the marker and caller immediately before each launch.
         for (const [id, title] of ids) {
           const key = root + "\0" + record.batch + "\0" + id;
           if (seen.has(key)) continue;

@@ -147,7 +147,13 @@ async function startRedis(endpoint, signal) {
     throw new Error("Managed Redis startup failed or timed out. Check the private configuration and persistence.");
   } catch (error) {
     // Foreground-only configuration. Never signal a PID obtained from a listener or lock file.
-    if (child.pid && !exited) child.kill("SIGTERM");
+    if (child.pid && !exited) {
+      child.ref();
+      child.kill("SIGTERM");
+      const end = Date.now() + 5000;
+      while (!exited && Date.now() < end) await delay(100);
+      child.unref();
+    }
     throw error;
   }
 }

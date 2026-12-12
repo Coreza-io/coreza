@@ -656,6 +656,18 @@ test("reinstall invalid local keys defer to credential inventory, preserve valid
   recovered.ui = { signal: new AbortController().signal, ask: async () => assert.fail("Original key should be reused") };
   await recovered.verifyProjectEncryption(project);
   assert.equal(recovered.config.encryptionKey, key);
+  // Exercise the real environment renderer and publisher with synthetic
+  // files, including preservation of unrelated settings.
+  const { readRuntimeEnv, renderServiceEnv, publishPrivateEnv } = require("../backendEnv");
+  for (const file of [backendFile, streamFile]) {
+    fs.appendFileSync(file, "EXTRA_SETTING=preserve-me\n");
+    const snapshot = readRuntimeEnv(file);
+    const contents = renderServiceEnv(snapshot, "", { COREZA_ENCRYPTION_KEY: recovered.config.encryptionKey });
+    publishPrivateEnv(file, snapshot, contents);
+    const values = readRuntimeEnv(file).values;
+    assert.equal(values.COREZA_ENCRYPTION_KEY, key);
+    assert.equal(values.EXTRA_SETTING, "preserve-me");
+  }
   const missing = load("legacy-invalid", "different-invalid");
   assert.equal(missing.config.encryptionKey, undefined);
   let prompts = 0;
@@ -669,6 +681,11 @@ test("reinstall invalid local keys defer to credential inventory, preserve valid
   const denied = load("legacy-invalid", "different-invalid");
   denied.ui = { signal: new AbortController().signal, ask: async () => assert.fail("Final verification cannot prompt") };
   await assert.rejects(denied.verifyProjectEncryption(project, undefined, false), /Restore the original/);
+  // A hidden or unreadable inventory must not be treated as empty.
+  t.mock.method(globalThis, "fetch", async () => Response.json([{ all_rows_visible: false, credential_rows: [] }]));
+  await assert.rejects(denied.verifyProjectEncryption(project), /access to all encrypted/);
+  assert.equal(denied.config.encryptionKey, undefined);
+  t.mock.method(globalThis, "fetch", async () => Response.json([{ all_rows_visible: true, credential_rows: rows }]));
   rows = [];
   denied.ui.ask = async (_label, options) => { assert.equal(options.kind, "confirm"); return false; };
   await assert.rejects(denied.verifyProjectEncryption(project), /approve key generation/);

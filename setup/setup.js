@@ -47,8 +47,13 @@ class CorezaSetup {
         this.ui = await require("./setup-ui").startSetupUi();
       }
       releaseLock.markPhase("work");
+      this.ui?.progress(1, "Checking prerequisites…", 0);
       await this.checkPrerequisites();
+      this.ui?.signal.throwIfAborted();
+      this.ui?.progress(1, "Prerequisites checked.", 1);
       await this.installDependencies();
+      this.ui?.signal.throwIfAborted();
+      this.ui?.progress(2, "Preparing Supabase authentication…");
       this.installation = readSetupState(this.projectRoot);
       this.provisioning = readProvisioning(this.projectRoot);
       await this.configureSupabase();
@@ -56,7 +61,7 @@ class CorezaSetup {
       // Configuration/authentication has returned and its child commands stopped.
       // The next checks only read Supabase and local configuration.
       if (!this.oauth && !this.localBroker) releaseLock.markPhase("quiescent");
-      this.ui?.progress(4, "Verifying the selected database and API keys…");
+      this.ui?.progress(5, "Verifying the selected database and API keys…");
       const initialState = await this.inspectDatabase();
       if (this.provisioning.state?.project && !this.provisioning.state.adopted && !this.installation.state &&
           (initialState.public_objects > 0 || initialState.history_present) &&
@@ -76,11 +81,11 @@ class CorezaSetup {
       }));
       validateRuntimeEnvs(this.projectRoot, file => values.get(file));
       this.ui?.signal.throwIfAborted();
-      this.ui?.progress(4, "Verifying the database login and checking migrations…");
+      this.ui?.progress(5, "Verifying the database login and checking migrations…");
       await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
       await this.acknowledgeOAuth();
       this.ui?.signal.throwIfAborted();
-      this.ui?.progress(4, "Checking schema and publishing local configuration…");
+      this.ui?.progress(5, "Checking schema and publishing local configuration…");
       await verifier.verifyContractAccess();
       await this.verifyProjectEncryption(this.config.projectId, undefined, false);
       delete this.config.supabaseAccessToken;
@@ -141,9 +146,9 @@ class CorezaSetup {
       // A launcher failure does not undo a successful database installation.
       if (outcome?.success && this.ui && !this.options.noStart && !this.ui.signal.aborted) {
         try {
-          this.ui.progress(4, "Preparing Coreza services…");
+          this.ui.progress(5, "Preparing Coreza services…");
           const started = await require("./launch-services").launchServices(this.projectRoot, {
-            signal: this.ui.signal, progress: message => this.ui.progress(4, message),
+            signal: this.ui.signal, progress: message => this.ui.progress(5, message),
             confirmStopped: (id, details) => this.ui.ask(
               `The previous ${id} runner (PID ${details.pid}) and recorded child (${details.childPid ?? "unknown"}) are gone, and ports ${details.ports.join(", ")} are free. Confirm all previous service processes and their descendants have stopped before recovering this lock.`,
               { kind: "confirm" },
@@ -172,11 +177,14 @@ class CorezaSetup {
       ],
     ];
 
-    for (const [name, cwd] of targets) {
+    for (const [index, [name, cwd]] of targets.entries()) {
+      this.ui?.signal.throwIfAborted();
+      this.ui?.progress(1, `Installing ${name} dependencies…`, index + 1);
       console.log(`Installing ${name} dependencies...`);
       let result = await this.runNpmWithCacheRetry("npm install", cwd);
       if (process.platform === "win32" && result.code !== 0 && result.permissionError && !result.signal) {
         console.warn(`npm encountered a Windows file access error for ${name}. Retrying once; close any running Coreza services or programs holding dependency files.`);
+        this.ui?.progress(1, `Retrying ${name} dependencies after a Windows file access error…`, index + 1);
         this.ui?.signal.throwIfAborted();
         await new Promise(resolve => setTimeout(resolve, 1000));
         this.ui?.signal.throwIfAborted();
@@ -190,6 +198,8 @@ class CorezaSetup {
         const hint = result.permissionError ? " Close running Coreza services and any programs holding dependency files, then retry. Check filesystem permissions if it persists." : "";
         throw new Error(`Dependency installation failed for ${name} (npm ${status}).${hint} See the npm error above.`);
       }
+      this.ui?.progress(1, `${name} dependencies installed.`, index + 2);
+      this.ui?.signal.throwIfAborted();
     }
     console.log("✅ Dependencies installed successfully");
   }
@@ -198,7 +208,7 @@ class CorezaSetup {
     const { loadPty } = require("./supabase-cli-browser-login");
     try { loadPty(); return; } catch { /* optional dependency not installed */ }
     this.ui.signal.throwIfAborted();
-    this.ui.progress(1, "Preparing the optional interactive Supabase login bridge…");
+    this.ui.progress(2, "Preparing the optional interactive Supabase login bridge…");
     // Install only after the user chooses and approves browser login. Native
     // install scripts need ordinary OS/build variables, not Coreza credentials.
     const env = Object.fromEntries(Object.entries(this.npmEnv).filter(([key]) =>
@@ -440,9 +450,9 @@ class CorezaSetup {
       throw new Error("Runtime Supabase keys are already configured. Use Advanced setup to identify and verify their project.");
     }
     await this.configureAuthentication(retention, configured);
+    this.ui?.progress(3, "Review your Supabase organization and project.");
     if (mode === "automatic") {
       if (!this.ui) await this.collectDatabasePassword(!pending?.project && pending?.intent?.type !== "project");
-      this.ui?.progress(2, "Review your Supabase organization and project.");
       await provisionSupabase(this.projectRoot, this.provisioning, this.config, async (id, project, beforeKeyCreation) => {
         if (!project) {
           this.retainSupabaseCredentials(id);
@@ -493,7 +503,7 @@ class CorezaSetup {
     if (mode === "cli" || mode === "cli-terminal") {
       if (!this.ui) throw new Error("CLI browser login requires --wizard. Use PAT for headless setup.");
       const browserLogin = mode === "cli";
-      this.ui.progress(1, "Connect your Supabase account to continue.");
+      this.ui.progress(2, "Connect your Supabase account to continue.");
       const consent = await this.ui.ask(
         "Supabase CLI creates a setup token with broad access to your account, subject to your Supabase permissions. Approve Supabase sign-in?",
         { kind: "consent" },
@@ -505,14 +515,14 @@ class CorezaSetup {
           token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
             this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
             console.log(`After setup or failed sign-in, revoke ${name} at ${TOKEN_DASHBOARD} if created.`);
-            this.ui.progress(1, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
+            this.ui.progress(2, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
           }, browserLogin ? {
             requestCode: async (url, attempt) => {
-              this.ui.progress(1, attempt === 1 ? "Open Supabase in a new tab, authorize sign-in, then copy the verification code here." : "Supabase could not verify the previous code. Check the code and try again.");
+              this.ui.progress(2, attempt === 1 ? "Open Supabase in a new tab, authorize sign-in, then copy the verification code here." : "Supabase could not verify the previous code. Check the code and try again.");
               return this.ui.ask("Enter your Supabase verification code", { kind: "verification", url });
             },
             dismissPrompt: () => this.ui.dismissPrompt(),
-            progress: message => this.ui.progress(1, message),
+            progress: message => this.ui.progress(2, message),
           } : undefined);
         this.config.supabaseAccessToken = login.token;
         this.verifiedOrganizations = login.organizations;
@@ -553,7 +563,7 @@ class CorezaSetup {
     let bundle;
     let org;
     if (this.ui) {
-      this.ui.progress(1, retention);
+      this.ui.progress(2, retention);
       this.oauthHandoff = await connectSupabase(origin, this.ui, expectedOrg, fetchImpl);
       bundle = this.oauthHandoff.bundle;
       assertGrant(bundle, project);
@@ -602,7 +612,7 @@ class CorezaSetup {
         throw new Error("The OAuth grant does not match the configured Supabase project and organization.");
       }
     }
-    this.ui?.progress(2, `Supabase authorized for ${org}.`);
+    this.ui?.progress(3, `Supabase authorized for ${org}.`);
   }
 
   oauthSettings(bundle = this.oauth.bundle) {
@@ -639,7 +649,7 @@ class CorezaSetup {
     const maxAttempts = canRecover ? 3 : 1;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       this.ui?.signal.throwIfAborted();
-      this.ui?.progress(2, `Checking database read access for Supabase project ${ref}…`);
+      this.ui?.progress(3, `Checking database read access for Supabase project ${ref}…`);
       try {
         const api = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
         await api.verifyDatabaseAccess(ref);
@@ -678,7 +688,7 @@ class CorezaSetup {
   }
 
   async collectSupabaseCredentials() {
-    this.ui?.progress(3, "Verify the runtime keys and database password for this project.");
+    this.ui?.progress(3, "Identify the Supabase project for this installation.");
     // 1. Project ID (also accept a full project URL for compatibility)
     const projectId = this.config.projectId ?? projectRef(await this.ask("Supabase Project ID: "));
     this.config.projectId = projectId;
@@ -687,7 +697,7 @@ class CorezaSetup {
     console.log(`✅ Project URL: ${this.config.supabaseUrl}`);
 
     await this.verifyExistingProjectAuthorization(projectId);
-    this.ui?.progress(3, "Verify the runtime keys and database password for this project.");
+    this.ui?.progress(4, "Verify the runtime keys and database password for this project.");
 
     // 2. Publishable key
     if (this.config.supabasePublishableKey) {
@@ -738,7 +748,7 @@ class CorezaSetup {
   }
 
   async collectDatabasePassword(newProject) {
-    this.ui?.progress(3, this.retainCredentials
+    this.ui?.progress(4, this.retainCredentials
       ? "Setup saves the database password in your private .env.setup.local for future setup runs."
       : "Keep the database password in your password manager for future setup runs.");
     if (this.config.supabaseDbPassword) {

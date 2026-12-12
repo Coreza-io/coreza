@@ -1074,3 +1074,77 @@ test("concurrent stale service recovery cannot remove a replacement lock", async
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pid, process.pid);
   next.release();
 });
+
+
+test("dependency wizard progress advances only after successful npm operations", async () => {
+  const CorezaSetup = require("../setup");
+  const setup = new CorezaSetup();
+  const events = [];
+  setup.ui = { signal: new AbortController().signal, progress: (step, message, completed) => {
+    events.push({ step, message, completed });
+  }};
+  let installed = 0;
+  setup.runNpmWithCacheRetry = async (_command, cwd) => {
+    assert.equal(events.at(-1).step, 1);
+    assert.equal(events.at(-1).completed, installed + 1);
+    const expected = [setup.projectRoot, path.join(setup.projectRoot, "coreza-backend"),
+      path.join(setup.projectRoot, "coreza-backend", "market-stream-service")];
+    assert.equal(cwd, expected[installed++]);
+    return { code: 0 };
+  };
+  await setup.installDependencies();
+  assert.equal(installed, 3);
+  assert.deepEqual(events.map(e => e.completed), [1, 2, 2, 3, 3, 4]);
+  assert.ok(events.every(e => e.step === 1));
+});
+
+test("failed or cancelled dependency installation does not advance to later packages", async () => {
+  const CorezaSetup = require("../setup");
+  for (const cancelled of [false, true]) {
+    const setup = new CorezaSetup();
+    const controller = new AbortController();
+    const counts = [];
+    setup.ui = { signal: controller.signal, progress: (_step, _message, completed) => counts.push(completed) };
+    let calls = 0;
+    setup.runNpmWithCacheRetry = async () => {
+      calls++;
+      if (cancelled) controller.abort(new Error("Synthetic cancellation"));
+      return { code: cancelled ? 0 : 1 };
+    };
+    await assert.rejects(setup.installDependencies(), cancelled ? /Synthetic cancellation/ : /Dependency installation failed for frontend/);
+    assert.equal(calls, 1);
+    assert.deepEqual(counts, cancelled ? [1, 2] : [1]);
+  }
+});
+
+test("setup page has five matching navigation steps and renders actual dependency task states", () => {
+  const vm = require("node:vm");
+  const html = fs.readFileSync(path.join(__dirname, "../ui/index.html"), "utf8");
+  const nav = html.match(/<ol aria-label="Setup steps">([\s\S]*?)<\/ol>/)[1];
+  assert.deepEqual([...nav.matchAll(/<li[^>]*>([^<]+)<\/li>/g)].map(match => match[1]),
+    ["Install dependencies", "Connect Supabase", "Choose project", "Configure database", "Finish setup"]);
+  const tasks = Array.from({ length: 4 }, () => {
+    const span = {};
+    return { dataset: {}, span, querySelector: () => span };
+  });
+  const elements = new Map();
+  const context = vm.createContext({
+    document: {
+      querySelector: selector => {
+        if (!elements.has(selector)) elements.set(selector, {});
+        return elements.get(selector);
+      },
+      querySelectorAll: selector => selector === "#dependency-tasks li" ? tasks : [],
+    },
+    location: { hash: "" },
+    history: { replaceState() {} },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../ui/setup-client.js"), "utf8"), context);
+  context.renderDependencies({ step: 1, dependencyCompleted: 2, finished: false });
+  assert.equal(elements.get("#dependency-meter").value, 2);
+  assert.deepEqual(tasks.map(task => task.span.textContent), ["Done", "Done", "In progress", "Pending"]);
+  context.renderDependencies({ step: 1, dependencyCompleted: 2, finished: true });
+  assert.deepEqual(tasks.map(task => task.span.textContent), ["Done", "Done", "Stopped", "Pending"]);
+  context.renderDependencies({ step: 2, dependencyCompleted: 4 });
+  assert.equal(elements.get("#dependency-progress").hidden, true);
+});

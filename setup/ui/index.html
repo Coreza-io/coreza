@@ -11,10 +11,20 @@
   <main>
     <p class="product">Coreza setup</p>
     <ol aria-label="Setup steps">
-      <li>Connect Supabase</li><li>Choose project</li><li>Configure database</li><li>Finish setup</li>
+      <li aria-current="step">Install dependencies</li><li>Connect Supabase</li><li>Choose project</li><li>Configure database</li><li>Finish setup</li>
     </ol>
-    <h1 id="heading">Connect Supabase</h1>
+    <h1 id="heading">Install dependencies</h1>
     <p id="status" role="status">Connecting to the local installer…</p>
+    <section id="dependency-progress" aria-label="Dependency installation progress">
+      <progress id="dependency-meter" value="0" max="4" aria-label="Completed dependency installation tasks"></progress>
+      <p id="dependency-count">0 of 4 tasks completed</p>
+      <ul id="dependency-tasks">
+        <li>Check prerequisites <span>Pending</span></li>
+        <li>Frontend dependencies <span>Pending</span></li>
+        <li>Backend dependencies <span>Pending</span></li>
+        <li>Market-stream dependencies <span>Pending</span></li>
+      </ul>
+    </section>
     <p id="token-revocation" hidden><span></span><a target="_blank" rel="noopener noreferrer">Supabase access tokens</a></p>
     <form id="prompt" hidden></form>
     <footer><button id="cancel" type="button" class="secondary">Cancel setup</button></footer>

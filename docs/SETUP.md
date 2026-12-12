@@ -391,8 +391,13 @@ service startup. Missing tables, columns, functions, constraints, enabled trigge
 RLS, grants, the partial schedule-key index or Realtime membership stop setup with a list of missing requirements.
 This catalog check does not exercise application behavior or prove owner isolation.
 
-Keep the original 32-byte Base64 `COREZA_ENCRYPTION_KEY` when adopting or
-maintaining a populated Coreza project. On reinstall, setup reads the existing
+Keep the original Base64 `COREZA_ENCRYPTION_KEY` when adopting or
+maintaining a populated Coreza project. Existing keys must decode to at least
+32 bytes and their encoded text must not exceed 128 characters (at most 96
+decoded bytes). The runtime derives the actual 32-byte AES key via HKDF-SHA256,
+so a longer original master key (for example 48 or 64 bytes) is supported
+without truncation, rotation or ciphertext changes. Strict Base64 validation
+and authentication against all existing encrypted records still apply. On reinstall, setup reads the existing
 backend and market-stream environment files and reuses the original valid key.
 It verifies the key against every stored encrypted credential before accepting
 it and checks again before publishing configuration. Both services receive the

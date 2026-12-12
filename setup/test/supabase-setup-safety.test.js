@@ -637,7 +637,7 @@ test("reinstall invalid local keys defer to credential inventory, preserve valid
   const prior = process.env.COREZA_ENCRYPTION_KEY;
   delete process.env.COREZA_ENCRYPTION_KEY;
   t.after(() => prior === undefined ? delete process.env.COREZA_ENCRYPTION_KEY : process.env.COREZA_ENCRYPTION_KEY = prior);
-  const original = randomBytes(32);
+  const original = randomBytes(48);
   const key = original.toString("base64");
   const wrong = randomBytes(32).toString("base64");
   let rows = [await credential(original, 1, true)];
@@ -652,6 +652,11 @@ test("reinstall invalid local keys defer to credential inventory, preserve valid
     setup.config.supabaseAccessToken = "sbp_synthetic";
     return setup;
   }
+  const existing = load(key, key);
+  existing.ui = { signal: new AbortController().signal, ask: async () => assert.fail("Matching 48-byte keys must not prompt") };
+  await existing.verifyProjectEncryption(project);
+  assert.equal(existing.config.encryptionKey, key);
+  await existing.verifyProjectEncryption(project, undefined, false);
   const recovered = load("legacy-invalid", key);
   recovered.ui = { signal: new AbortController().signal, ask: async () => assert.fail("Original key should be reused") };
   await recovered.verifyProjectEncryption(project);
@@ -693,6 +698,7 @@ test("reinstall invalid local keys defer to credential inventory, preserve valid
   denied.ui.ask = async () => true;
   await denied.verifyProjectEncryption(project);
   assert.ok(validMasterKey(denied.config.encryptionKey));
+  assert.equal(Buffer.from(denied.config.encryptionKey, "base64").length, 32);
   assert.notEqual(denied.config.encryptionKey, key);
   assert.equal(fs.readFileSync(backendFile, "utf8"), "COREZA_ENCRYPTION_KEY=legacy-invalid\n");
   assert.throws(() => load(key, wrong), /valid service encryption keys disagree/);
@@ -737,12 +743,13 @@ test("reinstall preserves a valid existing key and generates only for a genuinel
   await setup.verifyProjectEncryption(project, unused);
   const generated = setup.config.encryptionKey;
   assert.ok(validMasterKey(generated));
+  assert.equal(Buffer.from(generated, "base64").length, 32);
   assert.notEqual(generated, original);
   await setup.verifyProjectEncryption(project, unused);
   assert.equal(setup.config.encryptionKey, generated);
 });
 
-test("non-32-byte key cannot replace the original when encrypted records exist", async t => {
+test("master key shorter than 32 bytes cannot be accepted when encrypted records exist", async t => {
   const CorezaSetup = require("../setup");
   const master = randomBytes(24);
   const key = master.toString("base64");
@@ -875,4 +882,32 @@ test("existing project authorization recovery is bounded and never bypasses expl
   cancelled.ui.signal = controller.signal;
   controller.abort(new Error("Cancelled test"));
   await assert.rejects(cancelled.verifyExistingProjectAuthorization(project), /Cancelled test/);
+});
+
+
+test("master key policy accepts 32 through 96 decoded bytes with strict Base64 and verifies full key material", async () => {
+  const { validMasterKey, verifyCredentialKey } = require("../supabase-encryption-verification");
+  for (const length of [32, 33, 48, 64, 96]) {
+    const master = randomBytes(length);
+    const key = master.toString("base64");
+    const rows = validateCredentialRows([await credential(master, 1, true), await credential(master, 2, false)]);
+    const equivalent = key.replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+    assert.equal(validMasterKey(key), true);
+    assert.equal(validMasterKey(equivalent), true);
+    assert.equal(verifyCredentialKey(rows, key), true);
+    assert.equal(verifyCredentialKey(rows, equivalent), true);
+    assert.equal(verifyCredentialKey(rows, randomBytes(length).toString("base64")), false);
+    if (length > 32) assert.equal(verifyCredentialKey(rows, master.subarray(0, 32).toString("base64")), false);
+    // An otherwise decodable but noncanonical value must still fail.
+    const malformed = key.slice(0, 4) + "!" + key.slice(4);
+    assert.equal(validMasterKey(malformed), false);
+    assert.equal(verifyCredentialKey(rows, malformed), false);
+    const mixed = [rows[0], await credential(randomBytes(length), 2, false)];
+    assert.throws(() => verifyCredentialKey(mixed, key), /mixed keys or corrupted data/);
+  }
+  for (const length of [0, 1, 24, 31, 97, 128]) {
+    const key = randomBytes(length).toString("base64");
+    assert.equal(validMasterKey(key), false);
+    assert.equal(verifyCredentialKey([], key), false);
+  }
 });

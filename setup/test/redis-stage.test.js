@@ -74,3 +74,59 @@ test("Manual preserves configured endpoint and performs no install approval", as
   assert.equal(result[0].REDIS_MARKET_STREAM_URL, url);
   assert.equal(result[1].REDIS_MARKET_STREAM_URL, url);
 });
+
+test("failed new provisioning invokes attempt-scoped rollback before another selection", async () => {
+  const { setup, errors } = fixture(["native", true, "manual", true]);
+  const record = { dir: "fixture", profile: { kind: "native" } };
+  const calls = [];
+  await configureRedisStage(setup, {
+    readSnapshot,
+    async prepare(root, a, b, opts) {
+      if (opts.method === "native") {
+        assert.equal(await opts.approveInstall("native"), true);
+        opts.onCreated(record);
+      }
+      return updates;
+    },
+    async verify(setup, snapshots, result, method) {
+      calls.push(method);
+      if (method === "native") throw new Error("Native startup failed.");
+    },
+    async rollback(root, attempt) {
+      assert.equal(attempt.created, record);
+      calls.push("rollback");
+    },
+  });
+  assert.deepEqual(calls, ["native", "rollback", "manual"]);
+  assert.match(errors[1], /Native startup failed/);
+});
+test("uncertain cleanup is reported without concealing the original failure", async () => {
+  const { setup, errors } = fixture(["native", true, "manual", true]);
+  await configureRedisStage(setup, {
+    readSnapshot,
+    async prepare(root, a, b, opts) {
+      if (opts.method === "native") {
+        assert.equal(await opts.approveInstall("native"), true);
+        throw new Error("Installation failed.");
+      }
+      return updates;
+    },
+    async verify() {},
+    async rollback() { throw new Error("Uncertain owner"); },
+  });
+  assert.match(errors[1], /Installation failed.*retained/);
+});
+test("explicit compatibility-only reuse verifies without managed startup", async () => {
+  const { setup, prompts } = fixture(["native", true]);
+  let verified;
+  await configureRedisStage(setup, {
+    readSnapshot,
+    async prepare(root, a, b, opts) {
+      assert.equal(await opts.approveReuse("8.4.7"), true);
+      return updates;
+    },
+    async verify(setup, snapshots, result, method) { verified = method; },
+  });
+  assert.match(prompts[1].label, /Protected trading remains disabled/);
+  assert.equal(verified, "manual");
+});

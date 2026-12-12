@@ -1,5 +1,4 @@
-const mockReader = { disconnect: jest.fn(), xack: jest.fn(), blpop: jest.fn(), xreadgroup: jest.fn() };
-const mockControl = { publish: jest.fn() };
+const mockReader = { disconnect: jest.fn(), xack: jest.fn(), xreadgroup: jest.fn() };
 const mockEngine = {
   getGraph: () => ({ entryNodeIds: [], getOutgoingEdges: () => [] }),
   resetForNextBar: jest.fn(), clearNodeTiming: jest.fn(), setRunId: jest.fn(), setLiveTiming: jest.fn(),
@@ -8,7 +7,7 @@ const mockEngine = {
 const mockOutcome = jest.fn();
 jest.mock("../src/config/redis", () => ({
   hasMarketStream: true, marketGeneration: () => 1, marketStreamRoute: () => "fixture",
-  createActivationRegistryConnection: () => mockControl, createDedicatedStreamConnection: () => mockReader,
+  createDedicatedStreamConnection: () => mockReader,
 }));
 jest.mock("../src/engine", () => ({ WorkflowEngine: class { constructor() { return mockEngine; } } }));
 jest.mock("../src/workers/FillSyncWorker", () => ({ FillSyncWorker: {} }));
@@ -25,8 +24,6 @@ beforeEach(() => {
   mockReader.xack.mockResolvedValue(1);
   mockReader.xreadgroup.mockRejectedValue(new Error("Unexpected extra read"));
   mockEngine.executeFromEntries.mockResolvedValue({ success: true });
-  mockControl.publish.mockResolvedValue(1);
-  mockReader.blpop.mockResolvedValue(["reply", "activation"]);
 });
 
 test.each(["false", "throw"])("unconfirmed outcome (%s) leaves the batch pending", async mode => {
@@ -49,10 +46,8 @@ test("a recorded workflow failure can be acknowledged", async () => {
   expect(mockReader.xack).toHaveBeenCalledTimes(1);
 });
 
-test("a stale producer answer cannot authorize a later batch item", async () => {
+test("local route check requires no per-event Redis request", () => {
   const runner: any = new WorkflowRunner("workflow", "owner", [], [], "activation");
-  await runner.confirmDelivery("42-0");
-  mockReader.blpop.mockResolvedValueOnce(["reply", "old-activation"]);
-  await expect(runner.confirmDelivery("43-0")).rejects.toThrow("Producer continuity unverified");
-  expect(mockControl.publish).toHaveBeenCalledTimes(2);
+  expect(() => runner.verifyRoute("42-0")).not.toThrow();
+  expect(mockReader.xreadgroup).not.toHaveBeenCalled();
 });

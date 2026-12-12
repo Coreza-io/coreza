@@ -124,7 +124,64 @@ function serviceLockRecoveryState(record, { platform = process.platform, isAlive
   return "uncertain";
 }
 
-async function recoverServiceLock(root, id, ports, { checkPort, confirm, signal } = {}) {
+// A dead npm wrapper and free ports alone are not enough on Windows.
+// Inspect remaining processes, including children with a dead parent and
+// orphaned Node/npm/tsx/ts-node/Vite processes using the service entrypoints.
+// Command lines are inspected locally and never included in diagnostics.
+function windowsServiceProcessesClear(rows, root, record, self = process.pid) {
+  if (!Array.isArray(rows) || !rows.length || !rows.every(row =>
+      row && (row.ProcessId === 0 || validPid(row.ProcessId)) &&
+      (row.ParentProcessId === 0 || validPid(row.ParentProcessId)) && typeof row.Name === "string" &&
+      (row.CommandLine === null || typeof row.CommandLine === "string"))) return false;
+  const table = new Map(rows.map(row => [row.ProcessId, row]));
+  if (table.size !== rows.length || !table.has(self)) return false;
+  const previous = new Set([record.pid, record.childPid].filter(validPid));
+  if ([...previous].some(pid => table.has(pid))) return false;
+  const checkout = root.replace(/\\/g, "/").toLowerCase();
+  for (const row of rows) {
+    if (row.ProcessId === self) continue;
+    // Windows retains the original numeric parent PID when the parent exits.
+    // Follow all surviving ancestry links, regardless of executable name.
+    let parent = row.ParentProcessId;
+    const visited = new Set([row.ProcessId]);
+    while (parent && !visited.has(parent)) {
+      if (previous.has(parent)) return false;
+      visited.add(parent);
+      parent = table.get(parent)?.ParentProcessId;
+    }
+    // A grandchild may outlive every intermediate parent. Conservatively
+    // reject candidate service executables even when they belong to another
+    // checkout and only a relative entrypoint is visible.
+    const runtime = /^(?:node(?:64)?|npm|npx|cmd|tsx|ts-node|vite)(?:\.exe)?$/i.test(row.Name);
+    if (!runtime) continue;
+    const command = row.CommandLine?.replace(/\\/g, "/").toLowerCase();
+    if (!command) return false;
+    const serviceCommand = /(?:launch-services\.js|(?:^|[\s/"'])coreza-backend(?:[/\s"']|$)|market-stream-service|(?:^|[\s/"'])(?:tsx|ts-node|vite)(?:[.\s/"']|$)|(?:src|dist)\/index\.(?:ts|js)|(?:npm(?:\.cmd|\.exe|-cli\.js)?|npx(?:\.cmd|\.exe|-cli\.js)?)["']?\s+(?:run\s+dev|start)\b)/i;
+    // Ignore this installer's own shell/Node ancestors only if they do not
+    // themselves have a service entrypoint in their command line.
+    if (serviceCommand.test(command)) return false;
+    if (/^(?:node(?:64)?|npm|npx)(?:\.exe)?$/i.test(row.Name) && command.includes(checkout + "/")) return false;
+  }
+  return true;
+}
+
+async function inspectWindowsServiceProcesses(root, record) {
+  const { execFile } = require("node:child_process");
+  const { promisify } = require("node:util");
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  try {
+    const { stdout } = await promisify(execFile)(
+      path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $p=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine); ConvertTo-Json -InputObject $p -Compress"],
+      { encoding: "utf8", timeout: 8000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+        env: { SystemRoot: systemRoot } });
+    return windowsServiceProcessesClear(JSON.parse(stdout), root, record);
+  } catch { return false; }
+}
+
+async function recoverServiceLock(root, id, ports, { checkPort, signal,
+  platform = process.platform, inspectProcesses = inspectWindowsServiceProcesses } = {}) {
   if (!validId(id) || typeof checkPort !== "function" || !Array.isArray(ports) || !ports.length) {
     throw new Error("Invalid service lock recovery request.");
   }
@@ -134,7 +191,8 @@ async function recoverServiceLock(root, id, ports, { checkPort, confirm, signal 
   if (fs.existsSync(guard)) throw new Error("Service " + id + " has an interrupted lock recovery. Inspect " + path.basename(guard) + " before retrying.");
   const old = readRecord(file);
   if (!old) return false;
-  const state = serviceLockRecoveryState(old);
+  const classify = record => serviceLockRecoveryState(record, { platform });
+  const state = classify(old);
   if (state === "invalid" || state === "active") throw new Error(blocked);
   const checkedPorts = [...new Set([...ports, ...(old.ports ?? [])])];
   const verifyPorts = async () => {
@@ -144,14 +202,15 @@ async function recoverServiceLock(root, id, ports, { checkPort, confirm, signal 
     }
   };
   await verifyPorts();
-  if (state === "uncertain") {
-    if (!confirm || await confirm(id, { pid: old.pid, childPid: old.childPid, ports: checkedPorts }) !== true) {
-      throw new Error(blocked + " Confirm that the previous service and all descendants have stopped to recover this lock.");
+  const verifyStopped = async () => {
+    if (state === "uncertain" && (platform !== "win32" || !await inspectProcesses(root, old))) {
+      throw new Error(blocked + " Automatic recovery could not rule out orphaned service processes. Close old service terminals and retry.");
     }
-  }
+  };
+  await verifyStopped();
   signal?.throwIfAborted();
   // Serialize deletion. Recheck the exact record and process state after
-  // any asynchronous port check or human confirmation. Do not delete a
+  // any asynchronous port or process check. Do not delete a
   // replacement lock or allow two recoverers to unlink each other's locks.
   let fd;
   try { fd = fs.openSync(guard, "wx", 0o600); }
@@ -161,10 +220,11 @@ async function recoverServiceLock(root, id, ports, { checkPort, confirm, signal 
     const current = readRecord(file);
     if (!current) return false;
     if (JSON.stringify(current) !== JSON.stringify(old) ||
-        serviceLockRecoveryState(current) !== state) throw new Error(blocked);
+        classify(current) !== state) throw new Error(blocked);
+    await verifyStopped();
     await verifyPorts();
     signal?.throwIfAborted();
-    if (!sameRecord(file, old) || serviceLockRecoveryState(old) !== state) throw new Error(blocked);
+    if (!sameRecord(file, old) || classify(old) !== state) throw new Error(blocked);
     fs.unlinkSync(file);
     console.log("Recovered stale Coreza service lock for " + id + ".");
     return true;
@@ -341,4 +401,4 @@ async function waitForServices(root, ports, batch, { signal, progress = () => {}
   } while (Date.now() < deadline);
   throw new Error("Startup not confirmed for " + missing.join(", ") + ". Check the service terminals; the frontend was not opened.");
 }
-module.exports = { recoverServiceLock, serviceLockRecoveryState, queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };
+module.exports = { windowsServiceProcessesClear, recoverServiceLock, serviceLockRecoveryState, queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };

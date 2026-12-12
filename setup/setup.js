@@ -149,10 +149,6 @@ class CorezaSetup {
           this.ui.progress(5, "Preparing Coreza services…");
           const started = await require("./launch-services").launchServices(this.projectRoot, {
             signal: this.ui.signal, progress: message => this.ui.progress(5, message),
-            confirmStopped: (id, details) => this.ui.ask(
-              `The previous ${id} runner (PID ${details.pid}) and recorded child (${details.childPid ?? "unknown"}) are gone, and ports ${details.ports.join(", ")} are free. Confirm all previous service processes and their descendants have stopped before recovering this lock.`,
-              { kind: "confirm" },
-            ),
           });
           outcome.message += ` All three services passed startup checks. Frontend browser launch requested at http://localhost:${started.frontendPort}.`;
         } catch (error) {

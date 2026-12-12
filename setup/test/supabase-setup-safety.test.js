@@ -1032,16 +1032,26 @@ test("stale service lock recovery checks configured and recorded ports and prese
   lock.stopped();
   lock.release();
   write({ ...owner, phase: "starting" });
-  await assert.rejects(recoverServiceLock(root, "backend", [8000], options), /Confirm/);
+  const windows = { ...options, platform: "win32" };
+  await assert.rejects(recoverServiceLock(root, "backend", [8000], {
+    ...windows, inspectProcesses: async () => false,
+  }), /could not rule out orphaned/);
   assert.equal(fs.existsSync(file), true);
   await assert.rejects(recoverServiceLock(root, "backend", [8000], {
-    ...options, confirm: async () => { write({ ...owner, nonce: randomUUID(), pid: process.pid }); return true; },
+    ...windows, inspectProcesses: async () => { write({ ...owner, nonce: randomUUID(), pid: process.pid }); return true; },
   }), /live or uncertain/);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pid, process.pid);
   write({ ...owner, phase: "starting" });
-  assert.equal(await recoverServiceLock(root, "backend", [8000], { ...options, confirm: async () => false }).catch(() => false), false);
+  let scans = 0;
+  await assert.rejects(recoverServiceLock(root, "backend", [8000], {
+    ...windows, inspectProcesses: async () => ++scans === 1,
+  }), /could not rule out orphaned/);
   assert.equal(fs.existsSync(file), true);
-  assert.equal(await recoverServiceLock(root, "backend", [8000], { ...options, confirm: async () => true }), true);
+  scans = 0;
+  assert.equal(await recoverServiceLock(root, "backend", [8000], {
+    ...windows, inspectProcesses: async () => { scans++; return true; },
+  }), true);
+  assert.equal(scans, 2);
   assert.equal(fs.existsSync(file + ".recovery"), false);
 });
 
@@ -1147,4 +1157,35 @@ test("setup page has five matching navigation steps and renders actual dependenc
   assert.deepEqual(tasks.map(task => task.span.textContent), ["Done", "Done", "Stopped", "Pending"]);
   context.renderDependencies({ step: 2, dependencyCompleted: 4 });
   assert.equal(elements.get("#dependency-progress").hidden, true);
+});
+
+
+test("Windows automatic service recovery detects surviving descendants and orphaned service commands", () => {
+  const { windowsServiceProcessesClear } = require("../service-startup");
+  const root = "C:\\work\\coreza";
+  const record = { pid: 100, childPid: 101 };
+  const row = (ProcessId, ParentProcessId, Name, CommandLine) => ({ ProcessId, ParentProcessId, Name, CommandLine });
+  const baseline = [
+    row(0, 0, "System Idle Process", null),
+    row(200, 201, "node.exe", 'node setup/setup.js --wizard'),
+    row(201, 0, "powershell.exe", "powershell"),
+    row(202, 0, "Code.exe", "Code.exe"),
+    row(203, 202, "node.exe", "node unrelated-tool.js"),
+  ];
+  const clear = rows => windowsServiceProcessesClear(rows, root, record, 200);
+  assert.equal(clear(baseline), true);
+  for (const candidate of [
+    row(100, 0, "node.exe", "node unrelated.js"),
+    row(101, 0, "cmd.exe", "cmd"),
+    row(300, 101, "custom-worker.exe", null),
+    row(300, 999, "node.exe", 'node src/index.ts'),
+    row(300, 999, "node.exe", 'node dist/index.js'),
+    row(300, 999, "node.exe", '"C:\\Program Files\\nodejs\\node.exe" "' + root + '\\node_modules\\vite\\bin\\vite.js"'),
+    row(300, 999, "cmd.exe", 'cmd /d /s /c "npm.cmd run dev"'),
+    row(300, 999, "node.exe", null),
+  ]) assert.equal(clear([...baseline, candidate]), false);
+  assert.equal(clear([...baseline, row(300, 101, "helper.exe", ""), row(301, 300, "worker.exe", "")]), false);
+  assert.equal(clear([]), false);
+  assert.equal(clear(baseline.slice(2)), false);
+  assert.equal(clear([...baseline, { ProcessId: 400 }]), false);
 });

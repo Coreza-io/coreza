@@ -66,10 +66,12 @@ async function probe(endpoint, profile, pid) {
   async function inspect() {
     await client.connect();
     if (await client.ping() !== "PONG") return false;
-    const report = await inspectRedis(client);
-    if (!report.compatibleVersion) throw new Error("Redis 7.4.12 or newer is required. Rerun Coreza setup to upgrade.");
-    if (!profile) return true;
     const info = await client.info("server");
+    if (!compatibleVersion(info.match(/^redis_version:(\d+\.\d+\.\d+)\r?$/m)?.[1])) {
+      throw new Error("Redis 7.4.12 or newer is required. Rerun Coreza setup to upgrade.");
+    }
+    if (!profile) return true;
+    const report = await inspectRedis(client);
     const field = key => info.match(new RegExp("^" + key + ":(.*)$", "m"))?.[1];
     const [, dir] = await client.config("GET", "dir");
     const [, truncated] = await client.config("GET", "aof-load-truncated");
@@ -131,7 +133,7 @@ async function startRedis(endpoint, signal) {
   try {
     while (child.pid && !exited && Date.now() < deadline) {
       await delay(200, undefined, { signal });
-      if (!exited && await probe(endpoint, profile, child.pid) && !exited) return;
+      if (!exited && await probe(endpoint, profile, child.pid) && !exited) return child;
     }
     throw new Error("Managed Redis startup failed or timed out. Check the private configuration and persistence.");
   } catch (error) {

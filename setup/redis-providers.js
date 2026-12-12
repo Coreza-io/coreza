@@ -137,23 +137,7 @@ async function provisionDocker(profile, port, password, options) {
     throw err;
   }
 }
-const WSL_PROVISION = [
-  'set -eu; umask 077; test "$(id -u)" -ne 0',
-  'port="$1"; token="$2"; case "$port" in *[!0-9]*|"") exit 1;; esac',
-  'base="$HOME/.local/share/coreza/redis"; mkdir -p "$base"; dir="$base/$port-$token"; mkdir "$dir"',
-  'trap \'rm -rf -- "$dir"\' EXIT; mkdir "$dir/data" "$dir/pkg"',
-  'bin="$(command -v redis-server || true)"',
-  'if [ -n "$bin" ]; then v="$("$bin" --version | sed -n "s/.* v=\\([0-9.]*\\).*/\\1/p")"; else v=0; fi',
-  'if ! dpkg --compare-versions "$v" ge 7.4.12; then',
-  '  command -v apt-get >/dev/null; cd "$dir/pkg"; apt-get download redis-server >&2; dpkg-deb -x ./redis-server_*.deb "$dir/pkg"; bin="$dir/pkg/usr/bin/redis-server";',
-  'fi',
-  'bin="$(readlink -f "$bin")"; test -x "$bin"; v="$("$bin" --version | sed -n "s/.* v=\\([0-9.]*\\).*/\\1/p")"; dpkg --compare-versions "$v" ge 7.4.12',
-  'case "$dir$bin" in *[\\"\\\\]* ) exit 1;; esac',
-  'cat > "$dir/users.acl"; chmod 600 "$dir/users.acl"',
-  'printf \'%s\\n\' "bind 127.0.0.1" "protected-mode yes" "port $port" "daemonize yes" "pidfile \\"$dir/redis.pid\\"" "logfile \\"$dir/redis.log\\"" "dir \\"$dir/data\\"" "aclfile \\"$dir/users.acl\\"" "appendonly yes" "appendfsync always" "no-appendfsync-on-rewrite no" "aof-load-truncated no" "maxmemory-policy noeviction" > "$dir/redis.conf"',
-  'printf "%s\\n" "$dir" "$bin" "$v" "$(sha256sum "$bin" | cut -d " " -f1)" "$(sha256sum "$dir/redis.conf" | cut -d " " -f1)" "$(sha256sum "$dir/users.acl" | cut -d " " -f1)"',
-  'trap - EXIT',
-].join("\n");
+const WSL_PROVISION = "set -eu\numask 077\ntest \"$(id -u)\" -ne 0\nport=\"$1\"; token=\"$2\"\ncase \"$port\" in *[!0-9]*|\"\") exit 1;; esac\nbase=\"$HOME/.local/share/coreza/redis\"\nmkdir -p \"$base\"\ndir=\"$base/$port-$token\"\nmkdir \"$dir\"\ntrap 'rm -rf -- \"$dir\"' EXIT\nmkdir \"$dir/data\" \"$dir/pkg\"\nbin=\"$(command -v redis-server || true)\"\nif [ -n \"$bin\" ]; then\n  v=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\nelse v=0; fi\nif ! dpkg --compare-versions \"$v\" ge 7.4.12; then\n  command -v apt-get >/dev/null\n  cd \"$dir/pkg\"\n  apt-get download redis-server >&2\n  dpkg-deb -x ./redis-server_*.deb \"$dir/pkg\"\n  bin=\"$dir/pkg/usr/bin/redis-server\"\nfi\nbin=\"$(readlink -f \"$bin\")\"\ntest -x \"$bin\"\nv=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\ndpkg --compare-versions \"$v\" ge 7.4.12\ncase \"$dir$bin\" in *'\"'*|*'\\'*) exit 1;; esac\ncat > \"$dir/users.acl\"\nchmod 600 \"$dir/users.acl\"\nprintf '%s\\n' \"bind 127.0.0.1\" \"protected-mode yes\" \"port $port\" \"daemonize yes\" \"pidfile \\\"$dir/redis.pid\\\"\" \"logfile \\\"$dir/redis.log\\\"\" \"dir \\\"$dir/data\\\"\" \"aclfile \\\"$dir/users.acl\\\"\" \"appendonly yes\" \"appendfsync always\" \"no-appendfsync-on-rewrite no\" \"aof-load-truncated no\" \"maxmemory-policy noeviction\" > \"$dir/redis.conf\"\nprintf '%s\\n' \"$dir\" \"$bin\" \"$v\" \"$(sha256sum \"$bin\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/redis.conf\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/users.acl\" | cut -d ' ' -f1)\"\ntrap - EXIT";
 async function provisionWsl(profile, port, password, options) {
   options.progress?.("Checking Redis in the selected WSL2 distribution; downloading its package if needed…");
   const token = randomBytes(12).toString("hex");

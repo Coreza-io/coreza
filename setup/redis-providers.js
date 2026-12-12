@@ -137,7 +137,7 @@ async function provisionDocker(profile, port, password, options) {
     throw err;
   }
 }
-const WSL_PROVISION = "set -eu\numask 077\ntest \"$(id -u)\" -ne 0\nport=\"$1\"; token=\"$2\"\ncase \"$port\" in *[!0-9]*|\"\") exit 1;; esac\nbase=\"$HOME/.local/share/coreza/redis\"\nmkdir -p \"$base\"\ndir=\"$base/$port-$token\"\nmkdir \"$dir\"\ntrap 'rm -rf -- \"$dir\"' EXIT\nmkdir \"$dir/data\" \"$dir/pkg\"\nbin=\"$(command -v redis-server || true)\"\nif [ -n \"$bin\" ]; then\n  v=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\nelse v=0; fi\nif ! dpkg --compare-versions \"$v\" ge 7.4.12; then\n  command -v apt-get >/dev/null\n  cd \"$dir/pkg\"\n  apt-get download redis-server >&2\n  dpkg-deb -x ./redis-server_*.deb \"$dir/pkg\"\n  bin=\"$dir/pkg/usr/bin/redis-server\"\nfi\nbin=\"$(readlink -f \"$bin\")\"\ntest -x \"$bin\"\nv=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\ndpkg --compare-versions \"$v\" ge 7.4.12\ncase \"$dir$bin\" in *'\"'*|*'\\'*) exit 1;; esac\ncat > \"$dir/users.acl\"\nchmod 600 \"$dir/users.acl\"\nprintf '%s\\n' \"bind 127.0.0.1\" \"protected-mode yes\" \"port $port\" \"daemonize yes\" \"pidfile \\\"$dir/redis.pid\\\"\" \"logfile \\\"$dir/redis.log\\\"\" \"dir \\\"$dir/data\\\"\" \"aclfile \\\"$dir/users.acl\\\"\" \"appendonly yes\" \"appendfsync always\" \"no-appendfsync-on-rewrite no\" \"aof-load-truncated no\" \"maxmemory-policy noeviction\" > \"$dir/redis.conf\"\nprintf '%s\\n' \"$dir\" \"$bin\" \"$v\" \"$(sha256sum \"$bin\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/redis.conf\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/users.acl\" | cut -d ' ' -f1)\"\ntrap - EXIT";
+const WSL_PROVISION = "set -eu\numask 077\ntest \"$(id -u)\" -ne 0\nport=\"$1\"; token=\"$2\"\ncase \"$port\" in *[!0-9]*|\"\") exit 1;; esac\nbase=\"$HOME/.local/share/coreza/redis\"\nmkdir -p \"$base\"\ndir=\"$base/$port-$token\"\nmkdir \"$dir\"\ntrap 'rm -rf -- \"$dir\"' EXIT\nmkdir \"$dir/data\" \"$dir/pkg\"\nbin=\"$(command -v redis-server || true)\"\nif [ -n \"$bin\" ]; then\n  v=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\nelse v=0; fi\nif ! dpkg --compare-versions \"$v\" ge 7.4.12; then\n  command -v apt-get >/dev/null\n  cd \"$dir/pkg\"\n  # Resolve the full package transaction first. Do not run maintainer scripts,\n  # install system services or replace the existing distro's packages.\n  apt-get --simulate --no-install-recommends install redis-server > \"$dir/pkg/plan\"\n  packages=\"$(awk '$1==\"Inst\" {print $2}' \"$dir/pkg/plan\")\"\n  # Fetch server/tools even when apt thinks one is already installed.\n  # Missing dependency packages are extracted into the same private prefix.\n  apt-get download redis-server redis-tools $packages >&2\n  for package in ./*.deb; do dpkg-deb -x \"$package\" \"$dir/pkg\"; done\n  bin=\"$dir/pkg/usr/bin/redis-server\"\n  # Do not mix a second glibc/loader with the existing distro runtime.\n  test ! -e \"$dir/pkg/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/libc.so.6\"\n  test ! -e \"$dir/pkg/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/libc.so.6\"\n  # Redis and any needed user-space libraries must actually run on this distro.\n  # Fail safely if private extraction cannot satisfy the system dependencies.\n  if ! \"$bin\" --version >/dev/null 2>&1; then\n    echo 'Redis package dependencies are not satisfied in this distribution; install compatible Redis using its package manager.' >&2\n    exit 1\n  fi\nfi\nbin=\"$(readlink -f \"$bin\")\"\ntest -x \"$bin\"\nv=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\ndpkg --compare-versions \"$v\" ge 7.4.12\ncase \"$dir$bin\" in *'\"'*|*'\\'*) exit 1;; esac\ncat > \"$dir/users.acl\"\nchmod 600 \"$dir/users.acl\"\nprintf '%s\\n' \"bind 127.0.0.1\" \"protected-mode yes\" \"port $port\" \"daemonize yes\" \"pidfile \\\"$dir/redis.pid\\\"\" \"logfile \\\"$dir/redis.log\\\"\" \"dir \\\"$dir/data\\\"\" \"aclfile \\\"$dir/users.acl\\\"\" \"appendonly yes\" \"appendfsync always\" \"no-appendfsync-on-rewrite no\" \"aof-load-truncated no\" \"maxmemory-policy noeviction\" > \"$dir/redis.conf\"\nprintf '%s\\n' \"$dir\" \"$bin\" \"$v\" \"$(sha256sum \"$bin\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/redis.conf\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/users.acl\" | cut -d ' ' -f1)\"\ntrap - EXIT";
 async function provisionWsl(profile, port, password, options) {
   options.progress?.("Checking Redis in the selected WSL2 distribution; downloading its package if needed…");
   const token = randomBytes(12).toString("hex");
@@ -213,22 +213,62 @@ async function provisionProvider(root, port, provider, options) {
   const lock = dir + ".install.lock";
   try { fs.mkdirSync(lock, { mode: 0o700 }); } catch { throw new Error("Redis installation is already in progress."); }
   const stage = dir + ".stage-" + randomBytes(12).toString("hex");
-  let created = false;
+  let created = false, profile, published = false;
   try {
     if (fs.existsSync(dir) || !await freePort(port)) throw new Error("The configured Redis port or private profile is already in use. Reconcile the existing installation before changing methods.");
     createPrivateDirectory(stage); created = true;
     const password = randomBytes(32).toString("hex");
     const url = "redis://default:" + password + "@127.0.0.1:" + port + "/0";
-    const profile = provider.kind === "docker-desktop" ? await provisionDocker(provider, port, password, options) :
+    profile = provider.kind === "docker-desktop" ? await provisionDocker(provider, port, password, options) :
       await provisionWsl(provider, port, password, options);
+    profile = { ...profile, project: fs.realpathSync(root) };
     writePrivate(path.join(stage, "connection.url"), url);
-    writePrivate(path.join(stage, "profile.json"), JSON.stringify({ ...profile, project: fs.realpathSync(root) }, null, 2));
-    fs.renameSync(stage, dir); created = false;
+    writePrivate(path.join(stage, "profile.json"), JSON.stringify(profile, null, 2));
+    options.signal?.throwIfAborted();
+    if (!await freePort(port)) throw new Error("Redis port became occupied during provisioning.");
+    fs.renameSync(stage, dir); created = false; published = true;
+    options.onCreated?.({ dir, profile, url });
     assertPrivateDirectory(dir);
     return url;
+  } catch (error) {
+    if (profile && !published) {
+      try { await cleanupProvider(profile, { beforeStart: true }); }
+      catch { throw new Error("Redis provisioning failed and cleanup could not be confirmed. The new resources were retained for operator review."); }
+    }
+    throw error;
   } finally {
     if (created) fs.rmSync(stage, { recursive: true, force: true });
     fs.rmdirSync(lock);
   }
 }
-module.exports = { detect, parseDistros, provisionProvider, validateProfile, inspectDocker, verifyDockerContainer, startProvider, matchesServer, dockerArgs };
+
+async function cleanupProvider(profile, { beforeStart = false } = {}) {
+  if (profile.kind === "docker-desktop") {
+    // A fresh attempt owns this exact container, never any name-matched service.
+    if (await inspectDocker(profile)) {
+      if (beforeStart) throw invalid();
+      await docker(profile, ["container", "stop", "--time", "5", profile.containerId]);
+    }
+    if (await inspectDocker(profile)) throw invalid();
+    await docker(profile, ["container", "rm", profile.containerId]);
+    // Preserve persistent data once startup may have happened.
+    if (beforeStart) {
+      const owner = await docker(profile, ["volume", "inspect", "--format", '{{index .Labels "com.coreza.managed-redis"}}', profile.volume]);
+      if (owner !== "true") throw invalid();
+      await docker(profile, ["volume", "rm", profile.volume]);
+    }
+    return;
+  }
+  if (profile.kind === "wsl") {
+    // A failed guest start or forwarding failure is ambiguous. Do not kill
+    // a guest process by PID or remove its data. Confirm no live PID/port
+    // before allowing the host profile to be archived.
+    const script = 'set -eu; d="$1"; p="$2"; test -d "$d"; test ! -L "$d"; test "$(stat -c %u "$d")" = "$(id -u)"; if test -s "$d/redis.pid"; then pid="$(cat "$d/redis.pid")"; case "$pid" in *[!0-9]*|"") exit 1;; esac; test ! -d "/proc/$pid"; fi; command -v ss >/dev/null; test -z "$(ss -H -ltn "sport = :$p")"';
+    await wsl(profile, ["sh", "-c", script, "coreza", profile.wslDir, String(profile.port)]);
+    // Keep the private guest directory for inspection; it contains no shared service files.
+    return;
+  }
+  throw invalid();
+}
+
+module.exports = { cleanupProvider, detect, parseDistros, provisionProvider, validateProfile, inspectDocker, verifyDockerContainer, startProvider, matchesServer, dockerArgs };

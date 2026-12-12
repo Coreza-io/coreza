@@ -930,6 +930,11 @@ test("setup lock recovers only a dead quiescent owner, never active or uncertain
   lock.markPhase("quiescent");
   lock();
   const deadPid = 2147483647;
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid === deadPid && signal === 0) throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    return realKill(pid, signal);
+  });
   function write(owner) {
     const fd = openPrivateTemp(file);
     try { fs.writeFileSync(fd, JSON.stringify(owner)); } finally { fs.closeSync(fd); }
@@ -950,4 +955,29 @@ test("setup lock recovers only a dead quiescent owner, never active or uncertain
   recovered();
   assert.equal(fs.existsSync(file), false);
   assert.equal(fs.existsSync(file + ".recovery"), false);
+});
+
+
+test("dependency install treats a cleanup permission warning with exit zero as nonfatal", async () => {
+  const CorezaSetup = require("../setup");
+  const setup = new CorezaSetup();
+  let calls = 0;
+  setup.runNpmWithCacheRetry = async () => {
+    calls++;
+    return { code: 0, cleanupPermissionWarning: true, permissionError: false };
+  };
+  await setup.installDependencies();
+  assert.equal(calls, 3);
+});
+
+test("fatal Windows npm permission failure retries only once and still fails closed", { skip: process.platform !== "win32" }, async () => {
+  const CorezaSetup = require("../setup");
+  const setup = new CorezaSetup();
+  let calls = 0;
+  setup.runNpmWithCacheRetry = async () => {
+    calls++;
+    return { code: 1, permissionError: true };
+  };
+  await assert.rejects(setup.installDependencies(), /Dependency installation failed for frontend.*Close running Coreza services/);
+  assert.equal(calls, 2);
 });

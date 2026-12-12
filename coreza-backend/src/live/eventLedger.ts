@@ -4,7 +4,7 @@ import type { LiveTimingEnvelope } from "../utils/liveTiming";
 type EntryId = `${bigint}-${bigint}`;
 type Fence = `${bigint}`; // Lossless PostgreSQL bigint on the wire.
 
-// Established once at source creation. The producer copies this into every delivery.
+// Wire contract mirrored in market-stream-service/src/types/marketEvent.ts.
 export interface SourceBinding {
   readonly version: 1;
   readonly userId: string;
@@ -16,7 +16,7 @@ export interface SourceBinding {
 
 export interface LiveSourceEnvelope {
   readonly provenance: SourceBinding;
-  readonly data: unknown;
+  readonly data: Readonly<Record<string, unknown>>;
   readonly _timing?: LiveTimingEnvelope;
 }
 
@@ -38,7 +38,7 @@ type InvalidDelivery = "invalid_payload" | "invalid_provenance" | "stale_source"
 
 export interface LiveIdentityCodec {
   identify(source: SourceBinding, entryId: EntryId): EventIdentity;
-  decode(expected: SourceBinding, raw: string | undefined):
+  decode(expected: SourceBinding, streamKey: string, raw: string | undefined):
     | { kind: "valid"; envelope: LiveSourceEnvelope; payloadDigest: string }
     | { kind: "quarantine"; reason: InvalidDelivery };
 }
@@ -47,12 +47,15 @@ export interface Checkpoint {
   readonly ref: string;
   readonly revision: string;
   readonly variableRevision: string | null;
-  readonly lastApplied: EntryId | null;
+  readonly lastApplied: { readonly generation: string; readonly entryId: EntryId } | null;
 }
 
-export interface EventClaim extends EventIdentity, GraphVersion {
+export interface EventDelivery extends EventIdentity {
   readonly payloadDigest: string;
   readonly inputRef: string;
+}
+
+export interface EventClaim extends EventDelivery, GraphVersion {
   readonly predecessor: Checkpoint;
 }
 
@@ -66,14 +69,18 @@ export interface Owner {
 export interface Outcome {
   readonly status: "success" | "failed" | "cancelled" | "unknown";
   readonly checkpoint: Checkpoint;
-  readonly fullHistoryRef: string;
+  readonly fullHistory: {
+    readonly ref: string;
+    readonly version: string;
+    readonly digest: string;
+  };
   readonly intentRefs: readonly string[];
 }
 
 type RecoveryReason =
   | "identity_conflict" | "revision_conflict" | "source_gap" | "stale_signal"
   | "missing_input" | "missing_checkpoint" | "possible_effect" | "capacity"
-  | "variable_state_lost" | "invalid_delivery";
+  | "variable_state_lost" | "invalid_delivery" | "missing_history" | "uncertain_ack";
 
 type Progress =
   | { state: "claimed" }
@@ -90,9 +97,11 @@ export type EventRecord = EventClaim & Readonly<Progress> & {
 
 // Readback and redelivery never return a fresh execution permit.
 type FreshClaim = { kind: "claimed"; event: EventClaim; fence: Fence };
+// Issued only after the authority verifies the exact committed obligations.
+type AckTarget = { readonly event: EventIdentity; readonly history: Outcome["fullHistory"] };
 type ClaimResult =
   | FreshClaim
-  | { kind: "ack_only"; outcome: Outcome }
+  | { kind: "ack_only"; target: AckTarget }
   | { kind: "pending" }
   | { kind: "recovery_required"; reason: RecoveryReason };
 
@@ -110,6 +119,7 @@ export interface ActivationState {
   readonly owner: Owner | null;
   readonly fence: Fence; // Survives release.
   readonly checkpoint: Checkpoint;
+  readonly lastAdmitted: EntryId | null;
   readonly unresolved: EntryId | null;
   readonly recoveryRequired: RecoveryReason | null;
 }
@@ -131,10 +141,15 @@ export interface LiveEventLedger {
   releaseOwner(owner: Owner): Mutation;
 
   quarantine(owner: Owner, entryId: EntryId, reason: InvalidDelivery): Mutation;
-  claimEvent(owner: Owner, event: EventClaim): Mutation<ClaimResult>;
+  // Resolve duplicates from their stored claim before checking the current
+  // engine checkpoint. Only a new entry can pin expected as its predecessor.
+  claimEvent(owner: Owner, delivery: EventDelivery, expected: Checkpoint): Mutation<ClaimResult>;
   markExecuting(owner: Owner, claim: FreshClaim): Mutation;
   recordDecision(owner: Owner, event: EventIdentity, decisionRef: string): Mutation;
-  commitOutcome(owner: Owner, event: EventIdentity, outcome: Outcome): Mutation;
-  markAcknowledged(owner: Owner, event: EventIdentity, proof: AckProof): Mutation;
+  commitOutcome(owner: Owner, event: EventIdentity, outcome: Outcome): Mutation<{
+    kind: "committed";
+    target: AckTarget;
+  }>;
+  markAcknowledged(owner: Owner, target: AckTarget, proof: AckProof): Mutation;
   markReconciliationRequired(owner: Owner, entryId: EntryId, reason: RecoveryReason): Mutation;
 }

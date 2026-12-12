@@ -39,6 +39,22 @@ export type MarketSource =
   keyof typeof import("../marketGateways").GATEWAY_CONFIGS;
 export type Timeframe = "tick" | "1m" | "5m" | "15m" | "1h" | "1d";
 
+// Protected deliveries only. Wire contract mirrored in coreza-backend/src/live/eventLedger.ts.
+export interface SourceBinding {
+  readonly version: 1;
+  readonly userId: string;
+  readonly workflowId: string;
+  readonly activationId: string;
+  readonly generation: string;
+  readonly streamKey: string;
+}
+
+export interface LiveSourceEnvelope {
+  readonly provenance: SourceBinding;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly _timing?: CorezaMarketEvent["_timing"];
+}
+
 export interface CorezaMarketEvent {
   _timing?: import("../utils/liveTiming").LiveTimingEnvelope;
   _listenerUserId?: string;

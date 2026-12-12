@@ -17,6 +17,15 @@ const sha = value => createHash("sha256").update(value).digest("hex");
 const unavailable = "Configured Redis unavailable. Provision or start the configured service. See docs/redis.md.";
 const invalid = "Managed Redis profile or server identity not verified. Check docs/redis.md.";
 
+function verifyManagedAcl(reply, password) {
+  if (!Array.isArray(reply) || !password) throw identityError("Redis managed ACL unavailable");
+  const entries = Object.fromEntries(Array.from({ length: Math.floor(reply.length / 2) }, (_, i) => [reply[i * 2], reply[i * 2 + 1]]));
+  if (!Array.isArray(entries.flags) || !entries.flags.includes("on") || entries.flags.includes("nopass") ||
+      !Array.isArray(entries.passwords) || entries.passwords.length !== 1 || entries.passwords[0] !== sha(password)) {
+    throw identityError("Redis managed ACL authentication mismatch");
+  }
+}
+
 function profileFor(root, options) {
   const { host, port, password, username } = options;
   if (options.sentinels || options.tls || host !== "127.0.0.1" || !Number.isInteger(port) ||
@@ -57,7 +66,7 @@ function profileFor(root, options) {
         /[\r\n]|\bnopass\b/i.test(rules.trim())) throw new Error();
     const lines = privateText(config).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     if (lines.sort().join("\n") !== configLines(dir, port).sort().join("\n")) throw new Error();
-    return { dir, port, binary, config, data, version: profile.version, sha256: profile.sha256 };
+    return { dir, port, binary, config, data, acl, version: profile.version, sha256: profile.sha256 };
   } catch { throw identityError("private startup profile, binary, configuration or ACL integrity"); }
 }
 
@@ -66,6 +75,7 @@ async function probe(endpoint, profile, pid) {
   const { Redis, values, usage } = endpoint;
   const client = openRedis(Redis, values, usage);
   let timer;
+  const deadline = new AbortController();
   async function inspect() {
     await client.connect();
     if (await client.ping() !== "PONG") return false;
@@ -94,8 +104,14 @@ async function probe(endpoint, profile, pid) {
       // INFO executable may be a virtual /bin/... alias without .exe; its
       // POSIX PID is not a Windows PID. Verify the actual connected socket
       // and listener owner instead, retaining the pinned binary hash.
+      // The authenticated socket must use the approved ACL file and password.
+      // Candidate checks alone also accept an unauthenticated test server.
+      const [, aclFile] = await client.config("GET", "aclfile");
+      if (normalize(aclFile) !== normalize(profile.acl)) throw identityError("Redis ACL file path mismatch");
+      const user = await client.acl("GETUSER", "default");
+      verifyManagedAcl(user, endpoint.options.password);
       const socket = client.connector?.stream;
-      const owner = await windowsConnectionOwner(profile.port, socket);
+      const owner = await windowsConnectionOwner(profile.port, socket, deadline.signal);
       verifyWindowsOwner(owner, profile, pid);
       if (socket !== client.connector?.stream || socket.destroyed || client.status !== "ready") throw identityError("Redis connection changed during verification");
       const after = await client.info("server");
@@ -105,12 +121,16 @@ async function probe(endpoint, profile, pid) {
     return true;
   }
   try {
-    const timeout = process.platform === "win32" && profile && !["docker-desktop", "wsl"].includes(profile.kind) ? 20000 : 5000;
-    return await Promise.race([inspect(), new Promise(resolve => { timer = setTimeout(() => resolve(false), timeout); })]);
+    const timeout = process.platform === "win32" && profile && !["docker-desktop", "wsl"].includes(profile.kind) ? 25000 : 5000;
+    return await Promise.race([inspect(), new Promise((resolve, reject) => { timer = setTimeout(() => {
+      deadline.abort();
+      if (profile && client.status === "ready") reject(identityError("connected Redis verification timed out"));
+      else resolve(false);
+    }, timeout); })]);
   } catch (error) {
     if (error.code === "COREZA_REDIS_IDENTITY" || error.message === invalid || error.message?.startsWith("Redis 7.4.12")) throw error;
     return false;
-  } finally { clearTimeout(timer); client.disconnect(); }
+  } finally { clearTimeout(timer); deadline.abort(); client.disconnect(); }
 }
 
 async function lockProfile(profile, signal) {
@@ -216,4 +236,4 @@ async function checkAndStartRedis({ signal, ids, overrides = {}, progress = cons
   return result;
 }
 
-module.exports = { checkAndStartRedis, startRedisInstances, startRedis, profileFor };
+module.exports = { checkAndStartRedis, startRedisInstances, startRedis, profileFor, verifyManagedAcl };

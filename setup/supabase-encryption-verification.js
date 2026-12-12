@@ -23,12 +23,20 @@ function validMasterKey(value) {
   return valid;
 }
 
-// Older runtime releases accepted any nonempty canonical Base64 master
-// material and used HKDF to derive the AES key. This is a recovery-only
-// candidate: it must authenticate a nonempty inventory, never a fresh key.
+// Runtime credential encryption historically used Node's permissive Base64
+// decoder. Mirror that behavior only for recovery against existing ciphertext;
+// do not treat a malformed or short candidate as a valid new master key.
+function decodeLegacyMasterKey(value) {
+  if (typeof value !== "string" || !value.trim() || value.length > 128) return undefined;
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.length) return bytes;
+  bytes.fill(0);
+}
+
 function isLegacyMasterKey(value) {
-  const key = decodeBase64(value, 128);
-  const valid = !!key?.length && key.length !== 32;
+  if (validMasterKey(value)) return false;
+  const key = decodeLegacyMasterKey(value);
+  const valid = !!key?.length;
   key?.fill(0);
   return valid;
 }
@@ -85,9 +93,10 @@ function authenticates(row, master) {
 }
 
 function verifyCredentialKey(rows, value, { allowLegacy = false } = {}) {
-  const master = decodeBase64(value, 128);
+  const legacyRecovery = allowLegacy && rows.length > 0;
+  const master = decodeBase64(value, 128) ?? (legacyRecovery ? decodeLegacyMasterKey(value) : undefined);
   try {
-    if (master?.length !== 32 && !(allowLegacy && rows.length > 0 && master?.length)) return false;
+    if (master?.length !== 32 && !(legacyRecovery && master?.length)) return false;
     let verified = 0;
     for (const row of rows) {
       if (authenticates(row, master)) verified++;

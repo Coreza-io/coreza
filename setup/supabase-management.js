@@ -67,13 +67,29 @@ function organizationPath(slug) {
 }
 
 function preflightError(status) {
-  switch (status) {
-    case 401: return new Error("Database preflight failed. The Supabase personal access token is invalid or expired (HTTP 401).");
-    case 402: return new Error("Database preflight failed. Check Supabase billing for the selected project (HTTP 402).");
-    case 403: return new Error("Database preflight failed. Check the token scope and your access to this project (HTTP 403).");
-    case 429: return new Error("Database preflight is rate limited (HTTP 429). Wait before rerunning setup.");
-    default: return new Error(`Database preflight failed (HTTP ${status}). Check the Supabase project and workspace status.`);
-  }
+  const message = {
+    401: "The Supabase personal access token is invalid or expired (HTTP 401).",
+    402: "Check Supabase billing for the selected project (HTTP 402).",
+    403: "Check the token scope and your access to this project (HTTP 403). Database queries require Database read (database_read), and the token must include the selected project.",
+    429: "Database preflight is rate limited (HTTP 429). Wait before rerunning setup.",
+  }[status];
+  const error = new Error(status === 429 ? message : message
+    ? "Database preflight failed. " + message
+    : `Database preflight failed (HTTP ${status}). Check the Supabase project and workspace status.`);
+  error.status = status;
+  return error;
+}
+
+// Never propagate arbitrary provider response strings. A response may include
+// SQL, credentials or request details. Only recognize documented permission
+// identifiers, and cap the body before parsing.
+async function missingPermissionHints(response) {
+  const known = new Set(["database_read", "database_write", "projects_read", "project_read", "api_keys_read", "api_keys_secrets_read"]);
+  try {
+    const data = await readBoundedJson(response, 8192);
+    if (!Array.isArray(data?.missing_permissions)) return [];
+    return [...new Set(data.missing_permissions.filter(value => known.has(value)))];
+  } catch { return []; }
 }
 
 function invalidPreflightResponse() {
@@ -151,9 +167,13 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       if (readOnly) signal?.throwIfAborted();
 
       if (!response.ok) {
-        // The server response may contain SQL or credentials. Report only its status.
         const wait = retryDelay(response.headers.get("Retry-After"), attempt, now, random);
+        const hints = response.status === 403 ? await missingPermissionHints(response) : [];
         await response.body?.cancel().catch(() => {});
+        const withHints = error => {
+          if (hints.length) error.message += " Missing permissions: " + hints.join(", ") + ".";
+          return error;
+        };
         if (oauth && readOnly && response.status === 401 && !refreshed) {
           refreshed = true;
           await auth.getAccessToken({ refresh: true });
@@ -161,10 +181,10 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
           continue;
         }
         if (oauth && [401, 403].includes(response.status)) {
-          throw managementError(response.status, operation ?? "Database preflight", true);
+          throw withHints(managementError(response.status, operation ?? "Database preflight", true));
         }
         if (!TRANSIENT.has(response.status) || attempt === attempts - 1 || wait > MAX_RETRY_DELAY_MS) {
-          throw operation ? managementError(response.status, operation) : preflightError(response.status);
+          throw withHints(operation ? managementError(response.status, operation) : preflightError(response.status));
         }
         await sleep(wait);
         continue;
@@ -262,6 +282,12 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
         operation: "API key creation",
       });
       return validated(data, row => row && named(row.id) && row.name === name && row.type === type, "new API key");
+    },
+    async verifyDatabaseAccess(ref) {
+      const rows = await queryDatabase(ref, "SELECT 1 AS setup_access", { maxResponseBytes: 4096 });
+      if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.setup_access !== 1) {
+        throw invalidPreflightResponse();
+      }
     },
     async inspectDatabase(ref, query) {
       const rows = await queryDatabase(ref, query);

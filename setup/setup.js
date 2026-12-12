@@ -352,7 +352,7 @@ class CorezaSetup {
     // A process override persists into runtime and must never be silently ignored.
     const override = process.env.COREZA_ENCRYPTION_KEY;
     if (override !== undefined && !validMasterKey(override)) {
-      throw new Error("Invalid COREZA_ENCRYPTION_KEY in the process environment. Remove the override or supply the original 32-byte base64 key, then rerun setup.");
+      throw new Error("Invalid COREZA_ENCRYPTION_KEY in the process environment. Remove the override or supply the original Base64 key (at least 32 decoded bytes, at most 128 encoded characters), then rerun setup.");
     }
     const localKeys = [
       ["coreza-backend/.env", backendEnv.COREZA_ENCRYPTION_KEY],
@@ -759,7 +759,7 @@ class CorezaSetup {
       return;
     }
 
-    const failure = "Restore the original 32-byte base64 COREZA_ENCRYPTION_KEY for this project. If the original key fails, recover the encrypted records before rerunning setup.";
+    const failure = "Restore the original Base64 COREZA_ENCRYPTION_KEY for this project (at least 32 decoded bytes, at most 128 encoded characters). If the original key fails, recover the encrypted records before rerunning setup.";
     if (!allowInput || !rows.length || process.env.COREZA_ENCRYPTION_KEY?.trim() ||
         (!this.ui && !(process.stdin.isTTY && process.stdout.isTTY))) {
       throw new Error(failure);

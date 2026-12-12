@@ -173,14 +173,14 @@ retries independently of CLI login. Manual PAT and OAuth keep their existing
 retention defaults. This file contains local plaintext protected by file
 permissions on Linux/macOS or a current-user ACL on Windows. Keep it out of
 shared folders, builds, images, artifacts and cache uploads.
-On reinstall, setup repairs an existing regular, single-link `.env.setup.local`
+On reinstall, when credential retention is enabled (the default), setup repairs an existing regular, single-link `.env.setup.local`
 owned by the current account to owner-only permissions before reading it. It
 preserves the file contents and rechecks permissions; other ownership, unsafe
 links or failed repairs still stop setup. If the file was previously exposed,
 review access and rotate affected Supabase setup credentials as appropriate.
 
 Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` to leave the private file
-untouched for this run. Keep the database password in a password manager.
+untouched for this run, including its permissions. If it fails the strict privacy check, repair it manually before retrying. Keep the database password in a password manager.
 
 During maintenance, values supplied through `SUPABASE_ACCESS_TOKEN` and
 `SUPABASE_DB_PASSWORD` override saved credentials for the same project. To prompt
@@ -372,7 +372,8 @@ market-stream configuration for conflicts. Invalid local key values are reported
 by filename without revealing them and treated as missing candidates. A valid
 shared candidate is reused only after verification; if no candidate works, the
 interactive installer asks for the original key when encrypted records exist.
-Conflicting valid keys and invalid process-level overrides still stop setup;
+Equivalent Base64 spellings of the same key bytes do not conflict. Conflicting
+valid keys and invalid (including empty) process-level overrides still stop setup;
 remove an invalid override before rerunning. If encrypted credentials exist, it
 verifies the original key against every encrypted record before creating missing
 API keys and again before publishing runtime configuration. The wizard and
@@ -380,6 +381,9 @@ interactive terminal mask key entry. For headless setup, supply the original
 key in the environment or restore it to the protected service environment files.
 If the correct key fails or the project has mixed keys, malformed records or
 unsupported formats, recover the original key or compatible records before retrying.
+Legacy installations may have used a master key that decodes to a different
+length. Such encrypted records require recovery using the original installation;
+setup does not weaken the 32-byte requirement or rotate stored ciphertext.
 
 An unused project can receive a new key automatically unless invalid local
 key values were detected, in which case explicit confirmation is required. For a populated project

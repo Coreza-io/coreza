@@ -342,6 +342,19 @@ export class StreamingLifecycleAdapter {
             local group = {}
             for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
             if not group.name or not string.match(group.name, '^strategy%-group:') or group.name == ARGV[1] then return 0 end
+            -- An empty PEL alone cannot distinguish an interrupted producer or
+            -- runner from a clean stop. Both lifecycle proofs must exist.
+            local producerStopped = false
+            local runnerStopped = false
+            for _, fields in ipairs(redis.call('XINFO', 'CONSUMERS', key, group.name)) do
+              for i = 1, #fields, 2 do
+                if fields[i] == 'name' then
+                  if fields[i+1] == 'coreza:producer-stopped' then producerStopped = true end
+                  if fields[i+1] == 'coreza:runner-stopped' then runnerStopped = true end
+                end
+              end
+            end
+            if not producerStopped or not runnerStopped then return 0 end
             local pending = redis.call('XPENDING', key, group.name)
             local cursor = group['last-delivered-id']
             if pending[1] ~= 0 or not cursor then return 0 end

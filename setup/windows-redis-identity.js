@@ -42,7 +42,7 @@ function verifyWindowsOwner(owner, profile, pid, { canonical = fs.realpathSync, 
 // Use numeric endpoints, not localized state labels. With -a (not -q),
 // a TCP row with a zero foreign endpoint represents a listener. The live
 // client must independently have passed PING and retain its exact tuple.
-function tcpOwnerFromTable(table, port, peer) {
+function tcpOwnerFromTable(table, port, peer, clientPid) {
   const rows = String(table).split(/\r?\n/).flatMap(line => {
     const match = /^\s*TCP\s+(\S+)\s+(\S+)\s+\S+\s+(\d+)\s*$/i.exec(line);
     if (!match) return [];
@@ -55,6 +55,11 @@ function tcpOwnerFromTable(table, port, peer) {
   if (listeners.length !== 1 || listeners[0].local !== "127.0.0.1:" + port ||
       sessions.length !== 1 || !Number.isSafeInteger(listeners[0].pid) || listeners[0].pid <= 0 ||
       sessions[0].pid !== listeners[0].pid) throw identityError("Windows TCP listener or established connection ownership mismatch");
+  // The OS must also identify the reverse tuple as this Node process's socket.
+  if (clientPid !== undefined) {
+    const clients = rows.filter(row => row.local === "127.0.0.1:" + peer && row.remote === "127.0.0.1:" + port);
+    if (clients.length !== 1 || clients[0].pid !== clientPid) throw identityError("Windows Redis client connection ownership mismatch");
+  }
   return listeners[0].pid;
 }
 const ownerScript = [
@@ -69,8 +74,12 @@ const ownerScript = [
 ].join("\n");
 async function windowsConnectionOwner(port, socket, signal) {
   const peer = socket?.localPort;
-  if (socket?.destroyed || socket?.remoteAddress !== "127.0.0.1" ||
-      socket?.remotePort !== port || socket?.localAddress !== "127.0.0.1" ||
+  // MSYS2 Redis can answer PING while Node exposes an empty remote address
+  // and no remote port. Reject conflicting values; verify both endpoints
+  // and their owners in the OS TCP table even when these fields are absent.
+  if (!socket || socket.destroyed ||
+      (socket.remoteAddress != null && socket.remoteAddress !== "" && socket.remoteAddress !== "127.0.0.1") ||
+      (socket.remotePort != null && socket.remotePort !== port) || socket.localAddress !== "127.0.0.1" ||
       !Number.isInteger(peer) || peer < 1 || peer > 65535 ||
       !Number.isInteger(port) || port < 1 || port > 65535) throw identityError("Windows Redis connection tuple unavailable");
   const systemRoot = process.env.SystemRoot || "C:\\Windows";
@@ -82,7 +91,7 @@ async function windowsConnectionOwner(port, socket, signal) {
     const { stdout } = await exec(netstat, ["-a", "-n", "-o"], {
       shell: false, windowsHide: true, timeout: 5000, maxBuffer: 8 * 1024 * 1024, env, signal,
     });
-    return tcpOwnerFromTable(stdout, port, peer);
+    return tcpOwnerFromTable(stdout, port, peer, process.pid);
   };
   try {
     const pid = await readOwner();

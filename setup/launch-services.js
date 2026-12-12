@@ -144,17 +144,7 @@ function portsForService(ports, id) {
   return id === "frontend" ? ports.slice(0, 1) : id === "backend" ? ports.slice(1, 3) : ports.slice(3);
 }
 
-async function confirmStoppedInTerminal(id, details) {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
-  const { question, closeQuestions } = require("./setup-secrets");
-  try {
-    return /^y(?:es)?$/i.test((await question(
-      `Previous ${id} runner PID ${details.pid} and recorded child ${details.childPid ?? "unknown"} are gone; ports ${details.ports.join(", ")} are free. Confirm ALL previous service descendants have stopped [y/N]: `
-    )).trim());
-  } finally { closeQuestions(); }
-}
-
-async function launchServices(root, { signal, progress = () => {}, confirmStopped = confirmStoppedInTerminal } = {}) {
+async function launchServices(root, { signal, progress = () => {} } = {}) {
   const { validateStartup } = require("./setup-state");
   const env = launchEnvironment();
   validateStartup(root, env);
@@ -162,8 +152,9 @@ async function launchServices(root, { signal, progress = () => {}, confirmStoppe
   const ports = servicePorts(root);
   for (const [name, port] of ports) await ensureFreePort(name, port);
   for (const { id } of services) {
+    progress(`Checking ${id} service lock…`);
     await recoverServiceLock(root, id, portsForService(ports, id).map(([, port]) => port), {
-      checkPort: ensureFreePort, confirm: confirmStopped, signal,
+      checkPort: ensureFreePort, signal,
     });
   }
   const mode = startupMode();
@@ -237,7 +228,7 @@ async function runService(id, requested) {
   const portNumbers = selected.map(([, port]) => port);
   if (!requested) {
     await recoverServiceLock(root, id, portNumbers, {
-      checkPort: ensureFreePort, confirm: confirmStoppedInTerminal,
+      checkPort: ensureFreePort,
     });
   }
   // Automatic tasks without a request must not start anything.

@@ -72,6 +72,22 @@ class CorezaSetup {
       await verifier.verifyKeys();
       await this.verifyProjectEncryption(this.config.projectId, initialState);
       releaseLock.markPhase("work");
+      // Provision Redis during installation only, before publishing the runtime
+      // environment. Credential-only maintenance must not replace Redis state.
+      if (!this.options.replaceToken && !this.options.replacePassword) {
+        this.ui?.progress(5, "Checking and configuring Redis…");
+        this.redisUpdates = await require("./redis-install").prepareRedis(
+          this.projectRoot, this.backendEnvSnapshot?.values ?? {}, this.streamEnvSnapshot?.values ?? {}, {
+            signal: this.ui?.signal,
+            progress: message => { console.log(message); this.ui?.progress(5, message); },
+            approveFresh: async () => {
+              const label = "The configured local Redis is offline. Confirm the old workflows and orders are reconciled, required data preserved, and a fresh Redis installation on the configured port is approved.";
+              if (this.ui) return await this.ui.ask(label, { kind: "confirm" }) === true;
+              if (!process.stdin.isTTY) return false;
+              return (await this.ask(label + " Type YES to proceed: ")).trim() === "YES";
+            },
+          });
+      }
       const environment = await this.prepareEnvironmentFiles();
       const { assertEnvUnchanged, parseEnv, publishPrivateEnv } = require("./backendEnv");
       const values = new Map(environment.files.map(([file, snapshot, contents]) => {
@@ -128,6 +144,7 @@ class CorezaSetup {
       this.frontendEnvSnapshot = undefined;
       this.backendEnvSnapshot = undefined;
       this.streamEnvSnapshot = undefined;
+      this.redisUpdates = undefined;
       this.loadedExistingCredentials = false;
       closeQuestions();
       try {
@@ -868,6 +885,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         backendUpdates[key] = snapshot.values.REDIS_URL;
       }
     }
+    Object.assign(backendUpdates, this.redisUpdates?.[0]);
     validateHistory(snapshot.contents, snapshot.values, { ...snapshot.values, ...backendUpdates });
     const history = await provisionHistory(backendRoot, snapshot.values, this.config.projectId,
       label => this.ask(label), Boolean(this.ui || process.stdin.isTTY), { useDefaults: Boolean(this.ui) });
@@ -887,6 +905,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         streamUpdates[key] = streamSnapshot.values.REDIS_URL;
       }
     }
+    Object.assign(streamUpdates, this.redisUpdates?.[1]);
     const streamEnv = renderServiceEnv(
       streamSnapshot,
       fs.readFileSync(path.join(streamRoot, ".env.example"), "utf8"),

@@ -130,8 +130,8 @@ function serviceLockRecoveryState(record, { platform = process.platform, isAlive
 // Command lines are inspected locally and never included in diagnostics.
 function windowsServiceProcessesClear(rows, root, record, self = process.pid) {
   if (!Array.isArray(rows) || !rows.length || !rows.every(row =>
-      row && validPid(row.ProcessId) && Number.isInteger(row.ParentProcessId) &&
-      row.ParentProcessId >= 0 && typeof row.Name === "string" &&
+      row && (row.ProcessId === 0 || validPid(row.ProcessId)) &&
+      (row.ParentProcessId === 0 || validPid(row.ParentProcessId)) && typeof row.Name === "string" &&
       (row.CommandLine === null || typeof row.CommandLine === "string"))) return false;
   const table = new Map(rows.map(row => [row.ProcessId, row]));
   if (table.size !== rows.length || !table.has(self)) return false;

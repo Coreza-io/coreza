@@ -11,6 +11,7 @@ const { compatibleVersion, openRedis, inspectRedis } = require("../coreza-backen
 const { redisTargets, verifyRedis } = require("./service-startup");
 const { profileDirectory, privateText, configLines, nativePath, bundleDigest, envForRedis } = require("./redis-install");
 
+const providers = require("./redis-providers");
 const sha = value => createHash("sha256").update(value).digest("hex");
 const unavailable = "Configured Redis unavailable. Provision or start the configured service. See docs/redis.md.";
 const invalid = "Managed Redis profile or server identity not verified. Check docs/redis.md.";
@@ -25,7 +26,7 @@ function profileFor(root, options) {
   try {
     assertPrivateDirectory(dir);
     const profile = JSON.parse(privateText(file));
-    // Other installation managers are never started or modified by this launcher.
+    if (["docker-desktop", "wsl"].includes(profile.kind)) return providers.validateProfile(profile, root, port, password, dir);
     if (profile.kind && profile.kind !== "native") return;
     const project = fs.realpathSync(root);
     const binary = profile.executable;
@@ -60,6 +61,7 @@ function profileFor(root, options) {
 }
 
 async function probe(endpoint, profile, pid) {
+  if (profile?.kind === "docker-desktop" && !await providers.inspectDocker(profile)) return false;
   const { Redis, values, usage } = endpoint;
   const client = openRedis(Redis, values, usage);
   let timer;
@@ -78,6 +80,10 @@ async function probe(endpoint, profile, pid) {
     if (report.version !== profile.version || !report.candidate || truncated !== "no") throw new Error(invalid);
     // The Windows community build uses a POSIX runtime. Compare canonical
     // paths and selected port; its reported POSIX PID need not be the Win32 PID.
+    if (["docker-desktop", "wsl"].includes(profile.kind)) {
+      if (!providers.matchesServer(profile, dir, field)) throw new Error(invalid);
+      return true;
+    }
     if (nativePath(dir, profile.dir) !== nativePath(profile.data, profile.dir) ||
         nativePath(field("config_file"), profile.dir) !== nativePath(profile.config, profile.dir) ||
         nativePath(field("executable"), profile.dir) !== nativePath(profile.binary, profile.dir) ||
@@ -117,6 +123,9 @@ async function startRedis(endpoint, signal) {
     server.listen({ host: "127.0.0.1", port: profile.port, exclusive: true }, () => server.close(resolve));
   });
   signal?.throwIfAborted();
+  if (["docker-desktop", "wsl"].includes(profile.kind)) {
+    return providers.startProvider(profile, () => probe(endpoint, profile), ensureFreePort, signal);
+  }
   await ensureFreePort();
   signal?.throwIfAborted();
   let child;

@@ -80,6 +80,9 @@ test("approved Windows Docker container must match exact identity, loopback port
   };
   assert.equal(verifyDockerContainer(profile, container), false);
   assert.equal(verifyDockerContainer(profile, { ...container, State: { Running: true } }), true);
+  assert.throws(() => verifyDockerContainer(profile, { ...container, State: { Running: true, Paused: true } }));
+  assert.throws(() => verifyDockerContainer(profile, { ...container, State: { Running: true, Restarting: true } }));
+  assert.throws(() => verifyDockerContainer(profile, { ...container, State: {} }));
   assert.throws(() => verifyDockerContainer(profile, { ...container, Id: "c".repeat(64) }));
   assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, Privileged: true } }));
   assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, PortBindings: { "6379/tcp": [{ HostIp: "0.0.0.0", HostPort: "6381" }] } } }));

@@ -6,7 +6,7 @@ import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { randomUUID } from "crypto";
 import {
-  createDedicatedStreamConnection, getRedisQueue,
+  createDedicatedStreamConnection, getRedisQueue, getMarketStreamRedis,
   hasMarketStream, marketGeneration, marketStreamRoute, verifyMarketReader,
 } from "../config/redis";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
@@ -70,6 +70,7 @@ export class WorkflowRunner {
   private readonly generation = hasMarketStream ? marketGeneration() : 0;
   private readonly executionId: string;
   private running = false;
+  private interrupted = false;
   private startup?: Promise<void>;
   private activeMessage?: Promise<void>;
   private stopTask?: Promise<void>;
@@ -144,7 +145,8 @@ export class WorkflowRunner {
       await this.ensureConsumerGroup();
       await this.reclaimPendingMessages();
     }
-    await this.pollLoop();
+    try { await this.pollLoop(); }
+    catch (error) { this.interrupted = true; throw error; }
   }
 
   initialize(): Promise<void> {
@@ -175,6 +177,7 @@ export class WorkflowRunner {
   }
 
   private recoveryRequired(reason: string, messageId?: string, runId?: string): never {
+    this.interrupted = true;
     process.stderr.write(JSON.stringify({ reason, workflowId: this.workflowId, activationId: this.executionId,
       messageId, runId, recoveryRequired: true }) + "\n");
     throw new Error(reason + ". Reconcile before restarting.");
@@ -654,6 +657,7 @@ export class WorkflowRunner {
   }
 
   private async stopRunner(): Promise<void> {
+    const wasRunning = this.running;
     this.running = false;
     this.abortController.abort();
     if (this.activeMessage) {
@@ -670,6 +674,15 @@ export class WorkflowRunner {
     await this.cleanupRunnerKeys();
     if (hasMarketStream) this.streamRedisClient.disconnect();
     else await this.streamRedisClient.quit();
+    // One lifecycle write, not a per-event handshake. Only a settled, normally
+    // stopped runner may attest its side of the group handoff. A failed write
+    // leaves reactivation conservative; the group and all input are retained.
+    if (hasMarketStream && wasRunning && !this.interrupted && !this.stopIncomplete) {
+      try {
+        this.verifyRoute();
+        await getMarketStreamRedis().xgroup("CREATECONSUMER", this.streamKey, this.group, "coreza:runner-stopped");
+      } catch { process.stderr.write("Live runner stop proof unverified; reconcile before reactivation.\n"); }
+    }
     if (this.usesVariables) {
       // A successful teardown bounds the interruption marker; incomplete stops retain it.
       await withActivationRedis(client => client.expire(RedisKeys.liveEphemeralActivation(this.userId, this.workflowId, this.executionId), 86400)).catch(() => { /* Retain the marker if expiry cannot be scheduled. */ });

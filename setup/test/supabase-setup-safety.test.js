@@ -1207,6 +1207,9 @@ test("Windows recovery ignores verified foreign services and checkout tooling bu
     row(205, 999, "cmd.exe", null, 1000),
     row(206, 999, "node.exe", 'node "C:/another project/node_modules/vite/bin/vite.js"', 15000),
     row(207, 202, "cmd.exe", 'cmd /c npm.cmd run dev', 15000),
+    row(208, 202, "node.exe", 'node C:/work/coreza/coreza-backend/node_modules/typescript/lib/tsserver.js', 15000),
+    row(209, 202, "node.exe", 'node C:/work/coreza/coreza-backend/market-stream-service/node_modules/typescript/lib/tsserver.js', 15000),
+    row(210, 202, "node.exe", 'node config-tool.js C:/work/coreza/vite.config.ts', 15000),
   ];
   const result = rows => assess(rows, root, record, 200);
   assert.deepEqual(result(baseline), { clear: true });

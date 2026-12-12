@@ -271,8 +271,9 @@ class CorezaSetup {
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
-    const { repairPrivateSetupFile } = require("./private-files");
-    this.setupLocalSnapshot = readEnv(path.join(this.projectRoot, ".env.setup.local"), undefined, repairPrivateSetupFile);
+    const { repairPrivateSetupFile, assertPrivateSetupFile } = require("./private-files");
+    this.setupLocalSnapshot = readEnv(path.join(this.projectRoot, ".env.setup.local"), undefined,
+      this.retainCredentials === false ? assertPrivateSetupFile : repairPrivateSetupFile);
     const setupLocal = this.setupLocalSnapshot.values;
     // Older installers wrote the password as an unquoted literal, including '#'.
     if (this.setupLocalSnapshot.contents.startsWith("# Setup/CI-only — never commit")) {
@@ -348,8 +349,8 @@ class CorezaSetup {
       this.options.replacePassword ? undefined : setupLocal.SUPABASE_DB_PASSWORD,
     );
     // A process override persists into runtime and must never be silently ignored.
-    const override = pick(process.env.COREZA_ENCRYPTION_KEY);
-    if (override && !validMasterKey(override)) {
+    const override = process.env.COREZA_ENCRYPTION_KEY;
+    if (override !== undefined && !validMasterKey(override)) {
       throw new Error("Invalid COREZA_ENCRYPTION_KEY in the process environment. Remove the override or supply the original 32-byte base64 key, then rerun setup.");
     }
     const localKeys = [
@@ -361,9 +362,15 @@ class CorezaSetup {
     if (invalidSources.length) {
       console.warn(`Invalid COREZA_ENCRYPTION_KEY in ${invalidSources.join(" and ")}. Setup will verify the selected project's credential inventory before recovering configuration.`);
     }
-    const encryptionKeys = new Set([...localKeys.map(([, value]) => value), override].filter(validMasterKey));
-    if (encryptionKeys.size > 1) throw new Error("Existing valid service encryption keys disagree. Restore the original shared key before setup.");
-    [this.config.encryptionKey] = encryptionKeys;
+    // Compare decoded key bytes, not padding or URL-safe spelling. Preserve an
+    // explicit process override verbatim so runtime environment validation agrees.
+    const encryptionKeys = [...localKeys.map(([, value]) => value), override].filter(validMasterKey);
+    const identities = new Set(encryptionKeys.map(value => {
+      const bytes = Buffer.from(value, "base64");
+      try { return bytes.toString("base64"); } finally { bytes.fill(0); }
+    }));
+    if (identities.size > 1) throw new Error("Existing valid service encryption keys disagree. Restore the original shared key before setup.");
+    this.config.encryptionKey = override ?? encryptionKeys[0];
 
     this.loadedExistingCredentials = true;
   }
@@ -701,7 +708,7 @@ class CorezaSetup {
       return;
     }
 
-    const failure = "Restore the original 32-byte base64 COREZA_ENCRYPTION_KEY for this project. If the original key fails, recover the encrypted records before rerunning setup.";
+    const failure = "Restore the original 32-byte base64 COREZA_ENCRYPTION_KEY for this project. If a legacy key decodes to a different length or the original key fails, recover the encrypted records with the original installation before rerunning setup.";
     if (!allowInput || !rows.length || process.env.COREZA_ENCRYPTION_KEY?.trim() ||
         (!this.ui && !(process.stdin.isTTY && process.stdout.isTTY))) {
       throw new Error(failure);

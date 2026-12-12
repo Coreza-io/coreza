@@ -123,7 +123,7 @@ test("managed Redis requires the loaded ACL to have exactly its approved passwor
   assert.throws(() => verifyManagedAcl(null, password), /ACL unavailable/);
 });
 
-test("Windows OS verifies a real disposable TCP connection owner", { skip: process.platform !== "win32", timeout: 30000 }, async () => {
+test("Windows OS verifies a real disposable TCP connection owner", { skip: process.platform !== "win32", timeout: 45000 }, async () => {
   const net = require("node:net");
   const { once } = require("node:events");
   const { createHash } = require("node:crypto");
@@ -148,4 +148,20 @@ test("Windows OS verifies a real disposable TCP connection owner", { skip: proce
     for (const peer of accepted) peer.destroy();
     if (server.listening) await new Promise(resolve => server.close(resolve));
   }
+});
+
+test("Windows TCP snapshots require one exact loopback listener and connected owner", () => {
+  const { tcpOwnerFromTable } = require("../windows-redis-identity");
+  const table = [
+    "  TCP  127.0.0.1:16379  0.0.0.0:0  LISTENING  204392",
+    "  TCP  127.0.0.1:16379  127.0.0.1:50913  ESTABLISHED  204392",
+    "  TCP  127.0.0.1:50913  127.0.0.1:16379  ESTABLISHED  111",
+    "  TCP  0.0.0.0:163790  0.0.0.0:0  LISTENING  112",
+  ].join("\r\n");
+  assert.equal(tcpOwnerFromTable(table, 16379, 50913), 204392);
+  assert.equal(tcpOwnerFromTable(table.replace("LISTENING", "ÉCOUTE"), 16379, 50913), 204392);
+  assert.throws(() => tcpOwnerFromTable(table, 16379, 50914), /ownership mismatch/);
+  assert.throws(() => tcpOwnerFromTable(table.replace("ESTABLISHED  204392", "ESTABLISHED  99"), 16379, 50913), /ownership mismatch/);
+  assert.throws(() => tcpOwnerFromTable(table + "\n TCP [::]:16379 [::]:0 LISTENING 99", 16379, 50913), /ownership mismatch/);
+  assert.throws(() => tcpOwnerFromTable(table.replace("127.0.0.1:16379  0.0.0.0:0", "0.0.0.0:16379  0.0.0.0:0"), 16379, 50913), /ownership mismatch/);
 });

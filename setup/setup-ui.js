@@ -155,11 +155,15 @@ async function startSetupUi() {
       status.message = "Choose how Coreza should obtain Redis.";
       status.redisError = error || null;
       status.redisLog ??= [];
+      status.redisCompleted ??= 0;
     },
-    redisProgress(message, reset = false) {
+    redisProgress(message, reset = false, completed) {
       status.step = 2;
       status.message = message;
-      if (reset) { status.redisLog = []; status.redisError = null; }
+      if (reset) { status.redisLog = []; status.redisError = null; status.redisCompleted = 0; }
+      if (Number.isInteger(completed) && completed >= 0 && completed <= 5) {
+        status.redisCompleted = Math.max(status.redisCompleted || 0, completed);
+      }
       status.redisLog ??= [];
       if (status.redisLog.at(-1) !== message) status.redisLog.push(message);
       status.redisLog = status.redisLog.slice(-15);

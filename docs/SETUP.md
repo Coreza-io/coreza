@@ -580,13 +580,18 @@ a dead runner and npm child with a stopped owned process group can also be
 recovered. A live runner/child, occupied port, malformed record or unconfirmed
 process query blocks recovery. For legacy or uncertain Windows locks, setup
 automatically inspects the local process inventory using a bounded CIM query.
-It checks surviving parent links and potential orphaned Node/npm/Vite/tsx/ts-node
-service commands, then repeats the process and port checks under the recovery
-guard before removing the unchanged stale lock. No approval prompt is shown.
-This is a conservative process inventory check, not an OS-level guarantee that
-all possible descendants are gone. If the scan is unavailable or finds a
-possible surviving process (including a potentially unrelated service command),
-setup preserves the lock and asks you to close old service terminals and retry.
+It checks recorded PIDs, surviving parent links, process creation times and
+actual service entrypoints. Generic VS Code/TypeScript tooling, positively
+identified foreign checkout services and process trees that predate the old
+runner do not block recovery solely for resembling a Node development process.
+Unattributed service commands and inaccessible command lines without evidence
+of unrelated ownership still block. The process and port checks are repeated
+under the recovery guard before removing the unchanged stale lock. No approval
+prompt is shown. The failure reports the safe blocker category and PID (when
+available), not command lines or environment values. An unavailable CIM
+inventory remains a failure rather than permission to remove the lock.
+This is best-effort process attribution, not Windows Job Object containment;
+it cannot guarantee identification of arbitrary detached descendants.
 Uncertain non-Windows pre-spawn records remain blocked. No process is killed
 automatically. If a lock recovery
 itself was interrupted, inspect the exact .coreza-service-lock-<service>.recovery

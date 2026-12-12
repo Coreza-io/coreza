@@ -69,9 +69,9 @@ async function verifySelection(setup, snapshots, updates, method, progress) {
   if (streams.some(r => !r.candidate)) progress("Manual Redis is reachable; full durability is unverified. Protected trading remains disabled.");
   else progress("Redis ready. Version " + streams[0].version + " and required capabilities verified.");
 }
-async function configureRedisStage(setup) {
+async function configureRedisStage(setup, { prepare = prepareRedis, verify = verifySelection, readSnapshot } = {}) {
   const root = setup.projectRoot;
-  const { readRuntimeEnv } = require("./backendEnv");
+  const readRuntimeEnv = readSnapshot || require("./backendEnv").readRuntimeEnv;
   const paths = [path.join(root, "coreza-backend", ".env"), path.join(root, "coreza-backend", "market-stream-service", ".env")];
   const ui = setup.ui;
   const interactive = Boolean(ui || (process.stdin.isTTY && process.stdout.isTTY));
@@ -100,7 +100,7 @@ async function configureRedisStage(setup) {
       // Manual users may edit their env files while waiting for this prompt.
       const snapshots = paths.map(file => readRuntimeEnv(file));
       progress("Checking existing Redis configuration and selected runtime…");
-      const updates = await prepareRedis(root, snapshots[0].values, snapshots[1].values, {
+      const updates = await prepare(root, snapshots[0].values, snapshots[1].values, {
         method, signal: ui?.signal, progress,
         chooseDistro: async names => ui ? ui.ask("Choose an existing WSL2 distribution", { kind: "select",
           options: names.map(name => ({ value: name, label: name })), placeholder: "Select a distribution" }) :
@@ -108,7 +108,7 @@ async function configureRedisStage(setup) {
         approveInstall: (selected, provider) => approve(approvalText(selected, provider)),
         approveFresh: () => approve("An existing configured Redis is offline. Confirm the previous workflows and orders have been reconciled, required data preserved and fresh Redis storage approved."),
       });
-      await verifySelection(setup, snapshots, updates, method, progress);
+      await verify(setup, snapshots, updates, method, progress);
       setup.redisSnapshots = snapshots;
       setup.redisUpdates = updates;
       progress("Redis configuration prepared for both Coreza services.");

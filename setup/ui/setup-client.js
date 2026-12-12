@@ -6,6 +6,10 @@ const form = document.querySelector("#prompt");
 const cancel = document.querySelector("#cancel");
 const tokenRevocation = document.querySelector("#token-revocation");
 const steps = [...document.querySelectorAll("ol li")];
+const dependencyProgress = document.querySelector("#dependency-progress");
+const dependencyMeter = document.querySelector("#dependency-meter");
+const dependencyCount = document.querySelector("#dependency-count");
+const dependencyTasks = [...document.querySelectorAll("#dependency-tasks li")];
 let session;
 let promptId;
 let stopped = false;
@@ -104,6 +108,23 @@ function renderRevocation(revocation) {
   tokenRevocation.querySelector("a").href = revocation.url;
 }
 
+function renderDependencies(state) {
+  dependencyProgress.hidden = state.step !== 1;
+  if (dependencyProgress.hidden) return;
+  const completed = Number.isInteger(state.dependencyCompleted) ?
+    Math.max(0, Math.min(dependencyTasks.length, state.dependencyCompleted)) : 0;
+  dependencyMeter.value = completed;
+  dependencyCount.textContent = `${completed} of ${dependencyTasks.length} tasks completed`;
+  dependencyTasks.forEach((task, i) => {
+    const phase = i < completed ? "complete" : i === completed ?
+      (state.finished ? "stopped" : "running") : "pending";
+    task.dataset.phase = phase;
+    task.querySelector("span").textContent = {
+      complete: "Done", running: "In progress", pending: "Pending", stopped: "Stopped",
+    }[phase];
+  });
+}
+
 async function poll() {
   if (stopped) return;
   try {
@@ -114,6 +135,7 @@ async function poll() {
       : steps[state.step - 1].textContent;
     steps.forEach((step, i) => i === state.step - 1 ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
     status.textContent = state.message;
+    renderDependencies(state);
     renderRevocation(state.tokenRevocation);
     renderPrompt(state.prompt);
     if (state.finished) {

@@ -7,10 +7,14 @@ const windows = process.platform === "win32";
 function runPrivateFileScript(file, script) {
   const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
   const powershell = path.join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-  return spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+  // PowerShell needs normal Windows profile/temp paths for its first launch.
+  // Pass only OS environment values, never setup or runtime credentials.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(SystemRoot|WINDIR|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|TEMP|TMP|PATH|PATHEXT|COMSPEC|ProgramFiles|ProgramData|SystemDrive|HOMEDRIVE|HOMEPATH)$/i.test(key)));
+  return spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
     Buffer.from(script, "utf16le").toString("base64")], {
-    env: { SystemRoot: systemRoot, COREZA_SETUP_PRIVATE_TEMP: file },
-    timeout: 10_000, windowsHide: true, stdio: "ignore",
+    env: { ...env, SystemRoot: systemRoot, COREZA_SETUP_PRIVATE_TEMP: file },
+    timeout: 30_000, windowsHide: true, stdio: "ignore",
   }).status === 0;
 }
 

@@ -1,7 +1,7 @@
 import Redis from "ioredis";
 import { LOG } from "../utils/logging";
 import { LIVE_TIMING_ENABLED, timingNow, observeStage, observeIngress, countLive, changeIngressQueueDepth, liveEventKind } from "../utils/liveTiming";
-import { createRedisPubSub, getRedisCache, appendLiveEvent, marketStreamRoute, hasMarketStream, marketGeneration } from "../config/redis";
+import { createRedisPubSub, getRedisCache, getMarketStreamRedis, appendLiveEvent, marketStreamRoute, hasMarketStream, marketGeneration } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import {
   CorezaMarketEvent,
@@ -372,6 +372,7 @@ export class MarketDataSubscriber {
    */
   async unregisterWorkflow(userId: string, workflowId: string, expectedRegistrationId?: string): Promise<void> {
     const release = await this.lockRegistration(workflowId);
+    let retired: WorkflowRegistration | undefined;
     try {
       const registration = this.registrations.get(workflowId);
       if (expectedRegistrationId && !registration) {
@@ -385,8 +386,23 @@ export class MarketDataSubscriber {
       }
       if (expectedRegistrationId && registration?.testListener?.registrationId !== expectedRegistrationId) return;
       await this.unregisterWorkflowLocked(userId, workflowId);
+      if (!expectedRegistrationId && registration?.isLive && registration.activationId && registration.userId === userId) retired = registration;
     } finally {
       release();
+    }
+    // The registration has been retired; queued tasks will skip it. Wait outside
+    // the registration lock because an in-flight failed append may need that lock.
+    // This is a stop-time proof only, not producer/runner per-event coordination.
+    if (hasMarketStream && retired) {
+      try {
+        const queues = [...this.deliveryQueues].filter(([key]) => key.startsWith(workflowId + ":")).map(([, task]) => task);
+        await Promise.all(queues);
+        if (!retired.deliveryPaused && retired.generation === marketGeneration() &&
+            this.redisSub?.status === "ready" && retired.marketRoute === marketStreamRoute()) {
+          await getMarketStreamRedis().xgroup("CREATECONSUMER", RedisKeys.strategyStream(userId, workflowId),
+            "strategy-group:" + retired.activationId, "coreza:producer-stopped");
+        }
+      } catch { process.stderr.write("Live producer stop proof unverified; reconcile before reactivation.\n"); }
     }
   }
 

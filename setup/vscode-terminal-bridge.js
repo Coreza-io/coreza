@@ -84,7 +84,7 @@ async function ensureBridge(code, root, env, { signal, progress = () => {}, runC
   const listing = await runCli(code, ["--list-extensions", "--show-versions"], root, env, signal);
   if (listing.split(/\r?\n/).some(line => line.trim().toLowerCase() === (extensionId + "@" + pkg.version).toLowerCase())) return;
   // Auto-start is the default for the wizard and an explicit --start-services
-  // command. Install only the bundled extension if needed; workspace approval
+  // command. Install only the bundled extension if needed; the originating-terminal checks
   // and VS Code trust/extension policies remain enforced independently.
   signal?.throwIfAborted();
   progress("Installing the local Coreza VS Code terminal bridge…");

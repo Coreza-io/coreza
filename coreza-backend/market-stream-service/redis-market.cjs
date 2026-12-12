@@ -3,20 +3,90 @@
 const { createHash, randomUUID } = require("node:crypto");
 const VERSION = "7.4.12";
 
+function compatibleVersion(value) {
+  const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(value);
+  return !!version && version.slice(1).every(n => Number.isSafeInteger(Number(n))) &&
+    (+version[1] > 7 || (+version[1] === 7 && +version[2] >= 2));
+}
+
 function streamConfigured(values) {
   return !!(values.REDIS_MARKET_STREAM_URL || values.REDIS_SENTINEL_MASTER_MARKET_STREAM);
 }
 
-function allowedPort(port) {
-  if (Number(port) === 6380) throw new Error("Excluded Redis endpoint.");
-}
+const net = require("node:net");
+const dns = require("node:dns").promises;
+const os = require("node:os");
 
 function checkEndpoint(raw) {
   let url;
   try { url = new URL(raw); }
   catch { throw new Error("Invalid Redis endpoint."); }
-  allowedPort(url.port);
-  allowedPort(url.searchParams.get("port"));
+  if (!["redis:", "rediss:"].includes(url.protocol) || !url.hostname || raw.includes("\\") ||
+      [...url.searchParams.keys()].some(k => !["db", "family"].includes(k))) {
+    throw new Error("Use a Redis URL without connection option overrides.");
+  }
+  return url;
+}
+
+function sentinelHost(value) {
+  const match = /^(?:\[([^\]]+)\]|([^:\s]+))(?::(\d+))?$/.exec(value.trim());
+  if (!match || Number(match[3]) > 65535 || Number(match[3]) === 0) throw new Error("Invalid Sentinel endpoint.");
+  return { host: match[1] || match[2], port: Number(match[3] || 26379) };
+}
+
+// Resolve before creating a socket and use the checked address, including on reconnect.
+// Never hand a checked hostname back to the resolver a second time.
+async function destination({ host, port, family, password, tls }) {
+  if (Number(port) !== 6380) return { host, port, family };
+  if (!host || !password || /^localhost\.?$/i.test(host)) throw new Error("Excluded or unauthenticated Redis endpoint.");
+  const local = new net.BlockList();
+  local.addSubnet("127.0.0.0", 8);
+  local.addAddress("0.0.0.0");
+  local.addAddress("::", "ipv6");
+  local.addAddress("::1", "ipv6");
+  for (const addr of Object.values(os.networkInterfaces()).flat()) {
+    if (addr) local.addAddress(addr.address.split("%")[0], addr.family.toLowerCase());
+  }
+  let timer;
+  const addresses = await Promise.race([
+    dns.lookup(host, { all: true }),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Redis host unresolved.")), 2500); }),
+  ]).finally(() => clearTimeout(timer));
+  const selected = addresses.find(a => !family || a.family === family) || addresses[0];
+  if (!selected || addresses.some(a => local.check(a.address.split("%")[0], "ipv" + a.family))) {
+    throw new Error("Excluded local or unresolved Redis endpoint.");
+  }
+  return { host: selected.address, port, family: selected.family,
+    ...(tls && !net.isIP(host) ? { servername: host } : {}) };
+}
+
+function connectorOptions(Redis, options) {
+  if (!options.sentinels && Number(options.port) !== 6380) return {};
+  class CheckedSocket extends Redis.AbstractConnector {
+    constructor(opts) { super(opts.disconnectTimeout); this.options = opts; }
+    async connect() {
+      this.connecting = true;
+      const address = await destination(this.options);
+      if (!this.connecting) throw new Error("Redis connection cancelled.");
+      const tls = this.options.tls;
+      this.stream = tls ? require("node:tls").connect({ ...tls, ...address }) : net.createConnection(address);
+      this.stream.once("error", err => { this.firstError = err; });
+      return this.stream;
+    }
+  }
+  if (!options.sentinels) return { Connector: CheckedSocket };
+  // ioredis makes independent connections to Sentinel peers and discovered primaries.
+  class CheckedSentinel extends Redis.SentinelConnector {
+    connectToSentinel(peer, extra) {
+      return super.connectToSentinel(peer, { ...extra, ...(Number(peer.port) === 6380 ? { Connector: CheckedSocket } : {}) });
+    }
+    async resolve(peer) {
+      const target = await super.resolve(peer);
+      if (!target || Number(target.port) !== 6380) return target;
+      return destination({ ...target, password: this.options.password, tls: this.options.tls });
+    }
+  }
+  return { Connector: CheckedSentinel };
 }
 
 function redisOptions(values, usage) {
@@ -31,16 +101,13 @@ function redisOptions(values, usage) {
     sentinelRetryStrategy: () => null, enableOfflineQueue: false };
   const tls = { rejectUnauthorized: values.REDIS_TLS_REJECT_UNAUTHORIZED !== "false" };
   if (values.REDIS_SENTINEL_HOSTS) {
-    const sentinels = values.REDIS_SENTINEL_HOSTS.split(",").map(host => {
-      const [hostname, port] = host.trim().split(":");
-      return { host: hostname, port: parseInt(port, 10) || 26379 };
-    });
+    const sentinels = values.REDIS_SENTINEL_HOSTS.split(",").map(sentinelHost);
     return [{ ...base, sentinels, name: values["REDIS_SENTINEL_MASTER_" + usage.toUpperCase()] || "mymaster-" + usage,
       sentinelPassword: values.REDIS_SENTINEL_PASSWORD, password: values.REDIS_PASSWORD,
-      ...(values.REDIS_TLS === "true" ? { tls, enableTLSForSentinelMode: true } : {}) }];
+      ...(values.REDIS_TLS === "true" ? { tls, sentinelTLS: tls, enableTLSForSentinelMode: true } : {}) }];
   }
   const normalize = raw => {
-    const normalized = (raw || "").replace(/%20/g, " ").trim();
+    const normalized = (raw || "").replace(/%20(?=--tls(?:\s|$))/g, " ").trim();
     return { url: normalized.match(/(rediss?:\/\/\S+)/)?.[1] || normalized, flag: /(^|\s)--tls(\s|$)/.test(normalized) };
   };
   if (market) {
@@ -62,25 +129,17 @@ function redisOptions(values, usage) {
   return [selected.url, { ...base, ...(values.REDIS_TLS === "true" || selected.flag || selected.url.startsWith("rediss://") ? { tls } : {}) }];
 }
 
-// Check discovered Sentinel masters as well as configured endpoints before connecting.
-function guardSentinel(address) {
-  allowedPort(address.split(":").pop());
-  return null; // ioredis retains the original address
-}
-
 function openRedis(Redis, values, usage, runtime = false, blocking = false) {
   const args = redisOptions(values, usage);
   const options = args.at(-1);
-  if (typeof args[0] === "string") checkEndpoint(args[0]);
-  if (options.sentinels) {
-    for (const { port } of options.sentinels) allowedPort(port);
-    options.natMap = guardSentinel;
-  } else if (!runtime) options.enableReadyCheck = false;
+  const target = typeof args[0] === "string" ? checkEndpoint(args[0]) : options;
+  Object.assign(options, connectorOptions(Redis, target));
+  if (!options.sentinels && !runtime) options.enableReadyCheck = false;
   // A blocking connection owns pending deliveries. Never silently reconnect it.
   if (blocking) options.commandTimeout = 10000; // WorkflowRunner blocks for 5 seconds.
   else if (runtime) options.retryStrategy = options.sentinelRetryStrategy = n => Math.min(n * 200, 3000);
   const client = new Redis(...args);
-  allowedPort(client.options.port);
+  if (Number(client.options.port) === 6380 && !options.Connector) throw new Error("Redis endpoint mismatch.");
   // ioredis can emit a failed SELECT without closing the connection.
   client.on("error", error => {
     if (error.command?.name?.toLowerCase() === "select") client.disconnect();
@@ -106,11 +165,13 @@ async function inspectRedis(client) {
     const checks = client.pipeline();
     // COMMAND INFO only proves availability. DRYRUN also checks command and key permissions.
     const key = `strategy:userId:${randomUUID()}:workflowId:${randomUUID()}:stream`;
-    const group = "strategy-group";
+    const group = "strategy-group:" + randomUUID();
+    const reply = "md:delivery:" + randomUUID();
     for (const args of [
-      ["XADD", key, "*", "event", "{}"], ["XLEN", key], ["XINFO", "GROUPS", key],
-      ["XTRIM", key, "MINID", "1-0"], ["EVALSHA", "0".repeat(40), 1, key],
-      ["XGROUP", "CREATE", key, group, "0", "MKSTREAM"],
+      ["EXISTS", key], ["XADD", key, "*", "event", "{}"], ["XLEN", key], ["XINFO", "GROUPS", key],
+      ["XRANGE", key, "1-0", "1-0"], ["XTRIM", key, "MINID", "1-0"], ["EVALSHA", "0".repeat(40), 1, key],
+      ["XGROUP", "CREATE", key, group, "0", "MKSTREAM"], ["XGROUP", "CREATECONSUMER", key, group, "consumer"],
+      ["RPUSH", reply, "ready"], ["EXPIRE", reply, 5], ["BLPOP", reply, 2],
       ["XREADGROUP", "GROUP", group, "consumer", "BLOCK", 5000, "COUNT", 10, "STREAMS", key, ">"],
       ["XPENDING", key, group], ["XAUTOCLAIM", key, group, "consumer", 60000, "0-0", "COUNT", 10],
       ["XACK", key, group, "1-0"], ["DEL", key], ["EVAL", "return 1", 1, key],
@@ -144,7 +205,9 @@ async function inspectRedis(client) {
     eviction: setting["maxmemory-policy"], maxmemory: setting.maxmemory,
     usedMemory: field("used_memory"), evictions: field("evicted_keys"), loading: field("loading"),
   };
-  report.candidate = Boolean(report.version === VERSION && report.runId && report.mode === "standalone" &&
+  report.compatibleVersion = compatibleVersion(report.version);
+  report.pinned = report.version === VERSION;
+  report.candidate = Boolean(report.compatibleVersion && report.runId && report.mode === "standalone" &&
     report.role === "master" && !report.sentinel && report.replicas === "0" && !report.restricted &&
     report.acl === "verified" && report.db === report.selectedDb && Object.values(capabilities).every(Boolean) &&
     setting.appendonly === "yes" && report.aof === "1" &&
@@ -165,7 +228,7 @@ function streamIdentity(report) {
   return [report.runId, report.selectedDb, report.masterId].join(":");
 }
 
-module.exports = { streamIdentity, VERSION, redisOptions, streamConfigured, openRedis, inspectRedis, allowedPort, checkEndpoint, guardSentinel };
+module.exports = { compatibleVersion, streamIdentity, VERSION, redisOptions, streamConfigured, openRedis, inspectRedis, connectorOptions, checkEndpoint, sentinelHost, destination };
 
 // Legacy installations retain their existing routes until both roles are explicitly
 // switched. An unreachable explicit role must never send traffic to another store.
@@ -174,7 +237,7 @@ module.exports.marketRole = function marketRole(Redis) {
   let generation = 0;
   const configured = streamConfigured(process.env);
   function route() {
-    if (!configured) return undefined;
+    if (!configured) return identity;
     if (!verified || shared?.status !== "ready") throw new Error("Market Redis route unavailable.");
     return identity;
   }
@@ -185,11 +248,32 @@ module.exports.marketRole = function marketRole(Redis) {
   }
   async function verifyReader(client) {
     if (!configured) return;
-    const reader = streamIdentity(await inspectRedis(client));
+    const [info, connection] = await Promise.all([client.info(), client.client("INFO")]);
+    const reader = streamIdentity({
+      runId: info.match(/^run_id:([a-f0-9]{40})/m)?.[1],
+      role: info.match(/^role:(\w+)/m)?.[1],
+      db: Number(client.options.db), selectedDb: Number(connection.match(/(?:^| )db=(\d+)/)?.[1]),
+      sentinel: !!client.options.sentinels, masterId: client.options.name ? fingerprint(client.options.name) : null,
+    });
     if (client.status !== "ready" || reader !== route()) throw new Error("Market Redis reader route mismatch.");
   }
-  async function initialize() {
+  async function initialize(legacy) {
     if (!configured) {
+      // Compare the actual legacy producer (cache) and reader (queue) at registration.
+      // A provider that denies INFO can still use an identical configured endpoint.
+      const client = legacy();
+      const { host, port, db, name, sentinels } = client.options;
+      const fallback = fingerprint(JSON.stringify([sentinels || [host, port], name, db]));
+      identity = "legacy:" + fallback;
+      const refresh = async () => {
+        const current = generation;
+        const info = await client.info("server").catch(() => "");
+        const id = info.match(/^run_id:([a-f0-9]{40})/m)?.[1];
+        if (current === generation) identity = "legacy:" + (id ? id + ":" + db : fallback);
+      };
+      client.on("close", () => { generation++; identity = "legacy:" + fallback; });
+      client.on("ready", refresh);
+      if (client.status === "ready") await Promise.race([refresh(), new Promise(resolve => setTimeout(resolve, 1500))]);
       if (process.env.REDIS_SENTINEL_HOSTS || process.env.REDIS_QUEUE_URL !== process.env.REDIS_CACHE_URL) {
         process.stderr.write("Legacy market stream routes may differ. Verify both Redis endpoints before live use.\n");
       }
@@ -230,7 +314,7 @@ module.exports.marketRole = function marketRole(Redis) {
     if (process.env.LOG_LEVEL === "debug") console.log("Market Redis", report);
   }
   return {
-    configured, get, initialize, route, verifyReader,
+    configured, get, initialize, route, verifyReader, generation: () => generation,
     blocking: () => openRedis(Redis, process.env, "market_stream", true, true),
     close() { shared?.disconnect(); shared = undefined; },
   };

@@ -62,7 +62,7 @@ Install Coreza locally with the browser-based setup wizard. You do not need to m
 
 - [Git](https://git-scm.com/downloads)
 - [Node.js](https://nodejs.org/) with npm (Node.js 22 LTS recommended)
-- [Redis](https://redis.io/docs/latest/operate/oss_and_stack/install/install-redis/) installed and available locally (or configured Redis endpoints)
+- [Redis](docs/redis.md) provisioned once. Setup reuses running endpoints or automatically starts an approved local profile. Existing installations require a separate, reviewed upgrade.
 - A [Supabase account](https://supabase.com/dashboard)
 - Internet access and a web browser
 - [VS Code](https://code.visualstudio.com/) (optional; recommended for integrated service terminals)

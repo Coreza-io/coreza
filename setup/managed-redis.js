@@ -1,0 +1,184 @@
+// Only a private, checkout-bound, pre-provisioned profile authorizes a start.
+// A project .env file can select a connection, never an executable or command.
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const net = require("node:net");
+const { createHash } = require("node:crypto");
+const { spawn } = require("node:child_process");
+const { setTimeout: delay } = require("node:timers/promises");
+const { VERSION, openRedis, inspectRedis } = require("../coreza-backend/market-stream-service/redis-market.cjs");
+const { redisTargets, verifyRedis } = require("./service-startup");
+
+const sha = value => createHash("sha256").update(value).digest("hex");
+const unavailable = "Configured Redis unavailable. Provision or start the configured service. See docs/redis.md.";
+const invalid = "Managed Redis profile or server identity not verified. Check docs/redis.md.";
+
+function profileFor(root, options) {
+  const { host, port, password, username } = options;
+  if (!["linux", "darwin"].includes(process.platform) || options.sentinels || options.tls ||
+      host !== "127.0.0.1" || !Number.isInteger(port) ||
+      port < 1024 || port > 65535 || port === 6380) return;
+  const dir = path.join(os.homedir(), ".config", "coreza", "redis", String(port));
+  const file = path.join(dir, "profile.json");
+  if (!fs.existsSync(file)) return;
+  try {
+    const project = fs.realpathSync(root);
+    const uid = process.getuid();
+    const check = (name, folder = false, binary = false) => {
+      const stat = fs.lstatSync(name);
+      if (!uid || fs.realpathSync(name) !== name || name.startsWith(project + path.sep) || name === project ||
+          (folder ? !stat.isDirectory() : !stat.isFile()) ||
+          (binary ? (![0, uid].includes(stat.uid) || stat.mode & 0o6022) : (stat.uid !== uid || stat.mode & 0o077))) {
+        throw new Error();
+      }
+    };
+    const config = path.join(dir, "redis.conf");
+    const data = path.join(dir, "data");
+    const acl = path.join(dir, "users.acl");
+    check(dir, true);
+    check(file);
+    check(config);
+    check(data, true);
+    check(acl);
+    fs.accessSync(data, fs.constants.W_OK | fs.constants.X_OK);
+    const profile = JSON.parse(fs.readFileSync(file, "utf8"));
+    const binary = profile.executable;
+    if (profile.project !== project || profile.port !== port || profile.version !== VERSION ||
+        !path.isAbsolute(binary) || !password || (username && username !== "default")) throw new Error();
+    check(binary, false, true);
+    fs.accessSync(binary, fs.constants.X_OK);
+    const rules = fs.readFileSync(acl, "utf8");
+    if (sha(fs.readFileSync(binary)) !== profile.sha256 || sha(rules) !== profile.aclSha256 ||
+        !rules.startsWith("user default on #" + sha(password) + " ") ||
+        /[\r\n]|\bnopass\b/i.test(rules.trim())) throw new Error();
+    // Reject includes, modules, alternate listeners, and overrides of any managed directive.
+    const lines = fs.readFileSync(config, "utf8").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const expected = ["bind 127.0.0.1", "protected-mode yes", "port " + port, "daemonize no",
+      'dir "' + data + '"', 'aclfile "' + acl + '"', "appendonly yes", "appendfsync always",
+      "no-appendfsync-on-rewrite no", "aof-load-truncated no", "maxmemory-policy noeviction"];
+    if (/["\\\r\n]/.test(dir) || lines.sort().join("\n") !== expected.sort().join("\n")) throw new Error();
+    return { dir, port, binary, config, data };
+  } catch { throw new Error(invalid); }
+}
+
+async function probe(endpoint, profile, pid) {
+  const { Redis, values, usage } = endpoint;
+  const client = openRedis(Redis, values, usage);
+  let timer;
+  async function inspect() {
+    await client.connect();
+    if (await client.ping() !== "PONG") return false;
+    if (!profile) return true;
+    const report = await inspectRedis(client);
+    const info = await client.info("server");
+    const field = key => info.match(new RegExp("^" + key + ":(.*)$", "m"))?.[1];
+    const [, dir] = await client.config("GET", "dir");
+    const [, truncated] = await client.config("GET", "aof-load-truncated");
+    if (!report.pinned || !report.candidate || dir !== profile.data || truncated !== "no" ||
+        field("config_file") !== profile.config || field("executable") !== profile.binary ||
+        Number(field("tcp_port")) !== profile.port || !(Number(field("process_id")) > 0) ||
+        (pid && Number(field("process_id")) !== pid)) throw new Error(invalid);
+    return true;
+  }
+  try {
+    return await Promise.race([inspect(), new Promise(resolve => { timer = setTimeout(() => resolve(false), 5000); })]);
+  } catch (error) {
+    if (error.message === invalid) throw error;
+    return false;
+  } finally { clearTimeout(timer); client.disconnect(); }
+}
+
+async function lockProfile(profile, signal) {
+  const file = path.join(profile.dir, "startup.lock");
+  for (let i = 0; i < 150; i++) {
+    signal?.throwIfAborted();
+    try {
+      fs.mkdirSync(file, { mode: 0o700 });
+      return () => fs.rmdirSync(file);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw new Error(invalid);
+      await delay(150, undefined, { signal });
+    }
+  }
+  throw new Error("Managed Redis startup lock busy. Confirm the other launcher has exited before clearing startup.lock.");
+}
+
+async function startRedis(endpoint, signal) {
+  const profile = profileFor(this.projectRoot, endpoint.options);
+  if (!profile) throw new Error(unavailable);
+  await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", () => reject(new Error("Managed Redis port occupied. Verify its owner and credentials.")));
+    server.listen({ host: "127.0.0.1", port: profile.port, exclusive: true }, () => server.close(resolve));
+  });
+  signal?.throwIfAborted();
+  let child;
+  try {
+    child = spawn(profile.binary, [profile.config], {
+      cwd: profile.dir, shell: false, detached: true, stdio: "ignore", env: {},
+    });
+  } catch { throw new Error("Unable to start the approved Redis executable."); }
+  let exited = false;
+  child.once("error", () => { exited = true; });
+  child.once("exit", () => { exited = true; });
+  child.unref();
+  const deadline = Date.now() + 15000;
+  try {
+    while (child.pid && !exited && Date.now() < deadline) {
+      await delay(200, undefined, { signal });
+      if (!exited && await probe(endpoint, profile, child.pid) && !exited) return;
+    }
+    throw new Error("Managed Redis startup failed or timed out. Check the private configuration and persistence.");
+  } catch (error) {
+    // Foreground-only configuration. Never signal a PID obtained from a listener or lock file.
+    if (child.pid && !exited) child.kill("SIGTERM");
+    throw error;
+  }
+}
+
+async function startRedisInstances(endpoints, { signal, progress = console.log } = {}) {
+  // Collapse identical role configurations before reading and hashing the approved binary.
+  // The final service check still validates every independently configured client.
+  const unique = new Map();
+  for (const endpoint of endpoints) {
+    const { host, port, username, password, db, tls, sentinels, name, sentinelPassword } = endpoint.options;
+    unique.set(sha(JSON.stringify([host, port, username, password, db, tls, sentinels, name, sentinelPassword])), endpoint);
+  }
+  const missing = new Map();
+  await Promise.all([...unique.values()].map(async endpoint => {
+    const profile = profileFor(this.projectRoot, endpoint.options);
+    if (await probe(endpoint, profile)) return;
+    if (!profile) throw new Error(unavailable);
+    missing.set(profile.port, { endpoint, profile });
+  }));
+  let started = 0;
+  for (const { endpoint, profile } of missing.values()) {
+    const release = await lockProfile(profile, signal);
+    try {
+      if (await probe(endpoint, profile)) continue;
+      progress("Starting Coreza-managed Redis…");
+      await this.startRedis(endpoint, signal);
+      started++;
+    } finally { release(); }
+  }
+  if (!started) progress("Redis already running — reused.");
+  return { started, checked: unique.size };
+}
+
+async function checkAndStartRedis({ signal, ids, overrides = {}, progress = console.log } = {}) {
+  if (this.options.noStart) return { skipped: true };
+  signal?.throwIfAborted();
+  const targets = redisTargets(this.projectRoot, ids, overrides);
+  const endpoints = targets.flatMap(({ Redis, values, stream }) =>
+    [...new Set(["queue", "cache", stream])].map(usage => {
+      const client = openRedis(Redis, values, usage); // lazy, no socket
+      return { Redis, values, usage, options: client.options };
+    }));
+  const result = await this.startRedisInstances(endpoints, { signal, progress });
+  await verifyRedis(this.projectRoot, signal, ids, overrides);
+  progress("Redis ready for service startup.");
+  return result;
+}
+
+module.exports = { checkAndStartRedis, startRedisInstances, startRedis };

@@ -1,7 +1,7 @@
 import Redis from "ioredis";
 import { LOG } from "../utils/logging";
 import { LIVE_TIMING_ENABLED, timingNow, observeStage, observeIngress, countLive, changeIngressQueueDepth, liveEventKind } from "../utils/liveTiming";
-import { createRedisPubSub, getRedisCache, appendLiveEvent, marketStreamRoute } from "../config/redis";
+import { createRedisPubSub, getRedisCache, appendLiveEvent, marketStreamRoute, hasMarketStream, marketGeneration } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import {
   CorezaMarketEvent,
@@ -74,6 +74,8 @@ interface WorkflowRegistration {
   isLive: boolean; // true = append to strategy stream for WorkflowRunner; false = frontend-only (manual test)
   testListener?: TestListenerRegistration;
   marketRoute?: string;
+  activationId?: string;
+  generation?: number;
   deliveryPaused?: boolean;
 }
 
@@ -93,6 +95,7 @@ interface PersistedRegistration {
   marketType?: string;
   testListener?: TestListenerRegistration;
   marketRoute?: string;
+  activationId?: string;
   deliveryPaused?: boolean;
 }
 
@@ -124,6 +127,11 @@ export class MarketDataSubscriber {
     if (!this.redisSub || !this.redisPub) {
       const { pub, sub } = createRedisPubSub();
       // Order-owner keys are shared via queue Redis: backend writes, subscriber resolves via OrderOwnerRegistry/getRedisQueue.
+      if (hasMarketStream) sub.on("close", () => {
+        for (const registration of this.registrations.values()) {
+          if (registration.activationId) registration.deliveryPaused = true;
+        }
+      });
       this.redisSub = sub;
       this.redisPub = pub;
     }
@@ -179,14 +187,19 @@ export class MarketDataSubscriber {
     startupReady?: () => boolean,
     testListener?: TestListenerRegistration,
     marketRoute?: string,
+    activationId?: string,
     deliveryPaused = false,
   ): Promise<void> {
     const release = await this.lockRegistration(workflowId);
     const previous = this.registrations.get(workflowId);
     let acquired = false;
     let installed: WorkflowRegistration | undefined;
+    const generation = hasMarketStream ? marketGeneration() : 0;
     const assertCurrent = () => {
-      if (isLive && !deliveryPaused && marketRoute !== marketStreamRoute()) throw new Error("Live Redis routes differ between services.");
+      if (isLive && hasMarketStream && !deliveryPaused && (!activationId || generation !== marketGeneration())) {
+        throw new Error("Live registration interrupted. Reconcile before reactivation.");
+      }
+      if (isLive && !deliveryPaused && marketRoute !== marketStreamRoute()) throw new Error("Live Redis routes differ. Configure the same primary and database on both services.");
       if (installed?.deliveryPaused && !deliveryPaused) throw new Error("Live delivery interrupted during registration.");
       if (Date.now() >= (startupDeadline ?? Infinity)) throw new Error("Listener startup timed out. Please retry.");
       if (startupReady && !startupReady()) throw new Error("Gateway disconnected during listener startup. Subscribe again.");
@@ -239,7 +252,7 @@ export class MarketDataSubscriber {
         onlyClosedBars: onlyClosedBars ?? true, // Default to true (only closed bars for Binance)
         interval,
         isLive: isLive ?? false,
-        marketRoute,
+        marketRoute, activationId, generation,
         deliveryPaused,
         testListener,
       };
@@ -499,7 +512,10 @@ export class MarketDataSubscriber {
 
           if (registration.isLive) {
             // A restored registration may predate a cutover or Redis restart.
-            if (registration.marketRoute !== marketStreamRoute()) registration.deliveryPaused = true;
+            if (hasMarketStream || registration.activationId) registration.deliveryPaused = true;
+            else if (!registration.marketRoute || registration.marketRoute.startsWith("legacy:")) {
+              registration.marketRoute = marketStreamRoute();
+            } else registration.deliveryPaused = true;
             // Only live workflows require a persisted active definition.
             const workflow = await this.getWorkflowCache().getWorkflow(
               registration.workflowId,
@@ -533,6 +549,7 @@ export class MarketDataSubscriber {
             undefined,
             registration.testListener,
             registration.marketRoute,
+            registration.activationId,
             registration.deliveryPaused,
           );
 
@@ -969,10 +986,10 @@ export class MarketDataSubscriber {
     registration: WorkflowRegistration,
     event: CorezaMarketEvent,
   ): void {
-    // Serialize all live domains so a failed append can stop the next one.
+    // Only explicit activations share a queue across ordering domains.
     if (registration.deliveryPaused) return;
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
-    const queueKey = registration.isLive ? workflowId : `${workflowId}:${domain}`;
+    const queueKey = registration.activationId ? workflowId : `${workflowId}:${domain}`;
     const enqueueAt = Date.now();
     const queuedAt = registration.isLive ? timingNow() : 0;
     if (LIVE_TIMING_ENABLED && registration.isLive) {
@@ -1074,17 +1091,27 @@ export class MarketDataSubscriber {
     return this.registrations.get(workflowId);
   }
 
+  async canDeliver(userId: string, workflowId: string, activationId: string): Promise<boolean> {
+    // Wait for the in-flight append to settle, including a lost success reply.
+    await this.deliveryQueues.get(workflowId);
+    const current = this.registrations.get(workflowId);
+    return !!current?.isLive && !!activationId && current.activationId === activationId &&
+      this.redisSub?.status === "ready" && current.userId === userId && !current.deliveryPaused && current.generation === marketGeneration() &&
+      current.marketRoute === marketStreamRoute();
+  }
+
   private async appendToWorkflowStream(
     queueKey: string,
     streamKey: string,
     payload: string,
     isLive: boolean,
+    activationId?: string,
   ): Promise<string> {
     const startedAt = timingNow();
     let outcome = "error";
     try {
       const entryId = isLive
-        ? await appendLiveEvent(streamKey, payload)
+        ? await appendLiveEvent(streamKey, payload, activationId)
         : await getRedisCache().xadd(streamKey, "MAXLEN", "~", 1000, "*", "event", payload);
       if (!entryId) {
         throw new Error("Redis xadd did not return a stream entry ID");
@@ -1115,7 +1142,7 @@ export class MarketDataSubscriber {
     enqueueAt: number,
   ): Promise<void> {
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
-    const queueKey = registration.isLive ? workflowId : `${workflowId}:${domain}`;
+    const queueKey = registration.activationId ? workflowId : `${workflowId}:${domain}`;
     const testListener = registration.testListener;
     const deliveryId = testListener ? `${workflowId}:${testListener.registrationId}` : workflowId;
     const streamKey = RedisKeys.strategyStream(registration.userId, deliveryId);
@@ -1156,11 +1183,15 @@ export class MarketDataSubscriber {
         "Workflow delivery dequeued",
       );
 
+      if (registration.activationId && registration.generation !== marketGeneration()) {
+        throw new Error("Live Redis reconnected. Reconcile the interrupted activation.");
+      }
       const entryId = await this.appendToWorkflowStream(
         queueKey,
         streamKey,
         payloadStr,
         registration.isLive,
+        registration.activationId,
       );
       if (registration.testListener) {
         await getRedisCache().expire(streamKey, 300);
@@ -1218,10 +1249,10 @@ export class MarketDataSubscriber {
         },
         "Workflow delivery error",
       );
-      if (registration.isLive) {
+      if (registration.isLive) countLive("delivery", "error");
+      if (registration.activationId) {
         registration.deliveryPaused = true;
         process.stderr.write("Live workflow delivery interrupted. Reconcile the stream before reactivation.\n");
-        countLive("delivery", "error");
         const release = await this.lockRegistration(workflowId);
         try {
           if (this.registrations.get(workflowId) === registration) await this.persistRegistration(registration);
@@ -1396,6 +1427,7 @@ export class MarketDataSubscriber {
       interval: registration.interval,
       isLive: registration.isLive,
       marketRoute: registration.marketRoute,
+      activationId: registration.activationId,
       deliveryPaused: registration.deliveryPaused,
       testListener: registration.testListener,
     });
@@ -1426,7 +1458,7 @@ export class MarketDataSubscriber {
     return {
       totalWorkflows: this.registrations.size,
       pausedLiveWorkflows: Array.from(this.registrations.values())
-        .filter(reg => reg.deliveryPaused).map(reg => reg.workflowId),
+        .filter(reg => reg.deliveryPaused || (reg.activationId && reg.generation !== marketGeneration())).map(reg => reg.workflowId),
       totalStreams: this.streamWorkflows.size,
       registrations: Array.from(this.registrations.values()).map((reg) => ({
         workflowId: reg.workflowId,

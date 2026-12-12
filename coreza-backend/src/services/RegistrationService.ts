@@ -338,6 +338,7 @@ export class RegistrationService {
     onlyClosedBars?: boolean;
     interval?: string;
     isLive?: boolean;
+    activationId?: string;
     registrationId?: string;
     listenerExpiresAt?: number;
     subscriptionWorkflowId?: string;
@@ -360,6 +361,7 @@ export class RegistrationService {
       onlyClosedBars: params.onlyClosedBars ?? true, // Default to true
       interval: params.interval,
       isLive: params.isLive ?? false,
+      activationId: params.activationId,
       marketRoute: params.isLive ? marketStreamRoute() : undefined,
       registrationId: params.registrationId,
       listenerExpiresAt: params.listenerExpiresAt,

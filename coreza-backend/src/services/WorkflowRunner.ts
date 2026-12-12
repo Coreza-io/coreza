@@ -5,7 +5,11 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { randomUUID } from "crypto";
-import { createDedicatedStreamConnection, getRedisQueue, hasMarketStream, verifyMarketReader } from "../config/redis";
+import {
+  createActivationRegistryConnection, createDedicatedStreamConnection, getRedisQueue,
+  hasMarketStream, marketGeneration, marketStreamRoute, verifyMarketReader,
+} from "../config/redis";
+import { REDIS_CHANNELS } from "../config/redisChannels";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowEngine } from "../engine";
 import { PortfolioManager } from "../simulation/PortfolioManager";
@@ -23,7 +27,6 @@ import {
   type LiveTimingEnvelope, type LiveExecutionTiming,
 } from "../utils/liveTiming";
 
-const STRATEGY_GROUP = "strategy-group";
 const AUTOCLAIM_IDLE_MS = 60_000; // 60s idle threshold for reclaiming
 const POLL_BLOCK_MS = 5_000;
 const POLL_BATCH_SIZE = 10;
@@ -64,6 +67,9 @@ export class WorkflowRunner {
   private readonly engine: WorkflowEngine;
   private readonly streamRedisClient: Redis;
   private readonly streamKey: string;
+  private readonly group: string;
+  private readonly generation = hasMarketStream ? marketGeneration() : 0;
+  private readonly deliveryControl = hasMarketStream ? createActivationRegistryConnection() : undefined;
   private readonly executionId: string;
   private running = false;
   private startup?: Promise<void>;
@@ -94,6 +100,7 @@ export class WorkflowRunner {
     executionId?: string,
   ) {
     this.executionId = executionId ?? "";
+    this.group = hasMarketStream ? "strategy-group:" + this.executionId : "strategy-group";
     this.usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);
     this.streamRedisClient = createDedicatedStreamConnection(
       `Strategy-${workflowId}`, true,
@@ -151,11 +158,38 @@ export class WorkflowRunner {
     if (!hasMarketStream) return;
     await this.streamRedisClient.connect();
     await verifyMarketReader(this.streamRedisClient);
-    await this.ensureConsumerGroup();
+    await this.deliveryControl!.connect();
+    await this.confirmDelivery();
+    const created = await this.streamRedisClient.xgroup("CREATECONSUMER", this.streamKey, this.group, this.consumerName);
+    if (created !== 1) throw new Error("Live activation already consumed. Reconcile before restarting.");
     // A previous read may have reached Redis without its reply reaching the runner.
     // Neither replay nor reading past an unresolved delivery is safe.
-    const [pending] = await this.streamRedisClient.xpending(this.streamKey, STRATEGY_GROUP);
+    const [pending] = await this.streamRedisClient.xpending(this.streamKey, this.group);
     if (pending !== 0) throw new Error("Pending live events require reconciliation before starting.");
+  }
+
+  // A fresh positive reply is required even for the next item of a batch. Publishing
+  // the request alone proves nothing about producer health or registration continuity.
+  private async confirmDelivery(messageId?: string): Promise<void> {
+    if (!this.deliveryControl) return;
+    const nonce = randomUUID();
+    try {
+      marketStreamRoute();
+      const receivers = await this.deliveryControl.publish(REDIS_CHANNELS.controlDelivery, JSON.stringify({
+        userId: this.userId, workflowId: this.workflowId, activationId: this.executionId, nonce,
+      }));
+      if (receivers !== 1) throw new Error();
+      const reply = await this.streamRedisClient.blpop("md:delivery:" + nonce, 2);
+      marketStreamRoute();
+      if (reply?.[1] === this.executionId && this.generation === marketGeneration()) return;
+    } catch { /* Missing, ambiguous or mismatched responses all interrupt admission. */ }
+    if (!this.abortController.signal.aborted) this.recoveryRequired("Producer continuity unverified", messageId);
+  }
+
+  private recoveryRequired(reason: string, messageId?: string, runId?: string): never {
+    process.stderr.write(JSON.stringify({ reason, workflowId: this.workflowId, activationId: this.executionId,
+      messageId, runId, recoveryRequired: true }) + "\n");
+    throw new Error(reason + ". Reconcile before restarting.");
   }
 
   private async ensureConsumerGroup(): Promise<void> {
@@ -163,7 +197,7 @@ export class WorkflowRunner {
       await this.streamRedisClient.xgroup(
         "CREATE",
         this.streamKey,
-        STRATEGY_GROUP,
+        this.group,
         "0",
         "MKSTREAM",
       );
@@ -177,7 +211,7 @@ export class WorkflowRunner {
     try {
       const claimed = await (this.streamRedisClient as any).xautoclaim(
         this.streamKey,
-        STRATEGY_GROUP,
+        this.group,
         this.consumerName,
         AUTOCLAIM_IDLE_MS,
         "0-0",
@@ -214,7 +248,7 @@ export class WorkflowRunner {
       try {
         results = (await (this.streamRedisClient as any).xreadgroup(
           "GROUP",
-          STRATEGY_GROUP,
+          this.group,
           this.consumerName,
           "BLOCK",
           String(POLL_BLOCK_MS),
@@ -230,7 +264,7 @@ export class WorkflowRunner {
         if (!this.running) break;
         if (hasMarketStream) {
           this.streamRedisClient.disconnect();
-          throw new Error("Live group read uncertain. Reconcile pending events before restarting.");
+          this.recoveryRequired("Live group read uncertain");
         }
         console.warn(
           "[WorkflowRunner] XREADGROUP error (retrying):",
@@ -242,12 +276,17 @@ export class WorkflowRunner {
         observeStage("stream_read", readStartedAt, readOutcome);
       }
 
-      if (!results?.length) continue;
+      if (!results?.length) {
+        if (this.running && hasMarketStream) await this.confirmDelivery();
+        continue;
+      }
 
       for (const [, messages] of results) {
         const parsed = this.parseAndSortMessages(messages, readTiming);
 
         for (const item of parsed) {
+          if (!this.running) break;
+          if (hasMarketStream) await this.confirmDelivery(item.messageId);
           if (!this.running) break;
           await this.processMessage(item);
         }
@@ -357,7 +396,7 @@ export class WorkflowRunner {
       if (hasMarketStream && !created) throw new Error("Incomplete live run creation.");
     } catch (err) {
       if (timing) timing.outcome = "pending";
-      if (hasMarketStream) throw new Error("Live event admission failed. Reconcile pending events before restarting.");
+      if (hasMarketStream) this.recoveryRequired("Live event admission failed", messageId, runId);
       console.warn(
         "[WorkflowRunner] createRunInRedis failed (will retry):",
         (err as Error).message,
@@ -397,7 +436,8 @@ export class WorkflowRunner {
       throw error; // Preserve the existing pending-event behavior on preparation failure.
     }
 
-    let recorded: boolean;
+    let recorded = false;
+    let recording = false;
     try {
       // Execute from downstream nodes only — trigger executors are skipped
       let executionResult: WorkflowExecutionResult;
@@ -414,21 +454,26 @@ export class WorkflowRunner {
         this.observeExecution(timing, messageId, admissionOutcome);
       }
 
+      recording = true;
       recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
         runId,
         new Error(executionResult.error?.message ?? "Workflow execution failed"),
         executionResult,
       );
     } catch (error) {
-      // Phase 5b: Record failure (execution failed — not retryable)
-      recorded = await this.recordFailure(runId, error);
+      // A thrown outcome write must never turn an executed success into a failure.
+      if (!recording || !hasMarketStream) {
+        try { recorded = await this.recordFailure(runId, error); }
+        catch (writeError) { if (!hasMarketStream) throw writeError; }
+      }
     }
 
     if (!recorded && timing) timing.outcome = "outcome_error";
     if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
+    if (hasMarketStream && !recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
     // Phase 6: Ack
-    if (!(await this.ack(messageId, timing)) && timing) {
+    if (!(await this.ack(messageId, timing, runId)) && timing) {
       timing.outcome = timing.outcome === "outcome_error" ? "outcome_and_ack_error" : "ack_error";
     }
     if (timing?.outcome === "success" && admissionOutcome !== "success") timing.outcome = "admission_error";
@@ -451,7 +496,7 @@ export class WorkflowRunner {
   ): StreamMessageWithSequence[] {
     const parseStartedAt = timingNow();
     // Secondary ordering safety only:
-    // Live subscriber ingress serializes per workflow before appending.
+    // Explicit activations serialize per workflow, legacy routes per ordering domain.
     // This sort protects reclaimed/mixed batches and malformed edge cases.
     const parsed = messages.map(([messageId, fields], index) => {
       const rawPayload = this.extractPayload(fields);
@@ -586,13 +631,13 @@ export class WorkflowRunner {
     return outcome === "success";
   }
 
-  private async ack(messageId: string, timing?: LiveExecutionTiming): Promise<boolean> {
+  private async ack(messageId: string, timing?: LiveExecutionTiming, runId?: string): Promise<boolean> {
     const startedAt = timingNow();
     let outcome: "success" | "missing" | "error" = "error";
     try {
       const acknowledged = await this.streamRedisClient.xack(
         this.streamKey,
-        STRATEGY_GROUP,
+        this.group,
         messageId,
       );
       outcome = acknowledged > 0 ? "success" : "missing";
@@ -609,7 +654,7 @@ export class WorkflowRunner {
       observeStage("ack", startedAt, outcome);
       countLive("ack", outcome);
     }
-    if (hasMarketStream && outcome !== "success") throw new Error("Live acknowledgement uncertain. Reconcile before restarting.");
+    if (hasMarketStream && outcome !== "success") this.recoveryRequired("Live acknowledgement uncertain", messageId, runId);
     return outcome === "success";
   }
 
@@ -626,6 +671,7 @@ export class WorkflowRunner {
   private async stopRunner(): Promise<void> {
     this.running = false;
     this.abortController.abort();
+    this.deliveryControl?.disconnect();
     if (this.activeMessage) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {

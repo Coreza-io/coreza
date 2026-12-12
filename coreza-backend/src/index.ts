@@ -26,7 +26,7 @@ import { metricsMiddleware } from "./middleware/metricsMiddleware";
 import client from "prom-client";
 import { register } from "./utils/metrics";
 import logger from "./utils/logger";
-import { getRedisQueue, initializeMarketStream, getMarketStreamRedis } from "./config/redis";
+import { getRedisQueue, initializeMarketStream, getMarketStreamRedis, verifyMarketReader } from "./config/redis";
 import { startLiveClockChecks } from "./utils/liveClockHealth";
 
 // Import routes
@@ -299,7 +299,7 @@ async function startServer() {
     logger.debug("Redis buffer flush setup complete");
 
     // Start RunSyncService for periodic workflow_runs sync (Redis → Supabase)
-    startLiveClockChecks(() => getMarketStreamRedis(getRedisQueue));
+    startLiveClockChecks(() => getMarketStreamRedis(getRedisQueue), verifyMarketReader);
     logger.info("Starting RunSyncService...");
     RunSyncService.start();
     logger.info("RunSyncService started (syncing every 10s)");

@@ -20,7 +20,7 @@ services:
       - WEBSOCKET_PORT=8081
       - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
-      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:?Set a shared Redis stream URL after reviewing docs/redis.md}
       - DATABASE_URL=${DATABASE_URL}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY}
@@ -78,7 +78,7 @@ services:
       - MARKET_STREAM_PORT=8090
       - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
-      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:?Set a shared Redis stream URL after reviewing docs/redis.md}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY}
       - COREZA_ENCRYPTION_KEY=${COREZA_ENCRYPTION_KEY}
@@ -161,7 +161,7 @@ services:
       - NODE_ENV=development
       - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
-      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:?Set a shared Redis stream URL after reviewing docs/redis.md}
     depends_on:
       - redis-durable
       - redis-cache

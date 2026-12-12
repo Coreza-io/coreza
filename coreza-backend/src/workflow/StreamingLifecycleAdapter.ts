@@ -89,22 +89,11 @@ export class StreamingLifecycleAdapter {
     userId: string,
     workflowId: string,
   ): Promise<void> {
-    const redis = getMarketStreamRedis();
-    // Reporting writes and operational fill streams outlive the runner. Never
-    // destroy an old activation's snapshots or unconsumed fills during handoff.
     await FillSyncWorker.flushWorkflow(userId, workflowId);
-    const key = RedisKeys.strategyStream(userId, workflowId);
-    if (hasMarketStream) {
-      // Check and delete atomically so a concurrent group read cannot lose pending evidence.
-      const cleared = await redis.eval(`
-        local pending = redis.pcall('XPENDING', KEYS[1], 'strategy-group')
-        if pending.err then
-          if not string.match(pending.err, '^NOGROUP') then return pending end
-        elseif pending[1] ~= 0 then return 0 end
-        redis.call('DEL', KEYS[1])
-        return 1`, 1, key);
-      if (cleared !== 1) throw new Error("Reconcile pending live events before clearing the stream.");
-    } else await redis.del(key);
+    // A stop request does not prove the writer quiesced. Retain the stream and
+    // order evidence, even when the pending count happens to be zero.
+    if (hasMarketStream) return;
+    await getMarketStreamRedis().del(RedisKeys.strategyStream(userId, workflowId));
     await this.deleteByPattern(RedisKeys.order(userId, workflowId, "*"));
     await this.deleteByPattern(RedisKeys.orderReverse(userId, workflowId, "*"));
   }
@@ -339,6 +328,16 @@ export class StreamingLifecycleAdapter {
             : undefined,
       });
 
+      if (hasMarketStream) {
+        if (!executionId) throw new Error("Live Redis requires a fresh activation ID.");
+        // Never attach a new reader to an earlier activation, including an empty
+        // group with unknown continuity. The producer also checks this group on append.
+        const reserved = await getMarketStreamRedis().eval(`
+          if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+          redis.call('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0', 'MKSTREAM')
+          return 1`, 1, RedisKeys.strategyStream(userId, workflowId), "strategy-group:" + executionId);
+        if (reserved !== 1) throw new Error("Reconcile the retained live stream before reactivation. See docs/redis.md.");
+      }
       // 3. NOW register the workflow (subscriptions are materialized)
       await RegistrationService.publishRegisterWorkflow({
         readinessChecks: [
@@ -359,6 +358,7 @@ export class StreamingLifecycleAdapter {
         onlyClosedBars: nodeValues.onlyClosedBars ?? true,
         interval: nodeValues.interval,
         isLive: true,
+        activationId: hasMarketStream ? executionId : undefined,
         symbols: symbols,
         streamTypes: streamType,
       });
@@ -563,7 +563,9 @@ export class StreamingLifecycleAdapter {
       }
     }
 
-    await OrderOwnerRegistry.cleanupByWorkflow(workflowId);
+    if (!hasMarketStream || !nodes.some(node => classifyTrigger(node) === "streaming")) {
+      await OrderOwnerRegistry.cleanupByWorkflow(workflowId);
+    }
 
     await this.cleanupWorkflowListeners(userId, workflowId);
 

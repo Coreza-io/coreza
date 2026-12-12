@@ -1,10 +1,13 @@
 import Redis, { RedisOptions } from "ioredis";
-const { marketRole, guardSentinel, allowedPort, checkEndpoint } = require("../../redis-market.cjs");
+const { marketRole, connectorOptions, sentinelHost, checkEndpoint } = require("../../redis-market.cjs");
 const market = marketRole(Redis);
 
+export const verifyMarketReader: (client: Redis) => Promise<void> = market.verifyReader;
+export const hasMarketStream: boolean = market.configured;
+export const marketGeneration: () => number = market.generation;
 export const marketStreamRoute: () => string | undefined = market.route;
 export async function initializeMarketStream(): Promise<void> {
-  await market.initialize();
+  await market.initialize(getRedisCache);
   if (!market.configured) return;
   // MAXLEN can remove unread and pending entries. At capacity trim only the
   // acknowledged prefix, keeping the oldest pending ID or last delivered ID.
@@ -12,18 +15,18 @@ export async function initializeMarketStream(): Promise<void> {
     numberOfKeys: 1,
     lua: `
       local key = KEYS[1]
+      local groups = redis.call('XINFO', 'GROUPS', key)
+      if #groups ~= 1 then return redis.error_reply('Expected one live stream group') end
+      local group = {}
+      for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
+      if group.name ~= ARGV[2] then return redis.error_reply('Stale live activation') end
       if redis.call('XLEN', key) >= 1000 then
-        local groups = redis.call('XINFO', 'GROUPS', key)
-        if #groups ~= 1 then return redis.error_reply('Expected one live stream group') end
-        local pending = redis.call('XPENDING', key, 'strategy-group')
+        local pending = redis.call('XPENDING', key, ARGV[2])
         local keep = pending[2]
-        if pending[1] == 0 then
-          local group = groups[1]
-          for i = 1, #group, 2 do
-            if group[i] == 'last-delivered-id' then keep = group[i+1] end
-          end
+        if pending[1] == 0 then keep = group['last-delivered-id'] end
+        if not keep or #redis.call('XRANGE', key, keep, keep) ~= 1 then
+          return redis.error_reply('Live stream cursor unknown')
         end
-        if not keep then return redis.error_reply('Live stream cursor unknown') end
         redis.call('XTRIM', key, 'MINID', keep)
         if redis.call('XLEN', key) >= 1000 then return redis.error_reply('Live stream capacity reached') end
       end
@@ -31,10 +34,11 @@ export async function initializeMarketStream(): Promise<void> {
   });
 }
 
-export function appendLiveEvent(key: string, payload: string): Promise<string | null> {
+export function appendLiveEvent(key: string, payload: string, activation?: string): Promise<string | null> {
   const client = getMarketStreamRedis();
   if (!market.configured) return client.xadd(key, "MAXLEN", "~", 1000, "*", "event", payload);
-  return (client as Redis & { appendLiveEvent(key: string, payload: string): Promise<string> }).appendLiveEvent(key, payload);
+  return (client as Redis & { appendLiveEvent(key: string, payload: string, group: string): Promise<string> })
+    .appendLiveEvent(key, payload, "strategy-group:" + activation);
 }
 export function getMarketStreamRedis(): Redis {
   return market.get(getRedisCache);
@@ -63,11 +67,7 @@ function parseSentinelConfig(masterEnvVar: string): SentinelConfig {
     return { enabled: false, sentinels: [], masterName: "" };
   }
 
-  const sentinels = sentinelHosts.split(",").map((host) => {
-    const [hostname, port] = host.trim().split(":");
-    allowedPort(parseInt(port, 10));
-    return { host: hostname, port: parseInt(port, 10) || 26379 };
-  });
+  const sentinels = sentinelHosts.split(",").map(host => sentinelHost(host));
 
   const masterName =
     process.env[masterEnvVar] ||
@@ -117,7 +117,7 @@ const normalizeRedisInput = (rawValue: string | undefined) => {
     return { url: undefined, hasTlsFlag: false };
   }
 
-  const normalizedValue = rawValue.replace(/%20/g, " ").trim();
+  const normalizedValue = rawValue.replace(/%20(?=--tls(?:\s|$))/g, " ").trim();
   const hasTlsFlag = /(^|\s)--tls(\s|$)/.test(normalizedValue);
   const urlMatch = normalizedValue.match(/(rediss?:\/\/\S+)/);
 
@@ -222,7 +222,7 @@ const buildSentinelOptions = (
   return {
     ...baseRedisOptions,
     sentinels: sentinelConfig.sentinels,
-    natMap: guardSentinel,
+    ...connectorOptions(Redis, sentinelConfig),
     name: sentinelConfig.masterName,
     sentinelPassword: sentinelConfig.sentinelPassword,
     password: sentinelConfig.password,
@@ -241,6 +241,7 @@ const buildSentinelOptions = (
             rejectUnauthorized:
               process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== "false",
           },
+          sentinelTLS: { rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== "false" },
           enableTLSForSentinelMode: true,
         }
       : {}),
@@ -298,7 +299,7 @@ function createRedisInstance(
       ? buildQueueOptions(redisUrl, hasTlsFlag)
       : buildCacheOptions(redisUrl, hasTlsFlag);
 
-  const redis = new Redis(redisUrl, options);
+  const redis = new Redis(redisUrl, { ...options, ...connectorOptions(Redis, checkEndpoint(redisUrl)) });
 
   // Add connection event handlers
   redis.on("connect", () => {

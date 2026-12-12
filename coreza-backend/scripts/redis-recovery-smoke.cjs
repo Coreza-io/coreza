@@ -21,6 +21,14 @@ async function smoke() {
   const digest = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
   const evidence = { nonce, method: "SIGKILL", status: "failed", step: "start" };
   let child, exited, client;
+  async function waitForExit() {
+    let timer;
+    try {
+      return await Promise.race([exited, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Child exit unverified")), 5000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   async function start() {
     child = spawn(process.argv[2], ["--port", "0", "--unixsocket", socket, "--unixsocketperm", "700",
       "--dir", dir, "--daemonize", "no", "--save", "", "--appendonly", "yes", "--appendfsync", "always",
@@ -43,6 +51,7 @@ async function smoke() {
     const report = await inspectRedis(client);
     const space = fs.statfsSync(dir);
     report.diskFree = space.bavail * space.bsize;
+    assert.equal(report.pinned, true);
     assert.equal(report.candidate, true);
     return report;
   }
@@ -61,7 +70,7 @@ async function smoke() {
     assert.deepEqual(evidence.barrier, [1, 0]);
     evidence.step = "crash";
     assert.equal(child.kill("SIGKILL"), true);
-    assert.equal(await exited, "SIGKILL");
+    assert.equal(await waitForExit(), "SIGKILL");
     client.disconnect();
     fs.unlinkSync(socket); // socket left by this child on abrupt exit
     evidence.step = "restore";
@@ -79,7 +88,8 @@ async function smoke() {
   } finally {
     client?.disconnect();
     if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    await exited;
+    try { await waitForExit(); }
+    catch { evidence.status = "failed"; child?.unref(); process.exitCode = 1; }
     if (evidence.status === "passed") fs.rmSync(dir, { recursive: true });
     else fs.writeFileSync(path.join(dir, "failure.json"), JSON.stringify(evidence), { mode: 0o600 });
     console.log(JSON.stringify(evidence));

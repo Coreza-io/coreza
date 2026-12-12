@@ -24,6 +24,7 @@ export const REDIS_CHANNELS = {
   controlUnsubscribe: "md:control:unsubscribe",
 
   // Control channels for REGISTRATION management (internal routing)
+  controlDelivery: "md:control:verify_delivery",
   controlRegister: "md:control:register_workflow",
   controlUnregister: "md:control:unregister_workflow",
 

@@ -119,6 +119,7 @@ function validateEnvironmentVariables(): void {
   }
   
   const hasRedisConfig =
+    !!process.env.REDIS_SENTINEL_HOSTS ||
     !!process.env.REDIS_QUEUE_URL ||
     !!process.env.REDIS_CACHE_URL ||
     !!process.env.REDIS_URL;

@@ -346,7 +346,7 @@ async function pingRedis(Redis, values, usage, audit) {
   } catch { return false; }
   finally { clearTimeout(timer); client?.disconnect(); }
 }
-async function verifyRedis(root, signal, ids = ["backend", "market-stream"], overrides = {}) {
+function redisTargets(root, ids = ["backend", "market-stream"], overrides = {}) {
   const { readRuntimeEnv } = require("./backendEnv");
   const locations = { backend: "coreza-backend", "market-stream": "coreza-backend/market-stream-service" };
   const targets = ids.map(id => {
@@ -359,6 +359,10 @@ async function verifyRedis(root, signal, ids = ["backend", "market-stream"], ove
   if (targets.some(target => target.explicit !== targets[0].explicit)) {
     throw new Error("Configure the market stream on both services before cutover.");
   }
+  return targets;
+}
+async function verifyRedis(root, signal, ids, overrides) {
+  const targets = redisTargets(root, ids, overrides);
   const deadline = Date.now() + 20_000;
   let failed;
   do {
@@ -366,11 +370,14 @@ async function verifyRedis(root, signal, ids = ["backend", "market-stream"], ove
     const checks = await Promise.all(targets.flatMap(({ id, Redis, values, stream }) =>
       [...new Set(["queue", "cache", stream])].map(async usage => ({
         name: id + " " + usage, stream: usage === stream,
-        ok: await pingRedis(Redis, values, usage, usage === stream),
+        ok: await pingRedis(Redis, values, usage, true),
       }))));
     signal?.throwIfAborted();
     failed = checks.filter(check => !check.ok).map(check => check.name);
     if (!failed.length) {
+      if (checks.some(c => c.ok.version && !c.ok.compatibleVersion)) {
+        process.stderr.write("Legacy Redis detected. Modern readiness requires Redis 7.2+ and verified capabilities. See docs/redis.md before upgrading.\n");
+      }
       const streams = checks.filter(c => c.stream);
       const [a, b] = streams.map(c => c.ok);
       if (targets[0].explicit) streams.forEach(({ ok }) => streamIdentity(ok));
@@ -446,4 +453,4 @@ async function waitForServices(root, ports, batch, { signal, progress = () => {}
   } while (Date.now() < deadline);
   throw new Error("Startup not confirmed for " + missing.join(", ") + ". Check the service terminals; the frontend was not opened.");
 }
-module.exports = { windowsServiceProcessAssessment, windowsServiceProcessesClear, recoverServiceLock, serviceLockRecoveryState, queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };
+module.exports = { windowsServiceProcessAssessment, windowsServiceProcessesClear, recoverServiceLock, serviceLockRecoveryState, queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, redisTargets, verifyRedis, redisOptions, serviceReadiness, waitForServices };

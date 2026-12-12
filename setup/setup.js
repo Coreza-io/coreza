@@ -94,7 +94,6 @@ class CorezaSetup {
       this.recordPhase("publishing");
       for (const [file, snapshot, contents] of environment.files) publishPrivateEnv(file, snapshot, contents);
       environment.completeHistory();
-      console.log("Start your configured Redis service before launch. See docs/redis.md.");
       await this.validateSetup();
       this.ui?.signal.throwIfAborted();
       this.recordPhase("complete", runtimeBinding(this.projectRoot));
@@ -144,6 +143,10 @@ class CorezaSetup {
       }
       // Launch only after verified publication, credential cleanup and lock release.
       // A launcher failure does not undo a successful database installation.
+      if (outcome?.success && !this.ui && !this.options.noStart && !this.options.replaceToken && !this.options.replacePassword) {
+        try { await this.checkAndStartRedis(); }
+        catch (error) { console.error(error.message); process.exitCode = 1; }
+      }
       if (outcome?.success && this.ui && !this.options.noStart && !this.ui.signal.aborted) {
         try {
           this.ui.progress(5, "Preparing Coreza services…");
@@ -159,6 +162,18 @@ class CorezaSetup {
       }
       if (this.ui) await this.ui.finish(outcome?.message ?? "Setup stopped.", outcome?.success, Boolean(outcome?.success && !outcome.launchFailed));
     }
+  }
+
+  async checkAndStartRedis(options) {
+    return require("./managed-redis").checkAndStartRedis.call(this, options);
+  }
+
+  async startRedisInstances(endpoints, options) {
+    return require("./managed-redis").startRedisInstances.call(this, endpoints, options);
+  }
+
+  async startRedis(endpoint, signal) {
+    return require("./managed-redis").startRedis.call(this, endpoint, signal);
   }
 
   async installDependencies() {
@@ -1246,9 +1261,8 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--startup") {
     const setup = new CorezaSetup();
-    const { verifyRedis } = require("./service-startup");
     Promise.resolve().then(() => validateStartup(setup.projectRoot))
-      .then(() => verifyRedis(setup.projectRoot, undefined, undefined, process.env)).catch(error => {
+      .then(() => setup.checkAndStartRedis({ overrides: process.env })).catch(error => {
       console.error(`Startup validation failed: ${error.message}`);
       process.exitCode = 1;
     });

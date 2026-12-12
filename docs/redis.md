@@ -1,24 +1,46 @@
 # Redis setup, verification and rollback
 
-[Upgrade scope](plans/live-market-l1a-0v-redis-modernization-and-durability-validation.md) · Reviewed against `dev` at `c360fe922a879d38e18f18014ad7221e50786273`.
+[Upgrade scope](plans/live-market-l1a-0v-redis-modernization-and-durability-validation.md) · Review fixes based on `dev` at `4178d92018bab45cbe50caa9842977ae51bed1c2`.
 
-**Existing installation?** Read the migration section before starting a new image or changing a URL. Setup never installs, starts, stops or reconfigures Redis. Use an existing service or explicitly provision one. Leave the unrelated service on port 6380 and its shared Windows installation untouched.
+**Existing installation?** Read the migration section before starting a new image or changing a URL. Setup reuses configured endpoints and automatically starts only explicitly provisioned local profiles. Leave the unrelated service on port 6380 and its shared Windows installation untouched.
 
 ## Choose a deployment
 
-The reference is [Redis 7.4.12](https://github.com/redis/redis/blob/7.4.12/00-RELEASENOTES) from the [official image list](https://github.com/docker-library/official-images/blob/master/library/redis), under [RSALv2 or SSPLv1](https://github.com/redis/redis/blob/7.4.12/LICENSE.txt). Check upstream security support, license, package signatures or image digest before installation. Review newer patches before changing the pin. 7.2 is the feature floor for WAITAOF.
+The reference is [Redis 7.4.12](https://github.com/redis/redis/blob/7.4.12/00-RELEASENOTES) from the [official image list](https://github.com/docker-library/official-images/blob/master/library/redis), under [RSALv2 or SSPLv1](https://github.com/redis/redis/blob/7.4.12/LICENSE.txt). Check upstream security support, license, package signatures or image digest before installation. Review newer patches before changing the pin. Redis 7.2 is the capability floor. Other releases can qualify as compatibility candidates after the command, ACL, role and persistence checks. Review maintenance status, provenance and recovery separately for every release. Redis 5 remains legacy only.
 
-- **Compose, fresh installation.** Set `COREZA_REDIS_QUEUE_VOLUME` to a unique unused volume name and `REDIS_MARKET_STREAM_URL=redis://redis-durable:6379/0` in the Compose environment. Compose requires an explicit volume selection. Use `docker compose up -d redis-durable redis-cache` only for a fresh project with free container names and new volumes. Queue and market share one persistent primary. Cache has a separate eviction policy. The Redis network is internal with no published ports. Allow only trusted containers. The named volumes survive restarts. Never remove volumes during an upgrade.
+- **Compose, fresh installation.** Set `COREZA_REDIS_QUEUE_VOLUME` to a unique unused volume name and `REDIS_MARKET_STREAM_URL=redis://redis-durable:6379/0` in the Compose environment. Compose requires both values even for staging and the development profile. Use `docker compose up -d redis-durable redis-cache` only for a fresh project with free container names and new volumes. Queue and market share one persistent primary. Cache has a separate eviction policy. The Redis network is internal with no published ports. Allow only trusted containers. The named volumes survive restarts. Never remove volumes during an upgrade.
 - **Windows.** Use Compose with an already approved Docker runtime, or run the Linux procedure inside WSL2. Keep data in the persistent Linux filesystem. For Windows-hosted services verify localhost forwarding to the WSL loopback endpoint. The Linux service starts when the distribution and its service manager start. Arrange approved startup before launching Coreza. Do not replace a shared native package or enable virtualization automatically.
-- **Linux, WSL2 or macOS.** Use a verified package or build the pinned source. Check the intended service identity and that the selected port is free. For a side-by-side instance use a dedicated OS account and a new private directory outside the checkout (0700, files 0600). Put the configuration below there, substituting absolute paths and a free loopback port. Provision a private ACL file with unique credentials and least privilege. Use a separate systemd unit or launchd job running the pinned binary with just the config path, foreground, at boot or login. Reuse that job across reinstallations. On a port conflict stop setup and identify the listener before proceeding.
-- **Render or other external provider.** Use private networking, verified TLS for remote URLs (`rediss://`), an ACL and the provider secret store. Restrict inbound clients. Render maps both live roles to the same service. Ask the provider for storage, ACL, restart, backup, eviction and promotion evidence if inspection is denied. Never run CONFIG SET or REWRITE on existing services.
+- **Linux, WSL2 or macOS.** Choose the managed profile below or an independently managed service. Give each instance one startup owner.
+- **Render or other external provider.** Use private networking, verified TLS for remote URLs (`rediss://`), an ACL and the provider secret store. Restrict inbound clients. Render leaves the explicit market role opt-in. Set it on both services only after a reviewed cutover. Ask the provider for storage, ACL, restart, backup, eviction and promotion evidence if inspection is denied. Never run CONFIG SET or REWRITE on existing services.
+
+## One-time managed startup profile
+
+On Linux, inside WSL2, or on macOS, the account running Coreza can explicitly approve one native Redis per port. Use a non-root account, a verified 7.4.12 binary and a new private data directory. Keep the existing Coreza installation on 6379 until its approved cutover. Use a free side-by-side port such as 6381. Local 6380 is excluded, including aliases and Sentinel destinations. Authenticated remote providers using 6380 are supported after DNS and local interface checks. Use verified TLS for remote endpoints.
+
+1. Create `~/.config/coreza/redis/6381/` and its `data/` directory with mode 0700. Keep them outside the checkout. Use canonical absolute paths without symlinks. Save the three profile files below with mode 0600, owned by the same account.
+2. Put one ACL rule in `users.acl` beginning with `user default on #<sha256-of-password> ` followed by the approved key, channel and command permissions. Use a unique high-entropy password. Include the permissions required by the selected services, INFO, CLIENT INFO, CONFIG GET, COMMAND INFO, ACL WHOAMI and ACL DRYRUN. Use a dedicated server. Never grant a shared server's administration rights to application users.
+3. Save `profile.json` with the canonical checkout path, reviewed binary and SHA-256 digests of the binary and exact ACL file bytes. The executable must be owned by this account or root and protected against writes by others. Replace all example values.
+
+```json
+{
+  "project": "/home/operator/coreza",
+  "port": 6381,
+  "version": "7.4.12",
+  "executable": "/opt/coreza/redis-7.4.12/redis-server",
+  "sha256": "<approved-binary-digest>",
+  "aclSha256": "<approved-acl-file-digest>"
+}
+```
+
+4. Save `redis.conf` with exactly these directives and the actual profile paths. The launcher checks the entire file before spawning the approved executable with this config as its sole argument.
 
 ```conf
 bind 127.0.0.1
 protected-mode yes
 port 6381
-dir /absolute/private/coreza/data
-aclfile /absolute/private/coreza/users.acl
+daemonize no
+dir "/home/operator/.config/coreza/redis/6381/data"
+aclfile "/home/operator/.config/coreza/redis/6381/users.acl"
 appendonly yes
 appendfsync always
 no-appendfsync-on-rewrite no
@@ -26,17 +48,27 @@ aof-load-truncated no
 maxmemory-policy noeviction
 ```
 
+5. After the migration checks, set the appropriate role URLs in both private service environment files using `redis://default:<encoded-password>@127.0.0.1:6381/0`. Use literal 127.0.0.1 for managed profiles. Only select the new authority after cutover approval. A profile alone never changes routing.
+
+Normal setup, reinstall, `--startup`, `--start-services` and direct service launches check the selected endpoints. Healthy servers are reused. For a stopped managed profile, the launcher locks the profile, probes again, checks the port and starts one process. It verifies the connected PID, executable, config, directory, version, database and persistence before service launch. A stale `startup.lock` requires operator verification that no launcher is still starting the profile. No PATH fallback, automatic installation or data migration occurs. Explicit `--no-start` and Windows `--setup-only` skip launch. Windows-native services, external endpoints and containers use their own approved service manager. Launch Coreza inside WSL2 to use the Linux profile there.
+
 Size memory and disk before setting a limit. Budget retained input, pending history, AOF growth, rewrite space, burst load and recovery headroom. Record per-deployment count, byte and oldest-age limits. Pause admission before any limit, eviction, write error or loss of headroom. Separate logical databases still compete for memory.
 
 ## Select and verify the live transport
 
-Set the **same** `REDIS_MARKET_STREAM_URL` (including logical DB) in both service environments. Use plain Redis URLs with percent-encoded credentials and no query options. With `REDIS_SENTINEL_HOSTS`, use only `REDIS_SENTINEL_MASTER_MARKET_STREAM` and the existing Sentinel authentication/TLS settings. Sentinel and Cluster remain outside protected support. Queue still serves BullMQ and fills. Editor traffic stays on cache. An omitted live role preserves the legacy cache producer and queue reader. A split legacy configuration cannot deliver live events reliably. Keep it stopped until a reviewed cutover.
+Set the **same** `REDIS_MARKET_STREAM_URL` (including logical DB) in both service environments. Use plain Redis URLs with percent-encoded credentials and no query options. With `REDIS_SENTINEL_HOSTS`, use only `REDIS_SENTINEL_MASTER_MARKET_STREAM` and the existing Sentinel authentication/TLS settings. Sentinel and Cluster remain outside protected support. Queue still serves BullMQ and fills. Editor traffic stays on cache. An omitted live role preserves the legacy cache producer and queue reader. A detected split blocks live registration. Legacy editor and backtest startup can continue. If INFO is restricted, legacy registration compares configured endpoints and databases.
 
-The launcher checks the saved service files. Direct starts use process overrides ahead of dotenv. The read-only startup audit checks the connected server. `LOG_LEVEL=debug` adds sanitized details. A failed PING blocks launch. Legacy incompatibility warns. With the explicit role, the launcher rejects one-sided or unverified routes. Live registration compares the connected primary run ID, selected DB and Sentinel master identity across the running services. The runner verifies its dedicated connection before creating a group. Shared connections must revalidate the same identity after reconnect. After a primary restart or change, reconcile outstanding work before restarting both services and activating again.
+The launcher checks the saved service files. Direct starts use process overrides ahead of dotenv. The read-only startup audit checks the connected server. `LOG_LEVEL=debug` adds sanitized details. A failed PING blocks launch. Legacy incompatibility warns. With the explicit role, the launcher rejects one-sided or unverified routes. Live registration compares the connected primary run ID, selected DB and Sentinel master identity across the running services. The runner verifies its dedicated connection before joining the activation group. Clock probes verify their duplicate connections too. Shared connections must revalidate the same identity after reconnect. After a primary restart or change, reconcile outstanding work before restarting both services and activating again.
 
 The ACL audit uses read-only `ACL DRYRUN` checks against a representative strategy key, including the stream, trimming, cleanup and scripting operations. A denial or unknown result blocks candidate approval. A successful sample cannot establish access to every tenant key.
 
-If a live append fails or its result is unknown, delivery pauses across that workflow’s streams. Check `/health` for HTTP 503 and `stats.subscriber.pausedLiveWorkflows`. Pause state is saved with the registration when available. An outage can also prevent saving it. Reconcile before a restart. For the explicit role, reaching 1,000 retained entries triggers trimming of acknowledged history only. Delivery stops if there is no safe space. An uncertain group read or acknowledgement stops the runner. Pending entries block automatic restart and session deletion. Inspect the pending IDs, input gaps and broker effects before explicit recovery. Do not replay unknown effects.
+### Explicit live delivery and reconciliation
+
+A fresh activation reserves an absent strategy stream with an activation-specific consumer group. Appends check ownership and trim only acknowledged history at the 1,000-entry limit. Every admission, including a buffered batch item, requires a fresh producer response. This adds Redis traffic. Queue ACLs must allow the `md:control:verify_delivery` channel. Market ACLs must allow short-lived `md:delivery:*` responses. No SQL request is added.
+
+An ambiguous append, route interruption, missing producer response, failed terminal write or uncertain ACK requires reconciliation. Check market `/health`, the activation status and recovery diagnostics. A confirmed terminal workflow failure can be acknowledged. Unconfirmed outcomes stay pending. A previously authorized broker action may still complete.
+
+**Reactivation requires explicit reconciliation.** Stops retain the stream and order evidence, even with an empty pending list. Restored explicit registrations stay paused. Isolate the producer and reader, inspect the full stream, group cursors, unread and pending IDs, run outcomes and broker state. Resolve outstanding effects, preserve an approved backup and archive the old stream outside its active key under operator control before fresh activation. Do not replay unknown effects. Automatic handoff, ordered recovery and protected execution remain deferred.
 
 For an authorized candidate, run the following in each service's actual environment with Node 20.6+ (omit `--env-file=.env` when the runtime supplies the environment). The backend script path is `market-stream-service/redis-market.cjs` and the producer path is `redis-market.cjs`. In Compose use `docker compose exec` in the respective container.
 
@@ -58,7 +90,7 @@ For the independent crash check run `node coreza-backend/scripts/redis-recovery-
 ## Authorized migration and rollback
 
 1. Identify the exact Coreza process or container, effective endpoints, storage and clients. Preserve the original service and private settings. Inventory active workflows, broker orders, reservations, positions and fills, consumer groups, unread and pending IDs, BullMQ jobs, run history backlog, variable state and required TTLs. Exclude unrelated services.
-2. Prepare a separate empty target and complete the checks above. For Compose, select a new `COREZA_REDIS_QUEUE_VOLUME` and stage only `docker compose up -d --no-deps redis-durable`. This uses a separate container and preserves the volatile `redis-queue` for export. Leave orphan removal disabled, including `COMPOSE_REMOVE_ORPHANS`. Do not run a full stack update or recreate the original container before the approved cutover.
+2. Prepare a separate empty target and complete the checks above. For Compose, supply a new `COREZA_REDIS_QUEUE_VOLUME` and the candidate `REDIS_MARKET_STREAM_URL` in a separate staging environment and start only `docker compose up -d --no-deps redis-durable`. This uses a separate container and preserves the volatile `redis-queue` for export. Leave orphan removal disabled, including `COMPOSE_REMOVE_ORPHANS`. Do not run a full stack update or recreate the original container before the approved cutover.
 3. In an approved maintenance window stop admissions and quiesce writers. Reconcile broker state, pending and unknown effects. Preserve broker-held protection. Drain or explicitly preserve outstanding work. Interrupted variable-dependent workflows require fresh activation. Stop on any uncertainty.
 4. Take a consistent encrypted backup while the old service is accessible. Rehearse version-compatible restore or typed migration on disposable storage. Compare required keys, types, TTLs, digests, group cursors, pending IDs, jobs and history. Require approval for omissions. Never overwrite either volume.
 5. Switch both services together, retaining encryption keys and checking process overrides. Verify transport, continuity and legacy operation with mock or paper only. Do not relabel stale events or run dual writers.

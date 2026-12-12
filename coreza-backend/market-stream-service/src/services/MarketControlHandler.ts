@@ -7,7 +7,7 @@
 import Redis from "ioredis";
 import { createHash } from "crypto";
 import { Mutex } from "async-mutex";
-import { createRedisPubSub, marketStreamRoute } from "../config/redis";
+import { createRedisPubSub, marketStreamRoute, getMarketStreamRedis, hasMarketStream } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { GATEWAY_CONFIGS } from "../marketGateways";
 import { MarketDataGateway } from "./MarketDataGateway";
@@ -193,6 +193,7 @@ export class MarketControlHandler {
         REDIS_CHANNELS.controlSubscribe,
         REDIS_CHANNELS.controlUnsubscribe,
         REDIS_CHANNELS.controlRegister,
+        ...(hasMarketStream ? [REDIS_CHANNELS.controlDelivery] : []),
         REDIS_CHANNELS.controlUnregister,
       );
       console.log(
@@ -231,6 +232,13 @@ export class MarketControlHandler {
     this.redisSub.on("message", async (channel, message) => {
       try {
         const msg = JSON.parse(message);
+        if (channel === REDIS_CHANNELS.controlDelivery) {
+          if (!hasMarketStream || !/^[a-f0-9-]{36}$/.test(msg.nonce)) return;
+          const ready = await MarketDataSubscriber.getInstance().canDeliver(msg.userId, msg.workflowId, msg.activationId);
+          const key = "md:delivery:" + msg.nonce;
+          await getMarketStreamRedis().multi().rpush(key, ready ? msg.activationId : "paused").expire(key, 5).exec();
+          return;
+        }
         console.log(`📨 [MarketControl] Received message on ${channel}:`, {
           action: msg.action,
           source: msg.source,
@@ -309,6 +317,7 @@ export class MarketControlHandler {
     interval?: string;
     isLive?: boolean;
     marketRoute?: string;
+    activationId?: string;
     registrationId?: string;
     listenerExpiresAt?: number;
     subscriptionWorkflowId?: string;
@@ -431,6 +440,7 @@ export class MarketControlHandler {
         msg.readinessChecks ? () => liveChecks.every(check => check()) : undefined,
         testListener,
         msg.marketRoute,
+        msg.activationId,
       );
 
       if (msg.requestId && Date.now() < (msg.expiresAt ?? Infinity)) {

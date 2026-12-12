@@ -343,8 +343,10 @@ export class StreamingLifecycleAdapter {
             for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
             if not group.name or not string.match(group.name, '^strategy%-group:') or group.name == ARGV[1] then return 0 end
             local pending = redis.call('XPENDING', key, group.name)
-            if pending[1] ~= 0 or not group['last-delivered-id'] then return 0 end
-            if #redis.call('XRANGE', key, '(' .. group['last-delivered-id'], '+', 'COUNT', 1) ~= 0 then return 0 end
+            local cursor = group['last-delivered-id']
+            if pending[1] ~= 0 or not cursor then return 0 end
+            if cursor ~= '0-0' and #redis.call('XRANGE', key, cursor, cursor) ~= 1 then return 0 end
+            if #redis.call('XRANGE', key, '(' .. cursor, '+', 'COUNT', 1) ~= 0 then return 0 end
             -- Preserve the key and acknowledged input; initialize a new group at
             -- the old cursor so acknowledged entries are not replayed.
             redis.call('XGROUP', 'CREATE', key, ARGV[1], group['last-delivered-id'])

@@ -150,7 +150,7 @@ function windowsServiceProcessAssessment(rows, root, record, self = process.pid)
   const serviceCommand = /(?:launch-services\.js|(?:^|[\s/"'])coreza-backend(?:[/\s"']|$)|market-stream-service|(?:^|[\s/"'])(?:tsx|ts-node|vite)(?:[.\s/"']|$)|(?:src|dist)\/index\.(?:ts|js)|(?:npm(?:\.cmd|\.exe|-cli\.js)?|npx(?:\.cmd|\.exe|-cli\.js)?)["']?\s+(?:run\s+dev|start)\b)/i;
   // Recognize explicit service script paths, not a generic node.exe path or
   // arbitrary workspace argument. A clearly foreign service can coexist.
-  const absoluteEntrypoints = /(?:[a-z]:\/|\/\/)[^"\r\n]*?\/(?:node_modules\/(?:\.bin\/(?:vite|tsx|ts-node)(?:\.cmd)?|(?:vite|tsx|ts-node)\/[^\s"']+)|setup\/launch-services\.js|(?:src|dist)\/index\.(?:ts|js))(?=$|[\s"'])/gi;
+  const absoluteEntrypoint = /^(?:[a-z]:\/|\/\/).+\/(?:node_modules\/(?:\.bin\/(?:vite|tsx|ts-node)(?:\.cmd)?|(?:vite|tsx|ts-node)\/[^"']+)|setup\/launch-services\.js|(?:src|dist)\/index\.(?:ts|js))$/i;
   for (const row of rows) {
     if (row.ProcessId === self) continue;
     let parent = row.ParentProcessId;
@@ -180,7 +180,9 @@ function windowsServiceProcessAssessment(rows, root, record, self = process.pid)
     }
     if (!serviceCommand.test(command)) continue;
     if (command.includes(ownPath)) return blocked("service command references this checkout", row);
-    const entrypoints = [...command.matchAll(absoluteEntrypoints)].map(match => match[0]);
+    const entrypoints = (command.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [])
+      .map(token => token.replace(/^["']|["']$/g, ""))
+      .filter(token => absoluteEntrypoint.test(token));
     // A foreign absolute service entrypoint is positive evidence, but do not
     // dismiss commands containing this checkout or an ambiguous relative path
     // on the basis of the Node executable path alone.

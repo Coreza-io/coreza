@@ -173,6 +173,11 @@ retries independently of CLI login. Manual PAT and OAuth keep their existing
 retention defaults. This file contains local plaintext protected by file
 permissions on Linux/macOS or a current-user ACL on Windows. Keep it out of
 shared folders, builds, images, artifacts and cache uploads.
+On reinstall, setup repairs an existing regular, single-link `.env.setup.local`
+owned by the current account to owner-only permissions before reading it. It
+preserves the file contents and rechecks permissions; other ownership, unsafe
+links or failed repairs still stop setup. If the file was previously exposed,
+review access and rotate affected Supabase setup credentials as appropriate.
 
 Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` to leave the private file
 untouched for this run. Keep the database password in a password manager.
@@ -363,7 +368,12 @@ This catalog check does not exercise application behavior or prove owner isolati
 
 Have the original 32-byte base64 `COREZA_ENCRYPTION_KEY` available when adopting
 or maintaining a populated Coreza project. Setup checks the backend and
-market-stream configuration for conflicts. If encrypted credentials exist, it
+market-stream configuration for conflicts. Invalid local key values are reported
+by filename without revealing them and treated as missing candidates. A valid
+shared candidate is reused only after verification; if no candidate works, the
+interactive installer asks for the original key when encrypted records exist.
+Conflicting valid keys and invalid process-level overrides still stop setup;
+remove an invalid override before rerunning. If encrypted credentials exist, it
 verifies the original key against every encrypted record before creating missing
 API keys and again before publishing runtime configuration. The wizard and
 interactive terminal mask key entry. For headless setup, supply the original
@@ -371,7 +381,8 @@ key in the environment or restore it to the protected service environment files.
 If the correct key fails or the project has mixed keys, malformed records or
 unsupported formats, recover the original key or compatible records before retrying.
 
-An unused project can receive a new key automatically. For a populated project
+An unused project can receive a new key automatically unless invalid local
+key values were detected, in which case explicit confirmation is required. For a populated project
 with no encrypted records, use the existing key or explicitly approve generation
 in interactive setup. Headless setup for that project requires a key supplied
 through the environment or the protected runtime files. Verification needs

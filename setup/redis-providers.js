@@ -1,0 +1,250 @@
+// Optional local runtime providers. Called only after explicit setup selection
+// and approval. Never install Docker Desktop, WSL or a Linux distribution.
+const fs = require("node:fs");
+const path = require("node:path");
+const { createHash, randomBytes } = require("node:crypto");
+const { spawn } = require("node:child_process");
+const { setTimeout: delay } = require("node:timers/promises");
+const { compatibleVersion, VERSION } = require("../coreza-backend/market-stream-service/redis-market.cjs");
+const { createPrivateDirectory, assertPrivateDirectory } = require("./private-files");
+const sha = value => createHash("sha256").update(value).digest("hex");
+const image = "redis:" + VERSION + "-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe";
+const dockerArgs = ["redis-server", "--bind", "0.0.0.0", "--protected-mode", "yes",
+  "--port", "6379", "--dir", "/data", "--aclfile", "/data/users.acl", "--appendonly", "yes",
+  "--appendfsync", "always", "--no-appendfsync-on-rewrite", "no", "--aof-load-truncated", "no", "--maxmemory-policy", "noeviction"];
+const windows = process.platform === "win32";
+const dockerHost = windows ? "npipe:////./pipe/dockerDesktopLinuxEngine" : "unix:///var/run/docker.sock";
+const invalid = () => new Error("Managed Redis runtime identity or configuration could not be verified.");
+function osEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(SystemRoot|WINDIR|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|TEMP|TMP|PATH|PATHEXT|LANG|SystemDrive)$/i.test(key)));
+}
+function executable(name, root) {
+  const candidates = windows && name === "wsl.exe" ?
+    [path.join(process.env.SystemRoot || "C:\\Windows", "System32", name)] :
+    [...(process.env.PATH || "").split(path.delimiter).filter(p => path.isAbsolute(p)).map(p => path.join(p, name)),
+     ...(windows && process.env.ProgramFiles ? [path.join(process.env.ProgramFiles, "Docker", "Docker", "resources", "bin", name)] : [])];
+  for (const candidate of candidates) {
+    try {
+      const file = fs.realpathSync(candidate);
+      if (!fs.statSync(file).isFile() || file.toLowerCase().startsWith(fs.realpathSync(root).toLowerCase() + path.sep)) continue;
+      return file;
+    } catch {}
+  }
+  throw new Error(name.startsWith("docker") ? "Docker is not installed. Choose another Redis method or install Docker yourself." : "WSL2 is unavailable. Choose another Redis method.");
+}
+function command(binary, args, { signal, input, timeout = 20000, encoding = "utf8" } = {}) {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, args, { shell: false, windowsHide: true, env: osEnv(), stdio: ["pipe", "pipe", "pipe"], signal });
+    const chunks = [];
+    let length = 0;
+    const timer = setTimeout(() => child.kill(), timeout);
+    child.stdout.on("data", data => {
+      if ((length += data.length) > 1024 * 1024) child.kill();
+      else chunks.push(data);
+    });
+    child.stderr.resume();
+    child.stdin.on("error", () => {});
+    child.on("error", () => { clearTimeout(timer); reject(new Error("Selected runtime command failed.")); });
+    child.on("close", code => {
+      clearTimeout(timer);
+      if (code !== 0) reject(new Error("Selected runtime command failed. Check its installation, permissions and network connection."));
+      else resolve(Buffer.concat(chunks).toString(encoding).replace(/^\uFEFF/, "").trim());
+    });
+    child.stdin.end(input);
+  });
+}
+const docker = (profile, args, options) => command(profile.executable, ["--host", dockerHost, ...args], options);
+const wsl = (profile, args, options) => command(profile.executable, ["--distribution", profile.distro, "--exec", ...args], options);
+function parseDistros(raw) {
+  return raw.replace(/\0/g, "").split(/\r?\n/).map(line => line.trim().replace(/^\*\s*/, ""))
+    .map(line => /^(.*?)\s{2,}\S+\s+2$/.exec(line)).filter(Boolean).map(m => m[1].trim())
+    .filter(name => name && !/^docker-desktop(?:-data)?$/i.test(name) && !/[\r\n\0]/.test(name));
+}
+async function detect(method, root, options = {}) {
+  if (method === "docker") {
+    const binary = executable(windows ? "docker.exe" : "docker", root);
+    const profile = { kind: "docker-desktop", executable: binary, sha256: sha(fs.readFileSync(binary)) };
+    let type;
+    try { type = await docker(profile, ["info", "--format", "{{.OSType}}"], options); }
+    catch { options.signal?.throwIfAborted(); throw new Error("Docker is installed but its local Linux engine is not running or accessible. Start Docker or choose another Redis method."); }
+    if (type !== "linux") throw new Error("Docker must be running a local Linux engine. Choose another Redis method.");
+    return profile;
+  }
+  if (method === "wsl") {
+    if (!windows) throw new Error("WSL2 is available only on Windows. Choose another Redis method.");
+    const binary = executable("wsl.exe", root);
+    let names;
+    try { names = parseDistros(await command(binary, ["--list", "--verbose"], { ...options, encoding: "utf16le" })); }
+    catch { options.signal?.throwIfAborted(); throw new Error("WSL2 is not installed or accessible. Choose another Redis method."); }
+    if (!names.length) throw new Error("No existing WSL2 Linux distribution was found. Choose another Redis method.");
+    const distro = names.length === 1 ? names[0] : await options.chooseDistro?.(names);
+    if (!names.includes(distro)) throw new Error("Select an existing WSL2 distribution.");
+    return { kind: "wsl", executable: binary, sha256: sha(fs.readFileSync(binary)), distro };
+  }
+  throw new Error("Unknown Redis installation method.");
+}
+function verifyDockerContainer(profile, row) {
+  const cfg = row?.Config, host = row?.HostConfig, bindings = host?.PortBindings, mounts = row?.Mounts;
+  const mapped = bindings?.["6379/tcp"];
+  if (row?.Id !== profile.containerId || row.Image !== profile.imageId ||
+      ![image, "redis:" + VERSION + "-alpine"].includes(cfg?.Image) ||
+      JSON.stringify(cfg.Cmd) !== JSON.stringify(dockerArgs) ||
+      JSON.stringify(cfg.Entrypoint) !== JSON.stringify(["docker-entrypoint.sh"]) ||
+      cfg.Labels?.["com.coreza.managed-redis"] !== "true" || host?.Privileged || host?.PublishAllPorts ||
+      !["default", "bridge"].includes(host?.NetworkMode) || (host?.CapAdd || []).length ||
+      (host?.Devices || []).length || (host?.DeviceRequests || []).length ||
+      Object.keys(bindings || {}).length !== 1 || mapped?.length !== 1 ||
+      mapped[0].HostIp !== "127.0.0.1" || mapped[0].HostPort !== String(profile.port) ||
+      mounts?.length !== 1 || mounts[0].Type !== "volume" || mounts[0].Name !== profile.volume ||
+      mounts[0].Destination !== "/data" || !mounts[0].RW ||
+      typeof row.State?.Running !== "boolean" || row.State.Paused || row.State.Restarting) throw invalid();
+  return row.State.Running;
+}
+async function inspectDocker(profile, signal) {
+  const rows = JSON.parse(await docker(profile, ["container", "inspect", profile.containerId], { signal }));
+  if (!Array.isArray(rows) || rows.length !== 1) throw invalid();
+  return verifyDockerContainer(profile, rows[0]);
+}
+async function provisionDocker(profile, port, password, options) {
+  const { signal, progress = console.log } = options;
+  const name = "coreza-redis-" + randomBytes(12).toString("hex");
+  let volume, container;
+  try {
+    progress("Downloading the approved Redis container image…");
+    await docker(profile, ["pull", image], { signal, timeout: 180000 });
+    const imageId = await docker(profile, ["image", "inspect", "--format", "{{.Id}}", image], { signal });
+    if (!/^sha256:[a-f0-9]{64}$/.test(imageId)) throw invalid();
+    progress("Creating a private persistent Redis volume and authentication…");
+    volume = await docker(profile, ["volume", "create", "--label", "com.coreza.managed-redis=true", name], { signal });
+    if (volume !== name) throw invalid();
+    await docker(profile, ["run", "--rm", "-i", "--network", "none", "--user", "0:0",
+      "--mount", "source=" + volume + ",target=/data,type=volume", "--entrypoint", "sh", image,
+      "-c", "umask 077; cat > /data/users.acl && chown redis:redis /data/users.acl && chmod 600 /data/users.acl"],
+      { signal, input: "user default on #" + sha(password) + " ~* &* +@all\n" });
+    container = await docker(profile, ["container", "create", "--name", name, "--label", "com.coreza.managed-redis=true",
+      "--publish", "127.0.0.1:" + port + ":6379", "--mount", "source=" + volume + ",target=/data,type=volume",
+      image, ...dockerArgs], { signal });
+    if (!/^[a-f0-9]{64}$/.test(container)) throw invalid();
+    const result = { ...profile, port, version: VERSION, containerId: container, imageId, volume };
+    if (await inspectDocker(result, signal)) throw invalid();
+    return result;
+  } catch (err) {
+    // Only remove objects created by this attempt; never delete a published profile.
+    if (container && /^[a-f0-9]{64}$/.test(container)) await docker(profile, ["container", "rm", container]).catch(() => {});
+    if (volume === name) await docker(profile, ["volume", "rm", volume]).catch(() => {});
+    throw err;
+  }
+}
+const WSL_PROVISION = [
+  'set -eu; umask 077; test "$(id -u)" -ne 0',
+  'port="$1"; token="$2"; case "$port" in *[!0-9]*|"") exit 1;; esac',
+  'base="$HOME/.local/share/coreza/redis"; mkdir -p "$base"; dir="$base/$port-$token"; mkdir "$dir"',
+  'trap \'rm -rf -- "$dir"\' EXIT; mkdir "$dir/data" "$dir/pkg"',
+  'bin="$(command -v redis-server || true)"',
+  'if [ -n "$bin" ]; then v="$("$bin" --version | sed -n "s/.* v=\\([0-9.]*\\).*/\\1/p")"; else v=0; fi',
+  'if ! dpkg --compare-versions "$v" ge 7.4.12; then',
+  '  command -v apt-get >/dev/null; cd "$dir/pkg"; apt-get download redis-server >&2; dpkg-deb -x ./redis-server_*.deb "$dir/pkg"; bin="$dir/pkg/usr/bin/redis-server";',
+  'fi',
+  'bin="$(readlink -f "$bin")"; test -x "$bin"; v="$("$bin" --version | sed -n "s/.* v=\\([0-9.]*\\).*/\\1/p")"; dpkg --compare-versions "$v" ge 7.4.12',
+  'case "$dir$bin" in *[\\"\\\\]* ) exit 1;; esac',
+  'cat > "$dir/users.acl"; chmod 600 "$dir/users.acl"',
+  'printf \'%s\\n\' "bind 127.0.0.1" "protected-mode yes" "port $port" "daemonize yes" "pidfile \\"$dir/redis.pid\\"" "logfile \\"$dir/redis.log\\"" "dir \\"$dir/data\\"" "aclfile \\"$dir/users.acl\\"" "appendonly yes" "appendfsync always" "no-appendfsync-on-rewrite no" "aof-load-truncated no" "maxmemory-policy noeviction" > "$dir/redis.conf"',
+  'printf "%s\\n" "$dir" "$bin" "$v" "$(sha256sum "$bin" | cut -d " " -f1)" "$(sha256sum "$dir/redis.conf" | cut -d " " -f1)" "$(sha256sum "$dir/users.acl" | cut -d " " -f1)"',
+  'trap - EXIT',
+].join("\n");
+async function provisionWsl(profile, port, password, options) {
+  options.progress?.("Checking Redis in the selected WSL2 distribution; downloading its package if needed…");
+  const token = randomBytes(12).toString("hex");
+  let output;
+  try {
+    output = await wsl(profile, ["sh", "-c", WSL_PROVISION, "coreza", String(port), token], {
+      signal: options.signal, timeout: 180000, input: "user default on #" + sha(password) + " ~* &* +@all\n",
+    });
+  } catch { options.signal?.throwIfAborted(); throw new Error("WSL2 Redis provisioning failed. The distribution needs a non-root account and a compatible Redis binary or available Debian/Ubuntu package with its dependencies. Choose another method."); }
+  const [wslDir, redisBinary, version, redisSha256, configSha256, aclSha256] = output.split(/\r?\n/);
+  if (!safeLinuxPath(wslDir) || !wslDir.endsWith("/" + port + "-" + token) || !safeLinuxPath(redisBinary) ||
+      !compatibleVersion(version) || ![redisSha256, configSha256, aclSha256].every(validHash)) throw invalid();
+  return { ...profile, port, version, wslDir, redisBinary, redisSha256, configSha256, aclSha256 };
+}
+const validHash = value => /^[a-f0-9]{64}$/.test(value || "");
+const safeLinuxPath = value => typeof value === "string" && value.startsWith("/") && !/[\0\r\n"\\]/.test(value) && !value.split("/").includes("..");
+function validateProfile(profile, root, port, password, dir) {
+  if (profile.project !== fs.realpathSync(root) || profile.port !== port || !compatibleVersion(profile.version) ||
+      !path.isAbsolute(profile.executable) || fs.realpathSync(profile.executable) !== profile.executable ||
+      !fs.statSync(profile.executable).isFile() || sha(fs.readFileSync(profile.executable)) !== profile.sha256 ||
+      profile.executable.toLowerCase().startsWith(fs.realpathSync(root).toLowerCase() + path.sep)) throw invalid();
+  if (profile.kind === "docker-desktop") {
+    if (!/^[a-f0-9]{64}$/.test(profile.containerId) || !/^sha256:[a-f0-9]{64}$/.test(profile.imageId) ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(profile.volume) ||
+        !/^docker(?:\.exe)?$/i.test(path.basename(profile.executable))) throw invalid();
+  } else if (profile.kind === "wsl") {
+    if (!windows || path.basename(profile.executable).toLowerCase() !== "wsl.exe" ||
+        typeof profile.distro !== "string" || /[\r\n\0]/.test(profile.distro) ||
+        !safeLinuxPath(profile.wslDir) || !safeLinuxPath(profile.redisBinary) ||
+        ![profile.redisSha256, profile.configSha256, profile.aclSha256].every(validHash)) throw invalid();
+    const rule = "user default on #" + sha(password) + " ~* &* +@all\n";
+    if (sha(rule) !== profile.aclSha256) throw invalid();
+  } else throw invalid();
+  return { ...profile, dir };
+}
+const WSL_START = [
+  'set -eu; dir="$1"; bin="$2"; test "$(id -u)" -ne 0',
+  'test -d "$dir" && test ! -L "$dir" && test "$(stat -c %u "$dir")" = "$(id -u)" && test "$(stat -c %a "$dir")" = 700',
+  'test -d "$dir/data" && test ! -L "$dir/data"',
+  'test "$(sha256sum "$bin" | cut -d " " -f1)" = "$3"',
+  'test "$(sha256sum "$dir/redis.conf" | cut -d " " -f1)" = "$4"',
+  'test "$(sha256sum "$dir/users.acl" | cut -d " " -f1)" = "$5"',
+  'exec "$bin" "$dir/redis.conf"',
+].join("\n");
+async function startProvider(profile, probe, ensureFreePort, signal) {
+  if (profile.kind === "docker-desktop") {
+    if (!await inspectDocker(profile, signal)) {
+      await ensureFreePort();
+      if (!await inspectDocker(profile, signal)) await docker(profile, ["container", "start", profile.containerId], { signal });
+    }
+  } else {
+    await ensureFreePort();
+    await wsl(profile, ["sh", "-c", WSL_START, "coreza", profile.wslDir, profile.redisBinary,
+      profile.redisSha256, profile.configSha256, profile.aclSha256], { signal });
+  }
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted();
+    if (await probe()) return;
+    await delay(250, undefined, { signal });
+  }
+  throw new Error("Selected Redis runtime did not become ready. Check the configured instance and local port before retrying.");
+}
+function matchesServer(profile, dir, field) {
+  if (profile.kind === "docker-desktop") return dir === "/data" && Number(field("tcp_port")) === 6379 && Number(field("process_id")) === 1;
+  return dir === profile.wslDir + "/data" && field("config_file") === profile.wslDir + "/redis.conf" &&
+    field("executable") === profile.redisBinary && Number(field("tcp_port")) === profile.port && Number(field("process_id")) > 0;
+}
+async function provisionProvider(root, port, provider, options) {
+  const { profileDirectory, writePrivate, freePort } = require("./redis-install");
+  const dir = profileDirectory(port);
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  const lock = dir + ".install.lock";
+  try { fs.mkdirSync(lock, { mode: 0o700 }); } catch { throw new Error("Redis installation is already in progress."); }
+  const stage = dir + ".stage-" + randomBytes(12).toString("hex");
+  let created = false;
+  try {
+    if (fs.existsSync(dir) || !await freePort(port)) throw new Error("The configured Redis port or private profile is already in use. Reconcile the existing installation before changing methods.");
+    createPrivateDirectory(stage); created = true;
+    const password = randomBytes(32).toString("hex");
+    const url = "redis://default:" + password + "@127.0.0.1:" + port + "/0";
+    const profile = provider.kind === "docker-desktop" ? await provisionDocker(provider, port, password, options) :
+      await provisionWsl(provider, port, password, options);
+    writePrivate(path.join(stage, "connection.url"), url);
+    writePrivate(path.join(stage, "profile.json"), JSON.stringify({ ...profile, project: fs.realpathSync(root) }, null, 2));
+    fs.renameSync(stage, dir); created = false;
+    assertPrivateDirectory(dir);
+    return url;
+  } finally {
+    if (created) fs.rmSync(stage, { recursive: true, force: true });
+    fs.rmdirSync(lock);
+  }
+}
+module.exports = { detect, parseDistros, provisionProvider, validateProfile, inspectDocker, verifyDockerContainer, startProvider, matchesServer, dockerArgs };

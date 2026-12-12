@@ -718,3 +718,83 @@ test("reinstall invalid local keys defer to credential inventory, preserve valid
     assert.equal(fs.statSync(setupFile).mode & 0o777, 0o644);
   }
 });
+
+
+test("legacy master keys authenticate existing HKDF credentials but cannot seed an empty project", async () => {
+  const { validMasterKey, isLegacyMasterKey, verifyCredentialKey } = require("../supabase-encryption-verification");
+  for (const length of [24, 33, 48]) {
+    const master = randomBytes(length);
+    const legacy = master.toString("base64");
+    const rows = [await credential(master, 1, true), await credential(master, 2, false)];
+    assert.equal(validMasterKey(legacy), false);
+    assert.equal(isLegacyMasterKey(legacy), true);
+    assert.equal(verifyCredentialKey(rows, legacy), false);
+    assert.equal(verifyCredentialKey(rows, legacy, { allowLegacy: true }), true);
+    assert.equal(verifyCredentialKey([], legacy, { allowLegacy: true }), false);
+    assert.equal(verifyCredentialKey(rows, randomBytes(length).toString("base64"), { allowLegacy: true }), false);
+    const other = await credential(randomBytes(length), 2, false);
+    assert.throws(() => verifyCredentialKey([rows[0], other], legacy, { allowLegacy: true }), /mixed keys or corrupted data/);
+  }
+});
+
+test("repeat setup reuses an authenticated legacy env key and rechecks it before publishing", async t => {
+  const CorezaSetup = require("../setup");
+  const { validMasterKey } = require("../supabase-encryption-verification");
+  const { readRuntimeEnv, renderServiceEnv, publishPrivateEnv } = require("../backendEnv");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-legacy-reinstall-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stream = path.join(root, "coreza-backend", "market-stream-service");
+  fs.mkdirSync(stream, { recursive: true });
+  const backend = path.join(root, "coreza-backend", ".env");
+  const market = path.join(stream, ".env");
+  const prior = process.env.COREZA_ENCRYPTION_KEY;
+  delete process.env.COREZA_ENCRYPTION_KEY;
+  t.after(() => prior === undefined ? delete process.env.COREZA_ENCRYPTION_KEY : process.env.COREZA_ENCRYPTION_KEY = prior);
+  const legacy = randomBytes(24);
+  const key = legacy.toString("base64");
+  let rows = [await credential(legacy, 1, true), await credential(legacy, 2, false)];
+  t.mock.method(globalThis, "fetch", async () => Response.json([{ all_rows_visible: true, credential_rows: rows }]));
+  function load(backendKey, marketKey) {
+    fs.writeFileSync(backend, `COREZA_ENCRYPTION_KEY=${backendKey}\nEXTRA_SETTING=keep\n`);
+    fs.writeFileSync(market, `COREZA_ENCRYPTION_KEY=${marketKey}\nEXTRA_SETTING=keep\n`);
+    const setup = new CorezaSetup();
+    setup.projectRoot = root;
+    setup.provisioning = {};
+    setup.loadExistingCredentials();
+    setup.config.supabaseAccessToken = "sbp_synthetic";
+    setup.ui = { signal: new AbortController().signal, ask: async () => assert.fail("No input required for a verified existing key") };
+    return setup;
+  }
+  const setup = load(key, "invalid-placeholder");
+  await setup.verifyProjectEncryption(project);
+  assert.equal(setup.config.encryptionKey, key);
+  await setup.verifyProjectEncryption(project, undefined, false);
+  for (const file of [backend, market]) {
+    const snapshot = readRuntimeEnv(file);
+    const contents = renderServiceEnv(snapshot, "", { COREZA_ENCRYPTION_KEY: setup.config.encryptionKey });
+    publishPrivateEnv(file, snapshot, contents);
+    const values = readRuntimeEnv(file).values;
+    assert.equal(values.COREZA_ENCRYPTION_KEY, key);
+    assert.equal(values.EXTRA_SETTING, "keep");
+  }
+  rows = [await credential(randomBytes(24), 1, true)];
+  await assert.rejects(setup.verifyProjectEncryption(project, undefined, false), /Restore the original/);
+  assert.equal(setup.config.encryptionKey, key);
+  rows = [await credential(legacy, 1, true)];
+  const missing = load("", "");
+  missing.ui.ask = async (_label, options) => {
+    assert.equal(options.kind, "password");
+    return key;
+  };
+  await missing.verifyProjectEncryption(project);
+  assert.equal(missing.config.encryptionKey, key);
+  rows = [];
+  const empty = load(key, key);
+  empty.ui.ask = async (_label, options) => {
+    assert.equal(options.kind, "confirm");
+    return true;
+  };
+  await empty.verifyProjectEncryption(project);
+  assert.ok(validMasterKey(empty.config.encryptionKey));
+  assert.notEqual(empty.config.encryptionKey, key);
+});

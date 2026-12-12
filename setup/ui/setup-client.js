@@ -10,6 +10,9 @@ const dependencyProgress = document.querySelector("#dependency-progress");
 const dependencyMeter = document.querySelector("#dependency-meter");
 const dependencyCount = document.querySelector("#dependency-count");
 const dependencyTasks = [...document.querySelectorAll("#dependency-tasks li")];
+const redisProgress = document.querySelector("#redis-progress");
+const redisError = document.querySelector("#redis-error");
+const redisLog = document.querySelector("#redis-log");
 let session;
 let promptId;
 let stopped = false;
@@ -77,12 +80,12 @@ function renderPrompt(prompt) {
     form.append(input);
   }
   const submit = document.createElement("button");
-  submit.textContent = { project: "Create project", confirm: "Approve", consent: "Approve Supabase sign-in", verification: "Verify and continue" }[prompt.kind] ?? "Continue";
+  submit.textContent = { project: "Create project", confirm: "Approve", "redis-confirm": "Approve and continue", consent: "Approve Supabase sign-in", verification: "Verify and continue" }[prompt.kind] ?? "Continue";
   form.append(submit);
-  const decline = prompt.kind === "consent" ? document.createElement("button") : undefined;
+  const decline = ["consent", "redis-confirm"].includes(prompt.kind) ? document.createElement("button") : undefined;
   if (decline) {
     decline.className = "secondary";
-    decline.textContent = "Cancel sign-in";
+    decline.textContent = prompt.kind === "redis-confirm" ? "Choose another method" : "Cancel sign-in";
     form.append(" ", decline);
   }
   form.onsubmit = async event => {
@@ -125,6 +128,19 @@ function renderDependencies(state) {
   });
 }
 
+function renderRedis(state) {
+  redisProgress.hidden = state.step !== 2;
+  if (redisProgress.hidden) return;
+  redisError.hidden = !state.redisError;
+  redisError.textContent = state.redisError || "";
+  const rows = (state.redisLog || []).map(message => {
+    const item = document.createElement("li");
+    item.textContent = message;
+    return item;
+  });
+  redisLog.replaceChildren(...rows);
+}
+
 async function poll() {
   if (stopped) return;
   try {
@@ -136,6 +152,7 @@ async function poll() {
     steps.forEach((step, i) => i === state.step - 1 ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
     status.textContent = state.message;
     renderDependencies(state);
+    renderRedis(state);
     renderRevocation(state.tokenRevocation);
     renderPrompt(state.prompt);
     if (state.finished) {

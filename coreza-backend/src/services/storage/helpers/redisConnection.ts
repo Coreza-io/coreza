@@ -11,7 +11,6 @@
 import Redis from "ioredis";
 import CredentialManager from "../../../utils/credentialManager";
 import logger from "../../../utils/logger";
-const { connectorOptions } = require("../../../../market-stream-service/redis-market.cjs");
 
 // Cache for user Redis connections (reuse connections per user+credential)
 const userRedisConnections = new Map<string, Redis>();
@@ -49,7 +48,6 @@ export async function getUserRedisConnection(
 
   // Create new Redis connection with user's credentials
   const redis = new Redis({
-    ...connectorOptions(Redis, { port: parseInt(creds.port || "6379", 10) }),
     host,
     port: parseInt(creds.port || "6379", 10),
     password: creds.password || undefined,
@@ -106,7 +104,6 @@ export async function testRedisConnection(
     const host = creds.host === "localhost" ? "127.0.0.1" : creds.host;
 
     testRedis = new Redis({
-      ...connectorOptions(Redis, { port: parseInt(creds.port || "6379", 10) }),
       host,
       port: parseInt(creds.port || "6379", 10),
       password: creds.password || undefined,

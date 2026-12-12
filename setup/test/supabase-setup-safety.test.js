@@ -582,3 +582,94 @@ test("automatic local bridge does not install after startup cancellation", async
   await assert.rejects(ensureBridge("mock-code", process.cwd(), {}, { runCli, signal: controller.signal }), /Startup cancelled/);
   assert.deepEqual(calls, ["--list-extensions"]);
 });
+
+
+test("reinstall repairs only an owned regular retained setup file, preserves bytes and refreshes snapshot", t => {
+  const { readFileSnapshot, repairPrivateSetupFile, assertPrivateSetupFile } = require("../private-files");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-private-reinstall-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, ".env.setup.local");
+  const contents = "SUPABASE_DB_PASSWORD=synthetic-fixture\n";
+  fs.writeFileSync(file, contents);
+  if (process.platform === "win32") {
+    // Ensure inheritance is enabled even when the CI temp directory is private.
+    const script = `$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath $env:COREZA_TEST_FILE; $acl.SetAccessRuleProtection($false, $false); Set-Acl -LiteralPath $env:COREZA_TEST_FILE -AclObject $acl`;
+    const result = require("node:child_process").spawnSync(
+      path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+      { env: { ...process.env, COREZA_TEST_FILE: file }, timeout: 10000, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  } else {
+    fs.chmodSync(file, 0o644);
+  }
+  assert.throws(() => readFileSnapshot(file, assertPrivateSetupFile), /Restrict/);
+  const repaired = readFileSnapshot(file, repairPrivateSetupFile);
+  const strict = readFileSnapshot(file, assertPrivateSetupFile);
+  assert.equal(repaired.contents, contents);
+  assert.equal(strict.contents, contents);
+  assert.equal(repaired.stat.ctimeNs, strict.stat.ctimeNs);
+  if (process.platform !== "win32") assert.equal(strict.stat.mode & 0o777n, 0o600n);
+  const repeated = readFileSnapshot(file, repairPrivateSetupFile);
+  assert.equal(repeated.stat.ctimeNs, strict.stat.ctimeNs);
+  const alias = path.join(root, "alias");
+  fs.linkSync(file, alias);
+  assert.throws(() => readFileSnapshot(file, repairPrivateSetupFile), /hard links/);
+});
+
+test("reinstall invalid local keys defer to credential inventory, preserve valid originals, and never silently rotate", async t => {
+  const CorezaSetup = require("../setup");
+  const { validMasterKey } = require("../supabase-encryption-verification");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-key-reinstall-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stream = path.join(root, "coreza-backend", "market-stream-service");
+  fs.mkdirSync(stream, { recursive: true });
+  const backendFile = path.join(root, "coreza-backend", ".env");
+  const streamFile = path.join(stream, ".env");
+  const prior = process.env.COREZA_ENCRYPTION_KEY;
+  delete process.env.COREZA_ENCRYPTION_KEY;
+  t.after(() => prior === undefined ? delete process.env.COREZA_ENCRYPTION_KEY : process.env.COREZA_ENCRYPTION_KEY = prior);
+  const original = randomBytes(32);
+  const key = original.toString("base64");
+  const wrong = randomBytes(32).toString("base64");
+  let rows = [await credential(original, 1, true)];
+  t.mock.method(globalThis, "fetch", async () => Response.json([{ all_rows_visible: true, credential_rows: rows }]));
+  function load(a, b) {
+    fs.writeFileSync(backendFile, `COREZA_ENCRYPTION_KEY=${a}\n`);
+    fs.writeFileSync(streamFile, `COREZA_ENCRYPTION_KEY=${b}\n`);
+    const setup = new CorezaSetup();
+    setup.projectRoot = root;
+    setup.provisioning = {};
+    setup.loadExistingCredentials();
+    setup.config.supabaseAccessToken = "sbp_synthetic";
+    return setup;
+  }
+  const recovered = load("legacy-invalid", key);
+  recovered.ui = { signal: new AbortController().signal, ask: async () => assert.fail("Original key should be reused") };
+  await recovered.verifyProjectEncryption(project);
+  assert.equal(recovered.config.encryptionKey, key);
+  const missing = load("legacy-invalid", "different-invalid");
+  assert.equal(missing.config.encryptionKey, undefined);
+  let prompts = 0;
+  missing.ui = { signal: new AbortController().signal, ask: async (_label, options) => {
+    assert.equal(options.kind, "password");
+    return ++prompts === 1 ? wrong : key;
+  }};
+  await missing.verifyProjectEncryption(project);
+  assert.equal(missing.config.encryptionKey, key);
+  assert.equal(prompts, 2);
+  const denied = load("legacy-invalid", "different-invalid");
+  denied.ui = { signal: new AbortController().signal, ask: async () => assert.fail("Final verification cannot prompt") };
+  await assert.rejects(denied.verifyProjectEncryption(project, undefined, false), /Restore the original/);
+  rows = [];
+  denied.ui.ask = async (_label, options) => { assert.equal(options.kind, "confirm"); return false; };
+  await assert.rejects(denied.verifyProjectEncryption(project), /approve key generation/);
+  assert.equal(denied.config.encryptionKey, undefined);
+  denied.ui.ask = async () => true;
+  await denied.verifyProjectEncryption(project);
+  assert.ok(validMasterKey(denied.config.encryptionKey));
+  assert.notEqual(denied.config.encryptionKey, key);
+  assert.equal(fs.readFileSync(backendFile, "utf8"), "COREZA_ENCRYPTION_KEY=legacy-invalid\n");
+  assert.throws(() => load(key, wrong), /valid service encryption keys disagree/);
+  process.env.COREZA_ENCRYPTION_KEY = "bad-override";
+  assert.throws(() => load("legacy-invalid", key), /process environment/);
+});

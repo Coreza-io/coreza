@@ -130,11 +130,17 @@ async function installWindows(stage, signal, progress = console.log) {
   await downloadRelease(archive, signal);
   progress("Redis archive checksum verified. Extracting Windows binaries…");
   const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const script = "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:COREZA_REDIS_ZIP -DestinationPath $env:COREZA_REDIS_BIN";
-  await exec(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-    env: { ...envForRedis(), COREZA_REDIS_ZIP: archive, COREZA_REDIS_BIN: bundle },
-    timeout: 60000, windowsHide: true, signal, shell: false,
-  });
+  const script = "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:COREZA_REDIS_ZIP, $env:COREZA_REDIS_BIN)";
+  try {
+    await exec(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+      env: { ...envForRedis(), COREZA_REDIS_ZIP: archive, COREZA_REDIS_BIN: bundle },
+      timeout: 60000, maxBuffer: 65536, windowsHide: true, signal, shell: false,
+    });
+  } catch (err) {
+    signal?.throwIfAborted();
+    throw new Error(err.killed ? "Windows Redis archive extraction timed out." : "Windows Redis archive extraction failed. Check local disk space and permissions.");
+  }
+  progress("Windows Redis archive extracted. Checking package files and executable version…");
   fs.unlinkSync(archive);
   const digest = bundleDigest(bundle);
   const candidates = [];
@@ -201,7 +207,7 @@ async function audit(root, url) {
   catch { return null; }
   finally { client.disconnect(); }
 }
-async function provision(root, port, { signal, progress = console.log } = {}) {
+async function provision(root, port, { signal, progress = console.log, onCreated } = {}) {
   const dir = profileDirectory(port);
   const parent = path.dirname(dir);
   fs.mkdirSync(parent, { recursive: true });
@@ -213,8 +219,10 @@ async function provision(root, port, { signal, progress = console.log } = {}) {
   try {
     if (fs.existsSync(dir)) throw new Error("An existing Redis profile must be reconciled; setup will not overwrite it.");
     if (!await freePort(port)) throw new Error("Redis port is occupied. Stop only the reconciled Coreza-owned old instance before retrying.");
+    progress("Creating private Redis installation directory…");
     createPrivateDirectory(stage);
     created = true;
+    progress("Checking installed native Redis executable versions…");
     let installed = await findInstalled(root, signal);
     if (!installed) {
       if (!windows) throw new Error("Install or upgrade Redis to 7.4.12+ using your OS package manager, then choose Manual or retry native Redis.");
@@ -231,14 +239,17 @@ async function provision(root, port, { signal, progress = console.log } = {}) {
       executable: finalBinary, sha256: sha(fs.readFileSync(installed.binary)), aclSha256: sha(rules),
       ...(installed.bundleDigest ? { bundleDigest: installed.bundleDigest } : {}) };
     createPrivateDirectory(path.join(stage, "data"));
+    progress("Writing private Redis configuration and ACL…");
     writePrivate(path.join(stage, "redis.conf"), configLines(dir, port).join("\n") + "\n");
     writePrivate(path.join(stage, "users.acl"), rules);
+    progress("Saving private Redis connection and startup profile…");
     writePrivate(path.join(stage, "connection.url"), url);
     writePrivate(path.join(stage, "profile.json"), JSON.stringify(profile, null, 2));
     signal?.throwIfAborted();
     if (!await freePort(port)) throw new Error("Redis port became occupied before publication.");
     fs.renameSync(stage, dir);
     created = false;
+    onCreated?.({ dir, profile, url });
     assertPrivateDirectory(dir);
     progress("Native Redis configured; startup will verify the server before launching Coreza.");
     return url;
@@ -257,6 +268,7 @@ async function prepareRedis(root, backend, stream, options = {}) {
   const provider = ["docker", "wsl"].includes(method) ? await require("./redis-providers").detect(method, root, options) : null;
   if (method !== "native" && !provider) throw new Error("Unknown Redis method.");
   const { port, local } = plan;
+  options.progress?.("Checking configured Redis endpoint and saved installation…");
   const dir = profileDirectory(port);
   if (fs.existsSync(dir)) {
     assertPrivateDirectory(dir);
@@ -278,13 +290,19 @@ async function prepareRedis(root, backend, stream, options = {}) {
   const existing = await audit(root, local.href);
   if (existing?.candidate) {
     if (method !== "native") throw new Error("A compatible Redis server already owns this port. Choose Manual to reuse it, or reconcile it before provisioning the selected runtime.");
+    options.progress?.("Compatible existing Redis verified; no installation required.");
     return updatesFor(local.href);
   }
-  if (!await freePort(port)) throw new Error("Existing Redis is outdated, unavailable or not durable. Reconcile workflows, preserve data and release the configured port before rerunning setup. No running Redis was changed.");
+  if (existing?.compatibleVersion) {
+    throw new Error("Existing Redis version is compatible, but durability or ACL checks did not pass. Choose Manual to verify the existing server, or have its owner configure AOF always, noeviction and required permissions, then retry. Coreza will not rewrite an unowned server.");
+  }
+  if (!await freePort(port)) {
+    throw new Error(existing?.version ? "Existing Redis " + existing.version + " is below 7.4.12. Reconcile workflows and orders, preserve the old data, and stop the old Redis through its own service manager. Then retry the selected method on the same port. No running process was changed." : "The configured Redis port is occupied or credentials are incorrect. Verify its owner and connection settings; retry or choose Manual. No running process was changed.");
+  }
   if (plan.existing && !(await options.approveFresh?.())) {
     throw new Error("Existing Redis state has not been approved for a fresh installation. Preserve or migrate the data first.");
   }
-  if (options.approveInstall && !await options.approveInstall(method, provider)) throw new Error("Redis installation was not approved. Choose another method.");
+  if (!options.approveInstall || !await options.approveInstall(method, provider)) throw new Error("Redis installation was not approved. Choose another method.");
   return updatesFor(provider ? await require("./redis-providers").provisionProvider(root, port, provider, options) : await provision(root, port, options));
 }
 module.exports = { RELEASE, endpointPlan, updatesFor, profileDirectory, privateText, configLines, nativePath,

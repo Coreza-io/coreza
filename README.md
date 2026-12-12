@@ -62,7 +62,7 @@ Install Coreza locally with the browser-based setup wizard. You do not need to m
 
 - [Git](https://git-scm.com/downloads)
 - [Node.js](https://nodejs.org/) with npm (Node.js 22 LTS recommended)
-- [Redis 7.4.12 or newer](docs/redis.md). On Windows x64 setup automatically downloads a checksum-pinned native build if no compatible binary is installed, configures local Redis, and starts it. Linux/macOS reuse an installed compatible package; configured external endpoints remain supported.
+- [Redis 7.4.12 or newer](docs/redis.md). The setup wizard offers Docker, WSL2, native Redis Windows and Manual installation; it checks prerequisites and requests approval before provisioning. Docker/WSL2 themselves are never installed by setup.
 - A [Supabase account](https://supabase.com/dashboard)
 - Internet access and a web browser
 - [VS Code](https://code.visualstudio.com/) (optional; recommended for integrated service terminals)

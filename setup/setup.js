@@ -55,7 +55,7 @@ class CorezaSetup {
       this.ui?.signal.throwIfAborted();
       // Configuration/authentication has returned and its child commands stopped.
       // The next checks only read Supabase and local configuration.
-      releaseLock.markPhase("quiescent");
+      if (!this.oauth && !this.localBroker) releaseLock.markPhase("quiescent");
       this.ui?.progress(4, "Verifying the selected database and API keys…");
       const initialState = await this.inspectDatabase();
       if (this.provisioning.state?.project && !this.provisioning.state.adopted && !this.installation.state &&
@@ -108,6 +108,7 @@ class CorezaSetup {
     } finally {
       await this.oauthHandoff?.cancel().catch(() => {});
       try { await this.localBroker?.stop(); } catch {
+        keepLock = true;
         process.exitCode = 1;
         const message = "Could not stop the local OAuth broker. Close setup and check port 8787 before retrying.";
         console.error(message);

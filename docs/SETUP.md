@@ -173,9 +173,14 @@ retries independently of CLI login. Manual PAT and OAuth keep their existing
 retention defaults. This file contains local plaintext protected by file
 permissions on Linux/macOS or a current-user ACL on Windows. Keep it out of
 shared folders, builds, images, artifacts and cache uploads.
+On reinstall, when credential retention is enabled (the default), setup repairs an existing regular, single-link `.env.setup.local`
+owned by the current account to owner-only permissions before reading it. It
+preserves the file contents and rechecks permissions; other ownership, unsafe
+links or failed repairs still stop setup. If the file was previously exposed,
+review access and rotate affected Supabase setup credentials as appropriate.
 
 Set `COREZA_SETUP_RETAIN_SUPABASE_CREDENTIALS=false` to leave the private file
-untouched for this run. Keep the database password in a password manager.
+untouched for this run, including its permissions. If it fails the strict privacy check, repair it manually before retrying. Keep the database password in a password manager.
 
 During maintenance, values supplied through `SUPABASE_ACCESS_TOKEN` and
 `SUPABASE_DB_PASSWORD` override saved credentials for the same project. To prompt
@@ -361,23 +366,31 @@ service startup. Missing tables, columns, functions, constraints, enabled trigge
 RLS, grants, the partial schedule-key index or Realtime membership stop setup with a list of missing requirements.
 This catalog check does not exercise application behavior or prove owner isolation.
 
-Have the original 32-byte base64 `COREZA_ENCRYPTION_KEY` available when adopting
-or maintaining a populated Coreza project. Setup checks the backend and
-market-stream configuration for conflicts. If encrypted credentials exist, it
-verifies the original key against every encrypted record before creating missing
-API keys and again before publishing runtime configuration. The wizard and
-interactive terminal mask key entry. For headless setup, supply the original
-key in the environment or restore it to the protected service environment files.
-If the correct key fails or the project has mixed keys, malformed records or
-unsupported formats, recover the original key or compatible records before retrying.
+Keep the original 32-byte Base64 `COREZA_ENCRYPTION_KEY` when adopting or
+maintaining a populated Coreza project. On reinstall, setup reads the existing
+backend and market-stream environment files and reuses the original valid key.
+It verifies the key against every stored encrypted credential before accepting
+it and checks again before publishing configuration. Both services receive the
+same verified key. No key rotation or ciphertext migration is performed.
 
-An unused project can receive a new key automatically. For a populated project
-with no encrypted records, use the existing key or explicitly approve generation
-in interactive setup. Headless setup for that project requires a key supplied
-through the environment or the protected runtime files. Verification needs
-Supabase read-only SQL access that can see every credential row. Setup stops
-when it cannot confirm visibility or when the inventory exceeds 256 encrypted
-records or 32 KiB of encoded ciphertext per record.
+Invalid local key values are reported by filename without printing their values.
+Equivalent Base64 representations of the same decoded key do not conflict.
+Different valid keys or invalid (including empty) process-level overrides stop
+setup; correct the conflicting settings before retrying. If an original key is
+missing or does not authenticate the stored credentials, the interactive
+installer prompts for the original key using masked input. Headless setup
+requires a valid original key in a service environment file or the process
+environment.
+
+A fresh unused project with no configured key receives a new random 32-byte
+master key. For a populated project with no encrypted credentials, or an
+installation with invalid local key values, generating a replacement requires
+explicit interactive approval after verifying that the inventory is empty.
+If encrypted records exist, setup does not generate a replacement key.
+Verification requires Supabase read-only SQL access that sees every credential
+row. Setup stops on mixed keys, malformed or unsupported records, incomplete
+visibility, or an inventory exceeding 256 encrypted records or 32 KiB of encoded
+ciphertext per record.
 
 Upgrade existing projects explicitly before rerunning setup:
 

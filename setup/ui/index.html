@@ -27,6 +27,15 @@
     </section>
     <section id="redis-progress" aria-label="Redis installation progress" hidden>
       <p id="redis-error" role="alert" hidden></p>
+      <progress id="redis-meter" value="0" max="5" aria-label="Completed Redis setup milestones"></progress>
+      <p id="redis-count">0 of 5 milestones completed</p>
+      <ul id="redis-tasks">
+        <li>Select installation method <span>Pending</span></li>
+        <li>Check runtime and approval (if needed) <span>Pending</span></li>
+        <li>Prepare Redis configuration <span>Pending</span></li>
+        <li>Start or connect to Redis <span>Pending</span></li>
+        <li>Verify version and readiness <span>Pending</span></li>
+      </ul>
       <ul id="redis-log" aria-label="Redis installation activity"></ul>
     </section>
     <p id="token-revocation" hidden><span></span><a target="_blank" rel="noopener noreferrer">Supabase access tokens</a></p>

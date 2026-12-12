@@ -77,7 +77,7 @@ async function verifySelection(setup, snapshots, updates, method, progress, atte
   if (streams.some(r => Object.values(r.capabilities).some(value => !value))) throw new Error("The selected market Redis is missing required commands. Choose another method or configure a compatible server.");
   if (new Set(streams.map(streamIdentity)).size !== 1) throw new Error("Backend and market-stream must use the same Redis primary and database.");
   if (method !== "manual" && streams.some(r => !r.candidate)) throw new Error("Managed Redis failed durability or ACL verification. Check the installation before continuing.");
-  if (streams.some(r => !r.candidate)) progress("Manual Redis is reachable; full durability is unverified. Protected trading remains disabled.");
+  if (streams.some(r => !r.candidate)) progress("Manual Redis is reachable; full durability is unverified. Protected trading remains disabled.", 5);
   else progress("Redis ready. Version " + streams[0].version + " and required capabilities verified.", 5);
 }
 
@@ -90,9 +90,13 @@ async function rollbackAttempt(root, attempt, progress = () => {}) {
   if (dir !== profileDirectory(profile.port) || profile.project !== fs.realpathSync(root)) throw new Error("Redis cleanup identity mismatch.");
   assertPrivateDirectory(dir);
   const recorded = JSON.parse(privateText(path.join(dir, "profile.json")));
-  if (JSON.stringify(recorded) !== JSON.stringify(profile) || fs.existsSync(path.join(dir, "startup.lock"))) {
+  if (JSON.stringify(recorded) !== JSON.stringify(profile)) {
     throw new Error("Redis profile changed during installation; cleanup is unsafe.");
   }
+  const lock = path.join(dir, "startup.lock");
+  fs.mkdirSync(lock, { mode: 0o700 });
+  let archived;
+  try {
   progress("Recovering only resources created by this failed attempt…");
   if (profile.kind === "docker-desktop" || profile.kind === "wsl") {
     await cleanupProvider(profile);
@@ -108,11 +112,13 @@ async function rollbackAttempt(root, attempt, progress = () => {}) {
   if (!await freePort(profile.port)) throw new Error("Redis port is still occupied. Existing or uncertain processes were left unchanged.");
   // Retain the full failed profile and data for review instead of deleting
   // persistent state. The normal profile location is now available for retry.
-  fs.renameSync(dir, dir + ".failed-" + randomBytes(8).toString("hex"));
+  archived = dir + ".failed-" + randomBytes(8).toString("hex");
+  fs.renameSync(dir, archived);
   progress("Failed installation isolated. Its data was retained; you can choose another method.");
+  } finally { fs.rmdirSync(path.join(archived && fs.existsSync(archived) ? archived : dir, "startup.lock")); }
 }
 
-async function configureRedisStage(setup, { prepare = prepareRedis, verify = verifySelection, readSnapshot } = {}) {
+async function configureRedisStage(setup, { prepare = prepareRedis, verify = verifySelection, rollback = rollbackAttempt, readSnapshot } = {}) {
   const root = setup.projectRoot;
   const readRuntimeEnv = readSnapshot || require("./backendEnv").readRuntimeEnv;
   const paths = [path.join(root, "coreza-backend", ".env"), path.join(root, "coreza-backend", "market-stream-service", ".env")];
@@ -156,16 +162,21 @@ async function configureRedisStage(setup, { prepare = prepareRedis, verify = ver
           return approved;
         },
         approveFresh: () => approve("An existing configured Redis is offline. Confirm the previous workflows and orders have been reconciled, required data preserved and fresh Redis storage approved."),
+        approveReuse: async version => {
+          const accepted = await approve("Redis " + version + " is compatible but its durability settings or ACLs are not fully verified. Reuse it without changing its configuration? Protected trading remains disabled; you can configure its persistence separately.");
+          if (accepted) attempt.reusedExternal = true;
+          return accepted;
+        },
       });
       progress(method === "manual" ? "Manual configuration selected; no provisioning performed." : "Selected Redis configuration prepared.", 3);
-      await verify(setup, snapshots, updates, method, progress, attempt);
+      await verify(setup, snapshots, updates, attempt.reusedExternal ? "manual" : method, progress, attempt);
       setup.redisSnapshots = snapshots;
       setup.redisUpdates = updates;
       progress("Redis configuration prepared for both Coreza services.");
       return;
     } catch (err) {
       let cleanupError;
-      try { await rollbackAttempt(root, attempt, progress); } catch { cleanupError = " Failed installation resources were retained because safe cleanup could not be confirmed. Reconcile them before retrying."; }
+      try { await rollback(root, attempt, progress); } catch { cleanupError = " Failed installation resources were retained because safe cleanup could not be confirmed. Reconcile them before retrying."; }
       ui?.signal.throwIfAborted();
       error = safeError(err) + (cleanupError || "");
       if (!interactive) throw new Error(error);

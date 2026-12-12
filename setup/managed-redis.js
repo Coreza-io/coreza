@@ -97,7 +97,13 @@ async function probe(endpoint, profile, pid) {
     }
     const windows = process.platform === "win32";
     const normalize = value => windows ? windowsReportedPath(value) : nativePath(value, profile.dir);
-    if (!normalize(dir) || normalize(dir) !== normalize(profile.data)) throw identityError("Redis data directory mismatch");
+    if (!normalize(dir) || normalize(dir) !== normalize(profile.data)) {
+      // Show bounded path-only diagnostics locally; do not print URLs or ACL contents.
+      const describe = value => JSON.stringify(typeof value === "string" ? value.slice(0, 512) : null);
+      throw identityError("Redis data directory mismatch (expected " + describe(profile.data) +
+        ", actual " + describe(dir) + ", normalized expected " + describe(normalize(profile.data)) +
+        ", normalized actual " + describe(normalize(dir)) + ")");
+    }
     if (!normalize(field("config_file")) || normalize(field("config_file")) !== normalize(profile.config)) throw identityError("Redis configuration path mismatch");
     if (Number(field("tcp_port")) !== profile.port || !(Number(field("process_id")) > 0)) throw identityError("Redis reported port or process ID mismatch");
     if (windows) {

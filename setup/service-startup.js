@@ -51,7 +51,7 @@ function queueRequests(root, now = Date.now(), editor) {
   catch (error) { if (error.code === "EEXIST") throw new Error("Another Coreza startup is pending."); throw error; }
   try {
     for (const id of IDS) {
-      if (fs.existsSync(lockFile(root, id))) throw new Error("A Coreza service lock already exists for " + id + ". Stop existing services and inspect the lock before retrying.");
+      if (fs.existsSync(lockFile(root, id)) || fs.existsSync(recoveryFile(root, id))) throw new Error("A Coreza service lock already exists for " + id + ". Stop existing services and inspect the lock before retrying.");
       const file = requestFile(root, id);
       const old = readRecord(file);
       if (old) {
@@ -92,26 +92,128 @@ function pidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== "ESRCH"; }
 }
-function acquireServiceLock(root, id) {
+const validPid = pid => Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff;
+const recoveryFile = (root, id) => lockFile(root, id) + ".recovery";
+function validServiceLock(record) {
+  if (!record || !validUuid(record.nonce) || !validPid(record.pid) ||
+      !Number.isSafeInteger(record.createdAt) || record.createdAt <= 0) return false;
+  if (record.version === undefined) {
+    return record.phase === "starting" && record.childPid === undefined ||
+      record.phase === "started" && validPid(record.childPid) &&
+        (record.batch === null || validUuid(record.batch));
+  }
+  return record.version === 2 &&
+    Array.isArray(record.ports) && record.ports.length > 0 && record.ports.length <= 4 &&
+    record.ports.every(port => Number.isInteger(port) && port >= 1 && port <= 65535) &&
+    (["prepared", "starting"].includes(record.phase) && record.childPid === undefined ||
+      ["started", "stopped"].includes(record.phase) &&
+        (record.phase === "stopped" && record.childPid === undefined || validPid(record.childPid)) &&
+        (record.batch === undefined || record.batch === null || validUuid(record.batch)));
+}
+
+function serviceLockRecoveryState(record, { platform = process.platform, isAlive = pidAlive,
+  groupStopped = require("./supabase-cli-home").groupStopped } = {}) {
+  if (!validServiceLock(record)) return "invalid";
+  if (isAlive(record.pid) || (record.childPid !== undefined && isAlive(record.childPid))) return "active";
+  if (record.version === 2 && ["prepared", "stopped"].includes(record.phase)) return "safe";
+  if (platform !== "win32" && record.phase === "started") {
+    return groupStopped(record.childPid) ? "safe" : "active";
+  }
+  // Windows cannot prove a dead wrapper's orphaned descendants are gone.
+  // A legacy or pre-acknowledgement lock has the same uncertainty.
+  return "uncertain";
+}
+
+async function recoverServiceLock(root, id, ports, { checkPort, confirm, signal } = {}) {
+  if (!validId(id) || typeof checkPort !== "function" || !Array.isArray(ports) || !ports.length) {
+    throw new Error("Invalid service lock recovery request.");
+  }
+  const file = lockFile(root, id);
+  const guard = recoveryFile(root, id);
+  const blocked = "Service " + id + " has a live or uncertain startup lock. Stop its runner and all descendants before retrying.";
+  if (fs.existsSync(guard)) throw new Error("Service " + id + " has an interrupted lock recovery. Inspect " + path.basename(guard) + " before retrying.");
+  const old = readRecord(file);
+  if (!old) return false;
+  const state = serviceLockRecoveryState(old);
+  if (state === "invalid" || state === "active") throw new Error(blocked);
+  const checkedPorts = [...new Set([...ports, ...(old.ports ?? [])])];
+  const verifyPorts = async () => {
+    for (const port of checkedPorts) {
+      signal?.throwIfAborted();
+      await checkPort(id, port);
+    }
+  };
+  await verifyPorts();
+  if (state === "uncertain") {
+    if (!confirm || await confirm(id, { pid: old.pid, childPid: old.childPid, ports: checkedPorts }) !== true) {
+      throw new Error(blocked + " Confirm that the previous service and all descendants have stopped to recover this lock.");
+    }
+  }
+  signal?.throwIfAborted();
+  // Serialize deletion. Recheck the exact record and process state after
+  // any asynchronous port check or human confirmation. Do not delete a
+  // replacement lock or allow two recoverers to unlink each other's locks.
+  let fd;
+  try { fd = fs.openSync(guard, "wx", 0o600); }
+  catch (error) { if (error.code === "EEXIST") throw new Error(blocked); throw error; }
+  try {
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, nonce: randomUUID() }));
+    const current = readRecord(file);
+    if (!current) return false;
+    if (JSON.stringify(current) !== JSON.stringify(old) ||
+        serviceLockRecoveryState(current) !== state) throw new Error(blocked);
+    await verifyPorts();
+    signal?.throwIfAborted();
+    if (!sameRecord(file, old) || serviceLockRecoveryState(old) !== state) throw new Error(blocked);
+    fs.unlinkSync(file);
+    console.log("Recovered stale Coreza service lock for " + id + ".");
+    return true;
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(guard);
+  }
+}
+
+function acquireServiceLock(root, id, ports) {
   if (!validId(id)) throw new Error("Unknown service.");
   const file = lockFile(root, id);
+  const busy = "Service " + id + " already has a startup lock. Stop its runner and descendants before retrying.";
+  if (fs.existsSync(recoveryFile(root, id))) throw new Error(busy);
+  // New records distinguish a runner which has not spawned anything from
+  // a crash in the window between spawning npm and recording its PID.
   let owner = { nonce: randomUUID(), pid: process.pid, createdAt: Date.now(), phase: "starting" };
+  if (ports !== undefined) {
+    if (!Array.isArray(ports) || !ports.length || ports.length > 4 ||
+        !ports.every(port => Number.isInteger(port) && port >= 1 && port <= 65535)) throw new Error("Invalid service ports.");
+    owner = { ...owner, version: 2, phase: "prepared", ports: [...ports] };
+  }
   try { fs.writeFileSync(file, JSON.stringify(owner), { flag: "wx", mode: 0o600 }); }
   catch (error) {
     if (error.code !== "EEXIST") throw error;
-    throw new Error("Service " + id + " already has a startup lock. If interrupted, confirm its runner and all descendants have stopped before removing " + path.basename(file) + ".");
+    throw new Error(busy);
   }
+  const update = next => {
+    if (!sameRecord(file, owner)) throw new Error("Service startup lock changed.");
+    const temp = file + "." + owner.nonce + ".tmp";
+    let ownsTemp = false;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(next), { flag: "wx", mode: 0o600 });
+      ownsTemp = true;
+      fs.renameSync(temp, file);
+      owner = next;
+    } finally { if (ownsTemp && fs.existsSync(temp)) fs.unlinkSync(temp); }
+  };
   return {
+    starting() {
+      if (owner.version !== 2 || owner.phase !== "prepared") throw new Error("Invalid service spawn phase.");
+      update({ ...owner, phase: "starting" });
+    },
     started(childPid, batch) {
-      if (!sameRecord(file, owner)) throw new Error("Service startup lock changed.");
-      const next = { ...owner, phase: "started", childPid, batch: batch ?? null };
-      // Write a complete record atomically; the exclusive lock path always exists.
-      const temp = file + "." + owner.nonce + ".tmp";
-      try {
-        fs.writeFileSync(temp, JSON.stringify(next), { flag: "wx", mode: 0o600 });
-        fs.renameSync(temp, file);
-        owner = next;
-      } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+      if (!validPid(childPid) || owner.phase !== "starting") throw new Error("Invalid service startup acknowledgement.");
+      update({ ...owner, phase: "started", childPid, batch: batch ?? null });
+    },
+    stopped() {
+      if (owner.version === 2) update({ ...owner, phase: "stopped" });
     },
     release() {
       if (!sameRecord(file, owner)) throw new Error("Service lock changed; inspect it before retrying.");
@@ -239,4 +341,4 @@ async function waitForServices(root, ports, batch, { signal, progress = () => {}
   } while (Date.now() < deadline);
   throw new Error("Startup not confirmed for " + missing.join(", ") + ". Check the service terminals; the frontend was not opened.");
 }
-module.exports = { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };
+module.exports = { recoverServiceLock, serviceLockRecoveryState, queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };

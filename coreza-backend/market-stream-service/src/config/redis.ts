@@ -1,4 +1,13 @@
 import Redis, { RedisOptions } from "ioredis";
+const { marketRole, guardSentinel, allowedPort, checkEndpoint } = require("../../redis-market.cjs");
+const market = marketRole(Redis);
+
+export function initializeMarketStream(): Promise<void> {
+  return market.initialize(getRedisCache);
+}
+export function getMarketStreamRedis(): Redis {
+  return market.get(getRedisCache);
+}
 
 // ========== SENTINEL CONFIGURATION ==========
 // Environment variables for Redis Sentinel high-availability:
@@ -25,6 +34,7 @@ function parseSentinelConfig(masterEnvVar: string): SentinelConfig {
 
   const sentinels = sentinelHosts.split(",").map((host) => {
     const [hostname, port] = host.trim().split(":");
+    allowedPort(parseInt(port, 10));
     return { host: hostname, port: parseInt(port, 10) || 26379 };
   });
 
@@ -108,6 +118,7 @@ const getRedisOrThrow = (
     );
   }
 
+  checkEndpoint(resolveResult.url);
   return { redisUrl: resolveResult.url, hasTlsFlag: resolveResult.hasTlsFlag };
 };
 
@@ -180,6 +191,7 @@ const buildSentinelOptions = (
   return {
     ...baseRedisOptions,
     sentinels: sentinelConfig.sentinels,
+    natMap: guardSentinel,
     name: sentinelConfig.masterName,
     sentinelPassword: sentinelConfig.sentinelPassword,
     password: sentinelConfig.password,
@@ -360,6 +372,7 @@ export function getRedisConfigInfo(): {
 }
 
 export async function closeRedis(): Promise<void> {
+  market.close();
   const closePromises: Promise<void>[] = [];
 
   if (redisQueueInstance) {

@@ -23,6 +23,10 @@ services:
         fromDatabase:
           name: coreza-redis
           property: connectionString
+      - key: REDIS_MARKET_STREAM_URL
+        fromDatabase:
+          name: coreza-redis
+          property: connectionString
       # Fallback for backward compatibility (deprecated, use explicit URLs above)
       - key: REDIS_URL
         fromDatabase:
@@ -68,6 +72,10 @@ services:
           name: coreza-redis
           property: connectionString
       - key: REDIS_CACHE_URL
+        fromDatabase:
+          name: coreza-redis
+          property: connectionString
+      - key: REDIS_MARKET_STREAM_URL
         fromDatabase:
           name: coreza-redis
           property: connectionString

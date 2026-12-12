@@ -23,21 +23,9 @@ async function validateRedisConnection(
       throw new Error(`Unexpected Redis PING response: ${pong}`);
     }
     
-    // Test basic SET/GET operations
-    const testKey = 'startup:validation:test';
-    const testValue = Date.now().toString();
-    
-    await redis.set(testKey, testValue, 'EX', 10);
-    const retrieved = await redis.get(testKey);
-    
-    if (retrieved !== testValue) {
-      throw new Error(`Redis SET/GET validation failed. Expected ${testValue}, got ${retrieved}`);
-    }
-    
-    await redis.del(testKey);
-    
-    // Check Redis version
-    const info = await redis.info('server');
+    // Keep launch read-only. Some managed services restrict INFO.
+    const info = await redis.info().catch(() => "");
+    if (/^role:slave\r?$/m.test(info)) throw new Error("Expected a Redis primary");
     const versionMatch = info.match(/redis_version:(\d+\.\d+\.\d+)/);
     if (versionMatch) {
       const version = versionMatch[1];
@@ -54,8 +42,8 @@ async function validateRedisConnection(
     
     logger.info({ name }, '✅ Redis connection validated successfully');
   } catch (error) {
-    logger.fatal({ err: error, name }, 'Redis connection validation failed');
-    throw new Error(`Redis validation failed (${name}): ${error instanceof Error ? error.message : 'Unknown error'}`);
+    logger.fatal({ name }, 'Redis connection validation failed');
+    throw new Error(`Redis validation failed (${name})`);
   }
 }
 

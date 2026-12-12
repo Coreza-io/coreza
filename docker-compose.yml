@@ -20,6 +20,7 @@ services:
       - WEBSOCKET_PORT=8081
       - REDIS_QUEUE_URL=redis://redis-queue:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
       - DATABASE_URL=${DATABASE_URL}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY}
@@ -42,6 +43,7 @@ services:
         condition: service_healthy
     networks:
       - coreza-network
+      - redis-private
     volumes:
       - ./logs:/app/logs
       - backtest-history:/app/backtest-history
@@ -76,6 +78,7 @@ services:
       - MARKET_STREAM_PORT=8090
       - REDIS_QUEUE_URL=redis://redis-queue:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY}
       - COREZA_ENCRYPTION_KEY=${COREZA_ENCRYPTION_KEY}
@@ -86,6 +89,7 @@ services:
         condition: service_healthy
     networks:
       - coreza-network
+      - redis-private
     volumes:
       - ./logs:/app/logs
     healthcheck:
@@ -107,14 +111,18 @@ services:
   # =============================================================================
   # Redis Services
   # =============================================================================
-  # QUEUE REDIS - Latency Critical (NO PERSISTENCE)
+  # Explicit stream cutover only. See docs/redis.md before changing existing volumes.
   redis-queue:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine
     container_name: coreza-redis-queue
     restart: unless-stopped
-    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: ["redis-server", "--dir", "/data", "--save", "", "--appendonly", "yes",
+              "--appendfsync", "always", "--no-appendfsync-on-rewrite", "no",
+              "--aof-load-truncated", "no", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-queue-data:/data
     networks:
-      - coreza-network
+      - redis-private
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 30s
@@ -123,14 +131,14 @@ services:
 
   # CACHE REDIS - Medium Latency (Optional Persistence)
   redis-cache:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine
     container_name: coreza-redis-cache
     restart: unless-stopped
     command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy volatile-lru
     volumes:
       - redis-cache-data:/data
     networks:
-      - coreza-network
+      - redis-private
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 30s
@@ -153,11 +161,13 @@ services:
       - NODE_ENV=development
       - REDIS_QUEUE_URL=redis://redis-queue:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
+      - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
     depends_on:
       - redis-queue
       - redis-cache
     networks:
       - coreza-network
+      - redis-private
     volumes:
       - ./coreza-backend/src:/app/coreza-backend/src
       - /app/coreza-backend/node_modules
@@ -257,11 +267,14 @@ services:
 # Networks and Volumes
 # =============================================================================
 networks:
+  redis-private:
+    internal: true
   coreza-network:
     driver: bridge
 
 volumes:
   backtest-history:
+  redis-queue-data:
   redis-cache-data:
   prometheus-data:
   grafana-data:

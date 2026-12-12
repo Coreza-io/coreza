@@ -7,7 +7,7 @@ import { MarketDataSubscriber } from './services/MarketDataSubscriber';
 import { RedisPubSubSubscriber } from './services/RedisPubSubSubscriber';
 import WorkflowCache from './services/WorkflowCache';
 import { RedisBuffer } from './services/RedisBuffer';
-import { getRedisCache, getRedisQueue } from './config/redis';
+import { getMarketStreamRedis, initializeMarketStream, getRedisQueue } from './config/redis';
 import { startLiveClockChecks } from './utils/liveClockHealth';
 import { redisPublishBreaker } from './utils/redisCircuitBreaker';
 import { runStartupValidation } from './utils/startupValidation';
@@ -28,7 +28,8 @@ async function startMarketStreamService() {
   try {
     // Run startup validation (Redis, Supabase, env vars)
     await runStartupValidation();
-    startLiveClockChecks(getRedisCache);
+    await initializeMarketStream();
+    startLiveClockChecks(getMarketStreamRedis);
 
 
     for (const [gatewayName, gatewayConfig] of Object.entries(GATEWAY_CONFIGS)) {

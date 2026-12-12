@@ -94,7 +94,7 @@ class CorezaSetup {
       this.recordPhase("publishing");
       for (const [file, snapshot, contents] of environment.files) publishPrivateEnv(file, snapshot, contents);
       environment.completeHistory();
-      await this.checkAndStartRedis();
+      console.log("Start your configured Redis service before launch. See docs/redis.md.");
       await this.validateSetup();
       this.ui?.signal.throwIfAborted();
       this.recordPhase("complete", runtimeBinding(this.projectRoot));
@@ -1240,70 +1240,22 @@ VITE_INACTIVITY_TIMEOUT=600000
       "• If a secret was pasted into logs/chat, rotate it from the Supabase dashboard.",
     );
   }
-
-  async checkAndStartRedis() {
-    console.log("\n🟥 Checking for Redis...");
-    const check = spawnSync("redis-server", ["--version"], {
-      shell: true,
-      encoding: "utf8",
-      env: this.npmEnv,
-    });
-
-    if (check.status === 0 && /Redis/i.test(check.stdout)) {
-      console.log("✅ Redis is installed.");
-      try {
-        this.startRedisInstances("redis-server");
-        return;
-      } catch {
-        console.log(
-          "⚠️ Failed to start Redis automatically. Please start manually on port 6379.",
-        );
-        return;
-      }
-    }
-
-    console.log("⚠️ Redis is not installed on this system.");
-    if (os.platform() === "win32") {
-      console.log("👉 Windows: https://github.com/tporadowski/redis/releases");
-    } else if (os.platform() === "linux") {
-      console.log("👉 Linux (Debian/Ubuntu): sudo apt install redis-server -y");
-    } else if (os.platform() === "darwin") {
-      console.log("👉 macOS: brew install redis");
-    }
-  }
-
-  startRedisInstances(binaryPath) {
-    console.log("🚀 Starting Redis in background...");
-    this.startRedis(binaryPath, 6379);
-    console.log("Redis startup requested on port 6379; connectivity will be checked before service launch.");
-  }
-
-  startRedis(binaryPath, port) {
-    const { spawn } = require("child_process");
-    const redis = spawn(binaryPath, ["--port", String(port)], {
-      detached: true,
-      stdio: "ignore",
-      shell: true,
-      env: this.npmEnv,
-    });
-    redis.on("error", () => console.warn("Could not launch local Redis. Verify the configured Redis endpoints."));
-    redis.unref();
-    console.log(`Redis server launch requested on port ${port} (detached)`);
-  }
 }
 
 if (require.main === module) {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--startup") {
     const setup = new CorezaSetup();
-    Promise.resolve().then(() => validateStartup(setup.projectRoot)).then(() => setup.checkAndStartRedis()).catch(error => {
+    const { verifyRedis } = require("./service-startup");
+    Promise.resolve().then(() => validateStartup(setup.projectRoot))
+      .then(() => verifyRedis(setup.projectRoot, undefined, undefined, process.env)).catch(error => {
       console.error(`Startup validation failed: ${error.message}`);
       process.exitCode = 1;
     });
   } else if (args.length === 1 && args[0] === "--start-services") {
     const setup = new CorezaSetup();
     const launcher = require("./launch-services");
-    Promise.resolve().then(() => validateStartup(setup.projectRoot, launcher.launchEnvironment())).then(() => setup.checkAndStartRedis()).then(() => launcher.launchServices(setup.projectRoot, { progress: console.log })).then(result => {
+    Promise.resolve().then(() => validateStartup(setup.projectRoot, launcher.launchEnvironment())).then(() => launcher.launchServices(setup.projectRoot, { progress: console.log })).then(result => {
       console.log(`All three services passed startup checks. Frontend browser launch requested at http://localhost:${result.frontendPort}.`);
     }).catch(error => { console.error(`Startup failed: ${error.message}`); process.exitCode = 1; });
   } else if (args.every(arg => ["--wizard", "--no-start", "--replace-supabase-token", "--replace-supabase-password"].includes(arg))) {

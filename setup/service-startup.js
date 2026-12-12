@@ -326,58 +326,65 @@ function acknowledged(root, id, batch) {
   } catch { return false; }
 }
 
-function redisOptions(values, usage) {
-  const base = { lazyConnect: true, family: 4, connectTimeout: 3000,
-    commandTimeout: 3000, maxRetriesPerRequest: 0, retryStrategy: () => null,
-    sentinelRetryStrategy: () => null, enableOfflineQueue: false };
-  const tls = { rejectUnauthorized: values.REDIS_TLS_REJECT_UNAUTHORIZED !== "false" };
-  if (values.REDIS_SENTINEL_HOSTS) {
-    const sentinels = values.REDIS_SENTINEL_HOSTS.split(",").map(host => {
-      const [hostname, port] = host.trim().split(":");
-      return { host: hostname, port: parseInt(port, 10) || 26379 };
-    });
-    return [{ ...base, sentinels, name: values["REDIS_SENTINEL_MASTER_" + usage.toUpperCase()] || "mymaster-" + usage,
-      sentinelPassword: values.REDIS_SENTINEL_PASSWORD, password: values.REDIS_PASSWORD,
-      ...(values.REDIS_TLS === "true" ? { tls, enableTLSForSentinelMode: true } : {}) }];
-  }
-  const normalize = raw => {
-    const normalized = (raw || "").replace(/%20/g, " ").trim();
-    return { url: normalized.match(/(rediss?:\/\/\S+)/)?.[1] || normalized, flag: /(^|\s)--tls(\s|$)/.test(normalized) };
-  };
-  const primary = normalize(values["REDIS_" + usage.toUpperCase() + "_URL"]);
-  const selected = primary.url ? primary : normalize(values.REDIS_URL);
-  if (!selected.url || !/^rediss?:\/\//.test(selected.url)) throw new Error("Missing or invalid Redis URL.");
-  return [selected.url, { ...base, ...(values.REDIS_TLS === "true" || selected.flag || selected.url.startsWith("rediss://") ? { tls } : {}) }];
-}
-async function pingRedis(Redis, values, usage) {
+const { redisOptions, streamConfigured, openRedis, inspectRedis } =
+  require("../coreza-backend/market-stream-service/redis-market.cjs");
+
+async function pingRedis(Redis, values, usage, audit) {
   let client;
   let timer;
+  let reachable = false;
   try {
-    client = new Redis(...redisOptions(values, usage));
-    client.on("error", () => {}); // no credential-bearing error messages
-    const check = async () => { await client.connect(); return await client.ping() === "PONG"; };
-    return await Promise.race([check(), new Promise(resolve => { timer = setTimeout(() => resolve(false), 4500); })]);
+    client = openRedis(Redis, values, usage);
+    const check = async () => {
+      await client.connect();
+      if (await client.ping() !== "PONG") return false;
+      reachable = true;
+      if (!audit) return true;
+      return await inspectRedis(client).catch(() => ({}));
+    };
+    return await Promise.race([check(), new Promise(resolve => { timer = setTimeout(() => resolve(reachable ? {} : false), 4500); })]);
   } catch { return false; }
   finally { clearTimeout(timer); client?.disconnect(); }
 }
-async function verifyRedis(root, signal, ids = ["backend", "market-stream"]) {
+async function verifyRedis(root, signal, ids = ["backend", "market-stream"], overrides = {}) {
   const { readRuntimeEnv } = require("./backendEnv");
   const locations = { backend: "coreza-backend", "market-stream": "coreza-backend/market-stream-service" };
   const targets = ids.map(id => {
     const directory = path.join(root, locations[id]);
-    const values = readRuntimeEnv(path.join(directory, ".env")).values;
+    const values = { ...readRuntimeEnv(path.join(directory, ".env")).values, ...overrides };
     const Redis = require(require.resolve("ioredis", { paths: [directory] }));
-    return { id, Redis, values };
+    const explicit = streamConfigured(values);
+    return { id, Redis, values, explicit, stream: explicit ? "market_stream" : id === "backend" ? "queue" : "cache" };
   });
+  if (targets.some(target => target.explicit !== targets[0].explicit)) {
+    throw new Error("Configure the market stream on both services before cutover.");
+  }
   const deadline = Date.now() + 20_000;
   let failed;
   do {
     signal?.throwIfAborted();
-    const checks = await Promise.all(targets.flatMap(({ id, Redis, values }) => ["queue", "cache"].map(async usage =>
-      ({ name: id + " " + usage, ok: await pingRedis(Redis, values, usage) }))));
+    const checks = await Promise.all(targets.flatMap(({ id, Redis, values, stream }) =>
+      [...new Set(["queue", "cache", stream])].map(async usage => ({
+        name: id + " " + usage, stream: usage === stream,
+        ok: await pingRedis(Redis, values, usage, usage === stream),
+      }))));
     signal?.throwIfAborted();
     failed = checks.filter(check => !check.ok).map(check => check.name);
-    if (!failed.length) return;
+    if (!failed.length) {
+      const streams = checks.filter(c => c.stream);
+      const [a, b] = streams.map(c => c.ok);
+      const mismatch = streams.some(({ ok }) => ok.selectedDb != null && ok.selectedDb !== ok.db) ||
+        (b && (a.db !== b.db || a.masterId !== b.masterId || (a.runId && b.runId && a.runId !== b.runId)));
+      if (mismatch && targets[0].explicit) throw new Error("Market stream primary, database or Sentinel master mismatch.");
+      if (mismatch || !targets[0].explicit || streams.some(c => !c.ok.candidate)) {
+        console.warn("Redis: " + (mismatch ? "split market stream detected" : "market durability unverified") +
+          ". Protected trading disabled. See docs/redis.md.");
+      }
+      if (targets.some(t => t.values.LOG_LEVEL === "debug")) {
+        console.log(JSON.stringify(streams));
+      }
+      return;
+    }
     if (Date.now() < deadline) await delay(750, undefined, { signal });
   } while (Date.now() < deadline);
   throw new Error("Redis PING failed for " + failed.join(", ") + ". Start or configure the saved Redis endpoints before launching services.");

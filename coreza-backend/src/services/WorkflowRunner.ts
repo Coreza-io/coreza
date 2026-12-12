@@ -5,7 +5,7 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { randomUUID } from "crypto";
-import { createDedicatedStreamConnection } from "../config/redis";
+import { createDedicatedStreamConnection, getRedisQueue, hasMarketStream } from "../config/redis";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowEngine } from "../engine";
 import { PortfolioManager } from "../simulation/PortfolioManager";
@@ -95,7 +95,7 @@ export class WorkflowRunner {
     this.executionId = executionId ?? "";
     this.usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);
     this.streamRedisClient = createDedicatedStreamConnection(
-      `Strategy-${workflowId}`,
+      `Strategy-${workflowId}`, true,
     );
     this.streamKey = RedisKeys.strategyStream(userId, workflowId);
     this.abortController = new AbortController();
@@ -134,6 +134,7 @@ export class WorkflowRunner {
     if (this.abortController.signal.aborted) throw new Error("Strategy startup cancelled");
     this.running = true;
 
+    if (this.streamRedisClient.status === "wait") await this.streamRedisClient.connect();
     await this.ensureConsumerGroup();
     await this.reclaimPendingMessages();
     await this.pollLoop();
@@ -622,6 +623,8 @@ export class WorkflowRunner {
   }
 
   private async cleanupRunnerKeys(): Promise<void> {
+    // Execution keys remain on queue Redis when the market stream moves.
+    const redis = hasMarketStream ? getRedisQueue() : this.streamRedisClient;
     const pattern = RedisKeys.executionPattern(
       this.userId,
       this.workflowId,
@@ -630,7 +633,7 @@ export class WorkflowRunner {
     let cursor = "0";
 
     do {
-      const [nextCursor, keys] = await this.streamRedisClient.scan(
+      const [nextCursor, keys] = await redis.scan(
         cursor,
         "MATCH",
         pattern,
@@ -641,7 +644,7 @@ export class WorkflowRunner {
       cursor = nextCursor;
 
       if (keys.length > 0) {
-        await this.streamRedisClient.del(...keys);
+        await redis.del(...keys);
       }
     } while (cursor !== "0");
   }

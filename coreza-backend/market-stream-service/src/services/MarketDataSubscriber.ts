@@ -1,7 +1,7 @@
 import Redis from "ioredis";
 import { LOG } from "../utils/logging";
 import { LIVE_TIMING_ENABLED, timingNow, observeStage, observeIngress, countLive, changeIngressQueueDepth, liveEventKind } from "../utils/liveTiming";
-import { createRedisPubSub, getRedisCache } from "../config/redis";
+import { createRedisPubSub, getRedisCache, getMarketStreamRedis } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import {
   CorezaMarketEvent,
@@ -1064,7 +1064,7 @@ export class MarketDataSubscriber {
     payload: string,
     isLive: boolean,
   ): Promise<string> {
-    const redis = getRedisCache();
+    const redis = isLive ? getMarketStreamRedis() : getRedisCache();
     const startedAt = timingNow();
     let outcome = "error";
     try {

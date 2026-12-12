@@ -1,6 +1,6 @@
 import { resolveSymbols } from "../brokers/helpers";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { getRedisCache } from "../config/redis";
+import { getRedisCache, getMarketStreamRedis } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { createError } from "../middleware/errorHandler";
 import { getSourceMapping, MarketSource } from "../brokers";
@@ -89,7 +89,7 @@ export class StreamingLifecycleAdapter {
     userId: string,
     workflowId: string,
   ): Promise<void> {
-    const redis = getRedisCache();
+    const redis = getMarketStreamRedis();
     // Reporting writes and operational fill streams outlive the runner. Never
     // destroy an old activation's snapshots or unconsumed fills during handoff.
     await FillSyncWorker.flushWorkflow(userId, workflowId);

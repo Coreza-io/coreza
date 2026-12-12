@@ -160,7 +160,7 @@ async function launchServices(root, { signal, progress = () => {} } = {}) {
   const mode = startupMode();
   const executable = mode === "vscode" ? resolveCode() : undefined;
   const editor = mode === "vscode" ? await editorTarget() : undefined;
-  progress("Checking configured Redis queue and cache connections…");
+  progress("Checking configured Redis connections and market stream capabilities…");
   await verifyRedis(root, signal);
   signal?.throwIfAborted();
   if (editor) await ensureBridge(executable, root, env, { signal, progress });

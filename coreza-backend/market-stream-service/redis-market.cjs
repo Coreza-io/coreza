@@ -1,0 +1,259 @@
+// Shared by the two separately packaged services and the setup launcher.
+// No connection is created at import. Always use the calling service's ioredis.
+const { createHash, randomUUID } = require("node:crypto");
+const VERSION = "7.4.12";
+
+function streamConfigured(values) {
+  return !!(values.REDIS_MARKET_STREAM_URL || values.REDIS_SENTINEL_MASTER_MARKET_STREAM);
+}
+
+function allowedPort(port) {
+  if (Number(port) === 6380) throw new Error("Excluded Redis endpoint.");
+}
+
+function checkEndpoint(raw) {
+  let url;
+  try { url = new URL(raw); }
+  catch { throw new Error("Invalid Redis endpoint."); }
+  allowedPort(url.port);
+  allowedPort(url.searchParams.get("port"));
+}
+
+function redisOptions(values, usage) {
+  const market = usage === "market_stream";
+  if (market && (values.REDIS_SENTINEL_HOSTS
+    ? !values.REDIS_SENTINEL_MASTER_MARKET_STREAM?.trim() || values.REDIS_MARKET_STREAM_URL
+    : !values.REDIS_MARKET_STREAM_URL?.trim() || values.REDIS_SENTINEL_MASTER_MARKET_STREAM)) {
+    throw new Error("Configure exactly one matching market stream URL or Sentinel master.");
+  }
+  const base = { autoResendUnfulfilledCommands: false, lazyConnect: true, family: 4, connectTimeout: 3000,
+    commandTimeout: 3000, maxRetriesPerRequest: 0, retryStrategy: () => null,
+    sentinelRetryStrategy: () => null, enableOfflineQueue: false };
+  const tls = { rejectUnauthorized: values.REDIS_TLS_REJECT_UNAUTHORIZED !== "false" };
+  if (values.REDIS_SENTINEL_HOSTS) {
+    const sentinels = values.REDIS_SENTINEL_HOSTS.split(",").map(host => {
+      const [hostname, port] = host.trim().split(":");
+      return { host: hostname, port: parseInt(port, 10) || 26379 };
+    });
+    return [{ ...base, sentinels, name: values["REDIS_SENTINEL_MASTER_" + usage.toUpperCase()] || "mymaster-" + usage,
+      sentinelPassword: values.REDIS_SENTINEL_PASSWORD, password: values.REDIS_PASSWORD,
+      ...(values.REDIS_TLS === "true" ? { tls, enableTLSForSentinelMode: true } : {}) }];
+  }
+  const normalize = raw => {
+    const normalized = (raw || "").replace(/%20/g, " ").trim();
+    return { url: normalized.match(/(rediss?:\/\/\S+)/)?.[1] || normalized, flag: /(^|\s)--tls(\s|$)/.test(normalized) };
+  };
+  if (market) {
+    // Parse explicitly. URL query options must never override bounded client settings.
+    try {
+      const url = new URL(values.REDIS_MARKET_STREAM_URL);
+      if (!["redis:", "rediss:"].includes(url.protocol) || !url.hostname || url.search || url.hash ||
+          !/^\/?\d*$/.test(url.pathname)) throw new Error();
+      const db = Number(url.pathname.slice(1));
+      if (!Number.isSafeInteger(db)) throw new Error();
+      return [{ ...base, host: url.hostname.replace(/^\[|\]$/g, ""), port: Number(url.port || 6379), db,
+        username: decodeURIComponent(url.username) || undefined, password: decodeURIComponent(url.password) || undefined,
+        ...(values.REDIS_TLS === "true" || url.protocol === "rediss:" ? { tls } : {}) }];
+    } catch { throw new Error("Invalid REDIS_MARKET_STREAM_URL."); }
+  }
+  const primary = normalize(values["REDIS_" + usage.toUpperCase() + "_URL"]);
+  const selected = primary.url ? primary : normalize(values.REDIS_URL);
+  if (!selected.url || !/^rediss?:\/\//.test(selected.url)) throw new Error("Missing or invalid Redis URL.");
+  return [selected.url, { ...base, ...(values.REDIS_TLS === "true" || selected.flag || selected.url.startsWith("rediss://") ? { tls } : {}) }];
+}
+
+// Check discovered Sentinel masters as well as configured endpoints before connecting.
+function guardSentinel(address) {
+  allowedPort(address.split(":").pop());
+  return null; // ioredis retains the original address
+}
+
+function openRedis(Redis, values, usage, runtime = false, blocking = false) {
+  const args = redisOptions(values, usage);
+  const options = args.at(-1);
+  if (typeof args[0] === "string") checkEndpoint(args[0]);
+  if (options.sentinels) {
+    for (const { port } of options.sentinels) allowedPort(port);
+    options.natMap = guardSentinel;
+  } else if (!runtime) options.enableReadyCheck = false;
+  if (runtime) {
+    options.retryStrategy = options.sentinelRetryStrategy = n => Math.min(n * 200, 3000);
+    if (blocking) options.commandTimeout = 10000; // WorkflowRunner blocks for 5 seconds.
+  }
+  const client = new Redis(...args);
+  allowedPort(client.options.port);
+  // ioredis can emit a failed SELECT without closing the connection.
+  client.on("error", error => {
+    if (error.command?.name?.toLowerCase() === "select") client.disconnect();
+  });
+  return client;
+}
+
+const commands = ["xadd", "xreadgroup", "xack", "xgroup", "xpending", "xautoclaim", "waitaof", "eval", "multi", "exec"];
+const settings = ["appendonly", "appendfsync", "no-appendfsync-on-rewrite", "save", "dir", "maxmemory-policy", "maxmemory"];
+const fingerprint = text => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
+// Read-only and allowlisted. Denied commands and absent fields remain unknown.
+async function inspectRedis(client) {
+  const pipeline = client.pipeline().info().call("COMMAND", "INFO", ...commands);
+  for (const name of settings) pipeline.config("GET", name);
+  pipeline.client("INFO").acl("WHOAMI");
+  const [infoReply, commandReply, ...config] = await pipeline.exec();
+  const [, username] = config.pop();
+  const [clientError, clientInfo] = config.pop();
+  const selected = clientInfo?.match(/(?:^| )db=(\d+)/)?.[1];
+  let acl = null;
+  if (username) {
+    const checks = client.pipeline();
+    for (const args of [["WAITAOF", 1, 0, 1000], ["EVAL", "return 1", 0], ["MULTI"], ["EXEC"]]) {
+      checks.acl("DRYRUN", username, ...args);
+    }
+    const replies = await checks.exec();
+    acl = replies.every(([err, reply]) => !err && reply === "OK") ? "verified" : "unverified";
+  }
+  const info = Object.fromEntries((infoReply[1] || "").split("\r\n").map(line => line.split(":")));
+  const setting = Object.fromEntries(settings.map((name, i) => [name, config[i]?.[1]?.[1] ?? null]));
+  const field = (name, pattern = /^\d+$/) => pattern.test(info[name] ?? "") ? info[name] : null;
+  const capabilities = Object.fromEntries(commands.map((name, i) =>
+    [name, commandReply[0] ? null : commandReply[1]?.[i]?.[0] === name]));
+  const options = client.options;
+  const status = /^(ok|err)$/;
+  const report = {
+    version: field("redis_version", /^\d+(\.\d+){2,3}$/), runId: field("run_id", /^[a-f0-9]{40}$/),
+    mode: field("redis_mode", /^(standalone|cluster|sentinel)$/), role: field("role", /^(master|slave)$/),
+    replicas: field("connected_slaves"), sentinel: !!options.sentinels,
+    masterId: options.name ? fingerprint(options.name) : null, db: Number(options.db),
+    selectedDb: selected === undefined ? null : Number(selected), acl,
+    tls: !!options.tls, credentialsConfigured: !!options.password, capabilities,
+    restricted: !!(clientError || infoReply[0] || commandReply[0] || config.some(([error]) => error)),
+    aof: field("aof_enabled"), fsync: setting.appendfsync, skipRewriteFsync: setting["no-appendfsync-on-rewrite"],
+    write: field("aof_last_write_status", status), rewrite: field("aof_last_bgrewrite_status", status),
+    rewriting: field("aof_rewrite_in_progress"), pendingFsync: field("aof_pending_bio_fsync"),
+    aofBytes: field("aof_current_size"), rdbSchedule: setting.save,
+    directoryId: setting.dir ? fingerprint(setting.dir) : null, persistentVolume: null, diskFree: null,
+    eviction: setting["maxmemory-policy"], maxmemory: setting.maxmemory,
+    usedMemory: field("used_memory"), evictions: field("evicted_keys"), loading: field("loading"),
+  };
+  report.candidate = Boolean(report.version === VERSION && report.runId && report.mode === "standalone" &&
+    report.role === "master" && !report.sentinel && report.replicas === "0" && !report.restricted &&
+    report.acl === "verified" && report.db === report.selectedDb && Object.values(capabilities).every(Boolean) &&
+    setting.appendonly === "yes" && report.aof === "1" &&
+    report.fsync === "always" && report.skipRewriteFsync === "no" && report.write === "ok" &&
+    report.rewrite === "ok" && report.eviction === "noeviction" && report.loading === "0" &&
+    report.maxmemory !== null && report.usedMemory !== null && report.rewriting === "0" &&
+    (report.maxmemory === "0" || BigInt(report.usedMemory) < BigInt(report.maxmemory)) &&
+    (!options.tls || options.tls.rejectUnauthorized !== false) && report.directoryId);
+  report.protectedReady = false; // Capacity, volume continuity and integrated recovery remain external gates.
+  return report;
+}
+
+module.exports = { VERSION, redisOptions, streamConfigured, openRedis, inspectRedis, allowedPort, checkEndpoint, guardSentinel };
+
+// Legacy installations retain their existing routes until both roles are explicitly
+// switched. An unreachable explicit role must never send traffic to another store.
+module.exports.marketRole = function marketRole(Redis) {
+  let shared;
+  const configured = streamConfigured(process.env);
+  function get(legacy) {
+    if (!configured) return legacy();
+    return shared ??= openRedis(Redis, process.env, "market_stream", true);
+  }
+  async function initialize(legacy) {
+    if (!configured) {
+      if (process.env.REDIS_SENTINEL_HOSTS || process.env.REDIS_QUEUE_URL !== process.env.REDIS_CACHE_URL) {
+        process.stderr.write("Legacy market stream routes may differ. Verify both Redis endpoints before live use.\n");
+      }
+      return;
+    }
+    const client = get(legacy);
+    let timer;
+    try {
+      await Promise.race([
+        client.connect(),
+        new Promise((_, reject) => { timer = setTimeout(reject, 6000); }),
+      ]);
+      if (await client.ping() !== "PONG") throw new Error();
+    } catch {
+      client.disconnect();
+      throw new Error("Configured market Redis unavailable.");
+    } finally { clearTimeout(timer); }
+    const report = await inspectRedis(client).catch(() => null);
+    if (report && report.selectedDb !== null && report.selectedDb !== report.db) throw new Error("Market Redis database mismatch.");
+    if (report?.role === "slave") throw new Error("Market Redis must be a primary.");
+    if (!report?.candidate) process.stderr.write("Market Redis capabilities unverified. Protected trading disabled.\n");
+    if (process.env.LOG_LEVEL === "debug") console.log("Market Redis", report);
+  }
+  return {
+    configured, get, initialize,
+    blocking: () => openRedis(Redis, process.env, "market_stream", true, true),
+    close() { shared?.disconnect(); shared = undefined; },
+  };
+};
+
+// Explicit operator command in each service's environment. Never run at startup.
+async function probe(action, token) {
+  const Redis = require("node:module").createRequire(process.cwd() + "/package.json")("ioredis");
+  const role = action === "audit" && ["queue", "cache"].includes(token) ? token : "market_stream";
+  const connect = async () => {
+    const client = openRedis(Redis, process.env, role);
+    try {
+      if (action !== "audit" && (client.options.sentinels ||
+          (client.options.port === 6379 && client.options.host !== "redis-queue"))) throw new Error();
+      await client.connect();
+      const report = await inspectRedis(client);
+      if (action !== "audit" && (report.db !== report.selectedDb || !report.runId || report.role !== "master" || report.mode !== "standalone")) throw new Error();
+      return { client, report };
+    } catch (error) { client.disconnect(); throw error; }
+  };
+  const { client, report } = await connect();
+  try {
+    if (action === "audit") return report;
+    const id = action === "produce" ? randomUUID() : token?.split(":")[0];
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw new Error();
+    const key = "coreza:probe:" + id;
+    const prefix = [id, report.runId, report.db].join(":") + ":";
+    if (action === "produce") {
+      const entry = await client.eval(`
+        if redis.call('exists', KEYS[1]) ~= 0 or not redis.acl_check_cmd('expire', KEYS[1], '120') then return false end
+        local entry = redis.call('xadd', KEYS[1], '*', 'nonce', ARGV[1])
+        redis.call('expire', KEYS[1], 120)
+        return entry`, 1, key, id);
+      if (!entry) throw new Error();
+      // This connection cannot reconnect or resend. A timeout cannot issue a challenge.
+      const [local] = await client.call("WAITAOF", 1, 0, 1500);
+      if (local !== 1) throw new Error();
+      return { challenge: prefix + entry };
+    }
+    if (action !== "consume" || !token.startsWith(prefix)) throw new Error();
+    const entry = token.slice(prefix.length);
+    const expected = [[entry, ["nonce", id]]];
+    if (JSON.stringify(await client.xrange(key, "-", "+", "COUNT", 2)) !== JSON.stringify(expected)) throw new Error();
+    await client.xgroup("CREATE", key, id, "0");
+    const read = await client.xreadgroup("GROUP", id, id, "COUNT", 1, "STREAMS", key, ">");
+    if (JSON.stringify(read) !== JSON.stringify([[key, expected]])) throw new Error();
+    client.disconnect();
+    const next = await connect();
+    try {
+      if (next.report.runId !== report.runId || next.report.db !== report.db) throw new Error();
+      const reclaimed = await next.client.call("XAUTOCLAIM", key, id, id, 0, "0-0");
+      if (JSON.stringify(reclaimed) !== JSON.stringify(["0-0", expected, []])) throw new Error();
+      if (await next.client.xack(key, id, entry) !== 1) throw new Error();
+      const deleted = await next.client.eval(`
+        local rows = redis.call('xrange', KEYS[1], '-', '+', 'COUNT', 2)
+        if #rows == 1 and rows[1][1] == ARGV[1] and #rows[1][2] == 2 and rows[1][2][1] == 'nonce' and rows[1][2][2] == ARGV[2] then
+          return redis.call('del', KEYS[1])
+        end
+        return 0`, 1, key, entry, id);
+      if (deleted !== 1) throw new Error();
+      return { transport: "verified", runId: report.runId, db: report.db, entry };
+    } finally { next.client.disconnect(); }
+  } finally { client.disconnect(); }
+}
+
+if (require.main === module) {
+  const deadline = setTimeout(() => process.exit(1), 20000);
+  probe(process.argv[2], process.argv[3]).then(result => console.log(JSON.stringify(result)), () => {
+    console.error("Market Redis probe failed. Verify the role, primary, database, ACL and challenge lifetime.");
+    process.exitCode = 1;
+  }).finally(() => clearTimeout(deadline));
+}

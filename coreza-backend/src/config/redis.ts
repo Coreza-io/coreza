@@ -9,6 +9,16 @@
  */
 
 import Redis, { RedisOptions } from "ioredis";
+const { marketRole, guardSentinel, allowedPort, checkEndpoint } = require("../../market-stream-service/redis-market.cjs");
+const market = marketRole(Redis);
+
+export const hasMarketStream: boolean = market.configured;
+export function initializeMarketStream(): Promise<void> {
+  return market.initialize(getRedisCache);
+}
+export function getMarketStreamRedis(legacy = getRedisCache): Redis {
+  return market.get(legacy);
+}
 
 // ========== SENTINEL CONFIGURATION ==========
 // Environment variables for Redis Sentinel high-availability:
@@ -35,6 +45,7 @@ function parseSentinelConfig(masterEnvVar: string): SentinelConfig {
 
   const sentinels = sentinelHosts.split(",").map((host) => {
     const [hostname, port] = host.trim().split(":");
+    allowedPort(parseInt(port, 10));
     return { host: hostname, port: parseInt(port, 10) || 26379 };
   });
 
@@ -131,6 +142,7 @@ const getRedisOrThrow = (
     );
   }
 
+  checkEndpoint(resolveResult.url);
   return { redisUrl: resolveResult.url, hasTlsFlag: resolveResult.hasTlsFlag };
 };
 
@@ -203,6 +215,7 @@ const buildSentinelOptions = (
   return {
     ...baseRedisOptions,
     sentinels: sentinelConfig.sentinels,
+    natMap: guardSentinel,
     name: sentinelConfig.masterName,
     sentinelPassword: sentinelConfig.sentinelPassword,
     password: sentinelConfig.password,
@@ -357,7 +370,8 @@ export function createDedicatedCacheConnection(label: string): Redis {
  * Uses queue options (maxRetriesPerRequest: null, enableOfflineQueue: true)
  * for long-lived blocking operations like XREADGROUP BLOCK.
  */
-export function createDedicatedStreamConnection(label: string): Redis {
+export function createDedicatedStreamConnection(label: string, live = false): Redis {
+  if (live && market.configured) return market.blocking();
   return createRedisInstance("queue", `Stream (${label})`);
 }
 
@@ -424,6 +438,7 @@ export function getRedisConfigInfo(): {
 }
 
 export async function closeRedis(): Promise<void> {
+  market.close();
   const closePromises: Promise<void>[] = [];
 
   if (redisQueueInstance) {

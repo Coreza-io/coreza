@@ -65,6 +65,7 @@ function repairPrivateSetupFile(file, stat, fd) {
         # Mark the access section modified on the original descriptor so
         # SetAccessControl replaces the existing explicit and inherited rules.
         $old.SetSecurityDescriptorBinaryForm($acl.GetSecurityDescriptorBinaryForm(), [System.Security.AccessControl.AccessControlSections]::Access)
+        $old.SetAccessRuleProtection($true, $false)
         $handle.SetAccessControl($old)
       } finally { $handle.Dispose() }
     `);

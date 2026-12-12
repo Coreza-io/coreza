@@ -6,6 +6,7 @@ const net = require("node:net");
 const { createHash } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { assertPrivateDirectory } = require("./private-files");
+const { windowsReportedPath, identityError, verifyWindowsOwner, windowsConnectionOwner } = require("./windows-redis-identity");
 const { setTimeout: delay } = require("node:timers/promises");
 const { compatibleVersion, openRedis, inspectRedis } = require("../coreza-backend/market-stream-service/redis-market.cjs");
 const { redisTargets, verifyRedis } = require("./service-startup");
@@ -56,8 +57,8 @@ function profileFor(root, options) {
         /[\r\n]|\bnopass\b/i.test(rules.trim())) throw new Error();
     const lines = privateText(config).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     if (lines.sort().join("\n") !== configLines(dir, port).sort().join("\n")) throw new Error();
-    return { dir, port, binary, config, data, version: profile.version };
-  } catch { throw new Error(invalid); }
+    return { dir, port, binary, config, data, version: profile.version, sha256: profile.sha256 };
+  } catch { throw identityError("private startup profile, binary, configuration or ACL integrity"); }
 }
 
 async function probe(endpoint, profile, pid) {
@@ -77,24 +78,37 @@ async function probe(endpoint, profile, pid) {
     const field = key => info.match(new RegExp("^" + key + ":(.*)$", "m"))?.[1];
     const [, dir] = await client.config("GET", "dir");
     const [, truncated] = await client.config("GET", "aof-load-truncated");
-    if (report.version !== profile.version || !report.candidate || truncated !== "no") throw new Error(invalid);
-    // The Windows community build uses a POSIX runtime. Compare canonical
-    // paths and selected port; its reported POSIX PID need not be the Win32 PID.
+    if (report.version !== profile.version) throw identityError("Redis version mismatch");
+    if (!report.candidate) throw identityError("Redis durability or command capabilities");
+    if (truncated !== "no") throw identityError("AOF truncation policy mismatch");
     if (["docker-desktop", "wsl"].includes(profile.kind)) {
-      if (!providers.matchesServer(profile, dir, field)) throw new Error(invalid);
+      if (!providers.matchesServer(profile, dir, field)) throw identityError("provider server identity mismatch");
       return true;
     }
-    if (nativePath(dir, profile.dir) !== nativePath(profile.data, profile.dir) ||
-        nativePath(field("config_file"), profile.dir) !== nativePath(profile.config, profile.dir) ||
-        nativePath(field("executable"), profile.dir) !== nativePath(profile.binary, profile.dir) ||
-        Number(field("tcp_port")) !== profile.port || !(Number(field("process_id")) > 0) ||
-        (process.platform !== "win32" && pid && Number(field("process_id")) !== pid)) throw new Error(invalid);
+    const windows = process.platform === "win32";
+    const normalize = value => windows ? windowsReportedPath(value) : nativePath(value, profile.dir);
+    if (!normalize(dir) || normalize(dir) !== normalize(profile.data)) throw identityError("Redis data directory mismatch");
+    if (!normalize(field("config_file")) || normalize(field("config_file")) !== normalize(profile.config)) throw identityError("Redis configuration path mismatch");
+    if (Number(field("tcp_port")) !== profile.port || !(Number(field("process_id")) > 0)) throw identityError("Redis reported port or process ID mismatch");
+    if (windows) {
+      // INFO executable may be a virtual /bin/... alias without .exe; its
+      // POSIX PID is not a Windows PID. Verify the actual connected socket
+      // and listener owner instead, retaining the pinned binary hash.
+      const socket = client.connector?.stream;
+      const owner = await windowsConnectionOwner(profile.port, socket);
+      verifyWindowsOwner(owner, profile, pid);
+      if (socket !== client.connector?.stream || socket.destroyed || client.status !== "ready") throw identityError("Redis connection changed during verification");
+      const after = await client.info("server");
+      if (after.match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1] !== report.runId) throw identityError("Redis server changed during verification");
+    } else if (normalize(field("executable")) !== normalize(profile.binary) ||
+        (pid && Number(field("process_id")) !== pid)) throw identityError("Redis executable or process ID mismatch");
     return true;
   }
   try {
-    return await Promise.race([inspect(), new Promise(resolve => { timer = setTimeout(() => resolve(false), 5000); })]);
+    const timeout = process.platform === "win32" && profile && !["docker-desktop", "wsl"].includes(profile.kind) ? 20000 : 5000;
+    return await Promise.race([inspect(), new Promise(resolve => { timer = setTimeout(() => resolve(false), timeout); })]);
   } catch (error) {
-    if (error.message === invalid || error.message?.startsWith("Redis 7.4.12")) throw error;
+    if (error.code === "COREZA_REDIS_IDENTITY" || error.message === invalid || error.message?.startsWith("Redis 7.4.12")) throw error;
     return false;
   } finally { clearTimeout(timer); client.disconnect(); }
 }
@@ -138,7 +152,7 @@ async function startRedis(endpoint, signal) {
   child.once("error", () => { exited = true; });
   child.once("exit", () => { exited = true; });
   child.unref();
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + (process.platform === "win32" ? 30000 : 15000);
   try {
     while (child.pid && !exited && Date.now() < deadline) {
       await delay(200, undefined, { signal });

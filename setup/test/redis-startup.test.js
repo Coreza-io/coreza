@@ -122,3 +122,30 @@ test("managed Redis requires the loaded ACL to have exactly its approved passwor
   assert.throws(() => verifyManagedAcl(["flags", ["on"], "passwords", ["b".repeat(64)]], password), /authentication mismatch/);
   assert.throws(() => verifyManagedAcl(null, password), /ACL unavailable/);
 });
+
+test("Windows OS verifies a real disposable TCP connection owner", { skip: process.platform !== "win32", timeout: 30000 }, async () => {
+  const net = require("node:net");
+  const { once } = require("node:events");
+  const { createHash } = require("node:crypto");
+  const { windowsConnectionOwner, verifyWindowsOwner } = require("../windows-redis-identity");
+  const accepted = [];
+  const server = net.createServer(socket => accepted.push(socket));
+  let socket;
+  try {
+    server.listen({ host: "127.0.0.1", port: 0, exclusive: true });
+    await once(server, "listening");
+    const port = server.address().port;
+    socket = net.connect({ host: "127.0.0.1", port });
+    await once(socket, "connect");
+    const owner = await windowsConnectionOwner(port, socket);
+    assert.equal(owner.pid, process.pid);
+    const binary = fs.realpathSync(process.execPath);
+    const profile = { binary, sha256: createHash("sha256").update(fs.readFileSync(binary)).digest("hex") };
+    assert.doesNotThrow(() => verifyWindowsOwner(owner, profile, process.pid));
+    await assert.rejects(windowsConnectionOwner(port === 65535 ? port - 1 : port + 1, socket), /tuple unavailable/);
+  } finally {
+    socket?.destroy();
+    for (const peer of accepted) peer.destroy();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  }
+});

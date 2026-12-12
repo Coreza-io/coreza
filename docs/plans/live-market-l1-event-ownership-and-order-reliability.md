@@ -152,7 +152,7 @@ Implement a checked, fenced protocol for event outcome, recoverable indicator/va
 
 | PR slice | Deliverable | Depends on / activation gate |
 |---|---|---|
-| L1A-0V | Modern Redis upgrade, capability audit, minimum isolated restart smoke test, shared stream endpoint and safe migration | Separate PR; no protected enablement; port 6380 excluded |
+| L1A-0V | Modern Redis upgrade, capability audit, minimum isolated restart smoke test, shared stream endpoint and safe migration | Separate PR; no protected enablement; generic resource ownership checks |
 | L1A-0 | Provisional Redis-first decision, store/schema contract, identity and state machine interfaces, failure model | Contract/design review; no runtime enablement |
 | L1A-1 | Stable event/run ID, durable source generation/provenance, canonical digest, isolated identity fixtures | A0; no order-bearing cutover |
 | L1A-2 | Atomic activation owner/event claim, fencing and runner/manager lifecycle integration | A1 + L1A-0V minimum readiness; inactive or isolated non-effecting fixture only |

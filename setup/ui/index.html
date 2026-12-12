@@ -11,7 +11,7 @@
   <main>
     <p class="product">Coreza setup</p>
     <ol aria-label="Setup steps">
-      <li aria-current="step">Install dependencies</li><li>Connect Supabase</li><li>Choose project</li><li>Configure database</li><li>Finish setup</li>
+      <li aria-current="step">Install dependencies</li><li>Install Redis</li><li>Connect Supabase</li><li>Choose project</li><li>Configure database</li><li>Finish setup</li>
     </ol>
     <h1 id="heading">Install dependencies</h1>
     <p id="status" role="status">Connecting to the local installer…</p>
@@ -24,6 +24,19 @@
         <li>Backend dependencies <span>Pending</span></li>
         <li>Market-stream dependencies <span>Pending</span></li>
       </ul>
+    </section>
+    <section id="redis-progress" aria-label="Redis installation progress" hidden>
+      <p id="redis-error" role="alert" hidden></p>
+      <progress id="redis-meter" value="0" max="5" aria-label="Completed Redis setup milestones"></progress>
+      <p id="redis-count">0 of 5 milestones completed</p>
+      <ul id="redis-tasks">
+        <li>Select installation method <span>Pending</span></li>
+        <li>Check runtime and approval (if needed) <span>Pending</span></li>
+        <li>Prepare Redis configuration <span>Pending</span></li>
+        <li>Start or connect to Redis <span>Pending</span></li>
+        <li>Verify version and readiness <span>Pending</span></li>
+      </ul>
+      <ul id="redis-log" aria-label="Redis installation activity"></ul>
     </section>
     <p id="token-revocation" hidden><span></span><a target="_blank" rel="noopener noreferrer">Supabase access tokens</a></p>
     <form id="prompt" hidden></form>

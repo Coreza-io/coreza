@@ -1,0 +1,32 @@
+name: Native Redis installation
+on:
+  pull_request:
+    paths:
+      - 'setup/**'
+      - 'coreza-backend/market-stream-service/redis-market.cjs'
+      - '.github/workflows/native-redis-install.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install isolated test dependencies
+        shell: pwsh
+        run: |
+          $deps = Join-Path $env:RUNNER_TEMP 'native-redis-test-deps'
+          npm install --prefix $deps --no-save --ignore-scripts ioredis@5.3.2 dotenv@16.4.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "NODE_PATH=$deps\node_modules" >> $env:GITHUB_ENV
+      - name: Native installer regression tests
+        run: node --test setup/test/redis-startup.test.js setup/test/redis-stage.test.js
+      - name: Provision and crash-recover a disposable Windows Redis
+        env:
+          COREZA_NATIVE_REDIS_CI: '1'
+        run: node --test setup/test/native-redis-windows.integration.cjs

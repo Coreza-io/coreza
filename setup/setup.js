@@ -53,6 +53,10 @@ class CorezaSetup {
       this.ui?.progress(1, "Prerequisites checked.", 1);
       await this.installDependencies();
       this.ui?.signal.throwIfAborted();
+      if (!this.options.replaceToken && !this.options.replacePassword) {
+        await require("./redis-stage").configureRedisStage(this);
+        this.ui?.signal.throwIfAborted();
+      }
       this.ui?.progress(2, "Preparing Supabase authentication…");
       this.installation = readSetupState(this.projectRoot);
       this.provisioning = readProvisioning(this.projectRoot);
@@ -128,6 +132,8 @@ class CorezaSetup {
       this.frontendEnvSnapshot = undefined;
       this.backendEnvSnapshot = undefined;
       this.streamEnvSnapshot = undefined;
+      this.redisUpdates = undefined;
+      this.redisSnapshots = undefined;
       this.loadedExistingCredentials = false;
       closeQuestions();
       try {
@@ -317,7 +323,7 @@ class CorezaSetup {
     this.frontendEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, ".env"), false);
     const frontendEnv = this.frontendEnvSnapshot.values;
     const frontendOverrides = readFrontendOverrides(this.projectRoot);
-    this.backendEnvSnapshot = readRuntimeEnv(
+    this.backendEnvSnapshot = this.redisSnapshots?.[0] ?? readRuntimeEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
@@ -330,7 +336,7 @@ class CorezaSetup {
       const literal = /^SUPABASE_DB_PASSWORD=(.*)$/m.exec(this.setupLocalSnapshot.contents)?.[1]?.trim();
       if (literal) setupLocal.SUPABASE_DB_PASSWORD = literal.replace(/^"(.*)"$/, "$1");
     }
-    this.streamEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
+    this.streamEnvSnapshot = this.redisSnapshots?.[1] ?? readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
     const streamEnv = this.streamEnvSnapshot.values;
 
     const pick = (...candidates) =>
@@ -868,6 +874,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         backendUpdates[key] = snapshot.values.REDIS_URL;
       }
     }
+    Object.assign(backendUpdates, this.redisUpdates?.[0]);
     validateHistory(snapshot.contents, snapshot.values, { ...snapshot.values, ...backendUpdates });
     const history = await provisionHistory(backendRoot, snapshot.values, this.config.projectId,
       label => this.ask(label), Boolean(this.ui || process.stdin.isTTY), { useDefaults: Boolean(this.ui) });
@@ -887,6 +894,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         streamUpdates[key] = streamSnapshot.values.REDIS_URL;
       }
     }
+    Object.assign(streamUpdates, this.redisUpdates?.[1]);
     const streamEnv = renderServiceEnv(
       streamSnapshot,
       fs.readFileSync(path.join(streamRoot, ".env.example"), "utf8"),

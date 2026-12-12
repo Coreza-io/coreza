@@ -1,5 +1,5 @@
 import Redis, { RedisOptions } from "ioredis";
-const { marketRole, connectorOptions, sentinelHost, checkEndpoint } = require("../../redis-market.cjs");
+const { marketRole, sentinelHost, checkEndpoint } = require("../../redis-market.cjs");
 const market = marketRole(Redis);
 
 export const verifyMarketReader: (client: Redis) => Promise<void> = market.verifyReader;
@@ -222,7 +222,6 @@ const buildSentinelOptions = (
   return {
     ...baseRedisOptions,
     sentinels: sentinelConfig.sentinels,
-    ...connectorOptions(Redis, sentinelConfig),
     name: sentinelConfig.masterName,
     sentinelPassword: sentinelConfig.sentinelPassword,
     password: sentinelConfig.password,
@@ -299,7 +298,7 @@ function createRedisInstance(
       ? buildQueueOptions(redisUrl, hasTlsFlag)
       : buildCacheOptions(redisUrl, hasTlsFlag);
 
-  const redis = new Redis(redisUrl, { ...options, ...connectorOptions(Redis, checkEndpoint(redisUrl)) });
+  const redis = new Redis(redisUrl, options);
 
   // Add connection event handlers
   redis.on("connect", () => {

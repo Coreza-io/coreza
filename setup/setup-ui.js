@@ -100,6 +100,8 @@ async function startSetupUi() {
           (typeof data.value !== "string" && typeof data.value !== "boolean") ||
           (typeof data.value === "string" && data.value.length > 4096)) return send(400, {});
       if (status.prompt.kind === "verification" && !validVerificationCode(data.value)) return send(400, {});
+      if (status.prompt.kind === "select" && !status.prompt.options?.some(option => option.value === data.value)) return send(400, {});
+      if (status.prompt.kind === "redis-confirm" && typeof data.value !== "boolean") return send(400, {});
       const current = answer;
       answer = undefined;
       status.prompt = null;
@@ -144,8 +146,27 @@ async function startSetupUi() {
             dependencyCompleted < 0 || dependencyCompleted > 4) throw new Error("Invalid dependency progress.");
         status.dependencyCompleted = dependencyCompleted;
       }
-      status.step = step;
+      // Existing callers retain logical steps 1–5; Redis occupies visual step 2.
+      status.step = step === 1 ? 1 : step + 1;
       status.message = message;
+    },
+    redisChoice(error) {
+      status.step = 2;
+      status.message = "Choose how Coreza should obtain Redis.";
+      status.redisError = error || null;
+      status.redisLog ??= [];
+      status.redisCompleted ??= 0;
+    },
+    redisProgress(message, reset = false, completed) {
+      status.step = 2;
+      status.message = message;
+      if (reset) { status.redisLog = []; status.redisError = null; status.redisCompleted = 0; }
+      if (Number.isInteger(completed) && completed >= 0 && completed <= 5) {
+        status.redisCompleted = Math.max(status.redisCompleted || 0, completed);
+      }
+      status.redisLog ??= [];
+      if (status.redisLog.at(-1) !== message) status.redisLog.push(message);
+      status.redisLog = status.redisLog.slice(-15);
     },
     ask(label, { kind = "text", options, url, placeholder } = {}) {
       controller.signal.throwIfAborted();

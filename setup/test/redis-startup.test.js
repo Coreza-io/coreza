@@ -2,11 +2,11 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const dns = require("node:dns").promises;
 const { EventEmitter } = require("node:events");
-const { checkEndpoint, destination, compatibleVersion, streamIdentity, redisOptions, connectorOptions } =
+const { checkEndpoint, compatibleVersion, streamIdentity, redisOptions } =
   require("../../coreza-backend/market-stream-service/redis-market.cjs");
-const { checkAndStartRedis, startRedisInstances, verifyDockerContainer, dockerArgs } = require("../managed-redis");
+const { checkAndStartRedis, startRedisInstances } = require("../managed-redis");
+const { RELEASE, endpointPlan, updatesFor, configLines } = require("../redis-install");
 
 test("Compose requires one shared stream and retains a separate migration target", () => {
   const compose = fs.readFileSync(path.join(__dirname, "../../docker-compose.yml"), "utf8");
@@ -27,28 +27,42 @@ test("Compose requires one shared stream and retains a separate migration target
 });
 
 test("the external compatibility floor is independent of the managed pin", () => {
-  for (const value of ["5.0.14", "7.1.99", "7.2", "7.4.12beta", "08.1.0", null]) assert.equal(compatibleVersion(value), false);
-  for (const value of ["7.2.0", "7.4.13", "8.0.0"]) assert.equal(compatibleVersion(value), true);
+  for (const value of ["5.0.14", "7.2.0", "7.4.11", "7.4.12beta", "08.1.0", null]) assert.equal(compatibleVersion(value), false);
+  for (const value of ["7.4.12", "7.4.13", "8.0.0"]) assert.equal(compatibleVersion(value), true);
 });
 
-test("port exclusion resolves aliases and discovered Sentinel targets without opening sockets", async t => {
-  const options = { port: 6380, password: "fixture", tls: true };
-  t.mock.method(dns, "lookup", async host => {
-    if (host === "unknown") throw new Error("unresolved");
-    if (host === "provider") return [{ address: "192.0.2.7", family: 4 }];
-    if (host === "v6") return [{ address: "::1", family: 6 }];
-    return [{ address: "127.0.0.2", family: 4 }];
-  });
-  for (const host of ["localhost", "alias", "v6", "unknown"]) await assert.rejects(destination({ ...options, host }));
-  assert.throws(() => checkEndpoint("redis://example.test?port=6380"));
-  assert.equal((await destination({ ...options, host: "provider" })).host, "192.0.2.7");
-  class SentinelConnector {
-    constructor() { this.options = options; }
-    async resolve(host) { return { host, port: 6380 }; }
-  }
-  const { Connector } = connectorOptions({ AbstractConnector: class {}, SentinelConnector }, { sentinels: [] });
-  await assert.rejects(new Connector().resolve("alias"));
-  assert.equal((await new Connector().resolve("provider")).host, "192.0.2.7");
+test("all valid configured ports are treated normally", () => {
+  assert.equal(checkEndpoint("redis://127.0.0.1:6395").port, "6395");
+  assert.equal(checkEndpoint("redis://provider.example:6395").port, "6395");
+  assert.throws(() => checkEndpoint("redis://provider.example?port=6395"));
+  assert.equal(endpointPlan({ REDIS_URL: "redis://localhost:6395" }, { REDIS_URL: "redis://127.0.0.1:6395/0" }).port, 6395);
+});
+
+test("fresh setup selects the standard local port and populates every role", () => {
+  const plan = endpointPlan({}, {});
+  assert.equal(plan.port, 6379);
+  assert.equal(plan.existing, false);
+  const url = "redis://default:fixture@127.0.0.1:6379/0";
+  const [backend, stream] = updatesFor(url);
+  assert.deepEqual(backend, stream);
+  assert.equal(Object.keys(backend).length, 4);
+  assert.ok(Object.values(backend).every(value => value === url));
+});
+
+test("preserve explicitly configured custom topology; never silently select a second authority", () => {
+  const queue = "rediss://queue.example/0", cache = "rediss://cache.example/0";
+  const env = { REDIS_QUEUE_URL: queue, REDIS_CACHE_URL: cache, REDIS_MARKET_STREAM_URL: queue };
+  assert.deepEqual(endpointPlan(env, env).updates, [env, env]);
+  assert.throws(() => endpointPlan({ ...env, REDIS_MARKET_STREAM_URL: "" }, { ...env, REDIS_MARKET_STREAM_URL: "" }), /common/);
+  assert.throws(() => endpointPlan(env, { ...env, REDIS_MARKET_STREAM_URL: cache }), /common/);
+});
+
+test("native release is checksum pinned and profile configuration is durable", () => {
+  assert.ok(compatibleVersion(RELEASE.version));
+  assert.match(RELEASE.sha256, /^[a-f0-9]{64}$/);
+  assert.match(RELEASE.url, /github\.com\/redis-windows\/redis-windows\/releases\/download\//);
+  const lines = configLines(path.resolve("fixture"), 6379);
+  for (const setting of ["bind 127.0.0.1", "protected-mode yes", "port 6379", "appendonly yes", "appendfsync always", "no-appendfsync-on-rewrite no", "aof-load-truncated no", "maxmemory-policy noeviction"]) assert.ok(lines.includes(setting));
 });
 
 test("no-start, reachable and offline external endpoints never start a local process", async () => {
@@ -58,34 +72,16 @@ test("no-start, reachable and offline external endpoints never start a local pro
     constructor(options) { super(); this.options = options; }
     async connect() {}
     async ping() { return "PONG"; }
+    async info() { return "redis_version:8.4.7\r\n"; }
     disconnect() {}
   }
   const endpoint = { Redis: FakeRedis, options: { host: "remote" }, usage: "market_stream",
-    values: { REDIS_MARKET_STREAM_URL: "redis://remote:6381" } };
+    values: { REDIS_MARKET_STREAM_URL: "redis://remote:6395" } };
   const result = await startRedisInstances.call(setup, [endpoint], { progress() {} });
   assert.equal(result.started, 0);
+  FakeRedis.prototype.info = async () => "redis_version:5.0.14\r\n";
+  await assert.rejects(startRedisInstances.call(setup, [endpoint]), /7\.4\.12/);
   FakeRedis.prototype.connect = async () => { throw new Error("offline"); };
   await assert.rejects(startRedisInstances.call(setup, [endpoint]), /unavailable/);
 });
 
-// Pure inspect fixture: no Docker process, Redis connection or actual service.
-test("approved Windows Docker container must match exact identity, loopback port and persistent volume", () => {
-  const profile = { containerId: "a".repeat(64), imageId: "sha256:" + "b".repeat(64), volume: "coreza-fixture", port: 6381 };
-  const container = {
-    Id: profile.containerId, Image: profile.imageId,
-    Config: { Image: "redis:7.4.12-alpine", Cmd: dockerArgs, Entrypoint: ["docker-entrypoint.sh"], Labels: { "com.coreza.managed-redis": "true" } },
-    HostConfig: { NetworkMode: "default", PortBindings: { "6379/tcp": [{ HostIp: "127.0.0.1", HostPort: "6381" }] } },
-    Mounts: [{ Type: "volume", Name: profile.volume, Destination: "/data", RW: true }],
-    State: { Running: false },
-  };
-  assert.equal(verifyDockerContainer(profile, container), false);
-  assert.equal(verifyDockerContainer(profile, { ...container, State: { Running: true } }), true);
-  assert.throws(() => verifyDockerContainer(profile, { ...container, State: { Running: true, Paused: true } }));
-  assert.throws(() => verifyDockerContainer(profile, { ...container, State: { Running: true, Restarting: true } }));
-  assert.throws(() => verifyDockerContainer(profile, { ...container, State: {} }));
-  assert.throws(() => verifyDockerContainer(profile, { ...container, Id: "c".repeat(64) }));
-  assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, Privileged: true } }));
-  assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, PortBindings: { "6379/tcp": [{ HostIp: "0.0.0.0", HostPort: "6381" }] } } }));
-  assert.throws(() => verifyDockerContainer(profile, { ...container, HostConfig: { ...container.HostConfig, PortBindings: { "6379/tcp": [{ HostIp: "127.0.0.1", HostPort: "6380" }] } } }));
-  assert.throws(() => verifyDockerContainer(profile, { ...container, Mounts: [] }));
-});

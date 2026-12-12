@@ -1,84 +1,26 @@
 # Redis setup, verification and rollback
 
-[Upgrade scope](plans/live-market-l1a-0v-redis-modernization-and-durability-validation.md) · Review fixes based on `dev` at `4178d92018bab45cbe50caa9842977ae51bed1c2`.
+Coreza requires Redis **7.4.12 or newer**, with actual command, ACL and persistence checks for durability candidates. Version alone is not production approval.
 
-**Existing installation?** Read the migration section before starting a new image or changing a URL. Setup reuses configured endpoints and automatically starts only explicitly provisioned local profiles. Leave the unrelated service on port 6380 and its shared Windows installation untouched.
+## Native local installation
 
-## Choose a deployment
+Run the usual setup wizard: `node setup/setup.js --wizard`. A fresh local installation defaults to `127.0.0.1:6379/0`. Existing explicitly configured ports and external endpoints are respected. After dependency installation and before connecting Supabase, the wizard shows an Install Redis dropdown, explicit approval for provisioning, progress messages and a recoverable error on the same page. The user can select another method or retry. No installation method is silently substituted. The milestone meter and detailed activity log show actual setup progress. A failed new attempt is rolled back only when ownership and safe shutdown are confirmed; failed profile/data are archived, Docker volumes that may contain data are retained, and ambiguous resources are left untouched with a recovery message.
 
-The reference is [Redis 7.4.12](https://github.com/redis/redis/blob/7.4.12/00-RELEASENOTES) from the [official image list](https://github.com/docker-library/official-images/blob/master/library/redis), under [RSALv2 or SSPLv1](https://github.com/redis/redis/blob/7.4.12/LICENSE.txt). Check upstream security support, license, package signatures or image digest before installation. Review newer patches before changing the pin. Redis 7.2 is the capability floor. Other releases can qualify as compatibility candidates after the command, ACL, role and persistence checks. Review maintenance status, provenance and recovery separately for every release. Redis 5 remains legacy only.
+- **Redis Windows (native):** on Windows x64 setup checks the configured running server and installed `redis-server.exe` first. If no compatible binary is available it downloads [Redis 8.4.7 for Windows](https://github.com/redis-windows/redis-windows/releases/tag/8.4.7), the MSYS2 x64 community archive pinned in `setup/redis-install.js`. It verifies the publisher's pinned SHA-256 before extraction, verifies the executable version and retains all package files in a private user directory. This is a community port intended for local development, not an official Redis distribution or production certification. Review the upstream Redis license, package provenance and security maintenance before upgrading the pin or adopting it in production.
+- **Docker:** requires a locally accessible, already-running Linux Docker engine (Docker Desktop on Windows; local default Unix socket elsewhere). After approval setup pulls the digest-pinned Redis image, creates a dedicated named volume and loopback-bound container, stores private credentials and records exact container/image identities. Missing or unavailable Docker returns to the method dropdown; it is not installed or started automatically.
+- **WSL2:** requires an existing WSL2 distribution on Windows with a non-root user and compatible Redis binary or Debian/Ubuntu package and dependencies. After approval setup uses the installed binary or resolves the distro package transaction and downloads/extracts Redis, redis-tools and missing dependency packages into a private prefix without installing system services. It verifies executable viability and version, creates dedicated Linux-side persistent configuration, then starts and checks localhost connectivity. Some dependencies may still require manual package installation; no system package or service is replaced automatically. If the available package is too old, dependencies are missing, or forwarding is unavailable, choose another method. No WSL feature, distribution or package repository is installed automatically.
+- **Manual:** the user installs, starts and configures Redis, then confirms readiness. Setup does not install or start it during this stage. Both service URLs must be reachable and compatible; custom external endpoints are retained. Noninteractive setup defaults to manual verification; interactive terminal setup also offers the four choices.
+- **Linux/macOS native:** setup reuses a compatible native binary on PATH and automatically configures the same managed profile; install or upgrade the OS package first if a compatible executable is unavailable.
+- **Existing local service:** reuse a running compatible, durable instance. Setup never kills an unknown listener, rewrites a shared service or replaces its data. Reconcile outstanding workflows and orders and preserve required data before stopping an incompatible old instance. For an existing offline local configuration the wizard asks approval before creating a fresh managed authority. The old installation and its storage remain intact. Existing managed profiles are never overwritten; reconcile or migrate them explicitly. A compatible but unqualified server may be reused after explicit approval in native mode without modifying its configuration; protected trading remains disabled. Upgrades of live or unowned instances still require operator-managed quiescence and migration; Coreza never terminates or rewrites them automatically.
+- **External Redis:** preserve explicit role URLs, TLS and Sentinel settings. A custom topology must have a common explicit market stream role. Use verified TLS for remote endpoints and verify the actual server version and capabilities.
 
-- **Compose, fresh installation.** Set `COREZA_REDIS_QUEUE_VOLUME` to a unique unused volume name and `REDIS_MARKET_STREAM_URL=redis://redis-durable:6379/0` in the Compose environment. Compose requires both values even for staging and the development profile. Use `docker compose up -d redis-durable redis-cache` only for a fresh project with free container names and new volumes. Queue and market share one persistent primary. Cache has a separate eviction policy. The Redis network is internal with no published ports. Allow only trusted containers. The named volumes survive restarts. Never remove volumes during an upgrade.
-- **Windows.** Native Windows PowerShell/VS Code can automatically start a previously provisioned dedicated Redis container on the local Docker Desktop Linux engine (see Windows profile below). Docker Desktop must already be installed, approved and running; Coreza does not install or start the Docker engine. Alternatively run Coreza inside WSL2 and use the Linux profile. Externally managed WSL/Compose/native services retain their own service managers. Do not replace a shared native package or enable virtualization automatically.
-- **Linux, WSL2 or macOS.** Choose the managed profile below or an independently managed service. Give each instance one startup owner.
-- **Render or other external provider.** Use private networking, verified TLS for remote URLs (`rediss://`), an ACL and the provider secret store. Restrict inbound clients. Render leaves the explicit market role opt-in. Set it on both services only after a reviewed cutover. Ask the provider for storage, ACL, restart, backup, eviction and promotion evidence if inspection is denied. Never run CONFIG SET or REWRITE on existing services.
+Setup generates a random password, a private hashed ACL file and durable configuration (`appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`, `aof-load-truncated no`, `maxmemory-policy noeviction`). It binds the managed server to loopback. Configuration, persistent data, binary identity and private retry connection information live outside the repository, under `%LOCALAPPDATA%\\Coreza\\redis\\<port>` on Windows or `~/.config/coreza/redis/<port>` on Linux/macOS. No manual profile, password or environment editing is required for a fresh Windows x64 install. Never share the private connection record or runtime .env files.
 
-## One-time managed startup profile
+The normal setup publication path writes the same generated `REDIS_URL`, `REDIS_QUEUE_URL`, `REDIS_CACHE_URL` and `REDIS_MARKET_STREAM_URL` in both backend and market service environments. The existing launch flow reuses a healthy server or starts the exact selected native binary, approved Docker container or WSL2 profile. Manually managed servers must be started by their operator. It verifies executable identity, version, selected port, persistent directory and Redis readiness. Normal starts never download a release or run an installer. `--no-start` and `--setup-only` skip service startup. If a port is occupied or an existing profile cannot be validated, the launcher stops with an actionable error; it does not silently select a different port. Only remove stale locks after verifying the owning setup or launcher has exited.
 
-On Linux, inside WSL2, or on macOS, the account running Coreza can explicitly approve one native Redis per port. Use a non-root account, a verified 7.4.12 binary and a new private data directory. Keep the existing Coreza installation on 6379 until its approved cutover. Use a free side-by-side port such as 6381. Local 6380 is excluded, including aliases and Sentinel destinations. Authenticated remote providers using 6380 are supported after DNS and local interface checks. Use verified TLS for remote endpoints.
+## Optional deployment environments
 
-1. Create `~/.config/coreza/redis/6381/` and its `data/` directory with mode 0700. Keep them outside the checkout. Use canonical absolute paths without symlinks. Save the three profile files below with mode 0600, owned by the same account.
-2. Put one ACL rule in `users.acl` beginning with `user default on #<sha256-of-password> ` followed by the approved key, channel and command permissions. Use a unique high-entropy password. Include the permissions required by the selected services, INFO, CLIENT INFO, CONFIG GET, COMMAND INFO, ACL WHOAMI and ACL DRYRUN. Use a dedicated server. Never grant a shared server's administration rights to application users.
-3. Save `profile.json` with the canonical checkout path, reviewed binary and SHA-256 digests of the binary and exact ACL file bytes. The executable must be owned by this account or root and protected against writes by others. Replace all example values.
-
-```json
-{
-  "project": "/home/operator/coreza",
-  "port": 6381,
-  "version": "7.4.12",
-  "executable": "/opt/coreza/redis-7.4.12/redis-server",
-  "sha256": "<approved-binary-digest>",
-  "aclSha256": "<approved-acl-file-digest>"
-}
-```
-
-4. Save `redis.conf` with exactly these directives and the actual profile paths. The launcher checks the entire file before spawning the approved executable with this config as its sole argument.
-
-```conf
-bind 127.0.0.1
-protected-mode yes
-port 6381
-daemonize no
-dir "/home/operator/.config/coreza/redis/6381/data"
-aclfile "/home/operator/.config/coreza/redis/6381/users.acl"
-appendonly yes
-appendfsync always
-no-appendfsync-on-rewrite no
-aof-load-truncated no
-maxmemory-policy noeviction
-```
-
-5. After the migration checks, set the appropriate role URLs in both private service environment files using `redis://default:<encoded-password>@127.0.0.1:6381/0`. Use literal 127.0.0.1 for managed profiles. Only select the new authority after cutover approval. A profile alone never changes routing.
-
-Normal setup, reinstall, `--startup`, `--start-services` and direct service launches check the selected endpoints. Healthy servers are reused. For a stopped managed profile, the launcher locks the profile, probes again, checks the port and starts one process. It verifies the connected PID, executable, config, directory, version, database and persistence before service launch. A stale `startup.lock` requires operator verification that no launcher is still starting the profile. No PATH fallback, automatic installation or data migration occurs. Explicit `--no-start` and Windows `--setup-only` skip launch. Native Windows services, external endpoints and containers without the specific approved profile use their own service manager. Launch Coreza inside WSL2 to use the Linux profile there. The Windows Docker Desktop profile below is the supported native-host auto-start option.
-
-### Native Windows (Docker Desktop) managed profile
-
-This is a one-time operator-approved provisioning step, not an installer action. Use Docker Desktop's local Linux engine with the pinned Redis image. Do not reuse the unrelated local 6380 service or the existing 6379 data. Choose a free host port (for example 6381), a dedicated named persistent volume and an immutable dedicated container. Provision its private `/data/users.acl` in the volume beforehand, readable by the Redis container user, with the required default-user password hash and command/key/channel ACLs; never place the password in container command arguments. Use only the selected volume. The following command assumes that volume and ACL have already been prepared and the image provenance approved. Run in PowerShell:
-
-```powershell
-docker --host npipe:////./pipe/dockerDesktopLinuxEngine create --name coreza-redis-local --label com.coreza.managed-redis=true --publish 127.0.0.1:6381:6379 --mount source=coreza-redis-local-data,target=/data,type=volume redis:7.4.12-alpine redis-server --bind 0.0.0.0 --protected-mode yes --port 6379 --dir /data --aclfile /data/users.acl --appendonly yes --appendfsync always --no-appendfsync-on-rewrite no --aof-load-truncated no --maxmemory-policy noeviction
-```
-
-Verify container inspect reports the exact command array, official entrypoint, loopback-only host publication and the named volume. Do not start application writers or switch URLs until migration approval. Save `%LOCALAPPDATA%\\Coreza\\redis\\6381\\profile.json` in a canonical directory with current-account-only protected Windows ACL on both directory and file, following the private-file policy in [setup](SETUP.md). Example:
-
-```json
-{
-  "kind": "docker-desktop",
-  "project": "C:\\Users\\operator\\coreza",
-  "port": 6381,
-  "version": "7.4.12",
-  "executable": "C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe",
-  "sha256": "<approved docker.exe SHA-256>",
-  "containerId": "<full 64-character container ID>",
-  "imageId": "sha256:<approved 64-character image ID>",
-  "volume": "coreza-redis-local-data"
-}
-```
-
-Use actual canonical paths, SHA-256 from the approved executable, and actual full IDs from Docker inspect; do not use placeholder values. After approved cutover, set both services' selected Redis URLs to `redis://default:<encoded-password>@127.0.0.1:6381/0` as appropriate. Setup starts the exact stopped container through the fixed local engine pipe and verifies Redis persistence, selected DB and process identity before launching services. It will not create/pull/replace a container, alter Docker context, change its restart policy, start Docker Desktop itself, or stop unrelated resources. A failed readiness check leaves the approved container for operator inspection and prevents application launch. Existing Redis endpoints remain unchanged until approved cutover.
-
-Size memory and disk before setting a limit. Budget retained input, pending history, AOF growth, rewrite space, burst load and recovery headroom. Record per-deployment count, byte and oldest-age limits. Pause admission before any limit, eviction, write error or loss of headroom. Separate logical databases still compete for memory.
+For existing Compose deployments, Redis 7.4.12 remains the pinned official image reference. For a fresh Compose project use a unique unused `COREZA_REDIS_QUEUE_VOLUME` and explicit shared `REDIS_MARKET_STREAM_URL=redis://redis-durable:6379/0`. Follow the migration section for existing deployments. Queue and market share a persistent primary; cache retains its separate policy. The network is internal. Never remove volumes during upgrades. Compose deployment is separate from native local setup.
 
 ## Select and verify the live transport
 

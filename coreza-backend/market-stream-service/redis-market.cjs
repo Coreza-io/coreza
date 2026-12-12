@@ -6,16 +6,12 @@ const VERSION = "7.4.12";
 function compatibleVersion(value) {
   const version = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(value);
   return !!version && version.slice(1).every(n => Number.isSafeInteger(Number(n))) &&
-    (+version[1] > 7 || (+version[1] === 7 && +version[2] >= 2));
+    (+version[1] > 7 || (+version[1] === 7 && (+version[2] > 4 || (+version[2] === 4 && +version[3] >= 12))));
 }
 
 function streamConfigured(values) {
   return !!(values.REDIS_MARKET_STREAM_URL || values.REDIS_SENTINEL_MASTER_MARKET_STREAM);
 }
-
-const net = require("node:net");
-const dns = require("node:dns").promises;
-const os = require("node:os");
 
 function checkEndpoint(raw) {
   let url;
@@ -32,61 +28,6 @@ function sentinelHost(value) {
   const match = /^(?:\[([^\]]+)\]|([^:\s]+))(?::(\d+))?$/.exec(value.trim());
   if (!match || Number(match[3]) > 65535 || Number(match[3]) === 0) throw new Error("Invalid Sentinel endpoint.");
   return { host: match[1] || match[2], port: Number(match[3] || 26379) };
-}
-
-// Resolve before creating a socket and use the checked address, including on reconnect.
-// Never hand a checked hostname back to the resolver a second time.
-async function destination({ host, port, family, password, tls }) {
-  if (Number(port) !== 6380) return { host, port, family };
-  if (!host || !password || /^localhost\.?$/i.test(host)) throw new Error("Excluded or unauthenticated Redis endpoint.");
-  const local = new net.BlockList();
-  local.addSubnet("127.0.0.0", 8);
-  local.addAddress("0.0.0.0");
-  local.addAddress("::", "ipv6");
-  local.addAddress("::1", "ipv6");
-  for (const addr of Object.values(os.networkInterfaces()).flat()) {
-    if (addr) local.addAddress(addr.address.split("%")[0], addr.family.toLowerCase());
-  }
-  let timer;
-  const addresses = await Promise.race([
-    dns.lookup(host, { all: true }),
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Redis host unresolved.")), 2500); }),
-  ]).finally(() => clearTimeout(timer));
-  const selected = addresses.find(a => !family || a.family === family) || addresses[0];
-  if (!selected || addresses.some(a => local.check(a.address.split("%")[0], "ipv" + a.family))) {
-    throw new Error("Excluded local or unresolved Redis endpoint.");
-  }
-  return { host: selected.address, port, family: selected.family,
-    ...(tls && !net.isIP(host) ? { servername: host } : {}) };
-}
-
-function connectorOptions(Redis, options) {
-  if (!options.sentinels && Number(options.port) !== 6380) return {};
-  class CheckedSocket extends Redis.AbstractConnector {
-    constructor(opts) { super(opts.disconnectTimeout); this.options = opts; }
-    async connect() {
-      this.connecting = true;
-      const address = await destination(this.options);
-      if (!this.connecting) throw new Error("Redis connection cancelled.");
-      const tls = this.options.tls;
-      this.stream = tls ? require("node:tls").connect({ ...tls, ...address }) : net.createConnection(address);
-      this.stream.once("error", err => { this.firstError = err; });
-      return this.stream;
-    }
-  }
-  if (!options.sentinels) return { Connector: CheckedSocket };
-  // ioredis makes independent connections to Sentinel peers and discovered primaries.
-  class CheckedSentinel extends Redis.SentinelConnector {
-    connectToSentinel(peer, extra) {
-      return super.connectToSentinel(peer, { ...extra, ...(Number(peer.port) === 6380 ? { Connector: CheckedSocket } : {}) });
-    }
-    async resolve(peer) {
-      const target = await super.resolve(peer);
-      if (!target || Number(target.port) !== 6380) return target;
-      return destination({ ...target, password: this.options.password, tls: this.options.tls });
-    }
-  }
-  return { Connector: CheckedSentinel };
 }
 
 function redisOptions(values, usage) {
@@ -132,14 +73,12 @@ function redisOptions(values, usage) {
 function openRedis(Redis, values, usage, runtime = false, blocking = false) {
   const args = redisOptions(values, usage);
   const options = args.at(-1);
-  const target = typeof args[0] === "string" ? checkEndpoint(args[0]) : options;
-  Object.assign(options, connectorOptions(Redis, target));
+  if (typeof args[0] === "string") checkEndpoint(args[0]);
   if (!options.sentinels && !runtime) options.enableReadyCheck = false;
   // A blocking connection owns pending deliveries. Never silently reconnect it.
   if (blocking) options.commandTimeout = 10000; // WorkflowRunner blocks for 5 seconds.
   else if (runtime) options.retryStrategy = options.sentinelRetryStrategy = n => Math.min(n * 200, 3000);
   const client = new Redis(...args);
-  if (Number(client.options.port) === 6380 && !options.Connector) throw new Error("Redis endpoint mismatch.");
   // ioredis can emit a failed SELECT without closing the connection.
   client.on("error", error => {
     if (error.command?.name?.toLowerCase() === "select") client.disconnect();
@@ -228,7 +167,7 @@ function streamIdentity(report) {
   return [report.runId, report.selectedDb, report.masterId].join(":");
 }
 
-module.exports = { compatibleVersion, streamIdentity, VERSION, redisOptions, streamConfigured, openRedis, inspectRedis, connectorOptions, checkEndpoint, sentinelHost, destination };
+module.exports = { compatibleVersion, streamIdentity, VERSION, redisOptions, streamConfigured, openRedis, inspectRedis, checkEndpoint, sentinelHost };
 
 // Legacy installations retain their existing routes until both roles are explicitly
 // switched. An unreachable explicit role must never send traffic to another store.
@@ -310,6 +249,7 @@ module.exports.marketRole = function marketRole(Redis) {
     client.on("ready", () => {
       verify().catch(() => process.stderr.write("Market Redis reconnect unverified. Live delivery blocked.\n"));
     });
+    if (!report?.compatibleVersion) { client.disconnect(); throw new Error("Redis 7.4.12 or newer is required."); }
     if (!report?.candidate) process.stderr.write("Market Redis capabilities unverified. Protected trading disabled.\n");
     if (process.env.LOG_LEVEL === "debug") console.log("Market Redis", report);
   }

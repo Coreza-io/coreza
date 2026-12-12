@@ -366,45 +366,31 @@ service startup. Missing tables, columns, functions, constraints, enabled trigge
 RLS, grants, the partial schedule-key index or Realtime membership stop setup with a list of missing requirements.
 This catalog check does not exercise application behavior or prove owner isolation.
 
-Keep the original `COREZA_ENCRYPTION_KEY` when adopting or maintaining a
-populated Coreza project. Setup checks both runtime service environment files
-and the process environment for conflicts. A valid 32-byte Base64 key is reused
-after checking the selected project's inventory. Invalid local values are
-reported by filename, never by value. Equivalent Base64 spellings of the same
-32-byte key do not conflict. Different valid keys or invalid (including empty)
-process-level overrides still stop setup; remove an invalid override and use
-the protected runtime files or the masked recovery prompt.
+Keep the original 32-byte Base64 `COREZA_ENCRYPTION_KEY` when adopting or
+maintaining a populated Coreza project. On reinstall, setup reads the existing
+backend and market-stream environment files and reuses the original valid key.
+It verifies the key against every stored encrypted credential before accepting
+it and checks again before publishing configuration. Both services receive the
+same verified key. No key rotation or ciphertext migration is performed.
 
-Older runtime versions used Node's Base64 decoder and HKDF to derive a
-32-byte AES key from nonempty master material. A legacy local key that does
-not meet the current new-key format may be retained **only** if it authenticates
-every record in a nonempty, fully visible encrypted credential inventory.
-Setup warns about legacy reuse, preserves the original key in both services,
-and checks it again before publishing configuration. An interactive masked
-prompt can recover the original key if the local files cannot. No stored
-ciphertext is modified by normal setup. This is not a key rotation, and it does
-not strengthen a weak legacy master key.
+Invalid local key values are reported by filename without printing their values.
+Equivalent Base64 representations of the same decoded key do not conflict.
+Different valid keys or invalid (including empty) process-level overrides stop
+setup; correct the conflicting settings before retrying. If an original key is
+missing or does not authenticate the stored credentials, the interactive
+installer prompts for the original key using masked input. Headless setup
+requires a valid original key in a service environment file or the process
+environment.
 
-An unused project can receive a new random 32-byte key automatically unless
-invalid local values were detected. For a populated project with no encrypted
-records, preserve a valid key or explicitly approve generating a new one in
-interactive setup. A legacy candidate is not sufficient for an empty inventory.
-If encrypted records exist and no key can authenticate all of them, stop without
-generating a replacement. Headless recovery requires the original key in the
-protected service environment files (or a valid 32-byte process override).
-Verification needs Supabase read-only SQL access that sees every credential row.
-Setup stops on mixed keys, malformed or unsupported records, incomplete
+A fresh unused project with no configured key receives a new random 32-byte
+master key. For a populated project with no encrypted credentials, or an
+installation with invalid local key values, generating a replacement requires
+explicit interactive approval after verifying that the inventory is empty.
+If encrypted records exist, setup does not generate a replacement key.
+Verification requires Supabase read-only SQL access that sees every credential
+row. Setup stops on mixed keys, malformed or unsupported records, incomplete
 visibility, or an inventory exceeding 256 encrypted records or 32 KiB of encoded
 ciphertext per record.
-
-Rotating a legacy key to a new 32-byte master key is a separate maintenance
-operation, not part of routine reinstall. It requires authenticated recovery of
-all records, a project-wide writer maintenance fence (including other Coreza
-deployments), protected recovery state for both keys, transactional compare-and-
-swap of the full ciphertext inventory, verification with the new key, coordinated
-service configuration publication and cache invalidation, and tested crash
-recovery or rollback before lifting the fence. Do not manually replace a key
-while existing encrypted credentials depend on it.
 
 Upgrade existing projects explicitly before rerunning setup:
 

@@ -760,3 +760,119 @@ test("non-32-byte key cannot replace the original when encrypted records exist",
   await assert.rejects(setup.verifyProjectEncryption(project), /Restore the original/);
   assert.equal(setup.config.encryptionKey, undefined);
 });
+
+
+test("project authorization probe uses a bounded read-only query and reports only safe permission identifiers", async () => {
+  let response = Response.json([{ setup_access: 1 }]);
+  const api = createSupabaseManagement("sbp_synthetic", { fetchImpl: async (url, options) => {
+    assert.equal(url, `https://api.supabase.com/v1/projects/${project}/database/query/read-only`);
+    assert.equal(options.method, "POST");
+    assert.deepEqual(JSON.parse(options.body), { query: "SELECT 1 AS setup_access" });
+    return response;
+  }});
+  await api.verifyDatabaseAccess(project);
+  response = Response.json({ message: "do not echo secret abc", missing_permissions: ["database_read", "database_read", "secret abc", { bad: true }] }, { status: 403 });
+  await assert.rejects(api.verifyDatabaseAccess(project), error => {
+    assert.equal(error.status, 403);
+    assert.match(error.message, /Missing permissions: database_read\./);
+    assert.doesNotMatch(error.message, /secret abc/);
+    return true;
+  });
+  response = new Response("x".repeat(9000), { status: 403 });
+  await assert.rejects(api.verifyDatabaseAccess(project), error => error.status === 403 && !error.message.includes("xxxxx"));
+  response = Response.json([{ setup_access: 0 }]);
+  await assert.rejects(api.verifyDatabaseAccess(project), /Unrecognized database preflight/);
+});
+
+test("existing project wizard recovers denied database access with a new PAT and preserves runtime secrets", async t => {
+  const CorezaSetup = require("../setup");
+  const old = process.env.SUPABASE_ACCESS_TOKEN;
+  delete process.env.SUPABASE_ACCESS_TOKEN;
+  t.after(() => old === undefined ? delete process.env.SUPABASE_ACCESS_TOKEN : process.env.SUPABASE_ACCESS_TOKEN = old);
+  const setup = new CorezaSetup();
+  setup.authMode = "cli";
+  setup.config = {
+    projectId: project, supabaseAccessToken: "sbp_denied", supabaseDbPassword: "synthetic-db",
+    supabaseSecretKey: "synthetic-secret", encryptionKey: "synthetic-master",
+  };
+  setup.verifiedOrganizations = [{ slug: "previous" }];
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const auth = options.headers.Authorization;
+    requests.push({ url, auth, query: JSON.parse(options.body).query });
+    assert.ok(url.endsWith(`/${project}/database/query/read-only`));
+    if (auth === "Bearer sbp_denied") return Response.json({ missing_permissions: ["database_read"] }, { status: 403 });
+    assert.equal(auth, "Bearer sbp_replacement");
+    return requests.at(-1).query === "SELECT 1 AS setup_access"
+      ? Response.json([{ setup_access: 1 }])
+      : Response.json([{ all_rows_visible: true, credential_rows: [] }]);
+  });
+  let inspected = 0;
+  setup.inspectDatabase = async ref => { assert.equal(ref, project); inspected++; return { missing: [] }; };
+  const prompts = [];
+  setup.ui = { signal: new AbortController().signal, progress() {}, ask: async (label, options) => {
+    prompts.push(options.kind);
+    assert.doesNotMatch(label, /sbp_denied|sbp_replacement|synthetic-secret/);
+    if (options.kind === "select") {
+      assert.match(label, /database_read/);
+      return "pat";
+    }
+    assert.equal(options.kind, "password");
+    return "sbp_replacement";
+  }};
+  await setup.verifyExistingProjectAuthorization(project);
+  assert.deepEqual(prompts, ["select", "password"]);
+  assert.equal(inspected, 1);
+  assert.equal(requests.length, 3);
+  assert.equal(setup.authMode, "pat");
+  assert.equal(setup.verifiedOrganizations, undefined);
+  assert.equal(setup.config.supabaseAccessToken, "sbp_replacement");
+  assert.equal(setup.config.projectId, project);
+  assert.equal(setup.config.supabaseDbPassword, "synthetic-db");
+  assert.equal(setup.config.supabaseSecretKey, "synthetic-secret");
+  assert.equal(setup.config.encryptionKey, "synthetic-master");
+});
+
+test("existing project authorization recovery is bounded and never bypasses explicit tokens, cancellation or non-auth failures", async t => {
+  const CorezaSetup = require("../setup");
+  const previous = process.env.SUPABASE_ACCESS_TOKEN;
+  delete process.env.SUPABASE_ACCESS_TOKEN;
+  t.after(() => previous === undefined ? delete process.env.SUPABASE_ACCESS_TOKEN : process.env.SUPABASE_ACCESS_TOKEN = previous);
+  let attempts = 0;
+  let status = 403;
+  t.mock.method(globalThis, "fetch", async () => { attempts++; return Response.json({}, { status }); });
+  function create() {
+    const setup = new CorezaSetup();
+    setup.authMode = "cli";
+    setup.config.supabaseAccessToken = "sbp_synthetic";
+    setup.ui = { signal: new AbortController().signal, progress() {}, ask: async () => assert.fail("Unexpected prompt") };
+    return setup;
+  }
+  const stopped = create();
+  stopped.ui.ask = async () => "stop";
+  await assert.rejects(stopped.verifyExistingProjectAuthorization(project), /HTTP 403/);
+  assert.equal(stopped.config.supabaseAccessToken, "sbp_synthetic");
+  const retry = create();
+  let prompts = 0;
+  retry.ui.ask = async () => { prompts++; return "cli"; };
+  retry.configureAuthentication = async (_retention, ref, mode) => {
+    assert.equal(ref, project); assert.equal(mode, "cli");
+    retry.config.supabaseAccessToken = "sbp_new";
+  };
+  attempts = 0;
+  await assert.rejects(retry.verifyExistingProjectAuthorization(project), /HTTP 403/);
+  assert.equal(attempts, 3);
+  assert.equal(prompts, 2);
+  process.env.SUPABASE_ACCESS_TOKEN = "sbp_explicit";
+  attempts = 0;
+  await assert.rejects(create().verifyExistingProjectAuthorization(project), /HTTP 403/);
+  assert.equal(attempts, 1);
+  delete process.env.SUPABASE_ACCESS_TOKEN;
+  status = 402;
+  await assert.rejects(create().verifyExistingProjectAuthorization(project), /HTTP 402/);
+  const cancelled = create();
+  const controller = new AbortController();
+  cancelled.ui.signal = controller.signal;
+  controller.abort(new Error("Cancelled test"));
+  await assert.rejects(cancelled.verifyExistingProjectAuthorization(project), /Cancelled test/);
+});

@@ -446,7 +446,7 @@ class CorezaSetup {
     }
   }
 
-  async configureAuthentication(retention, project) {
+  async configureAuthentication(retention, project, retryMode) {
     const explicit = process.env.COREZA_SETUP_SUPABASE_AUTH_MODE;
     const suppliedPat = Boolean(process.env.SUPABASE_ACCESS_TOKEN?.trim());
     const forcePat = suppliedPat || this.options.replaceToken;
@@ -459,7 +459,7 @@ class CorezaSetup {
     const saved = this.setupLocalSnapshot.values.SUPABASE_SETUP_AUTH_MODE;
     // The wizard always defaults to browser CLI, not a saved PAT or OAuth
     // grant. Explicit overrides and terminal/headless precedence stay intact.
-    const mode = explicit ?? (forcePat ? "pat" : this.ui ? "cli"
+    const mode = retryMode ?? explicit ?? (forcePat ? "pat" : this.ui ? "cli"
       : !this.config.supabaseAccessToken && saved === "oauth" ? "oauth" : "pat");
     this.authMode = mode === "cli-terminal" ? "cli" : mode;
     if (mode === "cli" || mode === "cli-terminal") {
@@ -602,6 +602,53 @@ class CorezaSetup {
     return this.ui ? this.ui.ask(label.trim(), { kind: secret ? "password" : "text" }) : question(label, secret);
   }
 
+  async verifyExistingProjectAuthorization(ref) {
+    // This is an early, read-only gate for Advanced/existing project setup.
+    // Do not change the selected project, runtime keys, password or encryption key.
+    // OAuth handoff and automatic provisioning have their own lifecycle; do not
+    // switch their authorization after a grant or provisioning intent is active.
+    const canRecover = this.ui && !this.oauth && !process.env.SUPABASE_ACCESS_TOKEN?.trim();
+    const maxAttempts = canRecover ? 3 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      this.ui?.signal.throwIfAborted();
+      this.ui?.progress(2, `Checking database read access for Supabase project ${ref}…`);
+      try {
+        const api = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
+        await api.verifyDatabaseAccess(ref);
+        // A simple query alone does not prove access to schema or credential
+        // tables. Exercise the same read-only preflight used by actual setup.
+        const state = await this.inspectDatabase(ref);
+        if (!state.missing.includes("table:public.user_credentials")) {
+          await api.inspectEncryptedCredentials(ref);
+        }
+        return;
+      } catch (error) {
+        this.ui?.signal.throwIfAborted();
+        if (!canRecover || ![401, 403].includes(error.status) || attempt + 1 === maxAttempts) throw error;
+        const options = [
+          ...(this.authMode === "cli" ? [{ value: "cli", label: "Sign in again with the correct Supabase account" }] : []),
+          { value: "pat", label: "Enter a personal access token for this project" },
+          { value: "stop", label: "Stop setup without changing credentials" },
+        ];
+        const choice = await this.ui.ask(
+          `${error.message} Project ${ref}. Choose how to reconnect. For a PAT, use the Supabase access tokens dashboard and grant Database read for this project; your account must also have access.`,
+          { kind: "select", options, url: TOKEN_DASHBOARD },
+        );
+        this.ui.signal.throwIfAborted();
+        if (!options.some(option => option.value === choice) || choice === "stop") throw error;
+        delete this.config.supabaseAccessToken;
+        this.verifiedOrganizations = undefined;
+        if (choice === "pat") {
+          // Always prompt for a fresh token, never reuse the rejected one.
+          this.authMode = "pat";
+          await this.collectPersonalAccessToken();
+        } else {
+          await this.configureAuthentication("", ref, "cli");
+        }
+      }
+    }
+  }
+
   async collectSupabaseCredentials() {
     this.ui?.progress(3, "Verify the runtime keys and database password for this project.");
     // 1. Project ID (also accept a full project URL for compatibility)
@@ -610,6 +657,9 @@ class CorezaSetup {
     this.config.supabaseUrl = `https://${projectId}.supabase.co`;
     console.log(`✅ Project ID: ${this.config.projectId}`);
     console.log(`✅ Project URL: ${this.config.supabaseUrl}`);
+
+    await this.verifyExistingProjectAuthorization(projectId);
+    this.ui?.progress(3, "Verify the runtime keys and database password for this project.");
 
     // 2. Publishable key
     if (this.config.supabasePublishableKey) {

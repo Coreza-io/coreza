@@ -147,7 +147,7 @@ function windowsServiceProcessAssessment(rows, root, record, self = process.pid)
     // Leave a small margin for clock precision rather than guessing at equality.
     row.CreatedAt < createdAt - 2000;
   const runtime = /^(?:node(?:64)?|npm|npx|cmd|tsx|ts-node|vite)(?:\.exe)?$/i;
-  const serviceCommand = /(?:launch-services\.js|(?:^|[\s/"'])coreza-backend(?:[/\s"']|$)|market-stream-service|(?:^|[\s/"'])(?:tsx|ts-node|vite)(?:[.\s/"']|$)|(?:src|dist)\/index\.(?:ts|js)|(?:npm(?:\.cmd|\.exe|-cli\.js)?|npx(?:\.cmd|\.exe|-cli\.js)?)["']?\s+(?:run\s+dev|start)\b)/i;
+  const serviceCommand = /(?:launch-services\.js|\/node_modules\/(?:vite|tsx|ts-node)\/|(?:^|[\s/"'])(?:tsx|ts-node|vite)(?:\.cmd|\.exe)?(?=$|[\s"'])|(?:src|dist)\/index\.(?:ts|js)(?=$|[\s"'])|(?:npm(?:\.cmd|\.exe|-cli\.js)?|npx(?:\.cmd|\.exe|-cli\.js)?)["']?\s+(?:run\s+dev|start)\b)/i;
   // Recognize explicit service script paths, not a generic node.exe path or
   // arbitrary workspace argument. A clearly foreign service can coexist.
   const absoluteEntrypoint = /^(?:[a-z]:\/|\/\/).+\/(?:node_modules\/(?:\.bin\/(?:vite|tsx|ts-node)(?:\.cmd)?|(?:vite|tsx|ts-node)\/[^"']+)|setup\/launch-services\.js|(?:src|dist)\/index\.(?:ts|js))$/i;

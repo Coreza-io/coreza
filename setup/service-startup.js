@@ -375,8 +375,8 @@ async function verifyRedis(root, signal, ids, overrides) {
     signal?.throwIfAborted();
     failed = checks.filter(check => !check.ok).map(check => check.name);
     if (!failed.length) {
-      if (checks.some(c => c.ok.version && !c.ok.compatibleVersion)) {
-        process.stderr.write("Legacy Redis detected. Modern readiness requires Redis 7.2+ and verified capabilities. See docs/redis.md before upgrading.\n");
+      if (checks.some(c => !c.ok.compatibleVersion)) {
+        throw new Error("Redis 7.4.12 or newer is required for every configured role. Rerun Coreza setup to install or upgrade Redis.");
       }
       const streams = checks.filter(c => c.stream);
       const [a, b] = streams.map(c => c.ok);

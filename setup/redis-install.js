@@ -294,6 +294,10 @@ async function prepareRedis(root, backend, stream, options = {}) {
     return updatesFor(local.href);
   }
   if (existing?.compatibleVersion) {
+    if (method === "native" && Object.values(existing.capabilities || {}).length && Object.values(existing.capabilities).every(Boolean) && await options.approveReuse?.(existing.version)) {
+      options.progress?.("Compatible existing Redis selected without configuration changes; durability remains unverified.");
+      return updatesFor(local.href);
+    }
     throw new Error("Existing Redis version is compatible, but durability or ACL checks did not pass. Choose Manual to verify the existing server, or have its owner configure AOF always, noeviction and required permissions, then retry. Coreza will not rewrite an unowned server.");
   }
   if (!await freePort(port)) {

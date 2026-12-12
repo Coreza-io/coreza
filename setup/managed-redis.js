@@ -10,7 +10,7 @@ const { windowsReportedPath, identityError, verifyWindowsOwner, windowsConnectio
 const { setTimeout: delay } = require("node:timers/promises");
 const { compatibleVersion, openRedis, inspectRedis } = require("../coreza-backend/market-stream-service/redis-market.cjs");
 const { redisTargets, verifyRedis } = require("./service-startup");
-const { profileDirectory, privateText, configLines, nativePath, bundleDigest, envForRedis } = require("./redis-install");
+const { RELEASE, profileDirectory, privateText, configLines, nativePath, bundleDigest, envForRedis } = require("./redis-install");
 
 const providers = require("./redis-providers");
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -66,7 +66,8 @@ function profileFor(root, options) {
         /[\r\n]|\bnopass\b/i.test(rules.trim())) throw new Error();
     const lines = privateText(config).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     if (lines.sort().join("\n") !== configLines(dir, port).sort().join("\n")) throw new Error();
-    return { dir, port, binary, config, data, acl, version: profile.version, sha256: profile.sha256 };
+    return { dir, port, binary, config, data, acl, version: profile.version, sha256: profile.sha256,
+      bundled: Boolean(profile.bundleDigest) };
   } catch { throw identityError("private startup profile, binary, configuration or ACL integrity"); }
 }
 
@@ -96,7 +97,30 @@ async function probe(endpoint, profile, pid) {
       return true;
     }
     const windows = process.platform === "win32";
-    const normalize = value => windows ? windowsReportedPath(value) : nativePath(value, profile.dir);
+    // The pinned community package can report paths relative to its virtual
+    // installation root (e.g. /data). Establish the actual Windows process
+    // identity before interpreting any of these aliases.
+    let socket, virtualRoot = false;
+    if (windows) {
+      socket = client.connector?.stream;
+      const owner = await windowsConnectionOwner(profile.port, socket, deadline.signal);
+      verifyWindowsOwner(owner, profile, pid);
+      const relativeBinary = path.relative(profile.dir, profile.binary).split(path.sep).join("/");
+      const virtualBinary = "/" + relativeBinary.replace(/\.exe$/i, "");
+      virtualRoot = profile.bundled && profile.version === RELEASE.version &&
+        relativeBinary.startsWith("bin/") &&
+        [virtualBinary, "/" + relativeBinary].includes(field("executable"));
+    }
+    const normalize = value => {
+      if (!windows) return nativePath(value, profile.dir);
+      const absolute = windowsReportedPath(value);
+      if (absolute || !virtualRoot || typeof value !== "string" ||
+          !value.startsWith("/") || /[\\\0\r\n]/.test(value) || value.split("/").includes("..")) return absolute;
+      // Accept only the three known managed paths, never an arbitrary mount.
+      const alias = path.posix.normalize(value).replace(/\/$/, "");
+      const target = { "/data": profile.data, "/redis.conf": profile.config, "/users.acl": profile.acl }[alias];
+      return target ? windowsReportedPath(target) : null;
+    };
     if (!normalize(dir) || normalize(dir) !== normalize(profile.data)) {
       // Show bounded path-only diagnostics locally; do not print URLs or ACL contents.
       const describe = value => JSON.stringify(typeof value === "string" ? value.slice(0, 512) : null);
@@ -116,9 +140,6 @@ async function probe(endpoint, profile, pid) {
       if (!normalize(aclFile) || normalize(aclFile) !== normalize(profile.acl)) throw identityError("Redis ACL file path mismatch");
       const user = await client.acl("GETUSER", "default");
       verifyManagedAcl(user, endpoint.options.password);
-      const socket = client.connector?.stream;
-      const owner = await windowsConnectionOwner(profile.port, socket, deadline.signal);
-      verifyWindowsOwner(owner, profile, pid);
       if (socket !== client.connector?.stream || socket.destroyed || client.status !== "ready") throw identityError("Redis connection changed during verification");
       const after = await client.info("server");
       if (after.match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1] !== report.runId) throw identityError("Redis server changed during verification");

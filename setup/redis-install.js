@@ -123,11 +123,12 @@ async function downloadRelease(file, signal) {
     if (hash.digest("hex") !== RELEASE.sha256) throw new Error("Redis archive SHA-256 mismatch. Nothing extracted.");
   } finally { fs.closeSync(fd); await reader.cancel().catch(() => {}); }
 }
-async function installWindows(stage, signal) {
+async function installWindows(stage, signal, progress = console.log) {
   if (process.arch !== "x64") throw new Error("Automatic native Windows Redis installation currently supports x64 only.");
   const archive = path.join(stage, "redis.zip");
   const bundle = path.join(stage, "bin");
   await downloadRelease(archive, signal);
+  progress("Redis archive checksum verified. Extracting Windows binaries…");
   const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:COREZA_REDIS_ZIP -DestinationPath $env:COREZA_REDIS_BIN";
   await exec(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
@@ -218,10 +219,11 @@ async function provision(root, port, { signal, progress = console.log } = {}) {
     if (!installed) {
       if (!windows) throw new Error("Install or upgrade Redis to 7.4.12+ using your OS package manager, then rerun setup.");
       progress("Downloading checksum-pinned native Windows Redis…");
-      installed = await installWindows(stage, signal);
+      installed = await installWindows(stage, signal, progress);
     }
     signal?.throwIfAborted();
     const finalBinary = installed.bundleDigest ? path.join(dir, path.relative(stage, installed.binary)) : installed.binary;
+    progress("Preparing private Redis authentication and persistent storage…");
     const password = randomBytes(32).toString("hex");
     const rules = "user default on #" + sha(password) + " ~* &* +@all\n";
     const url = "redis://default:" + password + "@127.0.0.1:" + port + "/0";
@@ -246,14 +248,21 @@ async function provision(root, port, { signal, progress = console.log } = {}) {
   }
 }
 async function prepareRedis(root, backend, stream, options = {}) {
+  const method = options.method || "native";
   const plan = endpointPlan(backend, stream);
-  if (plan.external) return plan.updates;
+  if (method === "manual") {
+    return plan.external ? plan.updates : updatesFor(plan.local.href);
+  }
+  if (plan.external) throw new Error("Custom Redis endpoints are configured. Choose Manual to preserve and verify them.");
+  const provider = ["docker", "wsl"].includes(method) ? await require("./redis-providers").detect(method, root, options) : null;
+  if (method !== "native" && !provider) throw new Error("Unknown Redis method.");
   const { port, local } = plan;
   const dir = profileDirectory(port);
   if (fs.existsSync(dir)) {
     assertPrivateDirectory(dir);
     const profile = JSON.parse(privateText(path.join(dir, "profile.json")));
-    if (profile.kind === "native" && profile.project === fs.realpathSync(root) && profile.port === port &&
+    const kind = provider?.kind || "native";
+    if ((profile.kind || "native") === kind && profile.project === fs.realpathSync(root) && profile.port === port &&
         compatibleVersion(profile.version) && fs.existsSync(path.join(dir, "connection.url"))) {
       const saved = parseLocal(privateText(path.join(dir, "connection.url")));
       if (!saved || Number(saved.port) !== port || !saved.password) throw new Error("Invalid private Redis connection record.");
@@ -263,18 +272,19 @@ async function prepareRedis(root, backend, stream, options = {}) {
       }
       return updatesFor(saved.href);
     }
-    // A previously provisioned external installation may be reused only when it is running and verified.
-    const existing = await audit(root, local.href);
-    if (existing?.candidate) return updatesFor(local.href);
-    throw new Error("An existing Redis profile is not a reusable native installation. Reconcile it before running setup.");
+    throw new Error("A different Redis installation/profile already exists on the configured port. Choose its original method or Manual; reconcile existing data before changing methods.");
   }
   const existing = await audit(root, local.href);
-  if (existing?.candidate) return updatesFor(local.href);
+  if (existing?.candidate) {
+    if (method !== "native") throw new Error("A compatible Redis server already owns this port. Choose Manual to reuse it, or reconcile it before provisioning the selected runtime.");
+    return updatesFor(local.href);
+  }
   if (!await freePort(port)) throw new Error("Existing Redis is outdated, unavailable or not durable. Reconcile workflows, preserve data and release the configured port before rerunning setup. No running Redis was changed.");
   if (plan.existing && !(await options.approveFresh?.())) {
     throw new Error("Existing Redis state has not been approved for a fresh installation. Preserve or migrate the data first.");
   }
-  return updatesFor(await provision(root, port, options));
+  if (options.approveInstall && !await options.approveInstall(method, provider)) throw new Error("Redis installation was not approved. Choose another method.");
+  return updatesFor(provider ? await require("./redis-providers").provisionProvider(root, port, provider, options) : await provision(root, port, options));
 }
 module.exports = { RELEASE, endpointPlan, updatesFor, profileDirectory, privateText, configLines, nativePath,
-  bundleDigest, envForRedis, prepareRedis, provision, versionOf };
+  bundleDigest, envForRedis, prepareRedis, provision, versionOf, freePort, writePrivate };

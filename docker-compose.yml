@@ -18,7 +18,7 @@ services:
       - NODE_ENV=production
       - PORT=8000
       - WEBSOCKET_PORT=8081
-      - REDIS_QUEUE_URL=redis://redis-queue:6379
+      - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
       - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
       - DATABASE_URL=${DATABASE_URL}
@@ -37,7 +37,7 @@ services:
       - BACKTEST_HISTORY_ARCHIVE_CLEANUP=${BACKTEST_HISTORY_ARCHIVE_CLEANUP:-false}
       - BACKTEST_HISTORY_RETENTION_DAYS=${BACKTEST_HISTORY_RETENTION_DAYS:-}
     depends_on:
-      redis-queue:
+      redis-durable:
         condition: service_healthy
       redis-cache:
         condition: service_healthy
@@ -76,14 +76,14 @@ services:
     environment:
       - NODE_ENV=production
       - MARKET_STREAM_PORT=8090
-      - REDIS_QUEUE_URL=redis://redis-queue:6379
+      - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
       - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_SECRET_KEY=${SUPABASE_SECRET_KEY}
       - COREZA_ENCRYPTION_KEY=${COREZA_ENCRYPTION_KEY}
     depends_on:
-      redis-queue:
+      redis-durable:
         condition: service_healthy
       redis-cache:
         condition: service_healthy
@@ -111,16 +111,16 @@ services:
   # =============================================================================
   # Redis Services
   # =============================================================================
-  # Explicit stream cutover only. See docs/redis.md before changing existing volumes.
-  redis-queue:
+  # A distinct service and container leave the old volatile redis-queue running for export.
+  redis-durable:
     image: redis:7.4.12-alpine
-    container_name: coreza-redis-queue
+    container_name: coreza-redis-durable
     restart: unless-stopped
     command: ["redis-server", "--dir", "/data", "--save", "", "--appendonly", "yes",
               "--appendfsync", "always", "--no-appendfsync-on-rewrite", "no",
               "--aof-load-truncated", "no", "--maxmemory-policy", "noeviction"]
     volumes:
-      - redis-queue-data:/data
+      - redis-durable-data:/data
     networks:
       - redis-private
     healthcheck:
@@ -159,11 +159,11 @@ services:
       - "9229:9229"  # Debug port
     environment:
       - NODE_ENV=development
-      - REDIS_QUEUE_URL=redis://redis-queue:6379
+      - REDIS_QUEUE_URL=redis://redis-durable:6379
       - REDIS_CACHE_URL=redis://redis-cache:6379
       - REDIS_MARKET_STREAM_URL=${REDIS_MARKET_STREAM_URL:-}
     depends_on:
-      - redis-queue
+      - redis-durable
       - redis-cache
     networks:
       - coreza-network
@@ -274,7 +274,8 @@ networks:
 
 volumes:
   backtest-history:
-  redis-queue-data:
+  redis-durable-data:
+    name: ${COREZA_REDIS_QUEUE_VOLUME:?Choose a new or migrated queue volume as described in docs/redis.md}
   redis-cache-data:
   prometheus-data:
   grafana-data:

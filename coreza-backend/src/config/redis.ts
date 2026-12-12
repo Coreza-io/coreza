@@ -12,9 +12,11 @@ import Redis, { RedisOptions } from "ioredis";
 const { marketRole, guardSentinel, allowedPort, checkEndpoint } = require("../../market-stream-service/redis-market.cjs");
 const market = marketRole(Redis);
 
+export const verifyMarketReader: (client: Redis) => Promise<void> = market.verifyReader;
 export const hasMarketStream: boolean = market.configured;
+export const marketStreamRoute: () => string | undefined = market.route;
 export function initializeMarketStream(): Promise<void> {
-  return market.initialize(getRedisCache);
+  return market.initialize();
 }
 export function getMarketStreamRedis(legacy = getRedisCache): Redis {
   return market.get(legacy);

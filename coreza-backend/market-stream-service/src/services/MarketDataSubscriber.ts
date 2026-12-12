@@ -1,7 +1,7 @@
 import Redis from "ioredis";
 import { LOG } from "../utils/logging";
 import { LIVE_TIMING_ENABLED, timingNow, observeStage, observeIngress, countLive, changeIngressQueueDepth, liveEventKind } from "../utils/liveTiming";
-import { createRedisPubSub, getRedisCache, getMarketStreamRedis } from "../config/redis";
+import { createRedisPubSub, getRedisCache, appendLiveEvent, marketStreamRoute } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import {
   CorezaMarketEvent,
@@ -73,6 +73,8 @@ interface WorkflowRegistration {
   interval?: string;
   isLive: boolean; // true = append to strategy stream for WorkflowRunner; false = frontend-only (manual test)
   testListener?: TestListenerRegistration;
+  marketRoute?: string;
+  deliveryPaused?: boolean;
 }
 
 interface PersistedRegistration {
@@ -90,6 +92,8 @@ interface PersistedRegistration {
   tradingNativeStreams?: string[];
   marketType?: string;
   testListener?: TestListenerRegistration;
+  marketRoute?: string;
+  deliveryPaused?: boolean;
 }
 
 export class MarketDataSubscriber {
@@ -174,12 +178,16 @@ export class MarketDataSubscriber {
     startupDeadline?: number,
     startupReady?: () => boolean,
     testListener?: TestListenerRegistration,
+    marketRoute?: string,
+    deliveryPaused = false,
   ): Promise<void> {
     const release = await this.lockRegistration(workflowId);
     const previous = this.registrations.get(workflowId);
     let acquired = false;
     let installed: WorkflowRegistration | undefined;
     const assertCurrent = () => {
+      if (isLive && !deliveryPaused && marketRoute !== marketStreamRoute()) throw new Error("Live Redis routes differ between services.");
+      if (installed?.deliveryPaused && !deliveryPaused) throw new Error("Live delivery interrupted during registration.");
       if (Date.now() >= (startupDeadline ?? Infinity)) throw new Error("Listener startup timed out. Please retry.");
       if (startupReady && !startupReady()) throw new Error("Gateway disconnected during listener startup. Subscribe again.");
     };
@@ -231,6 +239,8 @@ export class MarketDataSubscriber {
         onlyClosedBars: onlyClosedBars ?? true, // Default to true (only closed bars for Binance)
         interval,
         isLive: isLive ?? false,
+        marketRoute,
+        deliveryPaused,
         testListener,
       };
 
@@ -488,6 +498,8 @@ export class MarketDataSubscriber {
           );
 
           if (registration.isLive) {
+            // A restored registration may predate a cutover or Redis restart.
+            if (registration.marketRoute !== marketStreamRoute()) registration.deliveryPaused = true;
             // Only live workflows require a persisted active definition.
             const workflow = await this.getWorkflowCache().getWorkflow(
               registration.workflowId,
@@ -520,6 +532,8 @@ export class MarketDataSubscriber {
             undefined,
             undefined,
             registration.testListener,
+            registration.marketRoute,
+            registration.deliveryPaused,
           );
 
           restored++;
@@ -955,8 +969,10 @@ export class MarketDataSubscriber {
     registration: WorkflowRegistration,
     event: CorezaMarketEvent,
   ): void {
+    // Serialize all live domains so a failed append can stop the next one.
+    if (registration.deliveryPaused) return;
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
-    const queueKey = `${workflowId}:${domain}`;
+    const queueKey = registration.isLive ? workflowId : `${workflowId}:${domain}`;
     const enqueueAt = Date.now();
     const queuedAt = registration.isLive ? timingNow() : 0;
     if (LIVE_TIMING_ENABLED && registration.isLive) {
@@ -1064,19 +1080,12 @@ export class MarketDataSubscriber {
     payload: string,
     isLive: boolean,
   ): Promise<string> {
-    const redis = isLive ? getMarketStreamRedis() : getRedisCache();
     const startedAt = timingNow();
     let outcome = "error";
     try {
-      const entryId = await redis.xadd(
-        streamKey,
-        "MAXLEN",
-        "~",
-        "1000",
-        "*",
-        "event",
-        payload,
-      );
+      const entryId = isLive
+        ? await appendLiveEvent(streamKey, payload)
+        : await getRedisCache().xadd(streamKey, "MAXLEN", "~", 1000, "*", "event", payload);
       if (!entryId) {
         throw new Error("Redis xadd did not return a stream entry ID");
       }
@@ -1106,12 +1115,13 @@ export class MarketDataSubscriber {
     enqueueAt: number,
   ): Promise<void> {
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
-    const queueKey = `${workflowId}:${domain}`;
+    const queueKey = registration.isLive ? workflowId : `${workflowId}:${domain}`;
     const testListener = registration.testListener;
     const deliveryId = testListener ? `${workflowId}:${testListener.registrationId}` : workflowId;
     const streamKey = RedisKeys.strategyStream(registration.userId, deliveryId);
     const orderId = event.orderId || event.clientOrderId;
     try {
+      if (registration.deliveryPaused) return;
       // Registration owns delivery eligibility. Do not refresh a TTL-based
       // database cache on the event path, or deliver queued work after retirement.
       if (this.registrations.get(workflowId) !== registration) {
@@ -1208,7 +1218,15 @@ export class MarketDataSubscriber {
         },
         "Workflow delivery error",
       );
-      if (registration.isLive) countLive("delivery", "error");
+      if (registration.isLive) {
+        registration.deliveryPaused = true;
+        process.stderr.write("Live workflow delivery interrupted. Reconcile the stream before reactivation.\n");
+        countLive("delivery", "error");
+        const release = await this.lockRegistration(workflowId);
+        try {
+          if (this.registrations.get(workflowId) === registration) await this.persistRegistration(registration);
+        } finally { release(); }
+      }
     }
   }
 
@@ -1377,6 +1395,8 @@ export class MarketDataSubscriber {
       onlyClosedBars: registration.onlyClosedBars,
       interval: registration.interval,
       isLive: registration.isLive,
+      marketRoute: registration.marketRoute,
+      deliveryPaused: registration.deliveryPaused,
       testListener: registration.testListener,
     });
 
@@ -1395,6 +1415,7 @@ export class MarketDataSubscriber {
    */
   getStats(): {
     totalWorkflows: number;
+    pausedLiveWorkflows: string[];
     totalStreams: number;
     registrations: Array<{
       workflowId: string;
@@ -1404,6 +1425,8 @@ export class MarketDataSubscriber {
   } {
     return {
       totalWorkflows: this.registrations.size,
+      pausedLiveWorkflows: Array.from(this.registrations.values())
+        .filter(reg => reg.deliveryPaused).map(reg => reg.workflowId),
       totalStreams: this.streamWorkflows.size,
       registrations: Array.from(this.registrations.values()).map((reg) => ({
         workflowId: reg.workflowId,

@@ -7,7 +7,7 @@ import { MarketDataSubscriber } from './services/MarketDataSubscriber';
 import { RedisPubSubSubscriber } from './services/RedisPubSubSubscriber';
 import WorkflowCache from './services/WorkflowCache';
 import { RedisBuffer } from './services/RedisBuffer';
-import { getMarketStreamRedis, initializeMarketStream, getRedisQueue } from './config/redis';
+import { getMarketStreamRedis, initializeMarketStream, getRedisQueue, marketStreamRoute } from './config/redis';
 import { startLiveClockChecks } from './utils/liveClockHealth';
 import { redisPublishBreaker } from './utils/redisCircuitBreaker';
 import { runStartupValidation } from './utils/startupValidation';
@@ -83,8 +83,10 @@ async function startMarketStreamService() {
       const cacheStats = workflowCacheInstance?.getStats() || { size: 0, entries: [] };
       const bufferStats = RedisBuffer.getInstance().getStats();
 
-      res.json({
-        status: 'healthy',
+      let paused = subscriberStats.pausedLiveWorkflows.length > 0;
+      try { marketStreamRoute(); } catch { paused = true; }
+      res.status(paused ? 503 : 200).json({
+        status: paused ? 'delivery_paused' : 'healthy',
         service: 'market-stream-service',
         timestamp: new Date().toISOString(),
         stats: {

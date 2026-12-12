@@ -1,6 +1,6 @@
 import { resolveSymbols } from "../brokers/helpers";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { getRedisCache, getMarketStreamRedis } from "../config/redis";
+import { getRedisCache, getMarketStreamRedis, hasMarketStream } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { createError } from "../middleware/errorHandler";
 import { getSourceMapping, MarketSource } from "../brokers";
@@ -93,7 +93,18 @@ export class StreamingLifecycleAdapter {
     // Reporting writes and operational fill streams outlive the runner. Never
     // destroy an old activation's snapshots or unconsumed fills during handoff.
     await FillSyncWorker.flushWorkflow(userId, workflowId);
-    await redis.del(RedisKeys.strategyStream(userId, workflowId));
+    const key = RedisKeys.strategyStream(userId, workflowId);
+    if (hasMarketStream) {
+      // Check and delete atomically so a concurrent group read cannot lose pending evidence.
+      const cleared = await redis.eval(`
+        local pending = redis.pcall('XPENDING', KEYS[1], 'strategy-group')
+        if pending.err then
+          if not string.match(pending.err, '^NOGROUP') then return pending end
+        elseif pending[1] ~= 0 then return 0 end
+        redis.call('DEL', KEYS[1])
+        return 1`, 1, key);
+      if (cleared !== 1) throw new Error("Reconcile pending live events before clearing the stream.");
+    } else await redis.del(key);
     await this.deleteByPattern(RedisKeys.order(userId, workflowId, "*"));
     await this.deleteByPattern(RedisKeys.orderReverse(userId, workflowId, "*"));
   }

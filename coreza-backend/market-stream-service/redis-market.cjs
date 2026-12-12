@@ -76,10 +76,9 @@ function openRedis(Redis, values, usage, runtime = false, blocking = false) {
     for (const { port } of options.sentinels) allowedPort(port);
     options.natMap = guardSentinel;
   } else if (!runtime) options.enableReadyCheck = false;
-  if (runtime) {
-    options.retryStrategy = options.sentinelRetryStrategy = n => Math.min(n * 200, 3000);
-    if (blocking) options.commandTimeout = 10000; // WorkflowRunner blocks for 5 seconds.
-  }
+  // A blocking connection owns pending deliveries. Never silently reconnect it.
+  if (blocking) options.commandTimeout = 10000; // WorkflowRunner blocks for 5 seconds.
+  else if (runtime) options.retryStrategy = options.sentinelRetryStrategy = n => Math.min(n * 200, 3000);
   const client = new Redis(...args);
   allowedPort(client.options.port);
   // ioredis can emit a failed SELECT without closing the connection.
@@ -105,11 +104,22 @@ async function inspectRedis(client) {
   let acl = null;
   if (username) {
     const checks = client.pipeline();
-    for (const args of [["WAITAOF", 1, 0, 1000], ["EVAL", "return 1", 0], ["MULTI"], ["EXEC"]]) {
+    // COMMAND INFO only proves availability. DRYRUN also checks command and key permissions.
+    const key = `strategy:userId:${randomUUID()}:workflowId:${randomUUID()}:stream`;
+    const group = "strategy-group";
+    for (const args of [
+      ["XADD", key, "*", "event", "{}"], ["XLEN", key], ["XINFO", "GROUPS", key],
+      ["XTRIM", key, "MINID", "1-0"], ["EVALSHA", "0".repeat(40), 1, key],
+      ["XGROUP", "CREATE", key, group, "0", "MKSTREAM"],
+      ["XREADGROUP", "GROUP", group, "consumer", "BLOCK", 5000, "COUNT", 10, "STREAMS", key, ">"],
+      ["XPENDING", key, group], ["XAUTOCLAIM", key, group, "consumer", 60000, "0-0", "COUNT", 10],
+      ["XACK", key, group, "1-0"], ["DEL", key], ["EVAL", "return 1", 1, key],
+      ["WAITAOF", 1, 0, 1000], ["MULTI"], ["EXEC"],
+    ]) {
       checks.acl("DRYRUN", username, ...args);
     }
     const replies = await checks.exec();
-    acl = replies.every(([err, reply]) => !err && reply === "OK") ? "verified" : "unverified";
+    acl = replies.length === checks.length && replies.every(([err, reply]) => !err && reply === "OK") ? "verified" : "unverified";
   }
   const info = Object.fromEntries((infoReply[1] || "").split("\r\n").map(line => line.split(":")));
   const setting = Object.fromEntries(settings.map((name, i) => [name, config[i]?.[1]?.[1] ?? null]));
@@ -147,25 +157,46 @@ async function inspectRedis(client) {
   return report;
 }
 
-module.exports = { VERSION, redisOptions, streamConfigured, openRedis, inspectRedis, allowedPort, checkEndpoint, guardSentinel };
+function streamIdentity(report) {
+  if (!report?.runId || report.role !== "master" || report.selectedDb == null ||
+      report.db !== report.selectedDb || (report.sentinel && !report.masterId)) {
+    throw new Error("Market Redis primary or database unverified.");
+  }
+  return [report.runId, report.selectedDb, report.masterId].join(":");
+}
+
+module.exports = { streamIdentity, VERSION, redisOptions, streamConfigured, openRedis, inspectRedis, allowedPort, checkEndpoint, guardSentinel };
 
 // Legacy installations retain their existing routes until both roles are explicitly
 // switched. An unreachable explicit role must never send traffic to another store.
 module.exports.marketRole = function marketRole(Redis) {
-  let shared;
+  let shared, identity, verified = false;
+  let generation = 0;
   const configured = streamConfigured(process.env);
+  function route() {
+    if (!configured) return undefined;
+    if (!verified || shared?.status !== "ready") throw new Error("Market Redis route unavailable.");
+    return identity;
+  }
   function get(legacy) {
     if (!configured) return legacy();
-    return shared ??= openRedis(Redis, process.env, "market_stream", true);
+    route();
+    return shared;
   }
-  async function initialize(legacy) {
+  async function verifyReader(client) {
+    if (!configured) return;
+    const reader = streamIdentity(await inspectRedis(client));
+    if (client.status !== "ready" || reader !== route()) throw new Error("Market Redis reader route mismatch.");
+  }
+  async function initialize() {
     if (!configured) {
       if (process.env.REDIS_SENTINEL_HOSTS || process.env.REDIS_QUEUE_URL !== process.env.REDIS_CACHE_URL) {
         process.stderr.write("Legacy market stream routes may differ. Verify both Redis endpoints before live use.\n");
       }
       return;
     }
-    const client = get(legacy);
+    const client = shared = openRedis(Redis, process.env, "market_stream", true);
+    client.on("close", () => { generation++; verified = false; });
     let timer;
     try {
       await Promise.race([
@@ -177,14 +208,29 @@ module.exports.marketRole = function marketRole(Redis) {
       client.disconnect();
       throw new Error("Configured market Redis unavailable.");
     } finally { clearTimeout(timer); }
-    const report = await inspectRedis(client).catch(() => null);
-    if (report && report.selectedDb !== null && report.selectedDb !== report.db) throw new Error("Market Redis database mismatch.");
-    if (report?.role === "slave") throw new Error("Market Redis must be a primary.");
+    async function verify() {
+      const current = generation;
+      const report = await inspectRedis(client);
+      const next = streamIdentity(report);
+      if (current !== generation || client.status !== "ready" || (identity && next !== identity)) {
+        throw new Error("Market Redis route changed. Reconcile before restarting.");
+      }
+      identity = next;
+      verified = true;
+      return report;
+    }
+    const report = await verify().catch(() => {
+      client.disconnect();
+      throw new Error("Market Redis primary or database unverified.");
+    });
+    client.on("ready", () => {
+      verify().catch(() => process.stderr.write("Market Redis reconnect unverified. Live delivery blocked.\n"));
+    });
     if (!report?.candidate) process.stderr.write("Market Redis capabilities unverified. Protected trading disabled.\n");
     if (process.env.LOG_LEVEL === "debug") console.log("Market Redis", report);
   }
   return {
-    configured, get, initialize,
+    configured, get, initialize, route, verifyReader,
     blocking: () => openRedis(Redis, process.env, "market_stream", true, true),
     close() { shared?.disconnect(); shared = undefined; },
   };
@@ -198,7 +244,7 @@ async function probe(action, token) {
     const client = openRedis(Redis, process.env, role);
     try {
       if (action !== "audit" && (client.options.sentinels ||
-          (client.options.port === 6379 && client.options.host !== "redis-queue"))) throw new Error();
+          (client.options.port === 6379 && client.options.host !== "redis-durable"))) throw new Error();
       await client.connect();
       const report = await inspectRedis(client);
       if (action !== "audit" && (report.db !== report.selectedDb || !report.runId || report.role !== "master" || report.mode !== "standalone")) throw new Error();
@@ -245,7 +291,7 @@ async function probe(action, token) {
         end
         return 0`, 1, key, entry, id);
       if (deleted !== 1) throw new Error();
-      return { transport: "verified", runId: report.runId, db: report.db, entry };
+      return { probeTransport: "verified", runId: report.runId, db: report.db, entry };
     } finally { next.client.disconnect(); }
   } finally { client.disconnect(); }
 }

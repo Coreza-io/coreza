@@ -2,8 +2,39 @@ import Redis, { RedisOptions } from "ioredis";
 const { marketRole, guardSentinel, allowedPort, checkEndpoint } = require("../../redis-market.cjs");
 const market = marketRole(Redis);
 
-export function initializeMarketStream(): Promise<void> {
-  return market.initialize(getRedisCache);
+export const marketStreamRoute: () => string | undefined = market.route;
+export async function initializeMarketStream(): Promise<void> {
+  await market.initialize();
+  if (!market.configured) return;
+  // MAXLEN can remove unread and pending entries. At capacity trim only the
+  // acknowledged prefix, keeping the oldest pending ID or last delivered ID.
+  getMarketStreamRedis().defineCommand("appendLiveEvent", {
+    numberOfKeys: 1,
+    lua: `
+      local key = KEYS[1]
+      if redis.call('XLEN', key) >= 1000 then
+        local groups = redis.call('XINFO', 'GROUPS', key)
+        if #groups ~= 1 then return redis.error_reply('Expected one live stream group') end
+        local pending = redis.call('XPENDING', key, 'strategy-group')
+        local keep = pending[2]
+        if pending[1] == 0 then
+          local group = groups[1]
+          for i = 1, #group, 2 do
+            if group[i] == 'last-delivered-id' then keep = group[i+1] end
+          end
+        end
+        if not keep then return redis.error_reply('Live stream cursor unknown') end
+        redis.call('XTRIM', key, 'MINID', keep)
+        if redis.call('XLEN', key) >= 1000 then return redis.error_reply('Live stream capacity reached') end
+      end
+      return redis.call('XADD', key, '*', 'event', ARGV[1])`,
+  });
+}
+
+export function appendLiveEvent(key: string, payload: string): Promise<string | null> {
+  const client = getMarketStreamRedis();
+  if (!market.configured) return client.xadd(key, "MAXLEN", "~", 1000, "*", "event", payload);
+  return (client as Redis & { appendLiveEvent(key: string, payload: string): Promise<string> }).appendLiveEvent(key, payload);
 }
 export function getMarketStreamRedis(): Redis {
   return market.get(getRedisCache);

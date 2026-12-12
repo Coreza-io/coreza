@@ -326,7 +326,7 @@ function acknowledged(root, id, batch) {
   } catch { return false; }
 }
 
-const { redisOptions, streamConfigured, openRedis, inspectRedis } =
+const { redisOptions, streamConfigured, openRedis, inspectRedis, streamIdentity } =
   require("../coreza-backend/market-stream-service/redis-market.cjs");
 
 async function pingRedis(Redis, values, usage, audit) {
@@ -373,6 +373,7 @@ async function verifyRedis(root, signal, ids = ["backend", "market-stream"], ove
     if (!failed.length) {
       const streams = checks.filter(c => c.stream);
       const [a, b] = streams.map(c => c.ok);
+      if (targets[0].explicit) streams.forEach(({ ok }) => streamIdentity(ok));
       const mismatch = streams.some(({ ok }) => ok.selectedDb != null && ok.selectedDb !== ok.db) ||
         (b && (a.db !== b.db || a.masterId !== b.masterId || (a.runId && b.runId && a.runId !== b.runId)));
       if (mismatch && targets[0].explicit) throw new Error("Market stream primary, database or Sentinel master mismatch.");

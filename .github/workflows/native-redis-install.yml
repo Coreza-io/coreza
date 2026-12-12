@@ -25,7 +25,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "NODE_PATH=$deps\node_modules" >> $env:GITHUB_ENV
       - name: Native installer regression tests
-        run: node --test setup/test/redis-startup.test.js
+        run: node --test setup/test/redis-startup.test.js setup/test/redis-stage.test.js
       - name: Provision and crash-recover a disposable Windows Redis
         env:
           COREZA_NATIVE_REDIS_CI: '1'

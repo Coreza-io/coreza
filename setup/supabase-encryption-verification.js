@@ -1,5 +1,9 @@
 const { createDecipheriv, hkdfSync } = require("node:crypto");
 
+// The runtime derives its 32-byte AES key with HKDF, so a supplied master
+// need not be exactly 32 bytes. Fresh setup still generates 32 random bytes.
+const MIN_MASTER_KEY_BYTES = 32;
+const MAX_MASTER_KEY_TEXT = 128;
 const MAX_CREDENTIALS = 256;
 const MAX_CIPHERTEXT_TEXT = 32 * 1024;
 const MAX_CREDENTIAL_RESPONSE = MAX_CREDENTIALS * (MAX_CIPHERTEXT_TEXT + 512);
@@ -16,9 +20,15 @@ function decodeBase64(value, limit) {
   bytes.fill(0);
 }
 
+function decodeMasterKey(value) {
+  const bytes = decodeBase64(value, MAX_MASTER_KEY_TEXT);
+  if (bytes && bytes.length >= MIN_MASTER_KEY_BYTES) return bytes;
+  bytes?.fill(0);
+}
+
 function validMasterKey(value) {
-  const key = decodeBase64(value, 128);
-  const valid = key?.length === 32;
+  const key = decodeMasterKey(value);
+  const valid = !!key;
   key?.fill(0);
   return valid;
 }
@@ -75,9 +85,9 @@ function authenticates(row, master) {
 }
 
 function verifyCredentialKey(rows, value) {
-  const master = decodeBase64(value, 128);
+  const master = decodeMasterKey(value);
   try {
-    if (master?.length !== 32) return false;
+    if (!master) return false;
     let verified = 0;
     for (const row of rows) {
       if (authenticates(row, master)) verified++;

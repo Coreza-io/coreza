@@ -1,5 +1,7 @@
 # L1A-0 — PR #1062 review remediation plan
 
+> **Historical only (Dec 13, 2026):** PR #1062 is closed unmerged. Do not update or merge that branch. Its review findings remain requirements for the [replacement L1 plan](live-market-l1-redis-first-implementation.md).
+
 **Status:** proposed; documentation only. Target implementation PR: [#1062](https://github.com/Coreza-io/coreza/pull/1062), branch `codex/live-market-l1-reliability`, targeting `dev`. Reviewed head: `6e8e03a81042055575c64a2cbdef180b0e2f18aa`; original base: `1d42db5bb4123ec47a70488f7dd8d53fd061eb85`. PR was open/unmerged when this plan was prepared.
 **Parent:** [Revised L1 plan](live-market-l1-event-ownership-and-order-reliability.md). **Reviewed artifacts:** [storage decision](https://github.com/Coreza-io/coreza/blob/6e8e03a81042055575c64a2cbdef180b0e2f18aa/docs/plans/live-market-l1a-storage-decision.md), [event ledger interface](https://github.com/Coreza-io/coreza/blob/6e8e03a81042055575c64a2cbdef180b0e2f18aa/coreza-backend/src/live/eventLedger.ts), [producer envelope](https://github.com/Coreza-io/coreza/blob/6e8e03a81042055575c64a2cbdef180b0e2f18aa/coreza-backend/market-stream-service/src/types/marketEvent.ts).
 

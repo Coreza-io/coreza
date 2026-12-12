@@ -1189,3 +1189,63 @@ test("Windows automatic service recovery detects surviving descendants and orpha
   assert.equal(clear(baseline.slice(2)), false);
   assert.equal(clear([...baseline, { ProcessId: 400 }]), false);
 });
+
+
+test("Windows recovery ignores verified foreign services and checkout tooling but retains ambiguous or owned work", () => {
+  const { windowsServiceProcessAssessment: assess } = require("../service-startup");
+  const root = "C:\\work\\coreza";
+  const record = { pid: 100, childPid: 101, createdAt: 10000 };
+  const row = (ProcessId, ParentProcessId, Name, CommandLine, CreatedAt) =>
+    ({ ProcessId, ParentProcessId, Name, CommandLine, CreatedAt });
+  const baseline = [
+    row(0, 0, "System Idle Process", null, null),
+    row(200, 201, "node.exe", 'node setup/setup.js --wizard', 20000),
+    row(201, 202, "cmd.exe", "cmd", 1000),
+    row(202, 0, "Code.exe", "Code.exe", 500),
+    row(203, 202, "node.exe", 'node C:/work/coreza/node_modules/typescript/lib/tsserver.js', 15000),
+    row(204, 202, "node.exe", null, 15000),
+    row(205, 999, "cmd.exe", null, 1000),
+    row(206, 999, "node.exe", 'node "C:/another project/node_modules/vite/bin/vite.js"', 15000),
+    row(207, 202, "cmd.exe", 'cmd /c npm.cmd run dev', 15000),
+    row(208, 202, "node.exe", 'node C:/work/coreza/coreza-backend/node_modules/typescript/lib/tsserver.js', 15000),
+    row(209, 202, "node.exe", 'node C:/work/coreza/coreza-backend/market-stream-service/node_modules/typescript/lib/tsserver.js', 15000),
+    row(210, 202, "node.exe", 'node config-tool.js C:/work/coreza/vite.config.ts', 15000),
+  ];
+  const result = rows => assess(rows, root, record, 200);
+  assert.deepEqual(result(baseline), { clear: true });
+  for (const [candidate, reason] of [
+    [row(300, 999, "node.exe", 'node C:/work/coreza/node_modules/vite/bin/vite.js', 15000), "service command references this checkout"],
+    [row(300, 202, "node.exe", 'node C:/work/coreza/coreza-backend/src/index.ts', 15000), "service command references this checkout"],
+    [row(300, 999, "node.exe", 'C:/ProgramFiles/nodejs/node.exe ./src/index.ts', 15000), "unattributed possible orphaned service process"],
+    [row(300, 999, "node.exe", null, 15000), "unidentified possible service process"],
+    [row(300, 101, "helper.exe", null, 15000), "surviving service descendant"],
+    [row(300, 200, "node.exe", 'node src/index.ts', 15000), "unattributed possible orphaned service process"],
+    [row(300, 999, "node.exe", 'node C:/work/coreza/node_modules/tsx/dist/cli.mjs watch src/index.ts', 15000), "service command references this checkout"],
+  ]) {
+    assert.deepEqual(result([...baseline, candidate]), { clear: false, reason, pid: 300 });
+  }
+  assert.equal(result(baseline.filter(r => r.ProcessId !== 200)).reason, "incomplete process inventory");
+  // A recorded PID still present is never ignored merely because it looks unrelated.
+  assert.deepEqual(result([...baseline, row(101, 202, "cmd.exe", "cmd", 25000)]),
+    { clear: false, reason: "recorded service process still present", pid: 101 });
+});
+
+test("automatic recovery reports safe blocker category and PID without deleting the lock", async t => {
+  const { recoverServiceLock } = require("../service-startup");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-recovery-diagnostic-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, ".coreza-service-lock-frontend");
+  const deadPid = 2147483647;
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid === deadPid && signal === 0) throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    return realKill(pid, signal);
+  });
+  const owner = { nonce: randomUUID(), pid: deadPid, createdAt: Date.now(), phase: "starting" };
+  fs.writeFileSync(file, JSON.stringify(owner));
+  await assert.rejects(recoverServiceLock(root, "frontend", [8080], {
+    platform: "win32", checkPort: async () => {},
+    inspectProcesses: async () => ({ clear: false, reason: "unidentified possible service process", pid: 300 }),
+  }), /Reason: unidentified possible service process \(PID 300\)/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), owner);
+});

@@ -128,41 +128,73 @@ function serviceLockRecoveryState(record, { platform = process.platform, isAlive
 // Inspect remaining processes, including children with a dead parent and
 // orphaned Node/npm/tsx/ts-node/Vite processes using the service entrypoints.
 // Command lines are inspected locally and never included in diagnostics.
-function windowsServiceProcessesClear(rows, root, record, self = process.pid) {
+function windowsServiceProcessAssessment(rows, root, record, self = process.pid) {
+  const blocked = (reason, row) => ({ clear: false, reason, ...(row ? { pid: row.ProcessId } : {}) });
   if (!Array.isArray(rows) || !rows.length || !rows.every(row =>
       row && (row.ProcessId === 0 || validPid(row.ProcessId)) &&
       (row.ParentProcessId === 0 || validPid(row.ParentProcessId)) && typeof row.Name === "string" &&
-      (row.CommandLine === null || typeof row.CommandLine === "string"))) return false;
+      (row.CommandLine === null || typeof row.CommandLine === "string") &&
+      (row.CreatedAt === undefined || row.CreatedAt === null ||
+        Number.isSafeInteger(row.CreatedAt) && row.CreatedAt > 0))) return blocked("invalid process inventory");
   const table = new Map(rows.map(row => [row.ProcessId, row]));
-  if (table.size !== rows.length || !table.has(self)) return false;
+  if (table.size !== rows.length || !table.has(self)) return blocked("incomplete process inventory");
   const previous = new Set([record.pid, record.childPid].filter(validPid));
-  if ([...previous].some(pid => table.has(pid))) return false;
-  const checkout = root.replace(/\\/g, "/").toLowerCase();
+  for (const pid of previous) if (table.has(pid)) return blocked("recorded service process still present", table.get(pid));
+  const checkout = root.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const ownPath = checkout + "/";
+  const createdAt = record.createdAt;
+  const predates = row => Number.isSafeInteger(createdAt) && Number.isSafeInteger(row.CreatedAt) &&
+    // Leave a small margin for clock precision rather than guessing at equality.
+    row.CreatedAt < createdAt - 2000;
+  const runtime = /^(?:node(?:64)?|npm|npx|cmd|tsx|ts-node|vite)(?:\.exe)?$/i;
+  const serviceCommand = /(?:launch-services\.js|\/node_modules\/(?:vite|tsx|ts-node)\/|(?:^|[\s/"'])(?:tsx|ts-node|vite)(?:\.cmd|\.exe)?(?=$|[\s"'])|(?:src|dist)\/index\.(?:ts|js)(?=$|[\s"'])|(?:npm(?:\.cmd|\.exe|-cli\.js)?|npx(?:\.cmd|\.exe|-cli\.js)?)["']?\s+(?:run\s+dev|start)\b)/i;
+  // Recognize explicit service script paths, not a generic node.exe path or
+  // arbitrary workspace argument. A clearly foreign service can coexist.
+  const absoluteEntrypoint = /^(?:[a-z]:\/|\/\/).+\/(?:node_modules\/(?:\.bin\/(?:vite|tsx|ts-node)(?:\.cmd)?|(?:vite|tsx|ts-node)\/[^"']+)|setup\/launch-services\.js|(?:src|dist)\/index\.(?:ts|js))$/i;
   for (const row of rows) {
     if (row.ProcessId === self) continue;
-    // Windows retains the original numeric parent PID when the parent exits.
-    // Follow all surviving ancestry links, regardless of executable name.
     let parent = row.ParentProcessId;
+    let child = row;
     const visited = new Set([row.ProcessId]);
+    let unrelatedTree = predates(row);
     while (parent && !visited.has(parent)) {
-      if (previous.has(parent)) return false;
+      // A surviving direct/indirect child of the recorded wrapper is evidence
+      // of old work, even if its executable is not a recognized Node tool.
+      if (previous.has(parent)) return blocked("surviving service descendant", row);
       visited.add(parent);
-      parent = table.get(parent)?.ParentProcessId;
+      const ancestor = table.get(parent);
+      if (!ancestor) break;
+      // Windows may recycle a PID; a newer process cannot be this child's
+      // parent. Without birth times do not infer unrelated ownership.
+      if (!Number.isSafeInteger(child.CreatedAt) || !Number.isSafeInteger(ancestor.CreatedAt) ||
+          ancestor.CreatedAt > child.CreatedAt) break;
+      if (predates(ancestor)) unrelatedTree = true;
+      child = ancestor;
+      parent = ancestor.ParentProcessId;
     }
-    // A grandchild may outlive every intermediate parent. Conservatively
-    // reject candidate service executables even when they belong to another
-    // checkout and only a relative entrypoint is visible.
-    const runtime = /^(?:node(?:64)?|npm|npx|cmd|tsx|ts-node|vite)(?:\.exe)?$/i.test(row.Name);
-    if (!runtime) continue;
+    if (!runtime.test(row.Name)) continue;
     const command = row.CommandLine?.replace(/\\/g, "/").toLowerCase();
-    if (!command) return false;
-    const serviceCommand = /(?:launch-services\.js|(?:^|[\s/"'])coreza-backend(?:[/\s"']|$)|market-stream-service|(?:^|[\s/"'])(?:tsx|ts-node|vite)(?:[.\s/"']|$)|(?:src|dist)\/index\.(?:ts|js)|(?:npm(?:\.cmd|\.exe|-cli\.js)?|npx(?:\.cmd|\.exe|-cli\.js)?)["']?\s+(?:run\s+dev|start)\b)/i;
-    // Ignore this installer's own shell/Node ancestors only if they do not
-    // themselves have a service entrypoint in their command line.
-    if (serviceCommand.test(command)) return false;
-    if (/^(?:node(?:64)?|npm|npx)(?:\.exe)?$/i.test(row.Name) && command.includes(checkout + "/")) return false;
+    if (!command) {
+      if (!unrelatedTree) return blocked("unidentified possible service process", row);
+      continue;
+    }
+    if (!serviceCommand.test(command)) continue;
+    if (command.includes(ownPath)) return blocked("service command references this checkout", row);
+    const entrypoints = (command.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [])
+      .map(token => token.replace(/^["']|["']$/g, ""))
+      .filter(token => absoluteEntrypoint.test(token));
+    // A foreign absolute service entrypoint is positive evidence, but do not
+    // dismiss commands containing this checkout or an ambiguous relative path
+    // on the basis of the Node executable path alone.
+    if (entrypoints.length && entrypoints.every(entry => !entry.includes(ownPath))) continue;
+    if (unrelatedTree) continue;
+    return blocked("unattributed possible orphaned service process", row);
   }
-  return true;
+  return { clear: true };
+}
+
+function windowsServiceProcessesClear(rows, root, record, self = process.pid) {
+  return windowsServiceProcessAssessment(rows, root, record, self).clear;
 }
 
 async function inspectWindowsServiceProcesses(root, record) {
@@ -173,11 +205,13 @@ async function inspectWindowsServiceProcesses(root, record) {
     const { stdout } = await promisify(execFile)(
       path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       ["-NoProfile", "-NonInteractive", "-Command",
-        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $p=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine); ConvertTo-Json -InputObject $p -Compress"],
-      { encoding: "utf8", timeout: 8000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $p=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,@{Name='CreatedAt';Expression={if ($_.CreationDate) { [DateTimeOffset]::new($_.CreationDate).ToUnixTimeMilliseconds() } else { $null }}}); ConvertTo-Json -InputObject $p -Compress"],
+      { encoding: "utf8", timeout: 12000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
         env: { SystemRoot: systemRoot } });
-    return windowsServiceProcessesClear(JSON.parse(stdout), root, record);
-  } catch { return false; }
+    return windowsServiceProcessAssessment(JSON.parse(stdout), root, record);
+  } catch {
+    return { clear: false, reason: "Windows process inventory unavailable" };
+  }
 }
 
 async function recoverServiceLock(root, id, ports, { checkPort, signal,
@@ -203,9 +237,12 @@ async function recoverServiceLock(root, id, ports, { checkPort, signal,
   };
   await verifyPorts();
   const verifyStopped = async () => {
-    if (state === "uncertain" && (platform !== "win32" || !await inspectProcesses(root, old))) {
-      throw new Error(blocked + " Automatic recovery could not rule out orphaned service processes. Close old service terminals and retry.");
-    }
+    if (state !== "uncertain") return;
+    const result = platform === "win32" ? await inspectProcesses(root, old) : false;
+    if (result === true || result?.clear === true) return;
+    const detail = typeof result?.reason === "string" ? " Reason: " + result.reason +
+      (validPid(result.pid) ? " (PID " + result.pid + ")" : "") + "." : "";
+    throw new Error(blocked + " Automatic recovery could not rule out orphaned service processes." + detail + " Close old service terminals and retry.");
   };
   await verifyStopped();
   signal?.throwIfAborted();
@@ -401,4 +438,4 @@ async function waitForServices(root, ports, batch, { signal, progress = () => {}
   } while (Date.now() < deadline);
   throw new Error("Startup not confirmed for " + missing.join(", ") + ". Check the service terminals; the frontend was not opened.");
 }
-module.exports = { windowsServiceProcessesClear, recoverServiceLock, serviceLockRecoveryState, queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };
+module.exports = { windowsServiceProcessAssessment, windowsServiceProcessesClear, recoverServiceLock, serviceLockRecoveryState, queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };

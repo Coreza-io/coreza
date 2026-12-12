@@ -85,3 +85,27 @@ test("no-start, reachable and offline external endpoints never start a local pro
   await assert.rejects(startRedisInstances.call(setup, [endpoint]), /unavailable/);
 });
 
+
+const { windowsReportedPath, verifyWindowsOwner } = require("../windows-redis-identity");
+test("MSYS2 data/config paths normalize but virtual executable aliases do not", () => {
+  const base = "C:\\Users\\Example\\AppData\\Local\\Coreza\\redis\\6379";
+  assert.equal(windowsReportedPath("/cygdrive/c/Users/Example/AppData/Local/Coreza/redis/6379/./redis.conf"), windowsReportedPath(base + "\\redis.conf"));
+  assert.equal(windowsReportedPath("/c/Users/Example/AppData/Local/Coreza/redis/6379/data"), windowsReportedPath(base + "\\data"));
+  assert.equal(windowsReportedPath("/bin/Redis-8.4.7-Windows-x64-msys2/redis-server"), null);
+  assert.equal(windowsReportedPath("./redis.conf"), null);
+  assert.equal(windowsReportedPath("C:redis.conf"), null);
+  assert.notEqual(windowsReportedPath("D:/data"), windowsReportedPath("C:/data"));
+});
+test("Windows owner must match approved absolute executable, hash and spawned Win32 PID", () => {
+  const binary = "C:\\Coreza\\redis\\bin\\Redis-8.4.7-Windows-x64-msys2\\redis-server.exe";
+  const profile = { binary, sha256: "a".repeat(64) };
+  const owner = { pid: 204392, executable: binary };
+  const deps = { canonical: file => file, digest: () => profile.sha256 };
+  assert.doesNotThrow(() => verifyWindowsOwner(owner, profile, 204392, deps));
+  assert.doesNotThrow(() => verifyWindowsOwner(owner, profile, undefined, deps));
+  assert.throws(() => verifyWindowsOwner(owner, profile, 641, deps), /process ID mismatch/);
+  assert.throws(() => verifyWindowsOwner({ ...owner, executable: "/bin/Redis-8.4.7-Windows-x64-msys2/redis-server" }, profile, undefined, deps), /path unavailable/);
+  assert.throws(() => verifyWindowsOwner({ ...owner, executable: "C:\\Other\\redis-server.exe" }, profile, undefined, deps), /executable mismatch/);
+  assert.throws(() => verifyWindowsOwner(owner, profile, undefined, { ...deps, digest: () => "b".repeat(64) }), /executable mismatch/);
+  assert.throws(() => verifyWindowsOwner(null, profile, undefined, deps), /process ID mismatch/);
+});

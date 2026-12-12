@@ -2,6 +2,7 @@ import WebSocket from "ws";
 import { randomUUID } from "crypto";
 import { LOG } from "../utils/logging";
 import { LIVE_TIMING_ENABLED, liveEventKind } from "../utils/liveTiming";
+import { liveClocksHealthy } from "../utils/liveClockHealth";
 import type { SubscriptionReadinessPolicy } from "../marketGateways/types";
 import { getRedisQueue } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
@@ -375,6 +376,7 @@ export class MarketDataGateway {
   ): Promise<void> {
     try {
       const startTime = Date.now();
+      const clockVerified = LIVE_TIMING_ENABLED && liveClocksHealthy();
       const messages = this.config.parseMessage(buffer, this.source, isBinary);
 
       // Debug log ALL incoming messages
@@ -469,6 +471,7 @@ export class MarketDataGateway {
           gatewayReceivedAt: startTime,
           eventKind: liveEventKind(event.type),
           gatewayGeneration: this.timingGeneration,
+          clockVerified,
         };
 
         if (event.type === "news") {

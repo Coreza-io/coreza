@@ -1,9 +1,9 @@
 import client from "prom-client";
 import { LOG } from "./logging";
+import { liveClocksHealthy } from "./liveClockHealth";
 
 // Reuse the existing startup logging switch; no separate timing-enable setting.
 export const LIVE_TIMING_ENABLED = LOG;
-const clocksVerified = process.env.LIVE_TIMING_CLOCKS_VERIFIED === "true";
 const buckets = [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
 export type LiveEventKind = "tick" | "bar" | "aggregated_bar" | "order" | "other";
 // Wire contract mirrored in coreza-backend/src/utils/liveTiming.ts; no process-local clocks on the wire.
@@ -11,6 +11,7 @@ export interface LiveTimingEnvelope {
   gatewayReceivedAt: number;
   eventKind: LiveEventKind;
   gatewayGeneration: string;
+  clockVerified?: boolean;
   barEligibleAt?: number;
 }
 const barTypes = new Set(["bar", "kline", "daily_bar", "continuousKline"]);
@@ -42,10 +43,10 @@ export function countLive(stage: string, outcome: string): void {
   if (!LIVE_TIMING_ENABLED) return;
   try { liveEvents.inc({ stage, outcome }); } catch { /* Observer isolation. */ }
 }
-export function observeIngress(from: unknown, streamId: string, eventKind: LiveEventKind): void {
+export function observeIngress(from: unknown, streamId: string, eventKind: LiveEventKind, sourceVerified: boolean): void {
   if (!LIVE_TIMING_ENABLED) return;
   const appendedAt = Number(streamId.split("-", 1)[0]);
-  const status = !clocksVerified ? "unverified" : typeof from !== "number" ? "missing" : !Number.isFinite(from) || !Number.isFinite(appendedAt) || appendedAt < from ? "invalid" : "approximate";
+  const status = !liveClocksHealthy() ? "unverified" : typeof from !== "number" ? "missing" : !sourceVerified ? "unverified" : !Number.isFinite(from) || from <= 0 || !Number.isFinite(appendedAt) || appendedAt < from ? "invalid" : "approximate";
   try {
     clockSamples.inc({ stage: "ingress", outcome: status });
     if (status === "approximate") liveIngress.observe({ event_kind: eventKind, outcome: "success" }, (appendedAt - (from as number)) / 1000);

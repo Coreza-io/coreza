@@ -15,6 +15,7 @@ import {
 } from "../utils/redisRunStorage";
 import { WorkflowExecutionResult } from "../engine/types";
 import { RedisKeys } from "../infra/redisKeys";
+import { liveClocksHealthy } from "../utils/liveClockHealth";
 import {
   LIVE_TIMING_ENABLED, timingNow, liveEventKind, liveProvider, observeStage, observeLive, observeEpoch,
   countLive, liveStage, liveQueueDelay, liveExecution, liveRunnerCycle, liveReceiptToDecision,
@@ -39,11 +40,12 @@ interface StreamEventEnvelope {
 interface StreamReadTiming {
   receivedAt: number;
   receivedEpoch: number;
+  clockVerified: boolean;
   path: "new" | "reclaimed";
 }
 
 function captureStreamRead(path: StreamReadTiming["path"]): StreamReadTiming | undefined {
-  if (LIVE_TIMING_ENABLED) return { receivedAt: timingNow(), receivedEpoch: Date.now(), path };
+  if (LIVE_TIMING_ENABLED) return { receivedAt: timingNow(), receivedEpoch: Date.now(), clockVerified: liveClocksHealthy(), path };
 }
 
 interface StreamMessageWithSequence {
@@ -256,7 +258,7 @@ export class WorkflowRunner {
         observeLive(liveRunnerCycle, labels, seconds);
         observeLive(liveRunnerByOrderPath, { ...labels, provider, engine: "dynamic", order_path: orderPath }, seconds);
         if (message.readTiming) {
-          observeEpoch(liveStreamToRead, "stream_to_read", Number(message.messageId.split("-", 1)[0]), message.readTiming.receivedEpoch, timing.eventKind, message.readTiming.path);
+          observeEpoch(liveStreamToRead, "stream_to_read", Number(message.messageId.split("-", 1)[0]), message.readTiming.receivedEpoch, timing.eventKind, message.readTiming.path, message.readTiming.clockVerified);
         }
         countLive("runner", timing.outcome);
         if (timing.trace) {
@@ -265,16 +267,24 @@ export class WorkflowRunner {
               activationId: this.executionId,
               runId: timing.trace.runId,
               streamEntryId: message.messageId,
+              gatewayGeneration: typeof ingress?.gatewayGeneration === "string" &&
+                /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ingress.gatewayGeneration)
+                ? ingress.gatewayGeneration : undefined,
+              streamReadPath: message.readTiming?.path,
+              ackOutcome: timing.trace.ackOutcome,
+              outcomeRecorded: timing.trace.outcomeRecorded,
               provider,
               eventKind: timing.eventKind,
               orderPath,
               outcome: timing.outcome,
               gatewayReceivedEpochMs: typeof ingress?.gatewayReceivedAt === "number" ? ingress.gatewayReceivedAt : undefined,
               barEligibleEpochMs: typeof ingress?.barEligibleAt === "number" ? ingress.barEligibleAt : undefined,
+              gatewayClockVerified: ingress?.clockVerified === true,
               streamReadEpochMs: message.readTiming?.receivedEpoch,
               runnerStartedEpochMs: traceStartedEpoch,
               elapsedMs: timing.trace.marks,
               brokerOrder: timing.trace.brokerOrder,
+              brokerRequests: timing.trace.brokerRequests,
             });
           } catch { /* Observer isolation. */ }
         }
@@ -340,6 +350,7 @@ export class WorkflowRunner {
     if (timing) {
       timing.executionStartedEpoch = Date.now();
       timing.executionStartedAt = timingNow();
+      timing.executionStartClockVerified = liveClocksHealthy();
       markLiveTrace(timing, "executionStart", timing.executionStartedAt);
     }
     try {
@@ -363,6 +374,7 @@ export class WorkflowRunner {
       throw error; // Preserve the existing pending-event behavior on preparation failure.
     }
 
+    let recorded: boolean;
     try {
       // Execute from downstream nodes only — trigger executors are skipped
       let executionResult: WorkflowExecutionResult;
@@ -379,17 +391,18 @@ export class WorkflowRunner {
         this.observeExecution(timing, messageId, admissionOutcome);
       }
 
-      const recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
+      recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
         runId,
         new Error(executionResult.error?.message ?? "Workflow execution failed"),
         executionResult,
       );
-      if (!recorded && timing) timing.outcome = "outcome_error";
     } catch (error) {
       // Phase 5b: Record failure (execution failed — not retryable)
-      if (!(await this.recordFailure(runId, error)) && timing) timing.outcome = "outcome_error";
+      recorded = await this.recordFailure(runId, error);
     }
 
+    if (!recorded && timing) timing.outcome = "outcome_error";
+    if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
     // Phase 6: Ack
     if (!(await this.ack(messageId, timing)) && timing) {
@@ -405,8 +418,8 @@ export class WorkflowRunner {
     markLiveTrace(timing, "executionSettled", finishedAt);
     observeLive(liveExecution, { event_kind: timing.eventKind, outcome: timing.outcome }, (finishedAt - timing.executionStartedAt) / 1000);
     observeLive(liveStage, { stage: "runner_admission", outcome: admissionOutcome }, (timing.executionStartedAt - timing.startedAt) / 1000);
-    observeEpoch(liveQueueDelay, "queue_delay", Number(messageId.split("-", 1)[0]), timing.executionStartedEpoch, timing.eventKind);
-    observeEpoch(liveReceiptToDecision, "receipt_to_decision", timing.ingress?.barEligibleAt ?? timing.ingress?.gatewayReceivedAt, finishedEpoch, timing.eventKind, timing.outcome);
+    observeEpoch(liveQueueDelay, "queue_delay", Number(messageId.split("-", 1)[0]), timing.executionStartedEpoch, timing.eventKind, "success", timing.executionStartClockVerified === true);
+    observeEpoch(liveReceiptToDecision, "receipt_to_decision", timing.ingress?.barEligibleAt ?? timing.ingress?.gatewayReceivedAt, finishedEpoch, timing.eventKind, timing.outcome, timing.ingress?.clockVerified === true);
   }
 
   private parseAndSortMessages(
@@ -493,6 +506,7 @@ export class WorkflowRunner {
         executionResult,
         {
           variableRevision: this.engine.variableRevision,
+          measureLiveClock: LIVE_TIMING_ENABLED,
         },
       );
       outcome = written ? "success" : "command_error";
@@ -532,6 +546,7 @@ export class WorkflowRunner {
         },
         {
           variableRevision: this.engine.variableRevision,
+          measureLiveClock: LIVE_TIMING_ENABLED,
         },
       );
       outcome = written ? "success" : "command_error";
@@ -550,7 +565,7 @@ export class WorkflowRunner {
 
   private async ack(messageId: string, timing?: LiveExecutionTiming): Promise<boolean> {
     const startedAt = timingNow();
-    let outcome = "error";
+    let outcome: "success" | "missing" | "error" = "error";
     try {
       const acknowledged = await this.streamRedisClient.xack(
         this.streamKey,
@@ -566,6 +581,7 @@ export class WorkflowRunner {
         (err as Error).message,
       );
     } finally {
+      if (timing?.trace) timing.trace.ackOutcome = outcome;
       markLiveTrace(timing, "ackSettled");
       observeStage("ack", startedAt, outcome);
       countLive("ack", outcome);

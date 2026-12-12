@@ -5,7 +5,10 @@ const path = require("node:path");
 const os = require("node:os");
 const net = require("node:net");
 const { createHash } = require("node:crypto");
-const { spawn } = require("node:child_process");
+const { spawn, execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const { assertPrivateDirectory, assertPrivateSetupFile, readFileSnapshot } = require("./private-files");
+const exec = promisify(execFile);
 const { setTimeout: delay } = require("node:timers/promises");
 const { VERSION, openRedis, inspectRedis } = require("../coreza-backend/market-stream-service/redis-market.cjs");
 const { redisTargets, verifyRedis } = require("./service-startup");
@@ -14,7 +17,83 @@ const sha = value => createHash("sha256").update(value).digest("hex");
 const unavailable = "Configured Redis unavailable. Provision or start the configured service. See docs/redis.md.";
 const invalid = "Managed Redis profile or server identity not verified. Check docs/redis.md.";
 
+// Windows-hosted Coreza can start one previously provisioned local Docker Desktop
+// container. No Docker install, build, pull, create, exec, remove or service changes.
+const dockerArgs = ["redis-server", "--bind", "0.0.0.0", "--protected-mode", "yes",
+  "--port", "6379", "--dir", "/data", "--aclfile", "/data/users.acl",
+  "--appendonly", "yes", "--appendfsync", "always", "--no-appendfsync-on-rewrite", "no",
+  "--aof-load-truncated", "no", "--maxmemory-policy", "noeviction", "--save", ""];
+const dockerHost = "npipe:////./pipe/dockerDesktopLinuxEngine";
+
+function windowsProfile(root, options) {
+  const { host, port, password, username } = options;
+  if (options.sentinels || options.tls || host !== "127.0.0.1" || !Number.isInteger(port) ||
+      port < 1024 || port > 65535 || port === 6380 || !password || (username && username !== "default") ||
+      !process.env.LOCALAPPDATA) return;
+  const dir = path.join(process.env.LOCALAPPDATA, "Coreza", "redis", String(port));
+  const file = path.join(dir, "profile.json");
+  if (!fs.existsSync(file)) return;
+  try {
+    assertPrivateDirectory(dir);
+    const profile = JSON.parse(readFileSnapshot(file, assertPrivateSetupFile, 16384).contents);
+    const binary = profile.executable;
+    const project = fs.realpathSync(root);
+    if (profile.kind !== "docker-desktop" || profile.project !== project || profile.port !== port ||
+        profile.version !== VERSION || !/^[a-f0-9]{64}$/.test(profile.containerId) ||
+        !/^sha256:[a-f0-9]{64}$/.test(profile.imageId) || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(profile.volume) ||
+        !path.isAbsolute(binary) || path.basename(binary).toLowerCase() !== "docker.exe" ||
+        fs.realpathSync(binary) !== binary || !fs.lstatSync(binary).isFile() ||
+        binary.toLowerCase().startsWith(project.toLowerCase() + path.sep) ||
+        sha(fs.readFileSync(binary)) !== profile.sha256) throw new Error();
+    return { ...profile, kind: "docker-desktop", dir, port, binary };
+  } catch { throw new Error(invalid); }
+}
+
+async function dockerCommand(profile, args, signal) {
+  // Use only the local Linux-engine pipe, never ambient Docker context/host.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(SystemRoot|WINDIR|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|TEMP|TMP|PATH|PATHEXT)$/i.test(key)));
+  try {
+    const { stdout } = await exec(profile.binary, ["--host", dockerHost, ...args], {
+      env, shell: false, windowsHide: true, timeout: 10000, maxBuffer: 512 * 1024, signal,
+    });
+    return stdout;
+  } catch { throw new Error("Approved local Docker Desktop Redis unavailable. Start Docker Desktop and verify the provisioned profile."); }
+}
+
+// Inspect only the exact approved immutable container identity. Exported port
+// must be loopback-only and cannot be 6380. Reject unexpected mounts/privilege.
+function verifyDockerContainer(profile, container) {
+  const cfg = container?.Config;
+  const host = container?.HostConfig;
+  const bindings = host?.PortBindings;
+  const mapped = bindings?.["6379/tcp"];
+  const mounts = container?.Mounts;
+  if (container?.Id !== profile.containerId || container.Image !== profile.imageId ||
+      cfg?.Image !== "redis:" + VERSION + "-alpine" ||
+      JSON.stringify(cfg.Cmd) !== JSON.stringify(dockerArgs) ||
+      JSON.stringify(cfg.Entrypoint) !== JSON.stringify(["docker-entrypoint.sh"]) ||
+      cfg.Labels?.["com.coreza.managed-redis"] !== "true" ||
+      host?.Privileged || host?.PublishAllPorts || !["default", "bridge"].includes(host?.NetworkMode) ||
+      (host?.CapAdd || []).length || (host?.Devices || []).length || (host?.DeviceRequests || []).length ||
+      Object.keys(bindings || {}).length !== 1 || mapped?.length !== 1 ||
+      mapped[0].HostIp !== "127.0.0.1" || mapped[0].HostPort !== String(profile.port) ||
+      mounts?.length !== 1 || mounts[0].Type !== "volume" || mounts[0].Name !== profile.volume ||
+      mounts[0].Destination !== "/data" || !mounts[0].RW) throw new Error(invalid);
+  return container.State?.Running === true && container.State?.Paused !== true &&
+    container.State?.Restarting !== true;
+}
+
+async function inspectDocker(profile, signal) {
+  const raw = await dockerCommand(profile, ["container", "inspect", profile.containerId], signal);
+  let rows;
+  try { rows = JSON.parse(raw); } catch { throw new Error(invalid); }
+  if (!Array.isArray(rows) || rows.length !== 1) throw new Error(invalid);
+  return verifyDockerContainer(profile, rows[0]);
+}
+
 function profileFor(root, options) {
+  if (process.platform === "win32") return windowsProfile(root, options);
   const { host, port, password, username } = options;
   if (!["linux", "darwin"].includes(process.platform) || options.sentinels || options.tls ||
       host !== "127.0.0.1" || !Number.isInteger(port) ||
@@ -63,6 +142,7 @@ function profileFor(root, options) {
 }
 
 async function probe(endpoint, profile, pid) {
+  if (profile?.kind === "docker-desktop" && !await inspectDocker(profile)) return false;
   const { Redis, values, usage } = endpoint;
   const client = openRedis(Redis, values, usage);
   let timer;
@@ -75,10 +155,13 @@ async function probe(endpoint, profile, pid) {
     const field = key => info.match(new RegExp("^" + key + ":(.*)$", "m"))?.[1];
     const [, dir] = await client.config("GET", "dir");
     const [, truncated] = await client.config("GET", "aof-load-truncated");
-    if (!report.pinned || !report.candidate || dir !== profile.data || truncated !== "no" ||
-        field("config_file") !== profile.config || field("executable") !== profile.binary ||
-        Number(field("tcp_port")) !== profile.port || !(Number(field("process_id")) > 0) ||
-        (pid && Number(field("process_id")) !== pid)) throw new Error(invalid);
+    if (!report.pinned || !report.candidate || truncated !== "no") throw new Error(invalid);
+    if (profile.kind === "docker-desktop") {
+      if (dir !== "/data" || Number(field("tcp_port")) !== 6379 ||
+          Number(field("process_id")) !== 1 || !await inspectDocker(profile)) throw new Error(invalid);
+    } else if (dir !== profile.data || field("config_file") !== profile.config ||
+        field("executable") !== profile.binary || Number(field("tcp_port")) !== profile.port ||
+        !(Number(field("process_id")) > 0) || (pid && Number(field("process_id")) !== pid)) throw new Error(invalid);
     return true;
   }
   try {
@@ -113,6 +196,20 @@ async function startRedis(endpoint, signal) {
     server.listen({ host: "127.0.0.1", port: profile.port, exclusive: true }, () => server.close(resolve));
   });
   signal?.throwIfAborted();
+  if (profile.kind === "docker-desktop") {
+    // Recheck the exact container immediately before start. Do not stop or
+    // replace it on failure; an independently authorized start may have raced.
+    if (!await inspectDocker(profile, signal)) {
+      await dockerCommand(profile, ["container", "start", profile.containerId], signal);
+    }
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      if (await probe(endpoint, profile)) return;
+      await delay(200, undefined, { signal });
+    }
+    throw new Error("Managed Docker Redis readiness unverified. Check the approved container; no Coreza services launched.");
+  }
   let child;
   try {
     child = spawn(profile.binary, [profile.config], {
@@ -181,4 +278,4 @@ async function checkAndStartRedis({ signal, ids, overrides = {}, progress = cons
   return result;
 }
 
-module.exports = { checkAndStartRedis, startRedisInstances, startRedis };
+module.exports = { checkAndStartRedis, startRedisInstances, startRedis, verifyDockerContainer, dockerArgs };

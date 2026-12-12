@@ -1,6 +1,12 @@
 // Setup-only provider selection. A failed choice returns to the same wizard
 // stage; neither a missing runtime nor a declined approval chooses a fallback.
 const path = require("node:path");
+const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const { setTimeout: delay } = require("node:timers/promises");
+const { assertPrivateDirectory } = require("./private-files");
+const { freePort, privateText, profileDirectory } = require("./redis-install");
+const { cleanupProvider } = require("./redis-providers");
 const { prepareRedis, RELEASE } = require("./redis-install");
 const managed = require("./managed-redis");
 const { openRedis, inspectRedis, streamIdentity } = require("../coreza-backend/market-stream-service/redis-market.cjs");
@@ -36,7 +42,7 @@ function configuredValues(root, snapshots, updates) {
     return { Redis, values };
   });
 }
-async function verifySelection(setup, snapshots, updates, method, progress) {
+async function verifySelection(setup, snapshots, updates, method, progress, attempt) {
   const targets = configuredValues(setup.projectRoot, snapshots, updates);
   const endpoints = targets.flatMap(({ Redis, values }) => roles.map(usage => {
     const client = openRedis(Redis, values, usage);
@@ -44,13 +50,18 @@ async function verifySelection(setup, snapshots, updates, method, progress) {
   }));
   if (method !== "manual") {
     if (setup.options.noStart) {
-      progress("Redis configured. Startup and live readiness will be checked on the next normal launch.");
+      progress("Redis configured. Startup and live readiness will be checked on the next normal launch.", 3);
       return;
     }
-    progress("Starting the selected Redis instance…");
-    await managed.startRedisInstances.call(setup, endpoints, { signal: setup.ui?.signal, progress });
+    progress("Starting the selected Redis instance…", 3);
+    const context = { ...setup, async startRedis(endpoint, signal) {
+      const child = await managed.startRedis.call(setup, endpoint, signal);
+      if (attempt?.created && child?.pid) attempt.child = child;
+      return child;
+    } };
+    await managed.startRedisInstances.call(context, endpoints, { signal: setup.ui?.signal, progress });
   }
-  progress("Verifying Redis version, authentication, capabilities and shared market stream…");
+  progress("Verifying Redis version, authentication, capabilities and shared market stream…", 4);
   const reports = await Promise.all(endpoints.map(async endpoint => {
     const client = openRedis(endpoint.Redis, endpoint.values, endpoint.usage);
     try {
@@ -67,15 +78,47 @@ async function verifySelection(setup, snapshots, updates, method, progress) {
   if (new Set(streams.map(streamIdentity)).size !== 1) throw new Error("Backend and market-stream must use the same Redis primary and database.");
   if (method !== "manual" && streams.some(r => !r.candidate)) throw new Error("Managed Redis failed durability or ACL verification. Check the installation before continuing.");
   if (streams.some(r => !r.candidate)) progress("Manual Redis is reachable; full durability is unverified. Protected trading remains disabled.");
-  else progress("Redis ready. Version " + streams[0].version + " and required capabilities verified.");
+  else progress("Redis ready. Version " + streams[0].version + " and required capabilities verified.", 5);
 }
+
+// Only records returned by this attempt's provisioning callback can be
+// rolled back. Existing profiles and existing services are never stopped.
+async function rollbackAttempt(root, attempt, progress = () => {}) {
+  const created = attempt.created;
+  if (!created) return;
+  const { dir, profile } = created;
+  if (dir !== profileDirectory(profile.port) || profile.project !== fs.realpathSync(root)) throw new Error("Redis cleanup identity mismatch.");
+  assertPrivateDirectory(dir);
+  const recorded = JSON.parse(privateText(path.join(dir, "profile.json")));
+  if (JSON.stringify(recorded) !== JSON.stringify(profile) || fs.existsSync(path.join(dir, "startup.lock"))) {
+    throw new Error("Redis profile changed during installation; cleanup is unsafe.");
+  }
+  progress("Recovering only resources created by this failed attempt…");
+  if (profile.kind === "docker-desktop" || profile.kind === "wsl") {
+    await cleanupProvider(profile);
+  } else if (attempt.child && attempt.child.exitCode == null && attempt.child.signalCode == null) {
+    const child = attempt.child;
+    child.ref();
+    child.kill("SIGTERM");
+    const deadline = Date.now() + 5000;
+    while (child.exitCode == null && child.signalCode == null && Date.now() < deadline) await delay(100);
+    child.unref();
+    if (child.exitCode == null && child.signalCode == null) throw new Error("New Redis process did not stop.");
+  }
+  if (!await freePort(profile.port)) throw new Error("Redis port is still occupied. Existing or uncertain processes were left unchanged.");
+  // Retain the full failed profile and data for review instead of deleting
+  // persistent state. The normal profile location is now available for retry.
+  fs.renameSync(dir, dir + ".failed-" + randomBytes(8).toString("hex"));
+  progress("Failed installation isolated. Its data was retained; you can choose another method.");
+}
+
 async function configureRedisStage(setup, { prepare = prepareRedis, verify = verifySelection, readSnapshot } = {}) {
   const root = setup.projectRoot;
   const readRuntimeEnv = readSnapshot || require("./backendEnv").readRuntimeEnv;
   const paths = [path.join(root, "coreza-backend", ".env"), path.join(root, "coreza-backend", "market-stream-service", ".env")];
   const ui = setup.ui;
   const interactive = Boolean(ui || (process.stdin.isTTY && process.stdout.isTTY));
-  const progress = message => { console.log(message); ui?.redisProgress(message); };
+  const progress = (message, completed) => { console.log(message); ui?.redisProgress(message, false, completed); };
   const approve = async label => ui ? await ui.ask(label, { kind: "redis-confirm" }) === true :
     interactive && (await setup.ask(label + " Type YES to approve: ")).trim() === "YES";
   let error;
@@ -91,8 +134,9 @@ async function configureRedisStage(setup, { prepare = prepareRedis, verify = ver
       error = "Choose one of the available Redis installation methods.";
       continue;
     }
+    const attempt = {};
     try {
-      ui?.redisProgress("Selected method: " + labels[method], true);
+      ui?.redisProgress("Selected method: " + labels[method], true, 1);
       if (method === "manual") {
         const ready = !interactive || await approve("Install and start Redis 7.4.12 or newer yourself. Configure the Redis URLs in both service .env files if you are not using localhost:6379. Coreza will not install Redis in Manual mode. Confirm Redis is ready for verification.");
         if (!ready) throw new Error("Manual installation was not confirmed. Choose another method or retry when ready.");
@@ -102,23 +146,31 @@ async function configureRedisStage(setup, { prepare = prepareRedis, verify = ver
       progress("Checking existing Redis configuration and selected runtime…");
       const updates = await prepare(root, snapshots[0].values, snapshots[1].values, {
         method, signal: ui?.signal, progress,
+        onCreated: record => { attempt.created = record; },
         chooseDistro: async names => ui ? ui.ask("Choose an existing WSL2 distribution", { kind: "select",
           options: names.map(name => ({ value: name, label: name })), placeholder: "Select a distribution" }) :
           (await setup.ask("Choose an existing WSL2 distribution: " + names.join(", ") + ": ")).trim(),
-        approveInstall: (selected, provider) => approve(approvalText(selected, provider)),
+        approveInstall: async (selected, provider) => {
+          const approved = await approve(approvalText(selected, provider));
+          if (approved) progress("Installation approved.", 2);
+          return approved;
+        },
         approveFresh: () => approve("An existing configured Redis is offline. Confirm the previous workflows and orders have been reconciled, required data preserved and fresh Redis storage approved."),
       });
-      await verify(setup, snapshots, updates, method, progress);
+      progress(method === "manual" ? "Manual configuration selected; no provisioning performed." : "Selected Redis configuration prepared.", 3);
+      await verify(setup, snapshots, updates, method, progress, attempt);
       setup.redisSnapshots = snapshots;
       setup.redisUpdates = updates;
       progress("Redis configuration prepared for both Coreza services.");
       return;
     } catch (err) {
+      let cleanupError;
+      try { await rollbackAttempt(root, attempt, progress); } catch { cleanupError = " Failed installation resources were retained because safe cleanup could not be confirmed. Reconcile them before retrying."; }
       ui?.signal.throwIfAborted();
-      error = safeError(err);
+      error = safeError(err) + (cleanupError || "");
       if (!interactive) throw new Error(error);
       // Keep the same step and prompt for a different choice or retry.
     }
   }
 }
-module.exports = { configureRedisStage, methods, approvalText, verifySelection, safeError };
+module.exports = { configureRedisStage, methods, approvalText, verifySelection, safeError, rollbackAttempt };

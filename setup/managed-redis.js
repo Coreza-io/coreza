@@ -107,7 +107,7 @@ async function probe(endpoint, profile, pid) {
       // The authenticated socket must use the approved ACL file and password.
       // Candidate checks alone also accept an unauthenticated test server.
       const [, aclFile] = await client.config("GET", "aclfile");
-      if (normalize(aclFile) !== normalize(profile.acl)) throw identityError("Redis ACL file path mismatch");
+      if (!normalize(aclFile) || normalize(aclFile) !== normalize(profile.acl)) throw identityError("Redis ACL file path mismatch");
       const user = await client.acl("GETUSER", "default");
       verifyManagedAcl(user, endpoint.options.password);
       const socket = client.connector?.stream;
@@ -168,9 +168,12 @@ async function startRedis(endpoint, signal) {
       cwd: profile.dir, shell: false, detached: true, stdio: "ignore", windowsHide: true, env: envForRedis(),
     });
   } catch { throw new Error("Unable to start the approved Redis executable."); }
-  let exited = false;
-  child.once("error", () => { exited = true; });
-  child.once("exit", () => { exited = true; });
+  let exited = false, exitReason;
+  child.once("error", () => { exited = true; exitReason = "process launch error"; });
+  child.once("exit", (code, signal) => {
+    exited = true;
+    exitReason = Number.isInteger(code) ? "exit code " + code : signal === "SIGTERM" || signal === "SIGKILL" ? signal : "process exited";
+  });
   child.unref();
   const deadline = Date.now() + (process.platform === "win32" ? 30000 : 15000);
   try {
@@ -178,7 +181,7 @@ async function startRedis(endpoint, signal) {
       await delay(200, undefined, { signal });
       if (!exited && await probe(endpoint, profile, child.pid) && !exited) return child;
     }
-    throw new Error("Managed Redis startup failed or timed out. Check the private configuration and persistence.");
+    throw new Error("Managed Redis startup " + (exitReason ? "failed (" + exitReason + ")" : "timed out") + ". Check the private configuration and persistence.");
   } catch (error) {
     // Foreground-only configuration. Never signal a PID obtained from a listener or lock file.
     if (child.pid && !exited) {

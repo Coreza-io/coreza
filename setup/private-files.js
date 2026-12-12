@@ -15,6 +15,9 @@ function runPrivateFileScript(file, script) {
 }
 
 function assertPrivateSetupFile(file, stat) {
+  if (path.basename(file) === ".env.setup.local" && (!stat.isFile() || stat.nlink !== 1n)) {
+    throw new Error("The setup credential file must be a regular file with no other hard links.");
+  }
   const isPrivate = windows ? runPrivateFileScript(file, `
     $ErrorActionPreference = 'Stop'
     $item = Get-Item -LiteralPath $env:COREZA_SETUP_PRIVATE_TEMP -Force
@@ -46,6 +49,7 @@ function repairPrivateSetupFile(file, stat, fd) {
   }
 
   const fail = () => new Error("Could not restrict .env.setup.local to your account automatically. Verify its ownership and permissions, then rerun setup.");
+  if (fd === undefined) throw fail();
   if (windows) {
     const repaired = runPrivateFileScript(file, `
       $ErrorActionPreference = 'Stop'
@@ -54,7 +58,7 @@ function repairPrivateSetupFile(file, stat, fd) {
       $sidType = [System.Security.Principal.SecurityIdentifier]
       $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
       # Operate on an open handle and deny deletion while changing the DACL.
-      $rights = [System.Security.AccessControl.FileSystemRights]::ReadPermissions -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+      $rights = [System.Security.AccessControl.FileSystemRights]::Read -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor [System.Security.AccessControl.FileSystemRights]::Synchronize
       $handle = [System.IO.FileStream]::new($item.FullName, [System.IO.FileMode]::Open, $rights, [System.IO.FileShare]::ReadWrite, 4096, [System.IO.FileOptions]::None)
       try {
         $old = $handle.GetAccessControl()
@@ -71,7 +75,7 @@ function repairPrivateSetupFile(file, stat, fd) {
     `);
     if (!repaired) throw fail();
   } else {
-    if (stat.uid !== BigInt(process.getuid()) || fd === undefined) throw fail();
+    if (stat.uid !== BigInt(process.getuid())) throw fail();
     try { fs.fchmodSync(fd, 0o600); } catch { throw fail(); }
   }
   const updated = fs.fstatSync(fd, { bigint: true });
@@ -155,7 +159,8 @@ function readFileSnapshot(file, beforeRead, maxBytes) {
     if (!opened.isFile() || deviceMismatch || stat.ino !== opened.ino) {
       throw new Error("A setup file changed while it was being opened.");
     }
-    opened = beforeRead?.(file, opened, fd) ?? opened;
+    const checked = beforeRead?.(file, opened, fd);
+    if (checked && typeof checked.isFile === "function") opened = checked;
     if (maxBytes !== undefined) {
       const bytes = Buffer.alloc(maxBytes + 1);
       let length = 0;

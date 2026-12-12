@@ -1,6 +1,6 @@
 # L1A-0V — Redis modernization, durable OMS feasibility and storage validation
 
-**Status:** revised, streamlined upgrade-first plan (Dec 12, 2026). Redis-first is the provisional implementation architecture, not production storage approval. Port 6380 is unrelated to Coreza and strictly excluded.
+**Status:** revised, streamlined upgrade-first plan (Dec 12, 2026). Redis-first is the provisional implementation architecture, not production storage approval.
 **Target:** dev. **Parents:** [L1 reliability plan](live-market-l1-event-ownership-and-order-reliability.md) and [PR #1062 review remediation](live-market-l1a-pr1062-review-fixes.md). This separate work package delivers the minimum Redis upgrade and basic readiness gate now (F4). The full F1/R5 evidence gate moves to L1 integration/acceptance, using actual implementation rather than a standalone OMS prototype. It does not replace L1A/B/C or approve protected trading.
 **Objective:** retain Coreza's current Redis-first, in-memory execution and asynchronous Supabase architecture if a modern Redis deployment can satisfy event and financial ledger safety and performance. Implement Redis provisionally for BOTH event ledger and OMS behind inactive protected-path gates, with Supabase asynchronous for history/audit. Evaluate hybrid or PostgreSQL only if actual Redis implementation cannot meet required safety, supported topology or performance. Do not implement multiple candidate production stores in parallel.
 **Scope now:** supported Redis upgrade, configuration/startup, canonical stream endpoint, safe migration and minimal isolated durability smoke test. **Deferred:** comprehensive integrated performance/fault fixtures and final storage decision at L1 acceptance. No real-money orders, automatic live migration, new paid infrastructure, mandatory Docker install, schema change or protected trading enablement authorized by this plan. Keep manual/editor/scheduled/backtest behavior and existing LOG_LEVEL semantics. Do not implement a second production accounting engine.
@@ -9,24 +9,24 @@
 
 User-provided local Windows audit, Dec 12 2026 (sanitized; no credentials or machine-specific paths committed):
 
-| Observation | Port 6379 (configured Coreza) | Port 6380 (unrelated service; out of scope) |
-|---|---|---|
-| Server | Redis 5.0.14.1, standalone | Redis 5.0.14.1, standalone |
-| Startup | Detached process, --port only, no config file | Auto-start Windows service with config file |
-| AOF | Disabled | Disabled |
-| RDB schedule | Empty / disabled | 900 1; 300 10; 60 10000 |
-| XAUTOCLAIM / WAITAOF | Both absent (COMMAND INFO nil) | Both absent |
-| Binding | All IPv4/IPv6 interfaces | IPv4 loopback |
-| Replicas | 0 observed | Not inspected |
-| Eviction / memory cap | noeviction; maxmemory 0 | Not inspected |
+| Observation | Configured Coreza Redis (historical audit) |
+|---|---|
+| Server | Redis 5.0.14.1, standalone |
+| Startup | Detached process, --port only, no config file |
+| AOF | Disabled |
+| RDB schedule | Empty / disabled |
+| XAUTOCLAIM / WAITAOF | Both absent (COMMAND INFO nil) |
+| Binding | All IPv4/IPv6 interfaces |
+| Replicas | 0 observed |
+| Eviction / memory cap | noeviction; maxmemory 0 |
 
-Both backend and market-stream .env files specify localhost:6379 for REDIS_URL, REDIS_QUEUE_URL and REDIS_CACHE_URL; actual running process overrides and connection identity not yet verified. **The user confirmed that port 6380 is unrelated to Coreza.** Its historical read-only audit is retained for context only, not as a candidate for Coreza or a reason to change that service. No additional inspection of its keys, clients, data or configuration is needed. Port 6379 is the only existing local instance in Coreza migration scope, subject to verified effective connection and ownership. No external reachability/authentication or existing persistence files verified for 6379. AOF last-write status ok while AOF disabled is not durability evidence. Coreza's current 6379 instance fails the proposed OMS gate; no actual loss incident established.
+Both services originally selected the same local Redis endpoint. Effective connection identity and actual persistence must be verified before migration. AOF last-write status ok while AOF is disabled is not durability evidence. The historical instance fails the proposed OMS gate; no actual loss incident was established.
 
 Reopened dev sources for this plan (pin exact dev commit before each implementation PR):
 - [setup/setup.js](../../setup/setup.js) checkAndStartRedis accepts a version-looking binary, starts detached redis-server with --port 6379 only, and directs Windows users to an old native port. It does not prove connected server version or persistence and can attempt startup despite another process occupying port.
 - [setup/service-startup.js](../../setup/service-startup.js) redisOptions and verifyRedis resolve queue/cache per service (URL/Sentinel/TLS), then check PING. Startup success is not a ledger capability check. Reuse current launcher, env preservation and service-lock contracts.
 - [docker-compose.yml](../../docker-compose.yml): Redis 7 floating tag, separate queue (no AOF/RDB, allkeys-lru, 256 MiB) and cache (AOF, volatile-lru, 512 MiB, volume). Producer appends via cache; runner uses dedicated queue connection. This is a real split-topology risk. [render.yaml](../../render.yaml) points queue/cache to one managed service, but actual capabilities unknown.
-- Backend and market-service use existing ioredis; no new runtime dependency needed for prototype. Current runner attempts XAUTOCLAIM and tolerates failure; legacy Redis 5 has no such command. Current history TTL/trim, order cache TTL and GET/SET intent are independent correctness gaps: changing Redis config alone cannot implement L1.
+- Backend and market-service use existing ioredis; no new runtime dependency needed for prototype. Current runner attempts XAUTOCLAIM and tolerates failure; historical Redis 5 has no such command. Current history TTL/trim, order cache TTL and GET/SET intent are independent correctness gaps: changing Redis config alone cannot implement L1.
 - L0 v2 reference means: run-create 1.626 ms, outcome 3.050 ms, ACK 1.466 ms, background SQL batch 125.11 ms, gateway/eligible-bar to order-intent selection 9.67 ms (6 observations). These are not durable-write or individual RPC measurements. No performance guarantee follows.
 
 ## 2. V0 — proposed failure model and deployment contract
@@ -40,9 +40,9 @@ Separate pre-admission market delivery loss (including Pub/Sub disconnects) from
 ## 3. V1 — immediate upgrade PR and minimum readiness gate
 
 ### V1.1 Supported version and Windows/Linux/macOS paths
-- Require a maintained, pinned Redis release with required capabilities for protected mode; Redis >=7.2 is the proposed feature floor, not a recommendation to install an unsupported minor. Confirm XAUTOCLAIM (6.2+) including deleted-ID response shape (7+), WAITAOF (7.2+), streams, Lua/transactions, ACL and persistence behavior on actual server. Capability and topology checks are mandatory even when reported version passes.
-- Windows: prefer an official Redis container with persistent volume when an approved existing Docker runtime is available, or a maintained Linux Redis inside explicitly supported WSL2. Document Windows host/WSL endpoint, automatic startup and persistent storage behavior. Native compatible implementations require separate version, command, persistence and licensing validation; do not silently install an old native port, paid server, Docker Desktop or WSL feature. Offer clear manual prerequisites/external endpoint option; do not assume admin rights, internet or virtualization. Linux/macOS use supported official packages/containers, pin release and verify package/image provenance. Check actual server, not redis-cli or PATH binary alone.
-- New setup: reuse a healthy compatible configured endpoint; only start a managed local instance if explicitly selected/owned and port free. No second detached process on every setup/start. Discover Windows services and listening endpoints only as needed to verify Coreza-owned resources and port conflicts; do not stop/overwrite arbitrary Redis processes. On this installation, the unrelated auto-start Redis service on 6380 (including its process, service registration, config, persistence files and data) is explicitly excluded. Do not select it as a fallback, reuse it, migrate it, benchmark it, restart it, reconfigure it, change its startup mode or uninstall it. Match ownership by verified endpoint and process/container identity, not by service or executable name alone; do not run global redis-server process kills or shared package removal that would disrupt the unrelated service. Reuse existing VS Code/terminal startup behavior.
+- Require a maintained, pinned Redis release with required capabilities for protected mode; Redis >=7.4.12 is the proposed feature floor, not a recommendation to install an unsupported minor. Confirm XAUTOCLAIM (6.2+) including deleted-ID response shape (7+), WAITAOF (7.2+), streams, Lua/transactions, ACL and persistence behavior on actual server. Capability and topology checks are mandatory even when reported version passes.
+- Windows: use native installation from a checksum-pinned community build if no compatible binary is present; the build requires command, persistence, licensing and recovery qualification. Linux/macOS reuse supported installed native packages. Check the actual server, not redis-cli or PATH alone.
+- New setup: reuse a healthy compatible configured endpoint, otherwise provision a native managed installation on the configured port after ownership and migration checks. Do not stop or overwrite arbitrary processes or shared packages. Reuse existing VS Code/terminal startup behavior.
 - Persist explicit managed configuration and data path outside source checkout, with restrictive permissions, loopback-only local bind, protected mode, appropriate auth/ACL and TLS for remote endpoints. Docker host ports loopback-only if exposed; no secrets in command line, repo or logs. Retain installer env merge/encryption-key preservation and existing cloud/Sentinel settings. Never CONFIG SET/REWRITE remote or pre-existing server automatically.
 - Use AOF enabled, appendfsync always as the initial conservative local candidate (not a final performance decision), noeviction for critical authority and a persistent data volume. AOF everysec with explicit verified WAITAOF may be evaluated later on actual L1 implementation. Define bounded count/byte/age and memory/disk headroom; Set bounded memory only after sizing; no arbitrary fixed production quota. Reserve recovery capacity; pause admission before OOM/disk full. Separate eviction-eligible cache logically or physically from critical records; Redis logical DBs do not isolate eviction or process memory. No new paid infrastructure; reuse existing server only if safe.
 
@@ -59,12 +59,12 @@ One focused upgrade PR targeting dev, separate from #1062. Reuse available compa
 
 | Check | Minimum pass evidence |
 |---|---|
-| Modern server | Maintained pinned Redis >=7.2 and actual XAUTOCLAIM / WAITAOF capability on intended instance |
+| Modern server | Maintained pinned Redis >=7.4.12 and actual XAUTOCLAIM / WAITAOF capability on intended instance |
 | Persistence | AOF enabled, appendfsync always (initial candidate), noeviction, persistent writable volume, healthy AOF state; no automatic failover assumption |
 | Basic recovery | On a separate harness-owned disposable Redis, write uniquely identified synthetic records and confirm required local durability; abrupt process kill and restart on same volume; exact records/digests restored, stream/group pending state and fence/intent sentinel retained |
 | Uncertain durability | Failed/insufficient confirmation or disconnect is not a success; smoke fixture fails closed; no live broker or new production OMS required |
 | Transport | Backend and market service resolve same intended stream endpoint/DB; bounded isolated write/read/group/ACK challenge, no routing to unrelated service |
-| Compatibility | Setup/start/reinstall, occupied port and existing config preservation; legacy behavior smoke checks; port 6380 remains running and unchanged |
+| Compatibility | Setup/start/reinstall, occupied port and existing config preservation; minimum version rejection tests; unrelated listeners unchanged |
 | Cutover | Only if explicitly authorized; reconcile active trading and preserve required state per V4; no automated destructive migration |
 
 The smoke test can use a small standalone Node/ioredis fixture with a handful of synthetic records and a disposable server, not a new ledger/OMS prototype. Record version, configuration, identities, fault method, exact readback, and pass/fail/unknown. An isolated abrupt process restart is necessary but not proof of power-loss, financial invariants or complete OMS durability. If an upgrade/check cannot be performed in the target environment, report the blocker; do not claim completion. Contract and pure identity work may proceed in parallel, but the provisional protected Redis integration requires the minimum gate and reviewed contract. No production protected activation.
@@ -78,7 +78,7 @@ The smoke test can use a small standalone Node/ioredis fixture with a handful of
 - `docs/plans/evidence/live-ledger/` — sanitized report template; keep raw local logs/private data outside Git.
 - Optional disposable compose profile and PostgreSQL fixture using separately approved test database/schema; no production schema or Supabase service-role secret in fixtures.
 
-Safety: default mock/synthetic mode; require explicit disposable endpoint and unique test namespace. Verify test server identity and harness ownership before any kill/restart/config mutation/disk-full test. Never accept current Coreza port 6379 or unrelated port 6380 as test targets (6380 is excluded even from non-destructive benchmark workloads); use isolated ephemeral/random ports/containers, separate volumes and constrained resources. No real brokerage credentials/API calls, no production DB writes, FLUSHALL/FLUSHDB or destructive commands against user endpoints. On cleanup remove only harness-owned resources, preserve evidence on failure. Refuse if endpoint cannot be proven disposable. No setup auto-upgrade during benchmark.
+Safety: require an isolated disposable endpoint, unique namespace and verified harness ownership before kill/restart/config mutation/disk-full tests. Never target an existing user endpoint, broker or production database. Remove only harness-owned resources; preserve evidence on failure.
 
 ### V2.1 Test candidates and durability barriers
 | Candidate | Purpose |
@@ -141,13 +141,13 @@ Run these tests incrementally as the corresponding L1 slices are implemented and
 
 ## 6. V4 — safe migration and rollback (now, only when explicitly authorized)
 
-Do not touch the existing Coreza port 6379 during isolated validation. Port 6380 is an unrelated service confirmed by the user and is permanently outside this project's migration, backup, benchmark and rollback scope. First establish actual Coreza connections, services/clients, active workflows, open/pending/unknown orders, portfolio/fill backlog, stream PEL/unread entries, run-sync pending records, persistent/ephemeral variable state, BullMQ active/delayed jobs, cache and history keys on the verified Coreza authority only. Record only the Coreza process ownership, endpoint, configuration and data path without credentials. Do not inspect/export/migrate data from 6380; do not change its service or shared executable installation. If a candidate upgrade would affect the shared Windows Redis package or unrelated service, choose an independent side-by-side deployment or stop for operator review.
+Before migration establish actual Coreza connections, services, active workflows, orders, fills, stream backlog, variables, jobs, history and required TTLs on the verified authority only. Do not modify unrelated services or shared packages.
 
-1. Install candidate side-by-side using approved deployment method and unused endpoint (e.g. isolated port 6381 if confirmed free), explicit config/volume and loopback. Perform the minimum recovery smoke test on a separate disposable instance, not the migration target; comprehensive benchmarks are deferred.
+1. Install candidate side-by-side using approved deployment method and unused endpoint (if a separate migration target is approved), explicit config/volume and loopback. Perform the minimum recovery smoke test on a separate disposable instance, not the migration target; comprehensive benchmarks are deferred.
 2. Before real cutover, authorized maintenance: pause new strategies/admissions, reconcile actual broker open orders/positions/fills and outstanding effects; drain or preserve pending streams/jobs/history, and honor variable activation interruption rules. Do not cancel broker-held protection automatically. If uncertainty remains, stop cutover and surface recovery state.
 3. Create verified backup/export of needed live Redis state while old authority still accessible; old 6379 has no automatic persistence, so do not restart to create backup. Choose supported version-compatible backup/restore or typed migration after testing in disposable environment; no blind copy of old Windows files or all TTL/cache keys, no live dual writers. Inventory key types, TTL semantics, consumer groups/PEL, jobs, counts/identities, encryption/secret handling. Quiesce writers for final consistent snapshot; verify restore and exact required data independently. Any deliberate omission needs operator approval and documented recovery. Do not overwrite target/old volumes.
 4. Switch both services' effective stream/queue/cache endpoints consistently as appropriate, using existing env merge/launcher and redacted backups; verify target identity, capabilities, group continuity and health, preserve old endpoint for rollback. No silent generation relabeling or replay of stale market signals. Start with no protected trading; validate legacy runtime separately with paper/mock only.
-5. Rollback only after stopping new writers and reconciling any state/effects created on new authority; never point back to stale old Redis to resume orders. Preserve both evidence sets, unknown orders and new pending histories; allow retirement of the verified old Coreza 6379 process only with explicit approval. Never retire or alter the unrelated 6380 service, and never delete/uninstall a shared Redis package or data automatically. Provide Windows, Linux, Docker and external endpoint runbooks.
+5. Roll back only after stopping new writers and reconciling changes and effects since cutover. Never point back to stale Redis to resume orders. Preserve evidence and retire only verified Coreza-owned resources with approval.
 6. Protected rollout is a later L1 gate, not installer success. New install may use modern verified transport, but protected OMS stays disabled until full L1 implementation, account policy and fault acceptance.
 
 ## 7. V5 — final authority decision at L1 acceptance (deferred)
@@ -184,10 +184,10 @@ Decision order: (1) approve the provisionally implemented enhanced Redis-first e
 
 This sequencing supersedes earlier pre-implementation comprehensive benchmark/authority signoff gates. A reviewed **provisional** Redis-first decision plus V1 minimum readiness allows isolated/inactive L1 implementation, including actual ledger code, without waiting for V5. Do not activate protected live/paper trading or mutate production ledger schema before final acceptance/explicit approval. No separate OMS prototype, mandatory PostgreSQL comparison or million-event benchmark is required to begin L1. Large load tests are required only to validate the supported capacity being claimed. If Redis fails, stop protected rollout and revisit design; no silent safety relaxation.
 
-Keep implementation PRs reviewable; the immediate modernization PR may be split only if necessary. Test installer/launcher on supported platforms, fresh/reinstall, occupied port, unrelated Redis service on 6380 left running and unchanged, legacy Coreza service, remote endpoint, auth/ACL, process overrides, unavailable commands, no Docker/admin privileges and preserved env/encryption key. Use build/typecheck and focused regression tests for implementation PRs; disclose any skipped. L0 diagnostic flag remains LOG_LEVEL; no new logging flag.
+Keep implementation PRs reviewable. Test native installation, reinstall, occupied ports, existing state preservation, remote endpoints, auth/ACL, overrides, unavailable commands and preserved env/encryption key. Run typechecks and focused regression tests; disclose skipped validation.
 
 ## 9. References and status
 
 Official Redis references for implementation review: [Windows/Docker installation](https://redis.io/docs/latest/install/install-redis/install-redis-on-windows/), [persistence](https://redis.io/docs/latest/manual/persistence/), [XAUTOCLAIM](https://redis.io/docs/latest/commands/XAUTOCLAIM/), [WAITAOF](https://redis.io/docs/latest/commands/waitaof/), [Cluster limitations](https://redis.io/docs/latest/management/scaling/). Recheck release support, license and actual server command semantics before selecting a distribution.
 
-This documentation commit records the supplied local audit and reviewed dev source, proposed work and acceptance criteria. No Redis installation, config mutation, process stop/restart, benchmark, fault test, schema migration, source code change or PR merge performed. Actual deployment, minimum readiness smoke evidence, migration artifacts and supported failure model approval remain outstanding. PostgreSQL capability/latency comparison is deferred unless fallback evaluation is needed. Coreza's current 6379 instance must remain untouched until a safe cutover is explicitly authorized. Port 6380 is unrelated and must remain untouched throughout installation, validation, migration, rollback and cleanup; it is not eligible for Coreza cutover or retirement.
+This historical plan records a local audit and proposed work. Actual deployment and integrated readiness remain separate approval gates; PostgreSQL comparison is deferred unless fallback evaluation is needed.

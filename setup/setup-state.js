@@ -60,31 +60,76 @@ function writeSetupState(root, previous, state) {
   return readSetupState(root);
 }
 
+// A dead PID is not enough: npm, CLI or other child work can survive
+// the installer. Only recover a lock explicitly recorded as quiescent.
 function acquireSetupLock(root) {
   const file = path.join(root, lockName);
-  const busy = "Setup is already running or was interrupted. Remove .coreza-setup.lock only after confirming setup has stopped.";
-  if (fs.existsSync(file)) throw new Error(busy);
-  const owner = JSON.stringify({ pid: process.pid, nonce: randomUUID() });
-  let fd;
-  try {
-    fd = openPrivateTemp(file);
-  } catch (error) {
-    if (fs.existsSync(file)) throw new Error(busy);
-    throw error;
-  }
-  try {
-    fs.writeFileSync(fd, owner);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  return () => {
-    const stat = fs.lstatSync(file, { bigint: true });
-    if (!stat.isFile()) throw new Error(busy);
-    assertPrivateSetupFile(file, stat);
-    if (fs.readFileSync(file, "utf8") !== owner) throw new Error(busy);
-    fs.unlinkSync(file);
+  const recovery = file + ".recovery";
+  const busy = "Setup is already running or was interrupted with unconfirmed work. Remove .coreza-setup.lock only after confirming setup and its child processes have stopped.";
+  const { readFileSnapshot, syncParentDirectory } = require("./private-files");
+  const snapshot = target => readFileSnapshot(target, (name, stat) => {
+    if (!stat.isFile() || stat.nlink !== 1n) throw new Error(busy);
+    assertPrivateSetupFile(name, stat);
+  }, 4096);
+  const exists = target => {
+    try { fs.lstatSync(target); return true; }
+    catch (error) { if (error.code === "ENOENT") return false; throw error; }
   };
+  const dead = pid => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { return error.code === "ESRCH"; }
+  };
+  if (exists(recovery)) throw new Error("Setup lock recovery is already running or interrupted. Confirm all setup processes have stopped before removing .coreza-setup.lock.recovery.");
+  if (exists(file)) {
+    // Serialize stale-lock recovery. Never unlink an active or ambiguous lock,
+    // even if it is old. Legacy locks have no reliable child-work state.
+    let guard;
+    try { guard = openPrivateTemp(recovery); }
+    catch { throw new Error(busy); }
+    try {
+      const old = snapshot(file);
+      let owner;
+      try { owner = JSON.parse(old.contents); } catch { throw new Error(busy); }
+      if (owner?.version !== 2 || owner.phase !== "quiescent" ||
+          !Number.isInteger(owner.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff ||
+          !/^[a-f0-9-]{36}$/.test(owner.nonce ?? "") || !dead(owner.pid)) throw new Error(busy);
+      const current = snapshot(file);
+      if (!current.stat || current.contents !== old.contents || current.stat.ino !== old.stat.ino ||
+          current.stat.dev !== old.stat.dev || !dead(owner.pid)) throw new Error(busy);
+      fs.unlinkSync(file);
+      syncParentDirectory(file);
+      console.log("Recovered a stale, quiescent setup lock.");
+    } finally {
+      fs.closeSync(guard);
+      fs.unlinkSync(recovery);
+    }
+  }
+  const identity = { version: 2, pid: process.pid, nonce: randomUUID() };
+  let owner = JSON.stringify({ ...identity, phase: "quiescent" });
+  let fd;
+  try { fd = openPrivateTemp(file); }
+  catch (error) { if (exists(file)) throw new Error(busy); throw error; }
+  try { fs.writeFileSync(fd, owner); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  const check = () => {
+    const current = snapshot(file);
+    if (!current.stat || current.contents !== owner) throw new Error(busy);
+    return current;
+  };
+  const release = () => {
+    check();
+    fs.unlinkSync(file);
+    syncParentDirectory(file);
+  };
+  release.markPhase = phase => {
+    if (!["quiescent", "work"].includes(phase)) throw new Error("Invalid setup lock phase.");
+    const previous = check();
+    const next = JSON.stringify({ ...identity, phase });
+    const { publishPrivateEnv } = require("./backendEnv");
+    publishPrivateEnv(file, previous, next, { beforeRead: assertPrivateSetupFile });
+    owner = next;
+  };
+  return release;
 }
 
 function requiresArchiveContract(values, env = process.env) {

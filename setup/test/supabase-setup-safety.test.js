@@ -511,10 +511,14 @@ test("editor bridge creates exactly two terminals in the originating window and 
   await wrong.scan();
   assert.equal(launches.length, 0);
   assert.equal(prompts, 0);
+  vscode.workspace.isTrusted = false;
+  await startBridge(context, vscode, { poll: false, getParents: async () => [terminalPid] }).scan();
+  assert.equal(launches.length, 0);
+  vscode.workspace.isTrusted = true;
   const right = startBridge(context, vscode, { poll: false, getParents: async () => [terminalPid] });
   await right.scan();
   await right.scan();
-  assert.equal(prompts, 1);
+  assert.equal(prompts, 0);
   assert.deepEqual(launches.map(item => item.name), ["Coreza Backend", "Coreza Market Stream"]);
   assert.deepEqual(launches.map(item => item.shellArgs.slice(-2)), [["--requested-service", "backend"], ["--requested-service", "market-stream"]]);
   assert.ok(launches.every(item => item.strictEnv && item.cwd === root));
@@ -523,7 +527,7 @@ test("editor bridge creates exactly two terminals in the originating window and 
   assert.equal(launches.length, 2);
 });
 
-test("editor bridge does not create terminals after the launch batch is cancelled during approval", async t => {
+test("editor bridge does not create terminals after launch batch cancellation during ancestry verification", async t => {
   const { startBridge } = require("../vscode-bridge/extension");
   const { queueRequests, clearRequests } = require("../service-startup");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-editor-cancel-"));
@@ -537,10 +541,10 @@ test("editor bridge does not create terminals after the launch batch is cancelle
   const context = { subscriptions: [], workspaceState: { get: () => undefined, update: async () => assert.fail("Cancelled request must not persist approval") } };
   const vscode = { env: {}, workspace: { isTrusted: true, workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }] },
     window: { terminals: [{ processId: Promise.resolve(terminalPid) }],
-      showWarningMessage: async () => { clearRequests(root, record); return "Allow this workspace"; },
+      showWarningMessage: async () => assert.fail("No approval prompt expected"),
       createTerminal: () => assert.fail("Cancelled request must not create terminal") },
     commands: { registerCommand: () => ({ dispose() {} }) } };
-  await startBridge(context, vscode, { poll: false, getParents: async () => [terminalPid] }).scan();
+  await startBridge(context, vscode, { poll: false, getParents: async () => { clearRequests(root, record); return [terminalPid]; } }).scan();
 });
 
 
@@ -910,4 +914,70 @@ test("master key policy accepts 32 through 96 decoded bytes with strict Base64 a
     assert.equal(validMasterKey(key), false);
     assert.equal(verifyCredentialKey([], key), false);
   }
+});
+
+
+test("setup lock recovers only a dead quiescent owner, never active or uncertain work", t => {
+  const { acquireSetupLock } = require("../setup-state");
+  const { openPrivateTemp } = require("../private-files");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-setup-lock-recovery-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, ".coreza-setup.lock");
+  const lock = acquireSetupLock(root);
+  assert.throws(() => acquireSetupLock(root), /already running/);
+  lock.markPhase("work");
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).phase, "work");
+  lock.markPhase("quiescent");
+  lock();
+  const deadPid = 2147483647;
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid === deadPid && signal === 0) throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    return realKill(pid, signal);
+  });
+  function write(owner) {
+    const fd = openPrivateTemp(file);
+    try { fs.writeFileSync(fd, JSON.stringify(owner)); } finally { fs.closeSync(fd); }
+  }
+  for (const owner of [
+    { pid: deadPid, nonce: randomUUID() },
+    { version: 2, pid: deadPid, nonce: randomUUID(), phase: "work" },
+    { version: 2, pid: process.pid, nonce: randomUUID(), phase: "quiescent" },
+  ]) {
+    write(owner);
+    assert.throws(() => acquireSetupLock(root), /already running/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), owner);
+    fs.unlinkSync(file);
+  }
+  write({ version: 2, pid: deadPid, nonce: randomUUID(), phase: "quiescent" });
+  const recovered = acquireSetupLock(root);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pid, process.pid);
+  recovered();
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(file + ".recovery"), false);
+});
+
+
+test("dependency install treats a cleanup permission warning with exit zero as nonfatal", async () => {
+  const CorezaSetup = require("../setup");
+  const setup = new CorezaSetup();
+  let calls = 0;
+  setup.runNpmWithCacheRetry = async () => {
+    calls++;
+    return { code: 0, cleanupPermissionWarning: true, permissionError: false };
+  };
+  await setup.installDependencies();
+  assert.equal(calls, 3);
+});
+
+test("fatal Windows npm permission failure retries only once and still fails closed", { skip: process.platform !== "win32" }, async () => {
+  const CorezaSetup = require("../setup");
+  const setup = new CorezaSetup();
+  let calls = 0;
+  setup.runNpmWithCacheRetry = async () => {
+    calls++;
+    return { code: 1, permissionError: true };
+  };
+  await assert.rejects(setup.installDependencies(), /Dependency installation failed for frontend.*Close running Coreza services/);
+  assert.equal(calls, 2);
 });

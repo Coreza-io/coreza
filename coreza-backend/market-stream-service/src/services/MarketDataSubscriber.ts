@@ -986,10 +986,9 @@ export class MarketDataSubscriber {
     registration: WorkflowRegistration,
     event: CorezaMarketEvent,
   ): void {
-    // Only explicit activations share a queue across ordering domains.
     if (registration.deliveryPaused) return;
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
-    const queueKey = registration.activationId ? workflowId : `${workflowId}:${domain}`;
+    const queueKey = `${workflowId}:${domain}`;
     const enqueueAt = Date.now();
     const queuedAt = registration.isLive ? timingNow() : 0;
     if (LIVE_TIMING_ENABLED && registration.isLive) {
@@ -1091,15 +1090,6 @@ export class MarketDataSubscriber {
     return this.registrations.get(workflowId);
   }
 
-  async canDeliver(userId: string, workflowId: string, activationId: string): Promise<boolean> {
-    // Wait for the in-flight append to settle, including a lost success reply.
-    await this.deliveryQueues.get(workflowId);
-    const current = this.registrations.get(workflowId);
-    return !!current?.isLive && !!activationId && current.activationId === activationId &&
-      this.redisSub?.status === "ready" && current.userId === userId && !current.deliveryPaused && current.generation === marketGeneration() &&
-      current.marketRoute === marketStreamRoute();
-  }
-
   private async appendToWorkflowStream(
     queueKey: string,
     streamKey: string,
@@ -1142,7 +1132,7 @@ export class MarketDataSubscriber {
     enqueueAt: number,
   ): Promise<void> {
     const domain = event._orderingDomain || `${event.source}:${event.type}`;
-    const queueKey = registration.activationId ? workflowId : `${workflowId}:${domain}`;
+    const queueKey = `${workflowId}:${domain}`;
     const testListener = registration.testListener;
     const deliveryId = testListener ? `${workflowId}:${testListener.registrationId}` : workflowId;
     const streamKey = RedisKeys.strategyStream(registration.userId, deliveryId);
@@ -1252,7 +1242,7 @@ export class MarketDataSubscriber {
       if (registration.isLive) countLive("delivery", "error");
       if (registration.activationId) {
         registration.deliveryPaused = true;
-        process.stderr.write("Live workflow delivery interrupted. Reconcile the stream before reactivation.\n");
+        process.stderr.write("Live producer delivery interrupted. Stop and reconcile the affected workflow; coordinated recovery is not implemented.\n");
         const release = await this.lockRegistration(workflowId);
         try {
           if (this.registrations.get(workflowId) === registration) await this.persistRegistration(registration);

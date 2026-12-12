@@ -53,6 +53,10 @@ class CorezaSetup {
       this.ui?.progress(1, "Prerequisites checked.", 1);
       await this.installDependencies();
       this.ui?.signal.throwIfAborted();
+      if (!this.options.replaceToken && !this.options.replacePassword) {
+        await require("./redis-stage").configureRedisStage(this);
+        this.ui?.signal.throwIfAborted();
+      }
       this.ui?.progress(2, "Preparing Supabase authentication…");
       this.installation = readSetupState(this.projectRoot);
       this.provisioning = readProvisioning(this.projectRoot);
@@ -72,22 +76,6 @@ class CorezaSetup {
       await verifier.verifyKeys();
       await this.verifyProjectEncryption(this.config.projectId, initialState);
       releaseLock.markPhase("work");
-      // Provision Redis during installation only, before publishing the runtime
-      // environment. Credential-only maintenance must not replace Redis state.
-      if (!this.options.replaceToken && !this.options.replacePassword) {
-        this.ui?.progress(5, "Checking and configuring Redis…");
-        this.redisUpdates = await require("./redis-install").prepareRedis(
-          this.projectRoot, this.backendEnvSnapshot?.values ?? {}, this.streamEnvSnapshot?.values ?? {}, {
-            signal: this.ui?.signal,
-            progress: message => { console.log(message); this.ui?.progress(5, message); },
-            approveFresh: async () => {
-              const label = "The configured local Redis is offline. Confirm the old workflows and orders are reconciled, required data preserved, and a fresh Redis installation on the configured port is approved.";
-              if (this.ui) return await this.ui.ask(label, { kind: "confirm" }) === true;
-              if (!process.stdin.isTTY) return false;
-              return (await this.ask(label + " Type YES to proceed: ")).trim() === "YES";
-            },
-          });
-      }
       const environment = await this.prepareEnvironmentFiles();
       const { assertEnvUnchanged, parseEnv, publishPrivateEnv } = require("./backendEnv");
       const values = new Map(environment.files.map(([file, snapshot, contents]) => {
@@ -145,6 +133,7 @@ class CorezaSetup {
       this.backendEnvSnapshot = undefined;
       this.streamEnvSnapshot = undefined;
       this.redisUpdates = undefined;
+      this.redisSnapshots = undefined;
       this.loadedExistingCredentials = false;
       closeQuestions();
       try {
@@ -334,7 +323,7 @@ class CorezaSetup {
     this.frontendEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, ".env"), false);
     const frontendEnv = this.frontendEnvSnapshot.values;
     const frontendOverrides = readFrontendOverrides(this.projectRoot);
-    this.backendEnvSnapshot = readRuntimeEnv(
+    this.backendEnvSnapshot = this.redisSnapshots?.[0] ?? readRuntimeEnv(
       path.join(this.projectRoot, "coreza-backend", ".env"),
     );
     const backendEnv = this.backendEnvSnapshot.values;
@@ -347,7 +336,7 @@ class CorezaSetup {
       const literal = /^SUPABASE_DB_PASSWORD=(.*)$/m.exec(this.setupLocalSnapshot.contents)?.[1]?.trim();
       if (literal) setupLocal.SUPABASE_DB_PASSWORD = literal.replace(/^"(.*)"$/, "$1");
     }
-    this.streamEnvSnapshot = readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
+    this.streamEnvSnapshot = this.redisSnapshots?.[1] ?? readRuntimeEnv(path.join(this.projectRoot, "coreza-backend", "market-stream-service", ".env"));
     const streamEnv = this.streamEnvSnapshot.values;
 
     const pick = (...candidates) =>

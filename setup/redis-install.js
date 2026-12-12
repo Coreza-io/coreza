@@ -207,7 +207,7 @@ async function audit(root, url) {
   catch { return null; }
   finally { client.disconnect(); }
 }
-async function provision(root, port, { signal, progress = console.log, onCreated } = {}) {
+async function provision(root, port, { signal, progress = console.log, onCreated, findBinary = findInstalled } = {}) {
   const dir = profileDirectory(port);
   const parent = path.dirname(dir);
   fs.mkdirSync(parent, { recursive: true });
@@ -223,7 +223,7 @@ async function provision(root, port, { signal, progress = console.log, onCreated
     createPrivateDirectory(stage);
     created = true;
     progress("Checking installed native Redis executable versions…");
-    let installed = await findInstalled(root, signal);
+    let installed = await findBinary(root, signal);
     if (!installed) {
       if (!windows) throw new Error("Install or upgrade Redis to 7.4.12+ using your OS package manager, then choose Manual or retry native Redis.");
       progress("Downloading checksum-pinned native Windows Redis…");

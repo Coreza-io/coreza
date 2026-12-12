@@ -11,11 +11,16 @@ function runPrivateFileScript(file, script) {
   // Pass only OS environment values, never setup or runtime credentials.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(SystemRoot|WINDIR|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|TEMP|TMP|PATH|PATHEXT|COMSPEC|ProgramFiles|ProgramData|SystemDrive|HOMEDRIVE|HOMEPATH)$/i.test(key)));
-  return spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+  const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
     Buffer.from(script, "utf16le").toString("base64")], {
     env: { ...env, SystemRoot: systemRoot, COREZA_SETUP_PRIVATE_TEMP: file },
-    timeout: 30_000, windowsHide: true, stdio: "ignore",
-  }).status === 0;
+    timeout: 60_000, windowsHide: true, stdio: "ignore",
+  });
+  if (result.error) {
+    const reason = result.error.code === "ETIMEDOUT" ? "timed out" : "could not start";
+    throw new Error("Windows private-file permission helper " + reason + ". Check Windows PowerShell availability and permissions.");
+  }
+  return result.status === 0;
 }
 
 function assertPrivateSetupFile(file, stat) {
@@ -117,8 +122,9 @@ function createPrivateDirectory(directory) {
       $acl.SetAccessRuleProtection($true, $false)
       $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
       [void][System.IO.Directory]::CreateDirectory($env:COREZA_SETUP_PRIVATE_TEMP, $acl)
+      exit 0
     `);
-    if (!created) throw new Error("Could not create a private Supabase CLI directory.");
+    if (!created) throw new Error("Could not create a private setup directory with the required Windows permissions.");
   }
   assertPrivateDirectory(directory);
 }

@@ -40,6 +40,7 @@ function verifyWindowsOwner(owner, profile, pid, { canonical = fs.realpathSync, 
 }
 const ownerScript = [
   "$ErrorActionPreference = 'Stop'",
+  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
   "$port = [int]$env:COREZA_REDIS_PROBE_PORT",
   "$peer = [int]$env:COREZA_REDIS_PROBE_PEER",
   "$rows = @(Get-NetTCPConnection -LocalPort $port -ErrorAction Stop)",
@@ -47,11 +48,15 @@ const ownerScript = [
   "$sessions = @($rows | Where-Object { $_.State -eq 'Established' -and $_.LocalAddress -eq '127.0.0.1' -and $_.RemoteAddress -eq '127.0.0.1' -and $_.RemotePort -eq $peer })",
   "if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or $sessions.Count -ne 1 -or $sessions[0].OwningProcess -ne $listeners[0].OwningProcess) { exit 2 }",
   "$owner = [int]$listeners[0].OwningProcess",
+  "if ($owner -le 0) { exit 2 }",
   "$proc = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $owner)",
   "if (!$proc -or !$proc.ExecutablePath) { exit 3 }",
+  "$again = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -RemoteAddress 127.0.0.1 -RemotePort $peer -State Established -ErrorAction Stop)",
+  "if ($again.Count -ne 1 -or $again[0].OwningProcess -ne $owner) { exit 2 }",
   "@{pid=$owner; executable=$proc.ExecutablePath} | ConvertTo-Json -Compress",
+  "exit 0",
 ].join("\n");
-async function windowsConnectionOwner(port, socket) {
+async function windowsConnectionOwner(port, socket, signal) {
   const peer = socket?.localPort;
   if (socket?.destroyed || socket?.remoteAddress !== "127.0.0.1" ||
       socket?.remotePort !== port || socket?.localAddress !== "127.0.0.1" ||
@@ -64,11 +69,14 @@ async function windowsConnectionOwner(port, socket) {
   try {
     const { stdout } = await exec(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
       Buffer.from(ownerScript, "utf16le").toString("base64")], {
-      shell: false, windowsHide: true, timeout: 12000, maxBuffer: 65536,
+      shell: false, windowsHide: true, timeout: 15000, maxBuffer: 65536, signal,
       env: { ...env, COREZA_REDIS_PROBE_PORT: String(port), COREZA_REDIS_PROBE_PEER: String(peer) },
     });
     return JSON.parse(stdout.replace(/^\uFEFF/, "").trim());
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw identityError("Windows process verification timed out");
+    if (err.code === 2) throw identityError("Windows TCP listener or established connection ownership mismatch");
+    if (err.code === 3) throw identityError("Windows process executable is unavailable");
     throw identityError("Windows TCP listener and connection owner could not be verified");
   }
 }

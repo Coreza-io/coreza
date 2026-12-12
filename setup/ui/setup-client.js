@@ -13,6 +13,9 @@ const dependencyTasks = [...document.querySelectorAll("#dependency-tasks li")];
 const redisProgress = document.querySelector("#redis-progress");
 const redisError = document.querySelector("#redis-error");
 const redisLog = document.querySelector("#redis-log");
+const redisMeter = document.querySelector("#redis-meter");
+const redisCount = document.querySelector("#redis-count");
+const redisTasks = [...document.querySelectorAll("#redis-tasks li")];
 let session;
 let promptId;
 let stopped = false;
@@ -133,6 +136,14 @@ function renderRedis(state) {
   if (redisProgress.hidden) return;
   redisError.hidden = !state.redisError;
   redisError.textContent = state.redisError || "";
+  const completed = Math.max(0, Math.min(redisTasks.length, state.redisCompleted || 0));
+  redisMeter.value = completed;
+  redisCount.textContent = `${completed} of ${redisTasks.length} milestones completed`;
+  redisTasks.forEach((task, index) => {
+    const phase = index < completed ? "complete" : index === completed ? (state.redisError || state.finished ? "stopped" : "running") : "pending";
+    task.dataset.phase = phase;
+    task.querySelector("span").textContent = { complete: "Done", running: "In progress", pending: "Pending", stopped: "Stopped" }[phase];
+  });
   const rows = (state.redisLog || []).map(message => {
     const item = document.createElement("li");
     item.textContent = message;

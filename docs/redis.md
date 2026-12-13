@@ -92,7 +92,7 @@ if ($transport.probeTransport -cne 'verified' -or "$($transport.runId):$($transp
 $transport
 ```
 
-Use `audit queue` and `audit cache` to inspect the existing roles separately. The transport probe verifies the expected disposable identity on each connection, including after reconnect. It uses a random expiring stream and requires a local WAITAOF on the writing connection. The reader checks the exact entry and nonce, reads via a group, reconnects, verifies XAUTOCLAIM, acknowledges and deletes the exact probe. Save the `probeTransport: verified` result and cover wrong-route, wrong-DB and timeout cases on owned disposable instances. The write probe excludes port 6379 except for the isolated Compose service named `redis-durable`. Expired challenges require a fresh verified probe. Confirm runtime registration and reader ownership separately.
+Use `audit queue` and `audit cache` to inspect the existing roles separately. The transport probe verifies the expected disposable identity on each connection, including after reconnect, and requires an unauthenticated probe connection to report `NOAUTH`. An isolated Compose service named `redis-durable` can use port 6379 if configured with authentication for qualification. The probe uses a random expiring stream and requires a local WAITAOF on the writing connection. The reader checks the exact entry and nonce when creating the group, reads the original bytes, reconnects and verifies XAUTOCLAIM to a second consumer. Redis rechecks the probe stream before acknowledging and deleting it. Save the `probeTransport: verified` result and cover wrong-route, wrong-DB and timeout cases on owned disposable instances. Expired challenges require a fresh verified probe. Confirm runtime registration and reader ownership separately.
 
 Run the read-only minimum authority ACL matrix using the isolated authority principal and exact disposable root, source stream and group from the instance record.
 
@@ -102,7 +102,7 @@ node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs \
   audit-authority "$EXPECTED" "$ACTIVATION_ROOT" "$SOURCE_STREAM" "$CONSUMER_GROUP"
 ```
 
-The matrix covers hash, TTL, clock, Lua, fsync, stream, pending-entry and identity/config inspection commands. A failed capability or ACL check leaves it unverified. Verify the final scripts, including commands called inside Lua, against the same isolated key patterns before accepting the authority. Keep the transport probe's write, reclaim and cleanup permissions separate. Supply provider evidence for persistent volume identity and measured memory and disk headroom. Redis CONFIG GET and INFO alone leave writable-volume and disk-free evidence unknown.
+The matrix covers hash, TTL, clock, Lua, fsync, stream, pending-entry and identity/config inspection commands. A denied operation reports `denied`. Missing evidence, including inability to run `ACL DRYRUN`, reports `unknown`. Both leave the matrix unverified. Verify the final scripts, including commands called inside Lua, against the same isolated key patterns before accepting the authority. Keep the transport probe's write, reclaim and cleanup permissions on its `coreza:probe:*` namespace. Supply provider evidence for persistent volume identity and measured memory and disk headroom. Redis CONFIG GET and INFO alone leave writable-volume and disk-free evidence unknown.
 
 For the independent crash check, run the following from the repository root on Linux, WSL2 or macOS with backend dependencies. Supply the SHA-256 of an independently verified Redis 7.4.12 executable that runs with an empty environment.
 
@@ -115,6 +115,8 @@ node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/
 The crash harness uses a private Unix socket and data directory with TCP disabled. It checks executable identity, connected PID, directory, AOF settings and free disk space. It requires a `[1, 0]` WAITAOF reply on the writing connection before killing its child and checks exact record, stream and pending-entry recovery after restart. Preserve the JSON evidence and private failure evidence. Both negative modes report `expected-rejection` and identify whether the check used a simulated reply or a real connection close.
 
 **Gate.** Record the tested commit, target and exact commands, matching candidate audits, transport and both confirmation failure cases, crash recovery digests, writable persistent storage and capacity, and setup/start/reinstall and occupied-port/version/config-preservation results. Mark each item pass, fail or unknown. Qualification applies to the verified provider and build. Protected trading stays disabled. The provisional model covers process crashes on intact storage with verified fsync. Disk loss, rollback, failover, uncertain continuity or missing input require isolation of old writers, independent epoch evidence and operator reconciliation.
+
+[PR #1075 qualification record](plans/live-market-l1a-2-redis-qualification-record.md)
 
 ## Authorized migration and rollback
 

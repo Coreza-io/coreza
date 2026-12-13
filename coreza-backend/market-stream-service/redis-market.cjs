@@ -1,6 +1,7 @@
 // Shared by the two separately packaged services and the setup launcher.
 // No connection is created at import. Always use the calling service's ioredis.
 const { createHash, randomUUID } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 const VERSION = "7.4.12";
 
 function compatibleVersion(value) {
@@ -283,10 +284,35 @@ const challengePattern = new RegExp("^(" + uuid + "):(" + primaryDb + "):((?:0|[
 const rootPattern = new RegExp("^coreza:live:v1:activation:" + uuid + ":" + uuid + ":" + uuid + "$");
 
 function assertDisposableRoute(report, expected) {
-  if (!report.durabilityCandidate || !report.credentialsConfigured ||
+  if (!report.runId || report.db !== report.selectedDb || !report.credentialsConfigured ||
+      report.mode !== "standalone" || report.role !== "master" || report.replicas !== "0" ||
       expected !== report.runId + ":" + report.selectedDb) {
-    throw new Error("Disposable Redis identity, configuration or authentication unverified.");
+    throw new Error("Disposable Redis identity or authentication unverified.");
   }
+}
+
+async function verifyAuthenticationRequired(client) {
+  const anonymous = client.duplicate({ username: undefined, password: undefined, db: 0 });
+  anonymous.on("error", () => {});
+  try {
+    await anonymous.connect();
+    try { await anonymous.ping(); }
+    catch (error) {
+      if (/^NOAUTH\b/.test(error.message)) return;
+      throw error;
+    }
+    throw new Error("Disposable Redis allowed an unauthenticated connection.");
+  } finally {
+    anonymous.disconnect();
+  }
+}
+
+function aclEvidence(reply) {
+  if (!reply || reply[0]) return "unknown";
+  if (reply[1] === "OK") return "verified";
+  // Redis DRYRUN returns a bulk string for a denied command or key. An error reply
+  // can mean DRYRUN itself was denied or the server did not recognize the command.
+  return typeof reply[1] === "string" ? "denied" : "unknown";
 }
 
 // Minimum Q1 inventory. Repeat with the final scripts and their exact arguments once available.
@@ -306,21 +332,33 @@ async function inspectAuthorityAcl(client, report, [root, stream, group]) {
   const [metadata, [, username]] = await client.pipeline()
     .call("COMMAND", "INFO", ...names).acl("WHOAMI").exec();
   const capabilities = commandCapabilities(metadata, names);
-  const acl = Object.fromEntries(names.map(name => [name, null]));
+  const acl = Object.fromEntries(names.map(name => [name, "unknown"]));
   if (username) {
     const pipeline = client.pipeline();
     for (const args of operations) pipeline.acl("DRYRUN", username, ...args);
     const replies = await pipeline.exec();
     for (const name of names) {
-      const checks = replies.filter((_, i) => nameOf(operations[i]) === name);
-      acl[name] = checks.length && checks.every(([error, result]) => !error && result === "OK")
-        ? "verified" : "unverified";
+      const checks = operations.flatMap((args, i) => nameOf(args) === name ? [aclEvidence(replies?.[i])] : []);
+      if (checks.includes("denied")) acl[name] = "denied";
+      else if (checks.every(result => result === "verified")) acl[name] = "verified";
     }
   }
   const minimumAuthorityAcl = Object.values(capabilities).every(Boolean) && Object.values(acl).every(value => value === "verified");
-  return { runId: report.runId, db: report.selectedDb, capabilities, acl, minimumAuthorityAcl,
-    protectedReady: report.protectedReady };
+  return { runId: report.runId, db: report.selectedDb, authenticationRequired: true, capabilities, acl, minimumAuthorityAcl,
+    durabilityCandidate: report.durabilityCandidate, protectedReady: report.protectedReady };
 }
+
+// Only the transport probe creates keys in this disposable namespace. Redis checks
+// the exact field bytes without returning a mismatched stream entry to the client.
+const matchProbeStream = [
+  "local ttl = redis.call('pttl', KEYS[1])",
+  "if ttl <= 0 or ttl > 120000 or redis.call('type', KEYS[1]).ok ~= 'stream' then return 0 end",
+  "if redis.call('xlen', KEYS[1]) ~= 1 then return 0 end",
+  "local rows = redis.call('xrange', KEYS[1], ARGV[1], ARGV[1], 'COUNT', 1)",
+  "if #rows ~= 1 or rows[1][1] ~= ARGV[1] then return 0 end",
+  "local fields = rows[1][2]",
+  "if #fields ~= 2 or fields[1] ~= 'nonce' or fields[2] ~= ARGV[2] then return 0 end",
+].join("\n");
 
 // Explicit operator command in each service's environment. Never run at startup.
 async function probe(action, args) {
@@ -334,7 +372,8 @@ async function probe(action, args) {
   const validProduce = action === "produce" && args.length === 1;
   const validConsume = action === "consume" && args.length === 2 && challenge && challenge[2] === expected;
   const validAuthorityAudit = authorityAudit && args.length === 4 && rootPattern.test(rest[0]) &&
-    rest.slice(1).every(value => /^[\x21-\x7e]+$/.test(value) && Buffer.byteLength(value) <= 1024) && rest[0] !== rest[1];
+    rest.slice(1).every(value => value.length > 0 && value.length <= 1024 &&
+      !/[\uD800-\uDFFF]/u.test(value) && Buffer.byteLength(value) <= 1024) && rest[0] !== rest[1];
   if (!validAudit && (!(validProduce || validConsume || validAuthorityAudit) || !primaryDbPattern.test(expected))) {
     throw new Error("Expected a verified run ID and database, and the arguments documented for this Redis command.");
   }
@@ -345,23 +384,29 @@ async function probe(action, args) {
     client.on("error", () => {}); // Keep transport and authentication errors out of CLI evidence.
     try {
       if ((write || authorityAudit) && (client.options.sentinels ||
+          client.options.tls?.rejectUnauthorized === false ||
           (client.options.port === 6379 && client.options.host !== "redis-durable"))) throw new Error();
       await client.connect();
       const report = await inspectRedis(client);
       if (write || authorityAudit) assertDisposableRoute(report, expected);
+      if (write && !report.durabilityCandidate) throw new Error("Disposable Redis durability settings unverified.");
       return { client, report };
     } catch (error) { client.disconnect(); throw error; }
   };
   const { client, report } = await connect();
   try {
     if (action === "audit") return report;
+    await verifyAuthenticationRequired(client);
     if (authorityAudit) return await inspectAuthorityAcl(client, report, rest);
     const id = action === "produce" ? randomUUID() : challenge[1];
     const key = "coreza:probe:" + id;
     const prefix = [id, report.runId, report.db].join(":") + ":";
     if (action === "produce") {
       const entry = await client.eval(`
-        if redis.call('exists', KEYS[1]) ~= 0 or not redis.acl_check_cmd('expire', KEYS[1], '120') then return false end
+        if redis.call('exists', KEYS[1]) ~= 0 or
+           not redis.acl_check_cmd('expire', KEYS[1], '120') or
+           not redis.acl_check_cmd('waitaof', '1', '0', '1500') or
+           not redis.acl_check_cmd('pttl', KEYS[1]) then return false end
         local entry = redis.call('xadd', KEYS[1], '*', 'nonce', ARGV[1])
         redis.call('expire', KEYS[1], 120)
         return entry`, 1, key, id);
@@ -372,26 +417,30 @@ async function probe(action, args) {
       return { challenge: prefix + entry };
     }
     const entry = challenge[3];
-    const expectedRows = [[entry, ["nonce", id]]];
-    if (await client.pttl(key) <= 0 ||
-        JSON.stringify(await client.xrange(key, "-", "+", "COUNT", 2)) !== JSON.stringify(expectedRows)) throw new Error();
-    await client.xgroup("CREATE", key, id, "0");
-    const read = await client.xreadgroup("GROUP", id, id, "COUNT", 1, "STREAMS", key, ">");
-    if (JSON.stringify(read) !== JSON.stringify([[key, expectedRows]])) throw new Error();
+    const recoveryConsumer = id + ":recovery";
+    const expectedRows = [[Buffer.from(entry), [Buffer.from("nonce"), Buffer.from(id)]]];
+    const groupCreated = await client.eval(`
+      ${matchProbeStream}
+      if not redis.acl_check_cmd('xreadgroup', 'GROUP', ARGV[2], ARGV[2], 'COUNT', '1', 'STREAMS', KEYS[1], '>') or
+         not redis.acl_check_cmd('xautoclaim', KEYS[1], ARGV[2], ARGV[3], '0', '0-0', 'COUNT', '1') or
+         not redis.acl_check_cmd('xack', KEYS[1], ARGV[2], ARGV[1]) or
+         not redis.acl_check_cmd('del', KEYS[1]) then return 0 end
+      return redis.call('xgroup', 'CREATE', KEYS[1], ARGV[2], '0')`, 1, key, entry, id, recoveryConsumer);
+    if (groupCreated !== "OK") throw new Error();
+    const read = await client.callBuffer("XREADGROUP", "GROUP", id, id, "COUNT", 1, "STREAMS", key, ">");
+    if (!isDeepStrictEqual(read, [[Buffer.from(key), expectedRows]])) throw new Error();
     client.disconnect();
     const next = await connect();
     try {
-      const reclaimed = await next.client.call("XAUTOCLAIM", key, id, id, 0, "0-0", "COUNT", 1);
-      if (JSON.stringify(reclaimed) !== JSON.stringify(["0-0", expectedRows, []])) throw new Error();
-      if (await next.client.xack(key, id, entry) !== 1) throw new Error();
+      const reclaimed = await next.client.callBuffer("XAUTOCLAIM", key, id, recoveryConsumer, 0, "0-0", "COUNT", 1);
+      if (!isDeepStrictEqual(reclaimed, [Buffer.from("0-0"), expectedRows, []])) throw new Error();
       const deleted = await next.client.eval(`
-        local rows = redis.call('xrange', KEYS[1], '-', '+', 'COUNT', 2)
-        if #rows == 1 and rows[1][1] == ARGV[1] and #rows[1][2] == 2 and rows[1][2][1] == 'nonce' and rows[1][2][2] == ARGV[2] then
-          return redis.call('del', KEYS[1])
-        end
-        return 0`, 1, key, entry, id);
+        ${matchProbeStream}
+        if not redis.acl_check_cmd('del', KEYS[1]) then return 0 end
+        if redis.call('xack', KEYS[1], ARGV[2], ARGV[1]) ~= 1 then return 0 end
+        return redis.call('del', KEYS[1])`, 1, key, entry, id);
       if (deleted !== 1) throw new Error();
-      return { probeTransport: "verified", runId: report.runId, db: report.db, entry };
+      return { probeTransport: "verified", runId: report.runId, db: report.db, authenticationRequired: true, entry };
     } finally { next.client.disconnect(); }
   } finally { client.disconnect(); }
 }
@@ -400,7 +449,7 @@ if (require.main === module) {
   const deadline = setTimeout(() => process.exit(1), 20000);
   probe(process.argv[2], process.argv.slice(3)).then(result => {
     console.log(JSON.stringify(result));
-    if (result.minimumAuthorityAcl === false) process.exitCode = 1;
+    if ("minimumAuthorityAcl" in result && (!result.minimumAuthorityAcl || !result.durabilityCandidate)) process.exitCode = 1;
   }, () => {
     console.error("Market Redis probe failed. Verify the arguments, disposable primary, database, ACL and challenge lifetime.");
     process.exitCode = 1;

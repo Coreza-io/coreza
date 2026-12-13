@@ -2,6 +2,7 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
+const { once } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -94,7 +95,11 @@ async function smoke() {
       requireLocalFsync(evidence.barrier);
     };
     if (fault) {
-      if (fault === "--disconnect-before-fsync") client.disconnect();
+      if (fault === "--disconnect-before-fsync") {
+        const closed = once(client, "end", { signal: AbortSignal.timeout(4000) });
+        client.disconnect();
+        await closed;
+      }
       await assert.rejects(confirmFsync);
       evidence.status = "expected-rejection";
       evidence.step = "rejected-confirmation";

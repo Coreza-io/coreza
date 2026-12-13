@@ -826,7 +826,7 @@ class DurableOwnershipWriter {
             this.jobs.splice(index, 1);
             resolve(rejected);
           }
-        }, QUEUE_MS),
+        }, OWNERSHIP_QUEUE_MS),
         cancel: () => { clearTimeout(job.timer); resolve(uncertain); },
         run: async () => {
           clearTimeout(job.timer);
@@ -910,7 +910,7 @@ class DurableOwnershipWriter {
     const operations: Arg[][] = [["TYPE", root], ["PTTL", root], ["HLEN", root], ["HSTRLEN", root, "state"],
       ["HMGET", root, "state"], ["TIME"], ["EVAL", "return 1", 1, root]];
     if (proof) operations.push(
-      ["EVAL", "return 1", 2, root, proof.stream], ["TYPE", proof.stream],
+      ["EVAL", "return 1", 2, root, proof.stream], ["TYPE", proof.stream], ["PTTL", proof.stream],
       ["XINFO", "STREAM", proof.stream], ["XINFO", "GROUPS", proof.stream],
       ["XPENDING", proof.stream, proof.group], ["XPENDING", proof.stream, proof.group, proof.entry, proof.entry, 1],
       ["XRANGE", proof.stream, "-", "+", "COUNT", 1],
@@ -947,7 +947,7 @@ class DurableOwnershipWriter {
     const reply: unknown = await this.reader.callBuffer("EVAL", readAdmissionStreamScript, 2, root, source.stream,
       quota, source.group, source.consumer, source.entry);
     this.checkSockets();
-    if (Buffer.isBuffer(reply) && reply.equals(Buffer.from("not_first"))) return null;
+    if (Buffer.isBuffer(reply) && reply.equals(Buffer.from("ineligible"))) return null;
     if (!Array.isArray(reply) || reply.length !== 1 || !Buffer.isBuffer(reply[0]) || !reply[0].length
         || reply[0].length > MAX_ADMISSION_BYTES) throw new OwnershipUncertain("snapshot");
     return reply[0];

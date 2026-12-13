@@ -75,7 +75,8 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         || admission.kind !== "exclusive_synthetic_v1" || admission.groupStart !== "0-0"
         || !isBoundedIdentityString(admission.registrationRef))) throw new Error("Invalid isolated admission registration");
     scopes.set(root, { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint },
-      ...(admission && { admission: { ...admission } }) });
+      ...(admission && { admission: { kind: admission.kind, registrationRef: admission.registrationRef,
+        groupStart: admission.groupStart } }) });
   }
   for (const { admission, evidence: { source } } of scopes.values()) {
     const stream = source.provenance.streamKey;

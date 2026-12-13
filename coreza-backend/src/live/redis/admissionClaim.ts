@@ -12,6 +12,9 @@ import { decodeRecord, encodeRecord } from "./recordBytes";
 export const ADMISSION_FIELD = "data";
 export const MAX_ADMISSION_BYTES = 8 * 1024;
 export const MAX_CLAIM_BYTES = 32 * 1024;
+// Canonical Redis entry ID, colon, and 64 hex digits.
+export const MIN_CLAIM_REF_BYTES = 3 + 1 + 64;
+export const MAX_CLAIM_REF_BYTES = 41 + 1 + 64;
 const CLAIM_FIELDS = ["version", "input", "anchor", "ownerId", "fence", "revision", "admittedAtMs"] as const;
 const INPUT_FIELDS = ["delivery", "identity", "payloadDigest", "input"] as const;
 
@@ -64,6 +67,7 @@ export function snapshotEventInput(source: SourceBinding, entryId: RedisEntryId,
 }
 
 export function claimIndex(ref: Buffer) {
+  if (ref.length < MIN_CLAIM_REF_BYTES || ref.length > MAX_CLAIM_REF_BYTES) return null;
   const text = ref.toString("utf8");
   const [entry, event, extra] = text.split(":");
   const entryId = parseRedisEntryId(entry);
@@ -96,10 +100,9 @@ function compareCounter(a: string, b: string): number {
 export function decodeAdmissionClaim(bootstrap: DecodedActivationBootstrap, anchor: string,
   ref: Buffer, bytes: Buffer, index: Buffer, writtenAt: number): AdmissionClaim | null {
   const fields = claimIndex(ref);
+  if (!fields || !index.equals(Buffer.from(fields.claimField))) return null;
   const decoded = decodeRecord(bytes, MAX_CLAIM_BYTES);
-  if (!fields || !index.equals(Buffer.from(fields.claimField)) || !decoded || !hasExactFields(decoded.value, CLAIM_FIELDS)) {
-    return null;
-  }
+  if (!decoded || !hasExactFields(decoded.value, CLAIM_FIELDS)) return null;
   const { value } = decoded;
   if (value.version !== 1 || value.anchor !== anchor || !isCanonicalUuid(value.ownerId)
       || !positiveCounter(value.fence) || !positiveCounter(value.revision)
@@ -123,6 +126,8 @@ export function matchesClaimOwnership(claim: AdmissionClaim, state: ActivationSt
   if (!owner) return false;
   const admitted = claim.claim.admittedBy;
   const fence = owner.kind === "held" ? owner.lease.fence : owner.fence;
+  // A different fence can inherit an unresolved claim only after a durable block.
+  if (!state.recoveryBlock && fence !== admitted.fence) return false;
   return compareCounter(claim.revision, state.revision) <= 0 && compareCounter(admitted.fence, fence) <= 0
     && (!state.recoveryBlock || state.recoveryBlock.recordedAtMs >= claim.claim.admittedAtMs)
     && (admitted.fence !== fence || owner.kind === "released" || owner.lease.ownerId === admitted.ownerId)

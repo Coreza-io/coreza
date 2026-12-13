@@ -1,4 +1,6 @@
-import { ADMISSION_FIELD, claimIndex, MAX_ADMISSION_BYTES, MAX_CLAIM_BYTES } from "./admissionClaim";
+import {
+  ADMISSION_FIELD, claimIndex, MAX_ADMISSION_BYTES, MAX_CLAIM_BYTES, MAX_CLAIM_REF_BYTES, MIN_CLAIM_REF_BYTES,
+} from "./admissionClaim";
 import { MAX_CHECKPOINT_BYTES } from "./inlineRecords";
 import { inlineRecordByteLimit } from "./recordBytes";
 
@@ -72,7 +74,7 @@ local function loadRoot()
   end
   if count == 9 then
     local refLength = redis.call('HSTRLEN', key, 'claimRef')
-    if refLength < 68 or refLength > 106 then return false end
+    if refLength < ${MIN_CLAIM_REF_BYTES} or refLength > ${MAX_CLAIM_REF_BYTES} then return false end
     local ref = redis.call('HMGET', key, 'claimRef')[1]
     local claim, index = claimNames(ref)
     if not claim then return false end
@@ -97,30 +99,33 @@ local function metadata(pairs)
 end
 local function firstPending(stream, group, consumer, entry)
   if stream == key or not entryId(entry) or #group < 1 or #group > 1024 or #consumer < 1 or #consumer > 1024
-    or redis.call('TYPE', stream).ok ~= 'stream' then return nil end
+    or redis.call('TYPE', stream).ok ~= 'stream' or redis.call('PTTL', stream) ~= -1 then return nil end
   -- The enrolled exclusive producer bounds each value before XADD. COUNT only bounds rows.
   local info = metadata(redis.call('XINFO', 'STREAM', stream))
-  if info.groups ~= 1 or info.length < 1 or info.length > 9007199254740991 or info['entries-added'] ~= info.length
+  if info.groups ~= 1 or info.length > 9007199254740991 or info['entries-added'] ~= info.length
     or info['max-deleted-entry-id'] ~= '0-0' then return nil end
-  local original = info['recorded-first-entry-id']
-  if type(original) ~= 'string' or not entryId(original) then return nil end
   local groups = redis.call('XINFO', 'GROUPS', stream)
   if #groups ~= 1 then return nil end
   local state = metadata(groups[1])
-  if state.name ~= group or state['last-delivered-id'] ~= original or state.pending ~= 1 or state['entries-read'] ~= 1 then
-    return nil
-  end
+  if state.name ~= group or state.consumers > 1 then return nil end
+  if state.pending == 0 and state['last-delivered-id'] == '0-0'
+    and (not state['entries-read'] or state['entries-read'] == 0) then return nil, 'ineligible' end
+  local original = info['recorded-first-entry-id']
+  if info.length < 1 or type(original) ~= 'string' or not entryId(original)
+    or state['last-delivered-id'] ~= original or state.pending ~= 1 or state['entries-read'] ~= 1
+    or state.consumers ~= 1 then return nil end
+  -- The summary iterates consumers even when only one entry is pending.
   local pending = redis.call('XPENDING', stream, group)
   if pending[1] ~= 1 or pending[2] ~= original or pending[3] ~= original then return nil end
   local detail = redis.call('XPENDING', stream, group, original, original, 1)
-  if #detail ~= 1 or detail[1][1] ~= original or detail[1][2] ~= consumer or detail[1][4] ~= 1 then return nil end
+  if #detail ~= 1 or detail[1][1] ~= original or detail[1][2] ~= consumer or detail[1][4] < 1 then return nil end
   local first = redis.call('XRANGE', stream, '-', '+', 'COUNT', 1)
   if #first ~= 1 or first[1][1] ~= original then return nil end
   local data = first[1][2]
   if #data ~= 2 or data[1] ~= '${ADMISSION_FIELD}' or #data[2] < 1 or #data[2] > ${MAX_ADMISSION_BYTES} then
     return nil
   end
-  if original ~= entry then return nil, 'not_first' end
+  if original ~= entry then return nil, 'ineligible' end
   return data[2]
 end
 `;
@@ -306,6 +311,16 @@ else
       recovery = blocked or op == 'mark' or op == 'admissionBlock'
     end
   end
+end
+if op == 'admit' or op == 'admissionBlock' then
+  -- Recheck expiry and sample freshness after stream proof and record validation.
+  local beforeWrite = clock()
+  if beforeWrite < now or beforeWrite > 9007199254740991 - ${LEASE_MS} then return 'uncertain' end
+  if beforeWrite - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
+  local remaining = next.ownership.lease.expiresAtMs - beforeWrite
+  if remaining <= 0 then return 'stale' end
+  if op == 'admit' and remaining < ${ADMISSION_LEASE_BUDGET_MS} then return 'rejected' end
+  clockMs = string.format('%.0f', beforeWrite)
 end
 local values = {tostring(nextVersion), bootstrap, nextBytes, marker, clockMs}
 local used = #key + limits[6]

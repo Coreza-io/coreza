@@ -89,3 +89,18 @@ For multi-step tasks, state a brief plan:
 ```
 
 Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
+
+## Coreza Development Rules
+
+These rules apply across the repository. Apply the financial and trading checks when changes affect those behaviors.
+
+- Preserve existing functionality.
+- Avoid unnecessary refactoring.
+- Never introduce speculative abstractions.
+- Verify financial calculation accuracy.
+- Maintain backtest, paper and live trading parity.
+- Test order execution and partial fill scenarios.
+- Never expose credentials or API keys.
+- Run relevant regression tests.
+- Target dev for development PRs unless instructed otherwise.
+- Clearly report any unverified functionality.

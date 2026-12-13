@@ -115,11 +115,12 @@ else
   if previous.version ~= 1 or nextRecord.bootstrapEvidenceRef ~= previous.bootstrapEvidenceRef
     or not same(old.source, next.source) or not same(old.checkpoint, next.checkpoint)
     or not same(old.progress, next.progress) or old.oldestUnresolved ~= next.oldestUnresolved then return 'uncertain' end
-  if op ~= 'mark' and not same(old.recoveryBlock, next.recoveryBlock) then return 'uncertain' end
+  local blocked = old.recoveryBlock ~= null
+  local firstRecoveryBlock = op == 'recoverAcquire' and not blocked
+  if op ~= 'mark' and not firstRecoveryBlock and not same(old.recoveryBlock, next.recoveryBlock) then return 'uncertain' end
   local prior = old.ownership
   local lease = prior ~= null and prior.kind == 'held' and prior.lease or nil
   local held = next.ownership ~= null and next.ownership.kind == 'held' and next.ownership.lease or nil
-  local blocked = old.recoveryBlock ~= null
   if op == 'reaffirm' then
     local attempt, rev, fence, digest = marker:match('^([a-f0-9%-]+):(%d+):(%d+):([a-f0-9]+)$')
     if not lease or lease.ownerId ~= ownerId or lease.expiresAtMs <= now then return 'stale' end
@@ -128,17 +129,29 @@ else
     recovery = true
   else
     if next.revision ~= increment(old.revision) or marker ~= row[4] then return 'uncertain' end
-    if op == 'acquire' then
+    if op == 'acquire' or op == 'recoverAcquire' then
       if lease and lease.expiresAtMs > now then return 'rejected' end
+      if firstRecoveryBlock then
+        if not lease or lease.expiresAtMs > sample or (old.lifecycle ~= 'running' and old.lifecycle ~= 'draining') then
+          return 'rejected'
+        end
+        local block = next.recoveryBlock
+        if type(block) ~= 'table' or block.reason ~= 'unverified_authority' or block.blockingDelivery ~= null
+          or block.recordedAtMs ~= sample or type(block.blockId) ~= 'string' or #block.blockId ~= 36 then
+          return 'uncertain'
+        end
+        local a, b, c, d, e = block.blockId:match('^([a-f0-9]+)%-([a-f0-9]+)%-([a-f0-9]+)%-([a-f0-9]+)%-([a-f0-9]+)$')
+        if not a or #a ~= 8 or #b ~= 4 or #c ~= 4 or #d ~= 4 or #e ~= 12 then return 'uncertain' end
+      end
       local fence = '1'
       if lease then fence = increment(lease.fence)
       elseif prior ~= null then fence = increment(prior.fence) end
-      local lifecycle = blocked and 'recovery_required' or 'running'
-      local status = blocked and 'draining' or 'active'
+      recovery = blocked or firstRecoveryBlock
+      local lifecycle = recovery and 'recovery_required' or 'running'
+      local status = recovery and 'draining' or 'active'
       if not held or held.ownerId ~= ownerId or held.fence ~= fence or held.status ~= status
         or not same(held.source, old.source) or held.expiresAtMs ~= sample + ${LEASE_MS}
         or next.lifecycle ~= lifecycle then return 'uncertain' end
-      recovery = blocked
     else
       if not lease or lease.ownerId ~= ownerId or lease.expiresAtMs <= now then return 'stale' end
       if op == 'renew' then
@@ -147,10 +160,13 @@ else
           or not same(held.source, lease.source) or held.expiresAtMs ~= sample + ${LEASE_MS}
           or held.expiresAtMs <= lease.expiresAtMs or next.lifecycle ~= old.lifecycle then return 'uncertain' end
       elseif op == 'drain' then
-        if old.lifecycle ~= 'running' or lease.status ~= 'active' or blocked then return 'rejected' end
+        local lifecycle
+        if old.lifecycle == 'running' and not blocked then lifecycle = 'draining'
+        elseif old.lifecycle == 'recovery_required' and blocked then lifecycle = 'recovery_required' end
+        if not lifecycle or lease.status ~= 'active' then return 'rejected' end
         if not held or held.ownerId ~= ownerId or held.fence ~= lease.fence or held.status ~= 'draining'
           or not same(held.source, lease.source) or held.expiresAtMs ~= lease.expiresAtMs
-          or next.lifecycle ~= 'draining' then return 'uncertain' end
+          or next.lifecycle ~= lifecycle then return 'uncertain' end
       elseif op == 'release' then
         if old.lifecycle ~= 'draining' and not (old.lifecycle == 'recovery_required' and lease.status == 'draining') then
           return 'rejected'
@@ -192,11 +208,12 @@ end
 return result
 `;
 
-export type OwnershipOperation = "bootstrap" | "acquire" | "renew" | "drain" | "release" | "mark" | "reaffirm";
+export type OwnershipOperation = "bootstrap" | "acquire" | "recoverAcquire" | "renew" | "drain" | "release" | "mark" | "reaffirm";
 
 export const ownershipScripts: Readonly<Record<OwnershipOperation, string>> = {
   bootstrap: "local op = 'bootstrap'\n" + common + transition,
   acquire: "local op = 'acquire'\n" + common + transition,
+  recoverAcquire: "local op = 'recoverAcquire'\n" + common + transition,
   renew: "local op = 'renew'\n" + common + transition,
   drain: "local op = 'drain'\n" + common + transition,
   release: "local op = 'release'\n" + common + transition,

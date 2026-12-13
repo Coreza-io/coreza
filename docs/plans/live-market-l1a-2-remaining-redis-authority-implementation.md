@@ -30,13 +30,13 @@ Inspect actual dev files:
 - coreza-backend/scripts/redis-recovery-smoke.cjs
 - docs/redis.md and existing setup provider tests.
 
-Current smoke requires report.pinned=true (exact 7.4.12) and spawns the binary with env={}. It accepts a verified absolute Linux/WSL/macOS executable path, creates private Unix socket and temp directory, checks connected PID and dir, kills its own child and compares restored exact synthetic records/stream/PEL. Preserve those guards. Choose either verified pinned disposable executable already supported by harness, or a narrowly reviewed extension to qualify the approved compatible build (>=7.4.12, explicitly pinned/verified artifact identity for that test, required actual commands/config). Never replace pinned check with an unconditional candidate=true bypass. If managed WSL2 dependencies require LD_LIBRARY_PATH, allow only independently verified private executable/library directory from approved provider, not arbitrary inherited environment or shell. Keep --port 0 for crash harness, private dir/socket, child identity check and bounded exit; kill only verified owned child, no unrelated listeners/WSL shutdown. Preserve failure evidence with sanitized paths/identifiers as appropriate. Add focused guard tests and explicit negative confirmation case. Do not write a parallel ledger or OMS in the smoke harness.
+Use the approved artifact and recovery commands in the [Redis runbook](../redis.md#qualify-a-disposable-redis-target). The harness supports the default pinned build and independently digest-pinned compatible builds. For extracted WSL2 packages it verifies the invocation path, resolved executable, and approved private library trees. Keep the private Unix socket and directory, TCP disabled, bounded child lifecycle, and preserved failure evidence. Require exact positive recovery and distinguish the simulated fsync result from an observed connection close.
 
 Extend read-only qualification evidence to check aof-load-truncated=no, no-appendfsync-on-rewrite=no, healthy AOF/write state, noeviction, actual writable persistent storage, free disk/headroom and required capabilities. Audit sampled ACL alone does not prove actual authority-key permissions; verify intended isolated key/command ACL. No credentials in output. If a config command is denied/unknown, record unknown, not pass.
 
 #### Q1.1a Authority command and ACL matrix (review refinement R6)
 
-The current audit command list and representative strategy-key ACL sample do not qualify all future authority operations. Before accepting Q1 for the intended implementation, pin the actual Lua/reader/writer command inventory and verify capabilities and permissions using the intended isolated principal and exact disposable authority-root/stream key patterns. Use ACL DRYRUN where supported and bounded actual disposable operations to verify the final script, including commands executed inside Lua; a successful EVAL permission alone does not prove permission for its subcommands. Never broaden production ACLs to make an isolated fixture pass. Recheck the matrix when A2.4 adds commands.
+Before accepting Q1, verify the prospective minimum command inventory below with `audit-authority` using the intended isolated principal and exact disposable authority-root and stream key patterns. During A2.2/A2.3 acceptance, verify the actual reader, writer and Lua command inventory with bounded disposable operations, including subcommands invoked inside Lua. Recheck the actual inventory during A2.4 acceptance. A successful EVAL permission alone does not prove permission for its subcommands. Keep production ACLs outside the qualification procedure.
 
 | Required command / family | Purpose / bound |
 |---|---|
@@ -55,59 +55,9 @@ Inventory every additional command used by the chosen implementation, including 
 
 ### Q1.2 Transport, recovery and provider evidence
 
-Use separate approved disposable TCP endpoint for cross-service probe; do not point either existing active .env file at it or modify active port. Use temporary environment files/overrides scoped to test shells and verify actual effective route and selected DB in both package contexts. Existing produce/consume CLI disallows default port except isolated redis-durable Compose service; respect guard. Confirm endpoint ownership before writes. #### Q1.2a Executable Windows/PowerShell transport procedure (review refinement R1)
+Use the [Redis runbook](../redis.md#qualify-a-disposable-redis-target) for the executable PowerShell transport procedure, authority ACL audit, and all three crash-harness modes. Verify the approved disposable endpoint independently, run both audits before generating a challenge and consume it within 120 seconds. Record matching primary and DB, authentication on each phase, exact stream read and reclaim, ACK and cleanup. Collect wrong-route, wrong-DB and timeout evidence on owned disposable instances.
 
-1. Inspect the existing approved provider/Compose configuration and choose a disposable instance on a separate free port (the runbook suggests 6381; check availability and never stop an occupying listener). Use a new private persistent directory/volume and isolated credentials, AOF always, noeviction, aof-load-truncated=no, no Sentinel. Record the exact approved launch command, binary/image identity, PID/container, endpoint, DB and storage path; verify the endpoint actually belongs to that instance. Do not launch through ordinary Coreza startup or reuse the active service profile. If no approved executable/provider is available, report that concrete blocker; do not invent a path or install a runtime.
-2. Create a new private temporary dotenv file containing only the verified disposable route (REDIS_MARKET_STREAM_URL with percent-encoded credentials and explicit DB path), plus required verified TLS settings if applicable. Do not copy active .env files or echo credentials. Restrict access to the file and do not commit it. Use a clean child environment or remove conflicting inherited Redis settings in a dedicated test PowerShell session; Node --env-file does not override existing process environment values. Both contexts must resolve the same disposable route. Use the same absolute env file from both working directories. Do not disable TLS certificate verification.
-3. Run both audits before generating the probe challenge. Verify candidate settings, identical runId and DB and independently verified disposable endpoint ownership; if anything mismatches, stop before any write. The existing challenge expires after 120 seconds, so immediately consume the returned challenge. No additional audit or dependency install between produce and consume. Use only the approved disposable file in the following script, started from the repository root in a dedicated PowerShell session with both packages' dependencies available.
-
-```powershell
-$root = (Get-Location).Path
-$envFile = (Resolve-Path -LiteralPath (Read-Host 'Absolute private disposable env file path')).Path
-# Dedicated test shell ONLY: remove inherited Redis overrides before loading this file.
-Get-ChildItem Env: | Where-Object { $_.Name -like 'REDIS_*' } | ForEach-Object {
-    Remove-Item -LiteralPath ('Env:' + $_.Name)
-}
-function Invoke-Probe([string]$dir, [string]$script, [string]$action, [string]$token = '') {
-    Push-Location (Join-Path $root $dir)
-    try {
-        $argsForNode = @("--env-file=$envFile", $script, $action)
-        if ($token) { $argsForNode += $token }
-        $result = & node @argsForNode
-        if ($LASTEXITCODE -ne 0) { throw "Disposable Redis $action failed" }
-        return (($result -join "`n") | ConvertFrom-Json -ErrorAction Stop)
-    } finally { Pop-Location }
-}
-$producer = Invoke-Probe 'coreza-backend/market-stream-service' 'redis-market.cjs' 'audit'
-$backend = Invoke-Probe 'coreza-backend' 'market-stream-service/redis-market.cjs' 'audit'
-if ($producer.candidate -ne $true -or $backend.candidate -ne $true -or
-    -not $producer.runId -or $producer.runId -ne $backend.runId -or
-    $producer.db -ne $backend.db -or $producer.db -ne $producer.selectedDb -or
-    $backend.db -ne $backend.selectedDb) { throw 'Qualification audit mismatch; no writes' }
-# Audit is not independent proof of ownership. Compare with the verified
-# disposable instance manifest and required Q1 settings before continuing.
-$producer | Select-Object version, runId, db, selectedDb, candidate, pinned, protectedReady
-$backend | Select-Object version, runId, db, selectedDb, candidate, pinned, protectedReady
-if ((Read-Host 'Verified BOTH identities match the owned disposable instance? Type YES') -cne 'YES') {
-    throw 'No probe write authorized'
-}
-$challenge = (Invoke-Probe 'coreza-backend/market-stream-service' 'redis-market.cjs' 'produce').challenge
-if (-not $challenge) { throw 'No confirmed challenge' }
-$transport = Invoke-Probe 'coreza-backend' 'market-stream-service/redis-market.cjs' 'consume' $challenge
-if ($transport.probeTransport -ne 'verified' -or $transport.runId -ne $producer.runId -or
-    $transport.db -ne $producer.db) { throw 'Transport unverified' }
-$transport
-```
-
-The script is an operator template requiring the independently verified disposable environment; it is not an automatic provider installation or permission to probe an arbitrary endpoint. Harden any automated version to compare the connected identity to the independently recorded manifest immediately before each write, not merely rely on the interactive confirmation or previous audit. If challenge expires, record failure and use a fresh verified probe; never reuse stale challenge or bypass the guard. Remove only the temporary test dotenv file when finished and stop only the owned disposable instance through the approved harness. Preserve sanitized evidence. Run wrong-route/timeout negative fixtures on separate owned disposable instances.
-
-The CLI challenge is bounded and uses random expiring probe stream only; require matching primary/DB, exact nonce/entry, group read, reconnect/XAUTOCLAIM, ACK and exact cleanup, probeTransport=verified. Add wrong-DB/wrong-authority and timeout negative evidence. No claiming runtime producer/runner registration proof from probe connections.
-
-Run independent crash fixture from Linux/WSL2/macOS with backend dependencies and verified disposable redis-server:
-```sh
-node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server
-```
-Confirm [1,0] WAITAOF reply on same writer before killing child, restart same owned intact storage, new runId, exact original fence/intent/checkpoint/history sentinels and stream rows/PEL, reclaim/ACK evidence. Exercise insufficient barrier and lost connection cases: no confirmed success, no implicit retry; distinguish simulated transport faults from actual process kill. Failure results preserve evidence. This is process crash recovery, not power loss/host failover guarantee.
+For crash recovery, confirm the exact local fsync response on the writer before the process kill. Require a new Redis run ID, the same verified private directory, exact original sentinel records and matching digests, and restored pending-entry evidence. Record simulated insufficient fsync and observed disconnect as separate negative cases.
 
 Complete provider setup/start/reinstall, occupied port/version rejection, config preservation and unrelated-listener evidence on an approved isolated setup. Native Windows timeout and cloud qualification remain separate blockers for claiming those platforms. No installation of WSL/Docker or destructive migration without authorization. Existing active trading/storage untouched.
 

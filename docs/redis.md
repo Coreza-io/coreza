@@ -38,27 +38,154 @@ An ambiguous append, route interruption, failed terminal write or uncertain ACK 
 
 **Reactivation.** Stops retain the stream and order evidence. Normal clean stop/start may reuse a stream only if the sole earlier activation group contains both clean-stop markers, has no pending deliveries and has no unread tail. An immediate restart before the producer finishes unregistering may conservatively refuse; retry only after both stops are confirmed. A runner stopped while actively executing an event does not write clean-stop evidence, even if the event later settles; reconcile possible external effects before reactivation. This is a transport check, not proof of financial reconciliation or gap-free history. On any known interruption, uncertain broker effects, unexpected group, missing cursor or pending/unread input, isolate writers and readers, reconcile broker and run state, preserve evidence and explicitly resolve the old stream before reactivation. Restored explicit registrations stay paused. Do not replay unknown effects. Full ordered recovery and protected execution remain deferred.
 
-For an authorized candidate, run the following in each service's actual environment with Node 20.6+ (omit `--env-file=.env` when the runtime supplies the environment). The backend script path is `market-stream-service/redis-market.cjs` and the producer path is `redis-market.cjs`. In Compose use `docker compose exec` in the respective container.
+### Qualify a disposable Redis target
+
+Use Node 20.6+ and an approved disposable instance with a private data directory, isolated credentials and an unused port such as 6381. Record its version and artifact identity, provider, process or container identity, run ID, database and data volume independently of the service probes. Configure both package contexts with a private temporary dotenv file containing only the disposable route and required TLS settings. Clear inherited `REDIS_*` overrides in the dedicated test shell first. Run both read-only audits before producing a challenge. Compare both reports to the recorded instance and verify `candidate: true`, matching run IDs and selected databases, and verified TLS when applicable.
 
 ```sh
 # In coreza-backend/market-stream-service
-node --env-file=.env redis-market.cjs audit
-node --env-file=.env redis-market.cjs produce
+node --env-file="$DISPOSABLE_ENV" redis-market.cjs audit
+# In coreza-backend
+node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs audit
+# After BOTH audits match the independently verified disposable instance
+# In coreza-backend/market-stream-service, with EXPECTED set to <run-id>:<db>
+node --env-file="$DISPOSABLE_ENV" redis-market.cjs produce "$EXPECTED"
 # In coreza-backend, set CHALLENGE to the returned value and consume within 120 seconds
-node --env-file=.env market-stream-service/redis-market.cjs audit
-node --env-file=.env market-stream-service/redis-market.cjs consume "$CHALLENGE"
+node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs consume "$CHALLENGE" "$EXPECTED"
 ```
 
-Use `audit queue` and `audit cache` to inspect the two existing roles separately. Only `produce` and `consume` write a random expiring probe stream. The writer requires local WAITAOF on its original connection. The reader verifies primary identity, selected DB, entry and nonce, reads via a group, reconnects, checks the three-part XAUTOCLAIM response, acknowledges and deletes that exact probe. Check for `probeTransport: verified`. This covers the probe connections only. Confirm the runtime registration and reader checks separately. Mismatch, timeout or insufficient access leaves the gate unverified. Use a separate port such as 6381. The write probe excludes port 6379 except for the isolated Compose service named `redis-durable`. Repeat after changing or reconnecting the services.
+For PowerShell, start in the repository root in a dedicated test shell. Supply the run ID and DB from the independently verified instance record.
 
-For the independent crash check run `node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/path/to/redis-server` on Linux, WSL2 or macOS with backend dependencies available. It starts its own private Unix socket and temporary data directory. It checks the connected PID, directory and configuration, confirms local WAITAOF on the original connection, kills only its child and checks exact recovery after restarting on that directory. Preserve the JSON evidence. Inspect retained private evidence on failure.
+```powershell
+$root = (Get-Location).Path
+$envFile = (Resolve-Path -LiteralPath (Read-Host 'Absolute private disposable dotenv file')).Path
+$expected = Read-Host 'Independently verified disposable run ID and DB in <run-id>:<db> form'
+Get-ChildItem Env: | Where-Object Name -Like 'REDIS_*' | ForEach-Object {
+    Remove-Item -LiteralPath ('Env:' + $_.Name)
+}
 
-**Gate.** Require matching candidate audits, verified transport, a passing disposable recovery result and operator evidence of writable persistent storage, capacity and startup compatibility. Unknown or denied evidence blocks approval. A candidate report covers observable server settings only. Protected trading stays disabled. The provisional model covers process crashes on intact storage with verified fsync. A process kill cannot establish power-loss safety. Disk loss, rollback, failover, uncertain continuity or missing input require isolation of old writers, independent epoch evidence and operator reconciliation. No automatic replay. Supabase history and audit remain asynchronous.
+function Invoke-DisposableRedis([string]$dir, [string]$script, [string[]]$probeArgs) {
+    Push-Location (Join-Path $root $dir)
+    try {
+        $result = & node "--env-file=$envFile" $script @probeArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Disposable Redis command failed' }
+        return ($result | ConvertFrom-Json -ErrorAction Stop)
+    } finally { Pop-Location }
+}
+
+$market = 'coreza-backend/market-stream-service'
+$backend = 'coreza-backend'
+$producer = Invoke-DisposableRedis $market 'redis-market.cjs' @('audit')
+$reader = Invoke-DisposableRedis $backend 'market-stream-service/redis-market.cjs' @('audit')
+foreach ($audit in @($producer, $reader)) {
+    if ($audit.candidate -ne $true -or $audit.db -ne $audit.selectedDb -or
+        "$($audit.runId):$($audit.selectedDb)" -cne $expected) {
+        throw 'Disposable audit mismatch'
+    }
+}
+$challenge = (Invoke-DisposableRedis $market 'redis-market.cjs' @('produce', $expected)).challenge
+if (-not $challenge) { throw 'No confirmed challenge' }
+$transport = Invoke-DisposableRedis $backend 'market-stream-service/redis-market.cjs' @('consume', $challenge, $expected)
+if ($transport.probeTransport -cne 'verified' -or "$($transport.runId):$($transport.db)" -cne $expected) {
+    throw 'Disposable transport unverified'
+}
+$transport
+```
+
+Use `audit queue` and `audit cache` to inspect the existing roles separately. For qualification, use a direct IP address with no proxy or load balancer. With TLS, use a certificate valid for that address. An isolated authenticated Compose service named `redis-durable` can use its direct service name and port 6379 on the private network. The probe checks the primary, database and socket peer, and requires `NOAUTH` on a credential-free connection to that peer, including after reconnect. It uses a random expiring stream and requires a local WAITAOF on the writing connection. The first consumer validates the stream and creates the group and pending delivery in one Redis script. Redis checks the exact stream and group before reclaim, then checks pending ownership by the second consumer before ACK and cleanup. Save both phase identities and the `probeTransport: verified` result. Collect wrong-route, wrong-DB and timeout evidence on owned disposable instances. Expired challenges require a fresh verified probe. Confirm runtime registration and reader ownership separately.
+
+#### Authenticated Compose qualification
+
+Use an approved Redis image and a fresh Compose project with a unique project name and unused loopback port. Put the following files in an operator-owned private directory outside the repository. In `users.acl`, configure the default user with a SHA-256 password verifier for a fresh high-entropy disposable password and the permissions needed by the probe and audits. Keep the directory private and the mounted files readable by the Redis container user. Store the plaintext password only in the private qualification dotenv file used by the two package commands.
+
+```yaml
+# compose.yaml
+services:
+  redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "/qualification/redis.conf"]
+    ports: ["127.0.0.1:6381:6379"]
+    volumes:
+      - ./redis.conf:/qualification/redis.conf:ro
+      - ./users.acl:/qualification/users.acl:ro
+      - qualification-data:/data
+volumes:
+  qualification-data:
+```
+
+```text
+# redis.conf
+bind 0.0.0.0
+protected-mode yes
+aclfile /qualification/users.acl
+dir /data
+save ""
+appendonly yes
+appendfsync always
+no-appendfsync-on-rewrite no
+aof-load-truncated no
+maxmemory-policy noeviction
+```
+
+Start the disposable service with `docker compose -f "$QUAL_DIR/compose.yaml" -p "$QUAL_PROJECT" up -d redis`. Record the image digest, container identity and mounted volume, and obtain the server run ID and selected DB independently through the owned instance. Set the private dotenv's `REDIS_MARKET_STREAM_URL` to the authenticated loopback route on port 6381 and run the two package procedures above. If the intended authority uses a narrower ACL principal, verify that principal separately with the matrix below. The stock deployment service uses a different configuration and does not supply the required authentication.
+
+Run the read-only minimum authority ACL matrix using the isolated authority principal and exact disposable root, source stream and group from the instance record.
+
+```sh
+# In coreza-backend
+node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs \
+  audit-authority "$EXPECTED" "$ACTIVATION_ROOT" "$SOURCE_STREAM" "$CONSUMER_GROUP"
+```
+
+The matrix covers hash, TTL, clock, Lua, fsync, stream, pending-entry and identity/config inspection commands. A denied operation reports `denied`. Missing evidence, including inability to run `ACL DRYRUN`, reports `unknown`. Both leave the matrix unverified. Verify the final scripts, including commands called inside Lua, against the same isolated key patterns before accepting the authority. Keep the transport probe's write, reclaim and cleanup permissions on its `coreza:probe:*` namespace. Supply provider evidence for persistent volume identity and measured memory and disk headroom. Redis CONFIG GET and INFO alone leave writable-volume and disk-free evidence unknown.
+
+For the independent crash check, run the following from the repository root on Linux, WSL2 or macOS with backend dependencies. For the default path, supply the SHA-256 of an independently verified Redis 7.4.12 executable that runs with an empty environment.
+
+```sh
+node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256"
+node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256" --simulate-insufficient-fsync
+node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256" --disconnect-before-fsync
+```
+
+For an independently approved compatible build, use a version 1 JSON manifest and its independently approved SHA-256.
+
+```sh
+node coreza-backend/scripts/redis-recovery-smoke.cjs --manifest "$APPROVED_MANIFEST" "$APPROVED_MANIFEST_SHA256"
+node coreza-backend/scripts/redis-recovery-smoke.cjs --manifest "$APPROVED_MANIFEST" "$APPROVED_MANIFEST_SHA256" --simulate-insufficient-fsync
+node coreza-backend/scripts/redis-recovery-smoke.cjs --manifest "$APPROVED_MANIFEST" "$APPROVED_MANIFEST_SHA256" --disconnect-before-fsync
+```
+
+The manifest has exactly these fields.
+
+| Field | Approved value |
+|---|---|
+| `schema` | `1` |
+| `provider` | `standalone` or `wsl2-extracted` |
+| `version` | Exact maintained Redis version, at least 7.4.12 |
+| `binary` | Absolute `redis-server` invocation path |
+| `resolvedBinary` | Exact absolute executable path after resolving the invocation, including a multicall executable if used by the provider |
+| `executableSha256` | Lowercase SHA-256 of the independently verified executable |
+| `packageRoot` | `null` for standalone, or the absolute private extracted `pkg` path for WSL2 |
+| `libraryTrees` | Empty for standalone. For WSL2, ordered `{"directory":"...","sha256":"..."}` entries for the required provider library paths inside `pkg`. |
+
+Prepare the manifest from independently verified provider or distribution artifacts. For the extracted WSL2 mode, use the provider's `pkg` layout and library search order. The verifier rechecks the executable and approved library trees at each launch, preserves the original `redis-server` invocation, and supplies only the verified library search path to the child's environment. Library digests cover the sorted tree inventory, file contents and approved symlink targets. Library symlinks must resolve within `pkg`. To compute the tree digest from the independently verified package copy, use the following from repository root.
+
+```sh
+node -e 'console.log(require("./coreza-backend/scripts/redis-smoke-artifact.cjs").libraryTreeDigest(process.argv[1], process.argv[2]))' "$APPROVED_LIBRARY_DIR" "$APPROVED_PACKAGE_ROOT"
+```
+
+Use canonical paths with trusted owners and no group or world write access, including every directory traversed when following executable or library symlinks. The crash harness uses a private Unix socket and temporary data directory with TCP disabled. It checks the pre-launch executable, connected PID, directory, AOF settings and free disk space. Linux additionally checks the running executable through `/proc`. macOS reports pre-launch path and connected PID evidence only. The harness requires a `[1, 0]` WAITAOF reply on the writing connection before killing its child and checks exact record, stream and pending-entry recovery after restart. Preserve the JSON evidence and private failure evidence. Both negative modes report `expected-rejection` and identify whether the check used a simulated reply or a real connection close. The crash result applies to the private temporary filesystem. Verify the intended persistent volume and authenticated TCP transport separately.
+
+The focused qualification fixtures use `node --test setup/test/redis-qualification.test.js` from repository root. For the disposable cross-package fixture, set `COREZA_DISPOSABLE_REDIS_TEST_ENV` to the absolute private dotenv path and `COREZA_DISPOSABLE_REDIS_TEST_IDENTITY` to the independently verified `<run-id>:<db>`. Collect provider startup and reinstall evidence separately using the existing setup workflows on the approved provider.
+
+**Gate.** Record the tested commit, target and exact commands, matching candidate audits, transport and both confirmation failure cases, crash recovery digests, writable persistent storage and capacity, and setup/start/reinstall and occupied-port/version/config-preservation results. Mark each item pass, fail or unknown. Qualification applies to the verified provider and build. Protected trading stays disabled. The provisional model covers process crashes on intact storage with verified fsync. Disk loss, rollback, failover, uncertain continuity or missing input require isolation of old writers, independent epoch evidence and operator reconciliation.
+
+[PR #1075 qualification record](plans/live-market-l1a-2-redis-qualification-record.md)
 
 ## Authorized migration and rollback
 
 1. Identify the exact Coreza process or container, effective endpoints, storage and clients. Preserve the original service and private settings. Inventory active workflows, broker orders, reservations, positions and fills, consumer groups, unread and pending IDs, BullMQ jobs, run history backlog, variable state and required TTLs. Exclude unrelated services.
-2. Prepare a separate empty target and complete the checks above. For Compose, supply a new `COREZA_REDIS_QUEUE_VOLUME` and the candidate `REDIS_MARKET_STREAM_URL` in a separate staging environment and start only `docker compose up -d --no-deps redis-durable`. This uses a separate container and preserves the volatile `redis-queue` for export. Leave orphan removal disabled, including `COMPOSE_REMOVE_ORPHANS`. Do not run a full stack update or recreate the original container before the approved cutover.
+2. Prepare a separate empty target and complete the checks above. For Compose, use the [authenticated Compose qualification procedure](#authenticated-compose-qualification) in its own staging project. Keep the original Redis services and volumes available for export. Leave orphan removal disabled, including `COMPOSE_REMOVE_ORPHANS`. Do not run a full stack update or recreate the original container before the approved cutover.
 3. In an approved maintenance window stop admissions and quiesce writers. Reconcile broker state, pending and unknown effects. Preserve broker-held protection. Drain or explicitly preserve outstanding work. Interrupted variable-dependent workflows require fresh activation. Stop on any uncertainty.
 4. Take a consistent encrypted backup while the old service is accessible. Rehearse version-compatible restore or typed migration on disposable storage. Compare required keys, types, TTLs, digests, group cursors, pending IDs, jobs and history. Require approval for omissions. Never overwrite either volume.
 5. Switch both services together, retaining encryption keys and checking process overrides. Verify transport, continuity and legacy operation with mock or paper only. Do not relabel stale events or run dual writers.

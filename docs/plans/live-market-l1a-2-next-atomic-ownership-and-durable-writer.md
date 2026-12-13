@@ -1,6 +1,6 @@
 # L1A-2 next delivery — Q1 closure and actual atomic ownership/durable writer
 
-**Status:** proposed next implementation slice, 2026-12-13. **Target:** new focused PR against dev after prerequisite merge. Reviewed [#1075](https://github.com/Coreza-io/coreza/pull/1075) head 624e2952a6d1a951fea2c83c5c88b731db534561 is open and unmerged. Its tested implementation b0fe4923f833872b52040057ef8c62c50a8b4465 differs from that head only in documentation, as verified in the preceding review. Re-fetch actual state before starting. #1075 supersedes #1072; do not merge both or close either without approval.
+**Status:** W1 protocol specified for review, 2026-12-13. **Target:** `dev`. [#1075](https://github.com/Coreza-io/coreza/pull/1075) merged at `d2676d4bddce7012cab9d4e2eadf1cf5dfdc58c5` and supersedes the overlapping #1072 preparation. Its tested implementation `b0fe4923f833872b52040057ef8c62c50a8b4465` differs from the merged PR head only in documentation.
 
 **Purpose:** finish outstanding qualification evidence, then deliver the actual A2.2 and A2.3 Redis authority in one slice. Do not redo T1–T5, F1/F2 or identity codecs absent a demonstrated defect. The next engineering deliverable is callable atomic ownership with confirmed durability, not another preparation-only PR. A2.4 admission remains the following implementation PR.
 
@@ -23,6 +23,8 @@ Latest [qualification record at reviewed head](https://github.com/Coreza-io/core
 | W2 | Implement atomic ownership and dedicated writer together | No public success without durable confirmation |
 | W3 | Actual Redis failure/concurrency and focused regression verification | Evidence, performance and review |
 | W4 | Authorized merge inactive ownership slice | A2.2/A2.3 complete; A2.4 next |
+
+G0 is satisfied. W1 fixes the layout, verifier, transition and writer protocol in the [ownership design](live-market-l1a-2-ownership-fencing-and-durable-writer.md). G1 remains open. The [qualification record](live-market-l1a-2-redis-qualification-record.md) has no approved provider or intended-target evidence for the mandatory rows. Finish the checks in §2 against one approved target before writing or accepting W2. No tests, builds or Redis operations were performed for this W1 revision.
 
 G0 and G1 independent. W1 pure design may proceed in parallel; actual authority integration W2 requires both G0 and G1. If testing prohibited or approved target unavailable, report exact blockers and stop at gate; do not waive qualification. No new planning cycle after gates satisfied.
 

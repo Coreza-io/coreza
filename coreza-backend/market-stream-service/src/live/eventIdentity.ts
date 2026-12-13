@@ -27,7 +27,7 @@ export function isIdentityOrdinal(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
 }
 
-function isUuid(value: unknown): value is string {
+export function isCanonicalUuid(value: unknown): value is string {
   return typeof value === "string" && value.length === 36 && UUID.test(value);
 }
 
@@ -48,10 +48,10 @@ export function isStreamProvenance(provenance: unknown): provenance is StreamPro
   if (!hasExactFields(provenance, PROVENANCE_FIELDS)) return false;
   const activation = provenance.activation;
   return hasExactFields(activation, ACTIVATION_FIELDS)
-    && ACTIVATION_UUID_FIELDS.every((field) => isUuid(activation[field]))
+    && ACTIVATION_UUID_FIELDS.every((field) => isCanonicalUuid(activation[field]))
     && isBoundedIdentityString(activation.graphRevision)
     && isBoundedIdentityString(provenance.streamKey)
-    && isUuid(provenance.generation)
+    && isCanonicalUuid(provenance.generation)
     && isBoundedIdentityString(provenance.consumerGroup);
 }
 

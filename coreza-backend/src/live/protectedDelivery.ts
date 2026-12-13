@@ -135,11 +135,34 @@ export function digestSemanticPayload(payload: unknown, overrides?: ProtectedJso
 }
 
 const AUTHORITY_FIELDS = ["epoch", "database"] as const;
+const SOURCE_FIELDS = ["provenance", "authority"] as const;
 
 function isAuthority(value: unknown): value is SourceBinding["authority"] {
   return hasExactFields(value, AUTHORITY_FIELDS) && isBoundedIdentityString(value.epoch)
     && typeof value.database === "number" && Number.isSafeInteger(value.database)
     && value.database >= 0 && !Object.is(value.database, -0);
+}
+
+export function isSourceBinding(value: unknown): value is SourceBinding {
+  return hasExactFields(value, SOURCE_FIELDS) && isStreamProvenance(value.provenance) && isAuthority(value.authority);
+}
+
+export function sameSourceBinding(left: SourceBinding, right: SourceBinding): boolean {
+  return left.authority.epoch === right.authority.epoch && left.authority.database === right.authority.database
+    && sameStreamProvenance(left.provenance, right.provenance);
+}
+
+export function copySourceBinding({ provenance, authority }: SourceBinding): SourceBinding {
+  const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = provenance.activation;
+  return {
+    provenance: {
+      activation: { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision },
+      streamKey: provenance.streamKey,
+      generation: provenance.generation,
+      consumerGroup: provenance.consumerGroup,
+    },
+    authority: { epoch: authority.epoch, database: authority.database },
+  };
 }
 
 /** The caller supplies trusted registration and actual read context, separately from the event field. */
@@ -149,20 +172,13 @@ export function decodeProtectedDelivery(
   raw: Uint8Array | null,
   overrides?: ProtectedJsonLimits,
 ): ProtectedDelivery {
-  const provenance = expected?.provenance;
   const entryId = parseRedisEntryId(actual?.entryId);
-  if (!isStreamProvenance(provenance) || !entryId || !isAuthority(expected.authority)
+  if (!isSourceBinding(expected) || !entryId
     || !isAuthority(actual.authority) || actual.authority.epoch !== expected.authority.epoch
-    || actual.authority.database !== expected.authority.database || actual.streamKey !== provenance.streamKey
-    || actual.consumerGroup !== provenance.consumerGroup) return { kind: "invalid_context" };
+    || actual.authority.database !== expected.authority.database || actual.streamKey !== expected.provenance.streamKey
+    || actual.consumerGroup !== expected.provenance.consumerGroup) return { kind: "invalid_context" };
 
-  const delivery: DeliveryLocator = {
-    source: {
-      provenance: { ...provenance, activation: { ...provenance.activation } },
-      authority: { ...expected.authority },
-    },
-    entryId,
-  };
+  const delivery: DeliveryLocator = { source: copySourceBinding(expected), entryId };
   const invalid = (reason: InvalidDelivery): ProtectedDelivery => ({ kind: "invalid", delivery, reason });
   if (raw === null) return invalid("missing_payload");
   const result = readProtectedEnvelope(raw, overrides);

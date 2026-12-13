@@ -19,6 +19,7 @@ export const ADMISSION_WORK_MS = OWNERSHIP_SAMPLE_MS + 3 * COMMAND_MS;
 export const CONSUMPTION_WORK_MS = 2 * COMMAND_MS;
 export const CONSUMPTION_MARGIN_MS = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS + CLOCK_TOLERANCE_MS;
 export const ADMISSION_LEASE_BUDGET_MS = ADMISSION_WORK_MS + CONSUMPTION_MARGIN_MS;
+export const ADMISSION_RENEW_MS = Math.max(RENEW_MS, ADMISSION_LEASE_BUDGET_MS);
 
 const fields = ["schema", "bootstrap", "state", "reaffirm", "clockMs", "usedBytes"] as const;
 const bootstrapLimit = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
@@ -256,8 +257,12 @@ else
         or next.lifecycle ~= lifecycle then return 'uncertain' end
     else
       if not lease or lease.ownerId ~= ownerId or lease.expiresAtMs <= now then return 'stale' end
-      if op == 'renew' then
-        if lease.expiresAtMs - now > ${RENEW_MS} then return 'rejected' end
+      if op == 'renew' or op == 'renewAdmission' then
+        local window = ${RENEW_MS}
+        if op == 'renewAdmission' and old.lifecycle == 'running' and lease.status == 'active' and not blocked and not hasClaim then
+          window = ${ADMISSION_RENEW_MS}
+        end
+        if lease.expiresAtMs - now > window then return 'rejected' end
         if not held or held.ownerId ~= ownerId or held.fence ~= lease.fence or held.status ~= lease.status
           or not same(held.source, lease.source) or held.expiresAtMs ~= sample + ${LEASE_MS}
           or held.expiresAtMs <= lease.expiresAtMs or next.lifecycle ~= old.lifecycle then return 'uncertain' end
@@ -358,13 +363,14 @@ end
 return result
 `;
 
-export type OwnershipOperation = "bootstrap" | "acquire" | "recoverAcquire" | "renew" | "drain" | "release" | "mark" | "reaffirm" | "admit" | "admissionBlock";
+export type OwnershipOperation = "bootstrap" | "acquire" | "recoverAcquire" | "renew" | "renewAdmission" | "drain" | "release" | "mark" | "reaffirm" | "admit" | "admissionBlock";
 
 export const ownershipScripts: Readonly<Record<OwnershipOperation, string>> = {
   bootstrap: "local op = 'bootstrap'\n" + common + transition,
   acquire: "local op = 'acquire'\n" + common + transition,
   recoverAcquire: "local op = 'recoverAcquire'\n" + common + transition,
   renew: "local op = 'renew'\n" + common + transition,
+  renewAdmission: "local op = 'renewAdmission'\n" + common + transition,
   drain: "local op = 'drain'\n" + common + transition,
   release: "local op = 'release'\n" + common + transition,
   mark: "local op = 'mark'\n" + common + transition,

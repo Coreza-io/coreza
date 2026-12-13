@@ -23,10 +23,10 @@ import { decodeActivationState, encodeActivationState, incrementOwnershipCounter
 import { IsolatedOwnershipJournal, type IsolatedOwnershipManifest, type RegisteredScope } from "./isolatedOwnershipJournal";
 import { readInlineCheckpoint } from "./inlineRecords";
 import {
-  ADMISSION_LEASE_BUDGET_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS, CONSUMPTION_WORK_MS,
-  decodeOwnershipSnapshot, fitsBootstrapQuota, FSYNC_MS, LEASE_MS, OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
-  ownershipScripts, readAdmissionStreamScript, readAuthorityTime,
-  readConfirmedAdmissionScript, readOwnershipScript, RENEW_MS, type OwnershipOperation, type OwnershipSnapshot,
+  ADMISSION_LEASE_BUDGET_MS, ADMISSION_RENEW_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS,
+  CONSUMPTION_WORK_MS, decodeOwnershipSnapshot, fitsBootstrapQuota, FSYNC_MS, LEASE_MS, OWNERSHIP_QUEUE_MS,
+  OWNERSHIP_SAMPLE_MS, ownershipScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
+  readOwnershipScript, RENEW_MS, type OwnershipOperation, type OwnershipSnapshot,
 } from "./ownershipTransitions";
 
 type ActivationTarget = Extract<RecoveryDurabilityTarget, { kind: "activation" }>;
@@ -352,7 +352,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       }
       if (state.recoveryBlock) throw new OwnershipUncertain("revalidation");
       if (state.lifecycle !== "running" || lease.status !== "active") return rejected();
-      if (snap.claim) return this.redelivery(binding, snap, snap.claim);
+      if (snap.claim) return this.redelivery(binding, snap, snap.claim, candidate);
       if (lease.expiresAtMs - prior.now < ADMISSION_LEASE_BUDGET_MS) return rejected();
       const checkpoint = snap.bootstrap.state.checkpoint;
       if (position.stateRevision !== checkpoint.stateRevision || position.variableRevision !== checkpoint.variableRevision
@@ -391,16 +391,24 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     }, rejected(), uncertain, ADMISSION_WORK_MS);
   }
 
-  private async redelivery(binding: RunnerBinding, snap: Snapshot, retained: AdmissionClaim): Promise<AdmissionResult> {
+  private async redelivery(binding: RunnerBinding, snap: Snapshot, retained: AdmissionClaim,
+    candidate: EventInput): Promise<AdmissionResult> {
     const { scope } = binding;
     const { state, prior } = snap;
     const claim = retained.claim;
+    // Both locators have already been validated against this enrolled source.
+    if (candidate.delivery.entryId !== claim.delivery.entryId) return rejected();
     if (claim.input.kind !== "inline") throw new OwnershipUncertain("snapshot");
+    const sameIdentityAndPayload = isDeepStrictEqual(candidate.identity, claim.identity)
+      && candidate.payloadDigest === claim.payloadDigest;
+    const originalInput = sameIdentityAndPayload && candidate.input.kind === "inline" && isDeepStrictEqual(candidate.input, claim.input)
+      ? candidate.input : claim.input;
     const delivery = this.streamDelivery(binding, claim.delivery.entryId);
     const raw = await this.writer.readStream(scope.root, scope.quotaBytes, delivery);
     if (!raw) throw new OwnershipUncertain("snapshot");
-    // Only trusted stream bytes can establish an identity conflict. A candidate cannot replace the claim.
-    const conflict = !raw.equals(Buffer.from(claim.input.base64, "base64"));
+    // Exact duplicates can supply the same canonical bytes. Timing variants and conflicting
+    // candidates use the retained bytes. Only changed stream bytes establish a conflict.
+    const conflict = !raw.equals(Buffer.from(originalInput.base64, "base64"));
     const issued = this.permits.get(scope.root);
     if (!conflict && issued?.revision === state.revision && issued.digest === retained.digest &&
         leaseStillUsable(state, prior, prior)) return rejected();
@@ -555,7 +563,8 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
   }
 
   private withOwner<T>(op: OwnershipOperation, owner: OwnerFence, revision: ActivationRevision,
-    decide: (snapshot: Snapshot, lease: OwnerLease, nextRevision: ActivationRevision) => Change<T> | Rejection):
+    decide: (snapshot: Snapshot, lease: OwnerLease, nextRevision: ActivationRevision, operation: OwnershipOperation) =>
+      Change<T> | Rejection):
     Promise<TransitionResult<T>> {
     if (!hasExactFields(owner, ["source", "ownerId", "fence"]) ||
         owner.ownerId !== this.ownerId || !counter(owner.fence) || !counter(revision)) {
@@ -564,7 +573,9 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     const scope = this.scope(owner.source);
     if (!scope) return Promise.resolve(rejected("source_mismatch"));
     const fence = owner.fence;
-    return this.execute(op, scope, (snap) => {
+    const operation = op === "renew" && this.mode === "normal" && this.scopes.get(scope.root)?.admission
+      ? "renewAdmission" : op;
+    return this.execute(operation, scope, (snap) => {
       const { state, prior } = snap;
       if (state.revision !== revision) return rejected("revision_conflict");
       const lease = held(state);
@@ -572,15 +583,18 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
         return rejected("stale_owner");
       }
       if (this.mode === "recovery" && !state.recoveryBlock) return rejected();
-      const next = op === "reaffirm" ? state.revision : incrementOwnershipCounter(state.revision);
-      return next ? decide(snap, lease, next as ActivationRevision) : rejected();
+      const next = operation === "reaffirm" ? state.revision : incrementOwnershipCounter(state.revision);
+      return next ? decide(snap, lease, next as ActivationRevision, operation) : rejected();
     });
   }
 
   renew(owner: OwnerFence, expectedRevision: ActivationRevision): Promise<TransitionResult<OwnerLease>> {
-    return this.withOwner("renew", owner, expectedRevision, ({ state, prior }, lease, revision) => {
-      if (lease.expiresAtMs - prior.now > RENEW_MS) return rejected();
-      const next = { ...lease, expiresAtMs: prior.now + LEASE_MS };
+    return this.withOwner("renew", owner, expectedRevision, ({ state, prior, claim }, lease, revision, operation) => {
+      const window = operation === "renewAdmission" && state.lifecycle === "running" && lease.status === "active"
+        && !state.recoveryBlock && !claim ? ADMISSION_RENEW_MS : RENEW_MS;
+      const expiresAtMs = prior.now + LEASE_MS;
+      if (lease.expiresAtMs - prior.now > window || expiresAtMs <= lease.expiresAtMs) return rejected();
+      const next = { ...lease, expiresAtMs };
       return { state: { ...state, revision, ownership: { kind: "held", lease: next } },
         value: () => next, block: state.recoveryBlock ?? undefined };
     });

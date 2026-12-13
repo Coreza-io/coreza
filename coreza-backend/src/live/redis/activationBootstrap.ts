@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid } from "../eventIdentity";
 import type { ActivationBinding, ActivationRevision, ActivationState, Checkpoint, SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
@@ -11,6 +12,7 @@ export const ACTIVATION_STATE_FIELDS = [
 ] as const;
 const MAX_RECORD_BYTES = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
 const INITIAL_REVISION = "1" as ActivationRevision;
+const decodedBootstrap = Symbol("decodedActivationBootstrap");
 
 type BootstrapRegistrationEvidence = Readonly<{
   source: SourceBinding;
@@ -29,11 +31,18 @@ type InitialActivationState = ActivationState & Readonly<{
   recoveryBlock: null;
 }>;
 
-export type ActivationBootstrapRecord = Readonly<{
+type ActivationBootstrapRecord = Readonly<{
   version: 1;
   registrationEvidenceRef: string;
   state: InitialActivationState;
 }>;
+
+export type DecodedActivationBootstrap = ActivationBootstrapRecord & Readonly<{ [decodedBootstrap]: true }>;
+
+export function isDecodedActivationBootstrap(value: unknown): value is DecodedActivationBootstrap {
+  return value !== null && typeof value === "object" && !types.isProxy(value) && Object.isFrozen(value)
+    && Object.getOwnPropertyDescriptor(value, decodedBootstrap)?.value === true;
+}
 
 type ActivationScope = Pick<ActivationBinding, "tenantId" | "workflowId" | "reportingActivationId">;
 
@@ -86,7 +95,7 @@ export function prepareActivationBootstrap(
 export function decodeActivationBootstrap(
   expected: BootstrapRegistrationEvidence,
   bytes: Uint8Array,
-): ActivationBootstrapRecord | null {
+): DecodedActivationBootstrap | null {
   if (!isSourceBinding(expected?.source) || !isBoundedIdentityString(expected.evidenceRef)) return null;
   const decoded = decodeRecord(bytes, MAX_RECORD_BYTES);
   if (!decoded) return null;
@@ -96,5 +105,14 @@ export function decodeActivationBootstrap(
     || !sameSourceBinding(expected.source, record.state.source)) return null;
 
   const canonical = initialRecord(expected.source, expected.evidenceRef, record.state.checkpoint);
-  return canonical && encodeRecord(canonical).equals(decoded.bytes) ? canonical : null;
+  if (!canonical || !encodeRecord(canonical).equals(decoded.bytes)) return null;
+
+  const { state } = canonical;
+  const { source, checkpoint } = state;
+  for (const value of [
+    source.provenance.activation, source.provenance, source.authority, source,
+    checkpoint.state, checkpoint, state.progress, state,
+  ]) Object.freeze(value);
+  Object.defineProperty(canonical, decodedBootstrap, { value: true });
+  return Object.freeze(canonical) as DecodedActivationBootstrap;
 }

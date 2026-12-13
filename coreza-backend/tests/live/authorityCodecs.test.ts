@@ -114,6 +114,9 @@ test("round-trips an exact initial checkpoint without retaining caller object al
   });
   expect(prepared.record).toEqual(requireBootstrap().record);
   expect(prepareActivationBootstrap({ ...registration, evidenceRef: "" }, checkpoint())).toBeNull();
+  if (!read) throw new Error("Expected an immutable bootstrap");
+  expect(Reflect.set(read.state.checkpoint.state, "base64", "changed")).toBe(false);
+  expect(Reflect.set(read.state.source.authority, "epoch", "changed")).toBe(false);
 });
 
 test("rejects bootstrap binding, evidence and state substitutions", () => {
@@ -290,16 +293,20 @@ test("increments canonical decimal counters without unsafe integer rounding or w
 
 test("round-trips ownership states and keeps the checkpoint, fence and recovery evidence", () => {
   const { bootstrap, running, block } = ownershipStateFixture();
+  const laterRevision = "9007199254740995" as ActivationRevision;
   const states: ActivationState[] = [
     bootstrap.state,
     running,
     {
-      ...running, lifecycle: "draining",
+      ...running, lifecycle: "draining", revision: laterRevision,
       ownership: { ...running.ownership, lease: { ...running.ownership.lease, status: "draining" } },
       recoveryBlock: block,
     },
-    { ...running, lifecycle: "recovery_required", recoveryBlock: block },
-    { ...running, lifecycle: "stopped", ownership: { kind: "released", fence: running.ownership.lease.fence }, recoveryBlock: block },
+    { ...running, lifecycle: "recovery_required", revision: laterRevision, recoveryBlock: block },
+    {
+      ...running, lifecycle: "stopped", revision: laterRevision,
+      ownership: { kind: "released", fence: running.ownership.lease.fence }, recoveryBlock: block,
+    },
   ];
   for (const state of states) {
     const encoded = encodeActivationState(bootstrap, state);
@@ -314,6 +321,11 @@ test("rejects inconsistent lifecycle, lease, source and recovery block combinati
   const badStates: ActivationState[] = [
     { ...running, lifecycle: "stopped", recoveryBlock: null },
     { ...running, lifecycle: "draining", recoveryBlock: null },
+    { ...running, lifecycle: "stopped", ownership: { kind: "released", fence: running.ownership.lease.fence } },
+    {
+      ...running, lifecycle: "draining",
+      ownership: { ...running.ownership, lease: { ...running.ownership.lease, status: "draining" } },
+    },
     { ...running, revision: "9007199254740993" as ActivationRevision },
     { ...running, ownership: { ...running.ownership, lease: { ...running.ownership.lease, expiresAtMs: -1 } } },
     { ...running, ownership: { ...running.ownership, lease: { ...running.ownership.lease, source: other } } },
@@ -343,5 +355,21 @@ test("keeps bootstrap and mutable state formats distinct and rejects noncanonica
   expect(decodeActivationState(bootstrap, requireBootstrap().record)).toBeNull();
   expect(decodeActivationBootstrap(registration, encoded)).toBeNull();
   expect(decodeActivationState(bootstrap, Buffer.concat([encoded, Buffer.from(" ")]))).toBeNull();
-  expect(decodeActivationState(bootstrap, json({ version: 2, state: running }))).toBeNull();
+  expect(decodeActivationState(bootstrap, json({
+    version: 2, bootstrapEvidenceRef: bootstrap.registrationEvidenceRef, state: running,
+  }))).toBeNull();
+});
+
+test("binds the mutable snapshot to the independently decoded bootstrap evidence", () => {
+  const { bootstrap, running } = ownershipStateFixture();
+  const encoded = encodeActivationState(bootstrap, running);
+  if (!encoded) throw new Error("Expected valid state encoding");
+  const otherRegistration = { ...registration, evidenceRef: "registration:other" };
+  const other = decodeActivationBootstrap(otherRegistration, requireBootstrap(checkpoint(), otherRegistration).record);
+  if (!other) throw new Error("Expected valid alternate bootstrap");
+  expect(decodeActivationState(other, encoded)).toBeNull();
+  const unmarked = { ...bootstrap } as typeof bootstrap;
+  expect(decodeActivationState(unmarked, encoded)).toBeNull();
+  expect(encodeActivationState(unmarked, running)).toBeNull();
+  expect(decodeActivationState(Object.freeze(Object.create(bootstrap)), encoded)).toBeNull();
 });

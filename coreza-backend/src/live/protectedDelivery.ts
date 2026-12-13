@@ -165,20 +165,18 @@ export function decodeProtectedDelivery(
   };
   const invalid = (reason: InvalidDelivery): ProtectedDelivery => ({ kind: "invalid", delivery, reason });
   if (raw === null) return invalid("missing_payload");
-  const limits = resolveJsonLimits(overrides);
-  if (!types.isUint8Array(raw) || raw.byteLength > limits.maxBytes) return invalid("malformed_payload");
-  const bytes = Buffer.from(raw);
-  const result = readProtectedEnvelope(bytes, overrides);
+  const result = readProtectedEnvelope(raw, overrides);
   if (result.kind === "malformed") return invalid("malformed_payload");
   if (result.kind === "unsupported") return invalid("unsupported_envelope");
-  if (result.kind !== "valid" || !sameStreamProvenance(provenance, result.envelope.provenance)) {
+  if (result.kind !== "valid" || !sameStreamProvenance(delivery.source.provenance, result.envelope.provenance)) {
     return invalid("provenance_mismatch");
   }
   const { payload } = result.envelope;
+  const { bytes } = result;
   return {
     kind: "valid",
     delivery,
-    identity: deriveEventIdentity(provenance, entryId),
+    identity: deriveEventIdentity(delivery.source.provenance, entryId),
     payload,
     payloadDigest: digestValidatedPayload(payload),
     input: { bytes, byteLength: bytes.length, digest: sha256(bytes) },

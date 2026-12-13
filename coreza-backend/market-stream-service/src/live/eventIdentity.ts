@@ -2,9 +2,6 @@
 import { createHash } from "node:crypto";
 import type { EventId, EventIdentity, RedisEntryId, RunId, StreamProvenance } from "./eventWire";
 
-declare const validatedProvenance: unique symbol;
-type ValidatedStreamProvenance = StreamProvenance & { readonly [validatedProvenance]: true };
-
 const VERSION = 1;
 const EVENT_DOMAIN = "coreza.live.event";
 const RUN_NAMESPACE = Buffer.from("f9b5d34196175a43a4f94f2efc96b8e5", "hex");
@@ -26,6 +23,10 @@ export function isBoundedIdentityString(value: unknown): value is string {
     && isWellFormedUnicode(value) && Buffer.byteLength(value, "utf8") <= MAX_FIELD_BYTES;
 }
 
+export function isIdentityOrdinal(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+}
+
 function isUuid(value: unknown): value is string {
   return typeof value === "string" && value.length === 36 && UUID.test(value);
 }
@@ -43,7 +44,7 @@ export function hasExactFields<Key extends string>(
 }
 
 /** Validates the wire shape only. The caller still has to establish trusted registration. */
-export function isStreamProvenance(provenance: unknown): provenance is ValidatedStreamProvenance {
+export function isStreamProvenance(provenance: unknown): provenance is StreamProvenance {
   if (!hasExactFields(provenance, PROVENANCE_FIELDS)) return false;
   const activation = provenance.activation;
   return hasExactFields(activation, ACTIVATION_FIELDS)
@@ -84,12 +85,15 @@ export function compareRedisEntryIds(left: RedisEntryId, right: RedisEntryId): n
 
 type IdentityField = string | number | readonly IdentityField[];
 
-/** Encodes already validated v1 fields. Arrays encode a count followed by framed elements. */
+/** Arrays encode a count followed by framed elements. */
 export function encodeIdentity(domain: string, fields: readonly IdentityField[]): Buffer {
   const chunks: Buffer[] = [];
   function append(field: IdentityField): void {
     const header = Buffer.allocUnsafe(5);
     if (typeof field === "string" || typeof field === "number") {
+      if (typeof field === "string" ? !isBoundedIdentityString(field) : !isIdentityOrdinal(field)) {
+        throw new TypeError("Invalid live identity field");
+      }
       const bytes = Buffer.from(String(field), "utf8");
       header[0] = typeof field === "string" ? 0x01 : 0x02;
       header.writeUInt32BE(bytes.length, 1);
@@ -108,14 +112,17 @@ export function encodeIdentity(domain: string, fields: readonly IdentityField[])
 }
 
 /** Use the validated provenance from trusted registration and the actual Redis entry ID. */
-export function encodeEventIdentity(provenance: ValidatedStreamProvenance, entryId: RedisEntryId): Buffer {
+export function encodeEventIdentity(provenance: StreamProvenance, entryId: RedisEntryId): Buffer {
+  if (!isStreamProvenance(provenance) || !parseRedisEntryId(entryId)) {
+    throw new TypeError("Invalid live event identity");
+  }
   const { activation, generation, streamKey } = provenance;
   return encodeIdentity(EVENT_DOMAIN, [
     activation.tenantId, activation.workflowId, activation.reportingActivationId, generation, streamKey, entryId,
   ]);
 }
 
-export function deriveEventIdentity(provenance: ValidatedStreamProvenance, entryId: RedisEntryId): EventIdentity {
+export function deriveEventIdentity(provenance: StreamProvenance, entryId: RedisEntryId): EventIdentity {
   const eventId = createHash("sha256").update(encodeEventIdentity(provenance, entryId)).digest("hex") as EventId;
   const uuid = createHash("sha1").update(RUN_NAMESPACE).update(RUN_NAME_PREFIX + eventId, "utf8").digest();
   uuid[6] = (uuid[6] & 0x0f) | 0x50;

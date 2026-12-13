@@ -26,12 +26,13 @@ const DEFAULT_LIMITS: JsonLimits = Object.freeze({
 });
 
 const EXACT_ID_FIELDS = new Set([
-  "accountId", "securityId", "orderId", "clientOrderId", "executionId", "algoId", "clientAlgoId",
+  "accountId", "brokerAccountHash", "securityId", "orderId", "clientOrderId", "executionId", "algoId", "clientAlgoId",
   "engineOrderId", "aggregateTradeId", "firstTradeId", "lastTradeId",
 ]);
 const HEX_QUAD = /^[0-9a-fA-F]{4}$/;
 const MAX_NUMBER_LENGTH = 128;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const getByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength")!.get!;
 
 export function resolveJsonLimits(overrides?: ProtectedJsonLimits): JsonLimits {
   if (!overrides) return DEFAULT_LIMITS;
@@ -49,21 +50,23 @@ export function isJsonObject(value: JsonValue): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function validDataFields(value: JsonValue): boolean {
-  if (Array.isArray(value)) return value.every(validDataFields);
+function validSemanticField(key: string, value: JsonValue): boolean {
+  if (EXACT_ID_FIELDS.has(key)) return typeof value === "string" && value.length > 0;
+  if (key === "_seq") return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  return validSemanticValues(value);
+}
+
+function validSemanticValues(value: JsonValue): boolean {
+  if (Array.isArray(value)) return value.every(validSemanticValues);
   if (!isJsonObject(value)) return true;
-  return Object.entries(value).every(([key, child]) => {
-    if (EXACT_ID_FIELDS.has(key)) return typeof child === "string" && child.length > 0;
-    if (key === "_seq") return typeof child === "number" && Number.isSafeInteger(child) && child >= 0;
-    return validDataFields(child);
-  });
+  return Object.entries(value).every(([key, child]) => validSemanticField(key, child));
 }
 
 /** Applies payload-specific shape rules after validating the JSON tree. */
 export function isProtectedPayload(value: JsonValue): value is ProtectedPayload {
   return isJsonObject(value) && Object.prototype.hasOwnProperty.call(value, "data") && isJsonObject(value.data)
     && (!Object.prototype.hasOwnProperty.call(value, "_timing") || isJsonObject(value._timing))
-    && validDataFields(value.data);
+    && Object.entries(value).every(([key, child]) => key === "_timing" || validSemanticField(key, child));
 }
 
 function isSupportedNumber(match: RegExpExecArray): boolean {
@@ -178,20 +181,24 @@ function checkJson(text: string, limits: JsonLimits): void {
 }
 
 type EnvelopeRead =
-  | Readonly<{ kind: "valid"; envelope: LiveSourceEnvelope<ProtectedPayload> }>
+  | Readonly<{ kind: "valid"; envelope: LiveSourceEnvelope<ProtectedPayload>; bytes: Buffer }>
   | Readonly<{ kind: "malformed" | "unsupported" | "invalid_provenance" }>;
 
 const ENVELOPE_FIELDS = ["version", "provenance", "payload"] as const;
 
 export function readProtectedEnvelope(raw: Uint8Array, overrides?: ProtectedJsonLimits): EnvelopeRead {
   const limits = resolveJsonLimits(overrides);
-  if (!types.isUint8Array(raw) || raw.byteLength > limits.maxBytes
-    || (raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf)) {
-    return { kind: "malformed" };
-  }
+  if (!types.isUint8Array(raw)) return { kind: "malformed" };
+  const length: number = getByteLength.call(raw);
+  if (length === 0 || length > limits.maxBytes) return { kind: "malformed" };
+  let bytes: Buffer;
   let value: JsonValue;
   try {
-    const text = decoder.decode(raw);
+    // Native typed-array length and copying use the actual bytes of the supplied view.
+    bytes = Buffer.alloc(length);
+    bytes.set(raw);
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return { kind: "malformed" };
+    const text = decoder.decode(bytes);
     checkJson(text, limits);
     value = JSON.parse(text);
   } catch {
@@ -202,5 +209,5 @@ export function readProtectedEnvelope(raw: Uint8Array, overrides?: ProtectedJson
   if (!hasExactFields(value, ENVELOPE_FIELDS) || version !== 1) return { kind: "unsupported" };
   if (!isStreamProvenance(provenance)) return { kind: "invalid_provenance" };
   if (!isProtectedPayload(payload)) return { kind: "malformed" };
-  return { kind: "valid", envelope: { version, provenance, payload } };
+  return { kind: "valid", envelope: { version, provenance, payload }, bytes };
 }

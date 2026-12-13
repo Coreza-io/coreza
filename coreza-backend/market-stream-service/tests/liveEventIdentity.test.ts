@@ -1,5 +1,5 @@
 import {
-  compareRedisEntryIds, deriveEventIdentity, encodeEventIdentity, isStreamProvenance, parseRedisEntryId,
+  compareRedisEntryIds, deriveEventIdentity, encodeEventIdentity, encodeIdentity, isStreamProvenance, parseRedisEntryId,
 } from "../src/live/eventIdentity";
 import { validateProtectedEnvelope } from "../src/live/eventWire";
 
@@ -108,6 +108,15 @@ test("keeps graph and group as guards while separating different sources and ent
   expect(isStreamProvenance({ ...provenance, streamKey: "\ud800" })).toBe(false);
 });
 
+test("revalidates provenance at encoding and rejects lossy field representations", () => {
+  const source = { ...provenance, activation: { ...provenance.activation } };
+  const validated = requireProvenance(source);
+  source.activation.workflowVersionId = "invalid";
+  expect(() => encodeEventIdentity(validated, requireEntryId(streamId))).toThrow(TypeError);
+  expect(() => encodeIdentity("coreza.live.event", ["\ud800"])).toThrow(TypeError);
+  expect(() => encodeIdentity("coreza.live.event", [1.5])).toThrow(TypeError);
+});
+
 test("validates its exact encoded payload against its own registration", () => {
   expect(validateProtectedEnvelope(provenance, envelope())).toBe(true);
   expect(validateProtectedEnvelope(provenance, envelope({ ...payload, _timing: { clock: 9 } }))).toBe(true);
@@ -117,6 +126,22 @@ test("validates its exact encoded payload against its own registration", () => {
 
 test.each(invalidData)("rejects malformed encoded data %s", (json) => {
   expect(validateProtectedEnvelope(provenance, envelopeWithData(json))).toBe(false);
+});
+
+test("requires exact identifier strings throughout the semantic payload", () => {
+  expect(validateProtectedEnvelope(provenance, envelope({ data: {}, orderId: 42 }))).toBe(false);
+  expect(validateProtectedEnvelope(provenance, envelope({ data: {}, metadata: { brokerAccountHash: 42 } }))).toBe(false);
+});
+
+test("uses the exact typed-array view and its real byte length", () => {
+  const original = envelope();
+  const wrapped = Buffer.concat([Buffer.from([1]), original, Buffer.from([2])]);
+  const raw = new Uint8Array(wrapped.buffer, wrapped.byteOffset + 1, original.length);
+  const valueOf = jest.fn(() => Buffer.from("substitute"));
+  Object.defineProperties(raw, { byteLength: { value: 1 }, length: { value: 1 }, valueOf: { value: valueOf } });
+  expect(validateProtectedEnvelope(provenance, raw, { maxBytes: original.length - 1 })).toBe(false);
+  expect(validateProtectedEnvelope(provenance, raw)).toBe(true);
+  expect(valueOf).not.toHaveBeenCalled();
 });
 
 test("rejects BOM, malformed UTF-8 and an oversized or over-deep event field", () => {

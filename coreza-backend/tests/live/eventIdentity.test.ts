@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { deriveActionIdentity } from "../../src/live/actionIdentity";
 import {
-  compareRedisEntryIds, deriveEventIdentity, encodeEventIdentity, isStreamProvenance, parseRedisEntryId,
+  compareRedisEntryIds, deriveEventIdentity, encodeEventIdentity, encodeIdentity, isStreamProvenance, parseRedisEntryId,
 } from "../../src/live/eventIdentity";
 import { decodeProtectedDelivery, digestSemanticPayload } from "../../src/live/protectedDelivery";
 
@@ -110,6 +110,15 @@ test("keeps graph and group as guards while separating different sources and ent
   expect(isStreamProvenance({ ...provenance, streamKey: "\ud800" })).toBe(false);
 });
 
+test("revalidates provenance at encoding and rejects lossy field representations", () => {
+  const source = { ...provenance, activation: { ...provenance.activation } };
+  const validated = requireProvenance(source);
+  source.activation.workflowVersionId = "invalid";
+  expect(() => encodeEventIdentity(validated, requireEntryId(streamId))).toThrow(TypeError);
+  expect(() => encodeIdentity("coreza.live.event", ["\ud800"])).toThrow(TypeError);
+  expect(() => encodeIdentity("coreza.live.event", [1.5])).toThrow(TypeError);
+});
+
 const authority = { epoch: "storage:1", database: 2 };
 const expected = { authority, provenance };
 const actual = { authority, entryId: streamId, streamKey: provenance.streamKey, consumerGroup: provenance.consumerGroup };
@@ -136,6 +145,19 @@ test("returns exact defensive bytes and separate semantic digest from a trusted 
   if (variant.kind === "valid") expect(variant.input.digest).not.toBe(result.input.digest);
   expect(decodeProtectedDelivery(expected, actual, envelope({ ...payload, _timing: { clock: 9 } })))
     .toMatchObject({ kind: "valid", payloadDigest: expectedDigest });
+});
+
+test("takes the exact typed-array view and enforces its real byte limit", () => {
+  const original = envelope();
+  const wrapped = Buffer.concat([Buffer.from([1]), original, Buffer.from([2])]);
+  const raw = new Uint8Array(wrapped.buffer, wrapped.byteOffset + 1, original.length);
+  const valueOf = jest.fn(() => Buffer.from("substitute"));
+  Object.defineProperties(raw, { byteLength: { value: 1 }, length: { value: 1 }, valueOf: { value: valueOf } });
+  expect(decodeProtectedDelivery(expected, actual, raw, { maxBytes: original.length - 1 }))
+    .toMatchObject({ kind: "invalid", reason: "malformed_payload" });
+  expect(decodeProtectedDelivery(expected, actual, raw))
+    .toMatchObject({ kind: "valid", input: { bytes: original, byteLength: original.length } });
+  expect(valueOf).not.toHaveBeenCalled();
 });
 
 test("preserves sequence, timestamp, number types and nested timing as semantic fields", () => {
@@ -184,6 +206,14 @@ test("validates the trusted context before classifying missing and untrusted inp
 test.each(invalidData)("rejects malformed payload data %s", (json) => {
   expect(decodeProtectedDelivery(expected, actual, envelopeWithData(json)))
     .toMatchObject({ kind: "invalid", reason: "malformed_payload" });
+});
+
+test("requires exact identifier strings throughout the semantic payload", () => {
+  for (const value of [{ data: {}, orderId: 42 }, { data: {}, metadata: { brokerAccountHash: 42 } }]) {
+    expect(decodeProtectedDelivery(expected, actual, envelope(value)))
+      .toMatchObject({ kind: "invalid", reason: "malformed_payload" });
+    expect(digestSemanticPayload(value)).toBeNull();
+  }
 });
 
 test("rejects UTF-8, BOM and resource violations, including in excluded timing", () => {

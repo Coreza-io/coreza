@@ -1,5 +1,6 @@
 // Keep this codec in sync with market-stream-service/src/live/eventIdentity.ts.
 import { createHash } from "node:crypto";
+import { types } from "node:util";
 import type { EventId, EventIdentity, RedisEntryId, RunId, StreamProvenance } from "./eventLedger";
 
 const VERSION = 1;
@@ -7,6 +8,10 @@ const EVENT_DOMAIN = "coreza.live.event";
 const RUN_NAMESPACE = Buffer.from("f9b5d34196175a43a4f94f2efc96b8e5", "hex");
 const RUN_NAME_PREFIX = "coreza.live.run.v1/";
 const MAX_FIELD_BYTES = 1024;
+const MAX_LIST_ELEMENTS = 64;
+const MAX_LIST_DEPTH = 2;
+const MAX_IDENTITY_FRAMES = 256;
+const MAX_IDENTITY_BYTES = 80 * 1024;
 const UINT64_MAX = "18446744073709551615";
 const ENTRY_ID = /^(0|[1-9]\d{0,19})-(0|[1-9]\d{0,19})$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -35,7 +40,7 @@ export function hasExactFields<Key extends string>(
   value: unknown,
   fields: readonly Key[],
 ): value is Record<Key, unknown> {
-  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype
+  return value !== null && typeof value === "object" && !types.isProxy(value) && Object.getPrototypeOf(value) === Object.prototype
     && Reflect.ownKeys(value).length === fields.length
     && fields.every((field) => {
       const descriptor = Object.getOwnPropertyDescriptor(value, field);
@@ -85,30 +90,58 @@ export function compareRedisEntryIds(left: RedisEntryId, right: RedisEntryId): n
 
 type IdentityField = string | number | readonly IdentityField[];
 
+/** Reads a dense, bounded array without invoking element accessors or iterators. */
+export function readIdentityList(value: unknown): unknown[] {
+  if (types.isProxy(value) || !Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype
+    || value.length > MAX_LIST_ELEMENTS || Reflect.ownKeys(value).length !== value.length + 1) {
+    throw new TypeError("Invalid live identity list");
+  }
+  const fields: unknown[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, index);
+    if (!descriptor?.enumerable || !("value" in descriptor)) throw new TypeError("Invalid live identity list element");
+    fields.push(descriptor.value);
+  }
+  return fields;
+}
+
 /** Arrays encode a count followed by framed elements. */
 export function encodeIdentity(domain: string, fields: readonly IdentityField[]): Buffer {
+  if (typeof domain !== "string") throw new TypeError("Invalid live identity domain");
   const chunks: Buffer[] = [];
-  function append(field: IdentityField): void {
+  let frameCount = 0;
+  let byteLength = 0;
+
+  function writeFrame(tag: number, length: number, payload?: Buffer): void {
+    byteLength += 5 + (payload?.length ?? 0);
+    if (++frameCount > MAX_IDENTITY_FRAMES || byteLength > MAX_IDENTITY_BYTES) {
+      throw new RangeError("Live identity exceeds codec limits");
+    }
     const header = Buffer.allocUnsafe(5);
+    header[0] = tag;
+    header.writeUInt32BE(length, 1);
+    chunks.push(header);
+    if (payload) chunks.push(payload);
+  }
+
+  function append(field: unknown, depth: number): void {
     if (typeof field === "string" || typeof field === "number") {
       if (typeof field === "string" ? !isBoundedIdentityString(field) : !isIdentityOrdinal(field)) {
         throw new TypeError("Invalid live identity field");
       }
       const bytes = Buffer.from(String(field), "utf8");
-      header[0] = typeof field === "string" ? 0x01 : 0x02;
-      header.writeUInt32BE(bytes.length, 1);
-      chunks.push(header, bytes);
-    } else {
-      header[0] = 0x03;
-      header.writeUInt32BE(field.length, 1);
-      chunks.push(header);
-      for (const item of field) append(item);
+      writeFrame(typeof field === "string" ? 0x01 : 0x02, bytes.length, bytes);
+      return;
     }
+    if (depth >= MAX_LIST_DEPTH) throw new RangeError("Live identity exceeds list depth limit");
+    const entries = readIdentityList(field);
+    writeFrame(0x03, entries.length);
+    for (const item of entries) append(item, depth + 1);
   }
-  append(domain);
-  append(VERSION);
-  for (const field of fields) append(field);
-  return Buffer.concat(chunks);
+  append(domain, 0);
+  append(VERSION, 0);
+  for (const field of readIdentityList(fields)) append(field, 0);
+  return Buffer.concat(chunks, byteLength);
 }
 
 /** Use the validated provenance from trusted registration and the actual Redis entry ID. */

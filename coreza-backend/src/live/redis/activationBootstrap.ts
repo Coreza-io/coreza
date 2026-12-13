@@ -1,18 +1,16 @@
-import { TextDecoder, types } from "node:util";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid } from "../eventIdentity";
 import type { ActivationBinding, ActivationRevision, ActivationState, Checkpoint, SourceBinding } from "../eventLedger";
-import { isSourceBinding, sameSourceBinding } from "../protectedDelivery";
+import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
 import { MAX_CHECKPOINT_BYTES, readInlineCheckpoint, type InlineCheckpoint } from "./inlineRecords";
+import { decodeRecord, encodeRecord, inlineRecordByteLimit } from "./recordBytes";
 
 const REGISTRATION_FIELDS = ["kind", "source", "evidenceRef"] as const;
 const RECORD_FIELDS = ["version", "registrationEvidenceRef", "state"] as const;
 const STATE_FIELDS = [
   "source", "revision", "lifecycle", "ownership", "checkpoint", "progress", "oldestUnresolved", "recoveryBlock",
 ] as const;
-const MAX_RECORD_BYTES = 4 * Math.ceil(MAX_CHECKPOINT_BYTES / 3) + 64 * 1024;
+const MAX_RECORD_BYTES = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
 const INITIAL_REVISION = "1" as ActivationRevision;
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const getByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength")!.get!;
 
 type BootstrapRegistrationEvidence = Readonly<{
   source: SourceBinding;
@@ -47,19 +45,6 @@ export function activationRootKey(scope: ActivationScope): string | null {
   return `coreza:live:v1:activation:${tenantId}:${workflowId}:${reportingActivationId}`;
 }
 
-function canonicalSource({ provenance, authority }: SourceBinding): SourceBinding {
-  const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = provenance.activation;
-  return {
-    provenance: {
-      activation: { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision },
-      streamKey: provenance.streamKey,
-      generation: provenance.generation,
-      consumerGroup: provenance.consumerGroup,
-    },
-    authority: { epoch: authority.epoch, database: authority.database },
-  };
-}
-
 function initialRecord(
   source: SourceBinding,
   registrationEvidenceRef: unknown,
@@ -72,7 +57,7 @@ function initialRecord(
     version: 1,
     registrationEvidenceRef,
     state: {
-      source: canonicalSource(source),
+      source: copySourceBinding(source),
       revision: INITIAL_REVISION,
       lifecycle: "ready",
       ownership: null,
@@ -94,7 +79,7 @@ export function prepareActivationBootstrap(
   const record = initialRecord(registration.source, registration.evidenceRef, checkpoint);
   if (!record) return null;
   const key = activationRootKey(record.state.source.provenance.activation);
-  return key ? { key, record: Buffer.from(JSON.stringify(record), "utf8") } : null;
+  return key ? { key, record: encodeRecord(record) } : null;
 }
 
 /** Checks the original bytes against independently supplied registration evidence. */
@@ -102,24 +87,14 @@ export function decodeActivationBootstrap(
   expected: BootstrapRegistrationEvidence,
   bytes: Uint8Array,
 ): ActivationBootstrapRecord | null {
-  if (!isSourceBinding(expected?.source) || !isBoundedIdentityString(expected.evidenceRef)
-    || !types.isUint8Array(bytes)) return null;
-  const byteLength: number = getByteLength.call(bytes);
-  if (byteLength === 0 || byteLength > MAX_RECORD_BYTES) return null;
-  let serialized: string;
-  let record: unknown;
-  try {
-    const snapshot = Buffer.alloc(byteLength);
-    snapshot.set(bytes);
-    serialized = decoder.decode(snapshot);
-    record = JSON.parse(serialized);
-  } catch {
-    return null;
-  }
+  if (!isSourceBinding(expected?.source) || !isBoundedIdentityString(expected.evidenceRef)) return null;
+  const decoded = decodeRecord(bytes, MAX_RECORD_BYTES);
+  if (!decoded) return null;
+  const { value: record } = decoded;
   if (!hasExactFields(record, RECORD_FIELDS) || record.version !== 1 || record.registrationEvidenceRef !== expected.evidenceRef
     || !hasExactFields(record.state, STATE_FIELDS) || !isSourceBinding(record.state.source)
     || !sameSourceBinding(expected.source, record.state.source)) return null;
 
   const canonical = initialRecord(expected.source, expected.evidenceRef, record.state.checkpoint);
-  return canonical && JSON.stringify(canonical) === serialized ? canonical : null;
+  return canonical && encodeRecord(canonical).equals(decoded.bytes) ? canonical : null;
 }

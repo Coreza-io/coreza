@@ -117,6 +117,35 @@ test("revalidates provenance at encoding and rejects lossy field representations
   expect(() => encodeIdentity("coreza.live.event", [1.5])).toThrow(TypeError);
 });
 
+test("bounds identity lists, frame counts and total bytes", () => {
+  type Field = string | number | readonly Field[];
+  const cyclic: Field[] = [];
+  cyclic.push(cyclic);
+  const oversized = Array.from({ length: 64 }, () => ["x".repeat(1024), "y".repeat(1024)]);
+  const tooManyFrames = Array.from({ length: 64 }, () => [0, 1, 2, 3]);
+  for (const field of [cyclic, [[["x"]]], Array(65).fill("x"), oversized, tooManyFrames]) {
+    expect(() => encodeIdentity("coreza.live.fixture", [field])).toThrow();
+  }
+  expect(() => encodeIdentity("coreza.live.fixture", Array(65).fill("x"))).toThrow();
+
+  const fullPath = Array.from({ length: 64 }, () => ["x".repeat(1024), Number.MAX_SAFE_INTEGER]);
+  expect(encodeIdentity("coreza.live.action", [
+    expectedIdentity.eventId, "x".repeat(1024), fullPath, Number.MAX_SAFE_INTEGER,
+  ])).toHaveLength(68673);
+});
+
+test("rejects sparse arrays, extra fields and accessors without invoking them", () => {
+  const getter = jest.fn(() => "x");
+  const accessor = Object.defineProperty(["x"], "0", { get: getter });
+  const trap = jest.fn(() => Array.prototype);
+  const proxy = new Proxy(["x"], { getPrototypeOf: trap });
+  for (const list of [Array<string>(1), Object.assign(["x"], { extra: true }), accessor, proxy]) {
+    expect(() => encodeIdentity("coreza.live.fixture", [list])).toThrow(TypeError);
+  }
+  expect(getter).not.toHaveBeenCalled();
+  expect(trap).not.toHaveBeenCalled();
+});
+
 test("validates its exact encoded payload against its own registration", () => {
   expect(validateProtectedEnvelope(provenance, envelope())).toBe(true);
   expect(validateProtectedEnvelope(provenance, envelope({ ...payload, _timing: { clock: 9 } }))).toBe(true);

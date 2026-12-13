@@ -1,5 +1,7 @@
 # Live market L1 — event identity, ownership, OMS and durable acknowledgement
 
+> **Dec 13, 2026 sequencing update:** See the [replacement Redis-first L1 implementation plan](live-market-l1-redis-first-implementation.md) for current status, new PR sequence and validation gates. PR #1062 is closed unmerged; instructions to remediate that PR are superseded. Retain this document's detailed invariants and validation requirements.
+
 **Status:** revised proposed implementation plan (Dec 12, 2026); documentation only. Incorporates the L1 review findings; no runtime enablement.
 **Target:** dev. **Immediate next implementation:** [L1A-0V streamlined Redis upgrade](live-market-l1a-0v-redis-modernization-and-durability-validation.md) and L1A contract remediation; L1A/B/C follow with inactive provisional Redis-first implementation.
 **Parent:** [Live market-data workflow performance and reliability](live-market-data-workflow-performance-and-reliability.md), sections 5 and 13. **Related:** [L0 follow-up performance fixes](live-market-l0-follow-up-performance-fixes.md).

@@ -1,0 +1,253 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { mkdir, open, realpath, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { hasExactFields, isBoundedIdentityString, isCanonicalUuid } from "../eventIdentity";
+import type { SourceBinding } from "../eventLedger";
+import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
+import { activationRootKey, type BootstrapRegistrationEvidence } from "./activationBootstrap";
+import { readInitialCheckpointBinding } from "./inlineRecords";
+import { ROOT_LIMIT, RECOVERY_RESERVE } from "./ownershipTransitions";
+
+export type IsolatedOwnershipManifest = Readonly<{
+  journalId: string;
+  authorityEpoch: string;
+  database: number;
+  authorityBudgetBytes: number;
+  tenantBudgetBytes: number;
+  scopes: readonly Readonly<{ evidence: BootstrapRegistrationEvidence; quotaBytes: number }>[];
+}>;
+
+export type RegisteredScope = Readonly<{
+  root: string;
+  evidence: BootstrapRegistrationEvidence;
+  quotaBytes: number;
+}>;
+
+type Attempt = { id: string; bootstrapSha256: string };
+export type JournalState =
+  | { kind: "fresh" }
+  | { kind: "attempted"; attempt: Attempt }
+  | { kind: "known"; attempt: Attempt };
+
+const digestPattern = /^[0-9a-f]{64}$/;
+const MAX_SCOPES = 32;
+const MAX_MANIFEST_BYTES = 512 * 1024;
+const sha256 = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
+
+function snapshotManifest(input: IsolatedOwnershipManifest) {
+  if (!isCanonicalUuid(input.journalId) || !isBoundedIdentityString(input.authorityEpoch) ||
+      !Number.isSafeInteger(input.database) || input.database < 0 ||
+      !Number.isSafeInteger(input.authorityBudgetBytes) || input.authorityBudgetBytes < 1 ||
+      !Number.isSafeInteger(input.tenantBudgetBytes) || input.tenantBudgetBytes < 1 ||
+      !Array.isArray(input.scopes) || input.scopes.length < 1 || input.scopes.length > MAX_SCOPES) {
+    throw new Error("Invalid isolated ownership manifest");
+  }
+  const scopes = new Map<string, RegisteredScope>();
+  const tenants = new Map<string, number>();
+  let allocated = 0;
+  for (const { evidence, quotaBytes } of input.scopes) {
+    if (!hasExactFields(evidence, ["source", "evidenceRef", "initialCheckpoint"]) ||
+        !isSourceBinding(evidence.source) || !isBoundedIdentityString(evidence.evidenceRef)) {
+      throw new Error("Invalid isolated registration");
+    }
+    const source = copySourceBinding(evidence.source);
+    const initialCheckpoint = readInitialCheckpointBinding(evidence.initialCheckpoint);
+    const root = activationRootKey(source.provenance.activation);
+    if (!root || scopes.has(root) || !initialCheckpoint || source.authority.epoch !== input.authorityEpoch ||
+        source.authority.database !== input.database || !Number.isSafeInteger(quotaBytes) ||
+        quotaBytes <= RECOVERY_RESERVE || quotaBytes > ROOT_LIMIT) throw new Error("Invalid isolated allocation");
+    const tenant = source.provenance.activation.tenantId;
+    const tenantBytes = (tenants.get(tenant) ?? 0) + quotaBytes;
+    allocated += quotaBytes;
+    if (allocated > input.authorityBudgetBytes || tenantBytes > input.tenantBudgetBytes) {
+      throw new Error("Isolated ownership allocation exceeds manifest");
+    }
+    tenants.set(tenant, tenantBytes);
+    scopes.set(root, { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint } });
+  }
+  const bytes = Buffer.from(JSON.stringify({
+    journalId: input.journalId, authorityEpoch: input.authorityEpoch, database: input.database,
+    authorityBudgetBytes: input.authorityBudgetBytes, tenantBudgetBytes: input.tenantBudgetBytes,
+    scopes: [...scopes.values()].sort((a, b) => a.root < b.root ? -1 : a.root > b.root ? 1 : 0),
+  }));
+  if (bytes.length > MAX_MANIFEST_BYTES) throw new Error("Isolated ownership manifest too large");
+  return { bytes, scopes };
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
+
+async function readPrivate(path: string, max: number): Promise<Buffer | null> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error) => {
+    if (isMissing(error)) return null;
+    throw error;
+  });
+  if (!handle) return null;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) || info.nlink !== 1 ||
+        info.size < 1 || info.size > max) throw new Error("Untrusted isolated journal record");
+    const buffer = Buffer.alloc(info.size + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (!bytesRead) break;
+      total += bytesRead;
+    }
+    const after = await handle.stat();
+    if (total !== info.size || info.ctimeMs !== after.ctimeMs) throw new Error("Changed isolated journal record");
+    return buffer.subarray(0, total);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function writeExclusive(directory: string, path: string, bytes: Buffer): Promise<boolean> {
+  const dir = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const pinned = await dir.stat();
+    const current = await stat(directory);
+    if (current.dev !== pinned.dev || current.ino !== pinned.ino) throw new Error("Changed journal directory");
+    const handle = await open("/proc/self/fd/" + dir.fd + "/" + basename(path), "wx", 0o600).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
+      throw error;
+    });
+    if (!handle) return false;
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const after = await stat(directory);
+    if (after.dev !== pinned.dev || after.ino !== pinned.ino) throw new Error("Changed journal directory");
+    await dir.sync();
+    return true;
+  } finally {
+    await dir.close();
+  }
+}
+
+/** Explicit harness enrollment. Opening a session never creates or replaces an enrollment. */
+export async function enrollIsolatedOwnershipJournal(directory: string, manifest: IsolatedOwnershipManifest): Promise<string> {
+  const { bytes } = snapshotManifest(manifest);
+  if (process.platform !== "linux" || !isAbsolute(directory) || resolve(directory) !== directory ||
+      await realpath(join(directory, "..")) !== join(directory, "..")) {
+    throw new Error("Expected a canonical Linux isolated journal directory");
+  }
+  await mkdir(directory, { mode: 0o700 });
+  if (await realpath(directory) !== directory ||
+      !await writeExclusive(directory, join(directory, "manifest.json"), bytes)) {
+    throw new Error("Isolated journal enrollment failed");
+  }
+  const parent = await open(join(directory, ".."), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    await parent.sync();
+  } finally {
+    await parent.close();
+  }
+  return sha256(bytes);
+}
+
+export class IsolatedOwnershipJournal {
+  private readonly observed = new Map<string, Exclude<JournalState, { kind: "fresh" }>>();
+
+  private constructor(private readonly directory: string, private readonly bytes: Buffer,
+    private readonly scopes: Map<string, RegisteredScope>, readonly identity: string,
+    readonly manifestSha256: string) {}
+
+  static async open(directory: string, manifest: IsolatedOwnershipManifest,
+    expectedDigest: string): Promise<IsolatedOwnershipJournal> {
+    const { bytes, scopes } = snapshotManifest(manifest);
+    if (!digestPattern.test(expectedDigest) || sha256(bytes) !== expectedDigest) {
+      throw new Error("Unapproved isolated journal manifest");
+    }
+    const identity = await IsolatedOwnershipJournal.directoryIdentity(directory);
+    const journal = new IsolatedOwnershipJournal(directory, bytes, scopes, identity, expectedDigest);
+    await journal.checkEnrollment();
+    return journal;
+  }
+
+  private static async directoryIdentity(directory: string): Promise<string> {
+    const info = await stat(directory, { bigint: true });
+    if (!isAbsolute(directory) || await realpath(directory) !== directory ||
+        !info.isDirectory() || info.uid !== BigInt(process.getuid?.() ?? -1) || (info.mode & 0o077n)) {
+      throw new Error("Untrusted isolated journal directory");
+    }
+    return info.dev + ":" + info.ino;
+  }
+
+  private async checkEnrollment(): Promise<void> {
+    if (await IsolatedOwnershipJournal.directoryIdentity(this.directory) !== this.identity ||
+        !(await readPrivate(join(this.directory, "manifest.json"), MAX_MANIFEST_BYTES))?.equals(this.bytes)) {
+      throw new Error("Missing or changed isolated journal enrollment");
+    }
+  }
+
+  lookup(source: SourceBinding): RegisteredScope | undefined {
+    const root = activationRootKey(source.provenance.activation);
+    const scope = root ? this.scopes.get(root) : undefined;
+    return scope && sameSourceBinding(scope.evidence.source, source) ? scope : undefined;
+  }
+
+  get roots(): readonly string[] {
+    return [...this.scopes.keys()];
+  }
+
+  private paths(scope: RegisteredScope) {
+    const name = sha256(scope.root);
+    return {
+      attempt: join(this.directory, name + ".attempt"),
+      confirmed: join(this.directory, name + ".confirmed"),
+    };
+  }
+
+  private encode(scope: RegisteredScope, attempt: Attempt): Buffer {
+    return Buffer.from(JSON.stringify({
+      manifest: this.manifestSha256, root: scope.root, evidenceRef: scope.evidence.evidenceRef,
+      id: attempt.id, bootstrapSha256: attempt.bootstrapSha256,
+    }));
+  }
+
+  async status(scope: RegisteredScope): Promise<JournalState> {
+    if (this.scopes.get(scope.root) !== scope) throw new Error("Unenrolled ownership scope");
+    await this.checkEnrollment();
+    const paths = this.paths(scope);
+    const attempt = await readPrivate(paths.attempt, 8192);
+    const confirmed = await readPrivate(paths.confirmed, 8192);
+    const previous = this.observed.get(scope.root);
+    if (!attempt && !confirmed && !previous) return { kind: "fresh" };
+    if (!attempt || (confirmed && !confirmed.equals(attempt))) throw new Error("Inconsistent ownership journal");
+    const value: unknown = JSON.parse(attempt.toString("utf8"));
+    if (!hasExactFields(value, ["manifest", "root", "evidenceRef", "id", "bootstrapSha256"]) ||
+        !isCanonicalUuid(value.id) || typeof value.bootstrapSha256 !== "string" ||
+        !digestPattern.test(value.bootstrapSha256)) throw new Error("Invalid ownership reservation");
+    const parsed = { id: value.id, bootstrapSha256: value.bootstrapSha256 };
+    if (!attempt.equals(this.encode(scope, parsed))) throw new Error("Ownership reservation binding changed");
+    if (previous && (previous.attempt.id !== parsed.id || previous.attempt.bootstrapSha256 !== parsed.bootstrapSha256 ||
+        (previous.kind === "known" && !confirmed))) throw new Error("Ownership journal history moved backwards");
+    const observed = { kind: confirmed ? "known" : "attempted", attempt: parsed } as const;
+    this.observed.set(scope.root, observed);
+    return observed;
+  }
+
+  async reserve(scope: RegisteredScope, bootstrap: Buffer): Promise<Attempt | null> {
+    if ((await this.status(scope)).kind !== "fresh") return null;
+    const attempt = { id: randomUUID(), bootstrapSha256: sha256(bootstrap) };
+    if (!await writeExclusive(this.directory, this.paths(scope).attempt, this.encode(scope, attempt))) return null;
+    this.observed.set(scope.root, { kind: "attempted", attempt });
+    return attempt;
+  }
+
+  async confirm(scope: RegisteredScope, attempt: Attempt): Promise<void> {
+    const current = await this.status(scope);
+    if (current.kind !== "attempted" || current.attempt.id !== attempt.id ||
+        current.attempt.bootstrapSha256 !== attempt.bootstrapSha256 ||
+        !await writeExclusive(this.directory, this.paths(scope).confirmed, this.encode(scope, attempt))) {
+      throw new Error("Ownership reservation confirmation failed");
+    }
+    this.observed.set(scope.root, { kind: "known", attempt });
+  }
+}

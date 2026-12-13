@@ -22,6 +22,10 @@ const RECOVERY_REASONS = [
   "unverified_authority", "ack_unverified", "capacity_exhausted", "unknown_effect",
 ] as const satisfies readonly RecoveryBlock["reason"][];
 
+export function isRecoveryReason(value: unknown): value is RecoveryBlock["reason"] {
+  return RECOVERY_REASONS.some((reason) => reason === value);
+}
+
 function isCounter(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= COUNTER_DIGITS
     && value[0] !== "0" && !/[^0-9]/.test(value);
@@ -67,9 +71,8 @@ function readOwnership(value: unknown, expected: SourceBinding, revision: string
 
 function readRecoveryBlock(value: unknown, expected: SourceBinding): PersistedRecoveryBlock | null {
   if (!hasExactFields(value, BLOCK_FIELDS)) return null;
-  const { blockingDelivery, blockId, recordedAtMs } = value;
-  const reason = RECOVERY_REASONS.find((candidate) => candidate === value.reason);
-  if (!reason || !isBoundedIdentityString(blockId) || !isAuthorityTime(recordedAtMs)) return null;
+  const { reason, blockingDelivery, blockId, recordedAtMs } = value;
+  if (!isRecoveryReason(reason) || !isBoundedIdentityString(blockId) || !isAuthorityTime(recordedAtMs)) return null;
   if (blockingDelivery === null) return { reason, blockingDelivery, blockId, recordedAtMs };
   if (!hasExactFields(blockingDelivery, DELIVERY_FIELDS) || !hasExpectedSource(blockingDelivery.source, expected)) return null;
   const entryId = parseRedisEntryId(blockingDelivery.entryId);

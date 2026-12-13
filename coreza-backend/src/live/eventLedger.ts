@@ -9,6 +9,7 @@ export type Sha256Digest = LedgerToken<"sha256">;
 export type EventId = LedgerToken<"event-id">;
 export type RunId = LedgerToken<"run-uuid-v5">;
 export type ActionId = LedgerToken<"action-id">;
+export type ActivationRevision = LedgerToken<"activation-revision">;
 
 export type ActivationBinding = Readonly<{
   tenantId: string;
@@ -53,7 +54,7 @@ export type OwnershipRecord =
   | Readonly<{ kind: "held"; lease: OwnerLease }>
   | Readonly<{ kind: "released"; fence: Fence }>;
 
-/** Logical content contract. References must keep exact immutable bytes available in verified durable storage. */
+/** Decoded length and digest must match the retained bytes, including for immutable references. */
 export type DurableArtifact = Readonly<{
   version: string;
   digest: Sha256Digest;
@@ -67,6 +68,7 @@ export type CheckpointPosition = Readonly<{
   appliedThrough: RedisEntryId | null;
 }>;
 
+/** Within an activation, a state or variable revision always identifies the same content. */
 export type Checkpoint = CheckpointPosition & Readonly<{ state: DurableArtifact }>;
 
 export type EventInput = Readonly<{
@@ -108,6 +110,7 @@ export type HistoryPublicationReceipt = Readonly<{
   evidenceRef: string;
 }>;
 
+/** Match the claim's tenant/run and the exact FULL version and digest in its payload or verified receipt. */
 export type FullHistoryObligation =
   | Readonly<{ kind: "pending"; history: FullHistoryVersion; payload: DurableArtifact }>
   | Readonly<{ kind: "published"; receipt: HistoryPublicationReceipt }>;
@@ -115,6 +118,7 @@ export type FullHistoryObligation =
 export type EventOutcome = Readonly<{
   version: string;
   status: "succeeded" | "failed";
+  /** Bound to the original claim/predecessor. Its applied watermark must match progress.appliedThrough. */
   checkpoint: Checkpoint;
   progress: OrderedProgress;
   actionIds: readonly ActionId[];
@@ -150,6 +154,7 @@ export type AckTarget =
 export type AckAuthorization = Readonly<{
   owner: OwnerFence;
   target: AckTarget;
+  revision: ActivationRevision;
   [ledgerToken]: "ack-authorization";
 }>;
 
@@ -184,12 +189,76 @@ export type RecoveryBlock = Readonly<{
   blockingDelivery: DeliveryLocator | null;
 }>;
 
-type TransitionFailure =
-  | Readonly<{ kind: "rejected"; reason: "stale_owner" | "source_mismatch" | "precondition_failed" }>
-  | Readonly<{ kind: "recovery_required"; block: RecoveryBlock }>
+export type PersistedRecoveryBlock = RecoveryBlock & Readonly<{
+  blockId: string;
+  recordedAtMs: number;
+}>;
+
+export type ActivationState = Readonly<{
+  source: SourceBinding;
+  revision: ActivationRevision;
+  /** Null before the first ownership grant. Release retains the last fence. */
+  ownership: OwnershipRecord | null;
+  /** Null before the initial checkpoint is established. Admission requires an exact checkpoint. */
+  checkpoint: Checkpoint | null;
+  progress: OrderedProgress;
+  oldestUnresolved: DeliveryLocator | null;
+}> & (
+  | Readonly<{ lifecycle: "ready" | "running"; recoveryBlock: null }>
+  | Readonly<{ lifecycle: "draining" | "stopped"; recoveryBlock: PersistedRecoveryBlock | null }>
+  | Readonly<{ lifecycle: "recovery_required"; recoveryBlock: PersistedRecoveryBlock }>
+);
+
+/** Reads supply evidence. Absence must be verified under the requested source binding. */
+export type ActivationRead =
+  | Readonly<{ kind: "present"; state: ActivationState }>
+  | Readonly<{ kind: "absent" }>
   | Readonly<{ kind: "uncertain" }>;
 
-export type TransitionResult<Value> = Readonly<{ kind: "applied"; value: Value }> | TransitionFailure;
+export type RecoveryResolution = Readonly<{
+  blockId: string;
+  disposition: "resume_verified_checkpoint" | "retire_reconciled_activation";
+  evidence: DurableArtifact;
+  approval: Readonly<{
+    operatorId: string;
+    approvalRef: string;
+    [ledgerToken]: "operator-recovery-approval";
+  }>;
+}>;
+
+export type RecoveryDurabilityTarget =
+  | AckTarget
+  | Readonly<{ kind: "ack_receipt"; receipt: AckReceipt }>
+  | Readonly<{ kind: "activation"; revision: ActivationRevision }>
+  | Readonly<{
+      kind: "order_intent";
+      actionId: ActionId;
+      fingerprint: Sha256Digest;
+      request: Pick<DurableArtifact, "version" | "digest">;
+      attemptId: string | null;
+    }>;
+
+/** Issued after fsync on the reaffirmation writer. A readback cannot produce this confirmation. */
+export type DurabilityConfirmation<Target extends RecoveryDurabilityTarget> = Readonly<{
+  owner: OwnerFence;
+  revision: ActivationRevision;
+  target: Target;
+  [ledgerToken]: "reaffirmed-durability";
+}>;
+
+/** Recovery-required describes confirmed durable state. Uncertainty requires a local pause. */
+type TransitionFailure =
+  | Readonly<{
+      kind: "rejected";
+      reason: "stale_owner" | "source_mismatch" | "revision_conflict" | "precondition_failed";
+    }>
+  | Readonly<{ kind: "recovery_required"; block: PersistedRecoveryBlock; revision: ActivationRevision }>
+  | Readonly<{ kind: "uncertain" }>;
+
+/** A reported mutation or recovery block has passed durability confirmation. */
+export type TransitionResult<Value> =
+  | Readonly<{ kind: "applied"; value: Value; revision: ActivationRevision }>
+  | TransitionFailure;
 
 export type ExecutionPermit = Readonly<{
   claim: EventClaim;
@@ -197,36 +266,63 @@ export type ExecutionPermit = Readonly<{
 }>;
 
 export type AdmissionResult =
-  | Readonly<{ kind: "execute"; permit: ExecutionPermit }>
+  | Readonly<{ kind: "execute"; permit: ExecutionPermit; revision: ActivationRevision }>
   | Readonly<{ kind: "ack_only"; target: AckTarget }>
   | TransitionFailure;
 
 /** Logical transitions. Fresh permits require an acknowledged, durable transition on the writing connection. */
 export interface LiveEventAuthority {
-  /** Returns ownership evidence, including the retained fence after release. Null means verified absence. */
-  readOwnership(source: SourceBinding): Promise<OwnershipRecord | null>;
+  readActivation(source: SourceBinding): Promise<ActivationRead>;
   /** Atomically compare the observed ownership and check eligibility using authority time. */
   acquire(
     source: SourceBinding,
     ownerId: string,
-    expected: OwnershipRecord | null,
+    expected: Pick<ActivationState, "revision" | "ownership"> | null,
   ): Promise<TransitionResult<OwnerLease>>;
-  renew(owner: OwnerFence): Promise<TransitionResult<OwnerLease>>;
-  beginDrain(owner: OwnerFence): Promise<TransitionResult<OwnerLease>>;
-  release(owner: OwnerFence): Promise<TransitionResult<void>>;
-  admit(owner: OwnerFence, input: EventInput, expectedPredecessor: CheckpointPosition): Promise<AdmissionResult>;
+  renew(owner: OwnerFence, expectedRevision: ActivationRevision): Promise<TransitionResult<OwnerLease>>;
+  beginDrain(owner: OwnerFence, expectedRevision: ActivationRevision): Promise<TransitionResult<OwnerLease>>;
+  release(owner: OwnerFence, expectedRevision: ActivationRevision): Promise<TransitionResult<void>>;
+  markRecoveryRequired(
+    owner: OwnerFence,
+    expectedRevision: ActivationRevision,
+    block: RecoveryBlock,
+  ): Promise<TransitionResult<PersistedRecoveryBlock>>;
+  /** A null owner requires verified unowned state. Resolution grants no execution or dispatch permit. */
+  resolveRecovery(
+    source: SourceBinding,
+    expectedOwner: OwnerFence | null,
+    expectedRevision: ActivationRevision,
+    resolution: RecoveryResolution,
+  ): Promise<TransitionResult<ActivationState>>;
+  admit(
+    owner: OwnerFence,
+    expectedRevision: ActivationRevision,
+    input: EventInput,
+    expectedPredecessor: CheckpointPosition,
+  ): Promise<AdmissionResult>;
   /** Null is verified absence. An unavailable or ambiguous read must fail. */
   readDelivery(delivery: DeliveryLocator): Promise<DeliveryRecord | null>;
   quarantine(
     owner: OwnerFence,
+    expectedRevision: ActivationRevision,
     delivery: DeliveryLocator,
     reason: InvalidDelivery,
   ): Promise<TransitionResult<Readonly<{ disposition: Quarantine; ack: AckAuthorization }>>>;
   commitOutcome(
     permit: ExecutionPermit,
+    expectedRevision: ActivationRevision,
     outcome: EventOutcome,
   ): Promise<TransitionResult<AckAuthorization>>;
-  authorizeAck(owner: OwnerFence, target: AckTarget): Promise<TransitionResult<AckAuthorization>>;
+  /** Confirm a conditional reaffirmation on its writing connection. This grants no permits. */
+  reaffirmDurability<Target extends RecoveryDurabilityTarget>(
+    owner: OwnerFence,
+    expectedRevision: ActivationRevision,
+    target: Target,
+  ): Promise<TransitionResult<DurabilityConfirmation<Target>>>;
+  /** Recheck current ownership and revision against the exact confirmed disposition. */
+  authorizeAck(
+    confirmation: DurabilityConfirmation<AckTarget>,
+  ): Promise<TransitionResult<AckAuthorization>>;
   /** Checks the live fence, group continuity and exact disposition inside the XACK transition. */
   acknowledge(authorization: AckAuthorization): Promise<TransitionResult<AckReceipt>>;
 }
@@ -281,7 +377,23 @@ export type DispatchResult =
   | Readonly<{ kind: "reconcile"; attempt: DispatchAttempt }>
   | TransitionFailure;
 
+export type FillScopeComponent =
+  | Readonly<{ kind: "instrument"; instrumentId: string }>
+  | Readonly<{ kind: "order"; orderId: string }>
+  | Readonly<{ kind: "trading_segment"; segmentId: string }>;
+
+export type FillIdentityScope =
+  | Readonly<{ kind: "account" }>
+  | FillScopeComponent
+  | Readonly<{
+      kind: "composite";
+      components: readonly [FillScopeComponent, FillScopeComponent, ...FillScopeComponent[]];
+    }>;
+
+/** The broker adapter must establish scope and execution ID stability before deduplication. */
 export type FillIdentity = Readonly<{
+  version: 1;
   account: PhysicalBrokerAccount;
+  scope: FillIdentityScope;
   executionId: string;
 }>;

@@ -63,25 +63,7 @@ Acceptance: default pinned build, approved exact compatible version with matchin
 
 ## 3. Fix T2 — Synchronize runbook and all executable examples
 
-The latest #1075 CLI requires independent expected primary+DB for writes. Current remaining-plan PowerShell example still calls produce/consume without this argument; its crash command lacks executable digest. Update in-place the remaining implementation plan sections Q1.2 and Q1.1, any stale actionable examples in parent/linked plans and docs/redis.md. Prefer linking to the single current executable runbook rather than duplicating commands that drift. Preserve historical commands explicitly labeled historical if needed. The exact current signatures at reviewed head are:
-
-```sh
-# In coreza-backend/market-stream-service, isolated environment
-node --env-file="$DISPOSABLE_ENV" redis-market.cjs audit
-# In coreza-backend
-node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs audit
-node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs audit-authority "$EXPECTED" "$ACTIVATION_ROOT" "$SOURCE_STREAM" "$CONSUMER_GROUP"
-# After independently verifying BOTH audits, in market-stream-service
-node --env-file="$DISPOSABLE_ENV" redis-market.cjs produce "$EXPECTED"
-# In coreza-backend, consume immediately, within 120 seconds
-node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs consume "$CHALLENGE" "$EXPECTED"
-# From repo root in Linux/WSL2/macOS; current signature, synchronize if T1 extends it
-node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256"
-node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256" --simulate-insufficient-fsync
-node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256" --disconnect-before-fsync
-```
-
-EXPECTED is independently verified <runId>:<selectedDb> from owned disposable instance, not accepted solely from one audit. Use private temp env file with explicit route/auth/TLS, clear inherited REDIS_* overrides in dedicated test shell, correct package working directories, both read-only audits before produce, no delay/dependency installation between challenge and consume. Current runbook PowerShell example already forwards expected identity; reuse it. Verify actual command parser and final documented invocation after T1. Do not bypass port/route/identity guards or write into active configuration. Record missing provider/executable/env as concrete blockers instead of inventing values. When updating dev plan links before merge, distinguish proposed PR CLI from available dev CLI.
+The [Redis runbook](../redis.md#qualify-a-disposable-redis-target) is the command reference for the #1075 tooling. It includes the independent primary and DB argument for every write, the executable PowerShell sequence, the read-only authority audit, both artifact modes, and all three recovery invocations. Use the runbook at the same revision as the CLI under qualification. Historical reviews of pre-merge versions may show different signatures.
 
 **Compatibility of callers:** because #1075 changes CLI signatures, inspect the actual branch for invocations in package scripts, setup helpers, CI workflows, operator docs and active automation/harness callers (search for redis-recovery-smoke.cjs, redis-market.cjs produce/consume and audit-authority). Update real affected callers atomically with the signature change or document why a historical reference is intentionally unchanged. Do not add an unsafe old-signature fallback for write commands. Preserve existing read-only audit and legacy startup contract. Runbook must be the single source for executable commands; older plans should link to the version matching the tested/merged source and explicitly label historical commands. Confirm the documented PowerShell sequence against the final parser (both audits before 120-second challenge, expected identity on every write, absolute private env file and correct package cwd). If T1 introduces manifest/flags, update all three recovery mode examples and caller checks at the same time. No new workflow infrastructure just to run these commands.
 

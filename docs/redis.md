@@ -92,7 +92,7 @@ if ($transport.probeTransport -cne 'verified' -or "$($transport.runId):$($transp
 $transport
 ```
 
-Use `audit queue` and `audit cache` to inspect the existing roles separately. The transport probe verifies the expected disposable identity on each connection, including after reconnect, and requires an unauthenticated probe connection to report `NOAUTH`. An isolated Compose service named `redis-durable` can use port 6379 if configured with authentication for qualification. The probe uses a random expiring stream and requires a local WAITAOF on the writing connection. The reader checks the exact entry and nonce when creating the group, reads the original bytes, reconnects and verifies XAUTOCLAIM to a second consumer. Redis rechecks the probe stream before acknowledging and deleting it. Save the `probeTransport: verified` result and cover wrong-route, wrong-DB and timeout cases on owned disposable instances. Expired challenges require a fresh verified probe. Confirm runtime registration and reader ownership separately.
+Use `audit queue` and `audit cache` to inspect the existing roles separately. For qualification, use a direct IP address with no proxy or load balancer. With TLS, use a certificate valid for that address. An isolated authenticated Compose service named `redis-durable` can use its direct service name and port 6379 on the private network. The probe checks the primary, database and socket peer, and requires `NOAUTH` on a credential-free connection to that peer, including after reconnect. It uses a random expiring stream and requires a local WAITAOF on the writing connection. Redis checks the exact stream and group before reclaim, then checks pending ownership by the second consumer before ACK and cleanup. Save both phase identities and the `probeTransport: verified` result. Collect wrong-route, wrong-DB and timeout evidence on owned disposable instances. Expired challenges require a fresh verified probe. Confirm runtime registration and reader ownership separately.
 
 Run the read-only minimum authority ACL matrix using the isolated authority principal and exact disposable root, source stream and group from the instance record.
 
@@ -104,7 +104,7 @@ node --env-file="$DISPOSABLE_ENV" market-stream-service/redis-market.cjs \
 
 The matrix covers hash, TTL, clock, Lua, fsync, stream, pending-entry and identity/config inspection commands. A denied operation reports `denied`. Missing evidence, including inability to run `ACL DRYRUN`, reports `unknown`. Both leave the matrix unverified. Verify the final scripts, including commands called inside Lua, against the same isolated key patterns before accepting the authority. Keep the transport probe's write, reclaim and cleanup permissions on its `coreza:probe:*` namespace. Supply provider evidence for persistent volume identity and measured memory and disk headroom. Redis CONFIG GET and INFO alone leave writable-volume and disk-free evidence unknown.
 
-For the independent crash check, run the following from the repository root on Linux, WSL2 or macOS with backend dependencies. Supply the SHA-256 of an independently verified Redis 7.4.12 executable that runs with an empty environment.
+For the independent crash check, run the following from the repository root on Linux, WSL2 or macOS with backend dependencies. For the default path, supply the SHA-256 of an independently verified Redis 7.4.12 executable that runs with an empty environment.
 
 ```sh
 node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256"
@@ -112,7 +112,36 @@ node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/
 node coreza-backend/scripts/redis-recovery-smoke.cjs /absolute/verified/path/to/redis-server "$APPROVED_SHA256" --disconnect-before-fsync
 ```
 
-The crash harness uses a private Unix socket and data directory with TCP disabled. It checks executable identity, connected PID, directory, AOF settings and free disk space. It requires a `[1, 0]` WAITAOF reply on the writing connection before killing its child and checks exact record, stream and pending-entry recovery after restart. Preserve the JSON evidence and private failure evidence. Both negative modes report `expected-rejection` and identify whether the check used a simulated reply or a real connection close.
+For an independently approved compatible build, use a version 1 JSON manifest and its independently approved SHA-256.
+
+```sh
+node coreza-backend/scripts/redis-recovery-smoke.cjs --manifest "$APPROVED_MANIFEST" "$APPROVED_MANIFEST_SHA256"
+node coreza-backend/scripts/redis-recovery-smoke.cjs --manifest "$APPROVED_MANIFEST" "$APPROVED_MANIFEST_SHA256" --simulate-insufficient-fsync
+node coreza-backend/scripts/redis-recovery-smoke.cjs --manifest "$APPROVED_MANIFEST" "$APPROVED_MANIFEST_SHA256" --disconnect-before-fsync
+```
+
+The manifest has exactly these fields.
+
+| Field | Approved value |
+|---|---|
+| `schema` | `1` |
+| `provider` | `standalone` or `wsl2-extracted` |
+| `version` | Exact maintained Redis version, at least 7.4.12 |
+| `binary` | Absolute `redis-server` invocation path |
+| `resolvedBinary` | Exact absolute executable path after resolving the invocation, including a multicall executable if used by the provider |
+| `executableSha256` | Lowercase SHA-256 of the independently verified executable |
+| `packageRoot` | `null` for standalone, or the absolute private extracted `pkg` path for WSL2 |
+| `libraryTrees` | Empty for standalone. For WSL2, ordered `{"directory":"...","sha256":"..."}` entries for the required provider library paths inside `pkg`. |
+
+Prepare the manifest from independently verified provider or distribution artifacts. For the extracted WSL2 mode, use the provider's `pkg` layout and library search order. The verifier rechecks the executable and approved library trees at each launch, preserves the original `redis-server` invocation, and supplies only the verified library search path to the child's environment. Library digests cover the sorted tree inventory, file contents and approved symlink targets. Library symlinks must resolve within `pkg`. To compute the tree digest from the independently verified package copy, use the following from repository root.
+
+```sh
+node -e 'console.log(require("./coreza-backend/scripts/redis-smoke-artifact.cjs").libraryTreeDigest(process.argv[1], process.argv[2]))' "$APPROVED_LIBRARY_DIR" "$APPROVED_PACKAGE_ROOT"
+```
+
+Use canonical paths with trusted owners and no group or world write access. The crash harness uses a private Unix socket and temporary data directory with TCP disabled. It checks the executable identity, connected PID, directory, AOF settings and free disk space. It requires a `[1, 0]` WAITAOF reply on the writing connection before killing its child and checks exact record, stream and pending-entry recovery after restart. Preserve the JSON evidence and private failure evidence. Both negative modes report `expected-rejection` and identify whether the check used a simulated reply or a real connection close. The crash result applies to the private temporary filesystem. Verify the intended persistent volume and authenticated TCP transport separately.
+
+The focused qualification fixtures use `node --test setup/test/redis-qualification.test.js` from repository root. For the disposable cross-package fixture, set `COREZA_DISPOSABLE_REDIS_TEST_ENV` to the absolute private dotenv path and `COREZA_DISPOSABLE_REDIS_TEST_IDENTITY` to the independently verified `<run-id>:<db>`. Collect provider startup and reinstall evidence separately using the existing setup workflows on the approved provider.
 
 **Gate.** Record the tested commit, target and exact commands, matching candidate audits, transport and both confirmation failure cases, crash recovery digests, writable persistent storage and capacity, and setup/start/reinstall and occupied-port/version/config-preservation results. Mark each item pass, fail or unknown. Qualification applies to the verified provider and build. Protected trading stays disabled. The provisional model covers process crashes on intact storage with verified fsync. Disk loss, rollback, failover, uncertain continuity or missing input require isolation of old writers, independent epoch evidence and operator reconciliation.
 

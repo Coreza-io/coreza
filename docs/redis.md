@@ -92,7 +92,42 @@ if ($transport.probeTransport -cne 'verified' -or "$($transport.runId):$($transp
 $transport
 ```
 
-Use `audit queue` and `audit cache` to inspect the existing roles separately. For qualification, use a direct IP address with no proxy or load balancer. With TLS, use a certificate valid for that address. An isolated authenticated Compose service named `redis-durable` can use its direct service name and port 6379 on the private network. The probe checks the primary, database and socket peer, and requires `NOAUTH` on a credential-free connection to that peer, including after reconnect. It uses a random expiring stream and requires a local WAITAOF on the writing connection. Redis checks the exact stream and group before reclaim, then checks pending ownership by the second consumer before ACK and cleanup. Save both phase identities and the `probeTransport: verified` result. Collect wrong-route, wrong-DB and timeout evidence on owned disposable instances. Expired challenges require a fresh verified probe. Confirm runtime registration and reader ownership separately.
+Use `audit queue` and `audit cache` to inspect the existing roles separately. For qualification, use a direct IP address with no proxy or load balancer. With TLS, use a certificate valid for that address. An isolated authenticated Compose service named `redis-durable` can use its direct service name and port 6379 on the private network. The probe checks the primary, database and socket peer, and requires `NOAUTH` on a credential-free connection to that peer, including after reconnect. It uses a random expiring stream and requires a local WAITAOF on the writing connection. The first consumer validates the stream and creates the group and pending delivery in one Redis script. Redis checks the exact stream and group before reclaim, then checks pending ownership by the second consumer before ACK and cleanup. Save both phase identities and the `probeTransport: verified` result. Collect wrong-route, wrong-DB and timeout evidence on owned disposable instances. Expired challenges require a fresh verified probe. Confirm runtime registration and reader ownership separately.
+
+#### Authenticated Compose qualification
+
+Use an approved Redis image and a fresh Compose project with a unique project name and unused loopback port. Put the following files in an operator-owned private directory outside the repository. In `users.acl`, configure the default user with a SHA-256 password verifier for a fresh high-entropy disposable password and the permissions needed by the probe and audits. Keep the directory private and the mounted files readable by the Redis container user. Store the plaintext password only in the private qualification dotenv file used by the two package commands.
+
+```yaml
+# compose.yaml
+services:
+  redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "/qualification/redis.conf"]
+    ports: ["127.0.0.1:6381:6379"]
+    volumes:
+      - ./redis.conf:/qualification/redis.conf:ro
+      - ./users.acl:/qualification/users.acl:ro
+      - qualification-data:/data
+volumes:
+  qualification-data:
+```
+
+```text
+# redis.conf
+bind 0.0.0.0
+protected-mode yes
+aclfile /qualification/users.acl
+dir /data
+save ""
+appendonly yes
+appendfsync always
+no-appendfsync-on-rewrite no
+aof-load-truncated no
+maxmemory-policy noeviction
+```
+
+Start the disposable service with `docker compose -f "$QUAL_DIR/compose.yaml" -p "$QUAL_PROJECT" up -d redis`. Record the image digest, container identity and mounted volume, and obtain the server run ID and selected DB independently through the owned instance. Set the private dotenv's `REDIS_MARKET_STREAM_URL` to the authenticated loopback route on port 6381 and run the two package procedures above. If the intended authority uses a narrower ACL principal, verify that principal separately with the matrix below. The stock deployment service uses a different configuration and does not supply the required authentication.
 
 Run the read-only minimum authority ACL matrix using the isolated authority principal and exact disposable root, source stream and group from the instance record.
 
@@ -139,7 +174,7 @@ Prepare the manifest from independently verified provider or distribution artifa
 node -e 'console.log(require("./coreza-backend/scripts/redis-smoke-artifact.cjs").libraryTreeDigest(process.argv[1], process.argv[2]))' "$APPROVED_LIBRARY_DIR" "$APPROVED_PACKAGE_ROOT"
 ```
 
-Use canonical paths with trusted owners and no group or world write access. The crash harness uses a private Unix socket and temporary data directory with TCP disabled. It checks the executable identity, connected PID, directory, AOF settings and free disk space. It requires a `[1, 0]` WAITAOF reply on the writing connection before killing its child and checks exact record, stream and pending-entry recovery after restart. Preserve the JSON evidence and private failure evidence. Both negative modes report `expected-rejection` and identify whether the check used a simulated reply or a real connection close. The crash result applies to the private temporary filesystem. Verify the intended persistent volume and authenticated TCP transport separately.
+Use canonical paths with trusted owners and no group or world write access, including every directory traversed when following executable or library symlinks. The crash harness uses a private Unix socket and temporary data directory with TCP disabled. It checks the pre-launch executable, connected PID, directory, AOF settings and free disk space. Linux additionally checks the running executable through `/proc`. macOS reports pre-launch path and connected PID evidence only. The harness requires a `[1, 0]` WAITAOF reply on the writing connection before killing its child and checks exact record, stream and pending-entry recovery after restart. Preserve the JSON evidence and private failure evidence. Both negative modes report `expected-rejection` and identify whether the check used a simulated reply or a real connection close. The crash result applies to the private temporary filesystem. Verify the intended persistent volume and authenticated TCP transport separately.
 
 The focused qualification fixtures use `node --test setup/test/redis-qualification.test.js` from repository root. For the disposable cross-package fixture, set `COREZA_DISPOSABLE_REDIS_TEST_ENV` to the absolute private dotenv path and `COREZA_DISPOSABLE_REDIS_TEST_IDENTITY` to the independently verified `<run-id>:<db>`. Collect provider startup and reinstall evidence separately using the existing setup workflows on the approved provider.
 
@@ -150,7 +185,7 @@ The focused qualification fixtures use `node --test setup/test/redis-qualificati
 ## Authorized migration and rollback
 
 1. Identify the exact Coreza process or container, effective endpoints, storage and clients. Preserve the original service and private settings. Inventory active workflows, broker orders, reservations, positions and fills, consumer groups, unread and pending IDs, BullMQ jobs, run history backlog, variable state and required TTLs. Exclude unrelated services.
-2. Prepare a separate empty target and complete the checks above. For Compose, supply a new `COREZA_REDIS_QUEUE_VOLUME` and the candidate `REDIS_MARKET_STREAM_URL` in a separate staging environment and start only `docker compose up -d --no-deps redis-durable`. This uses a separate container and preserves the volatile `redis-queue` for export. Leave orphan removal disabled, including `COMPOSE_REMOVE_ORPHANS`. Do not run a full stack update or recreate the original container before the approved cutover.
+2. Prepare a separate empty target and complete the checks above. For Compose, use the [authenticated Compose qualification procedure](#authenticated-compose-qualification) in its own staging project. Keep the original Redis services and volumes available for export. Leave orphan removal disabled, including `COMPOSE_REMOVE_ORPHANS`. Do not run a full stack update or recreate the original container before the approved cutover.
 3. In an approved maintenance window stop admissions and quiesce writers. Reconcile broker state, pending and unknown effects. Preserve broker-held protection. Drain or explicitly preserve outstanding work. Interrupted variable-dependent workflows require fresh activation. Stop on any uncertainty.
 4. Take a consistent encrypted backup while the old service is accessible. Rehearse version-compatible restore or typed migration on disposable storage. Compare required keys, types, TTLs, digests, group cursors, pending IDs, jobs and history. Require approval for omissions. Never overwrite either volume.
 5. Switch both services together, retaining encryption keys and checking process overrides. Verify transport, continuity and legacy operation with mock or paper only. Do not relabel stale events or run dual writers.

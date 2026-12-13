@@ -36,7 +36,7 @@ Extend read-only qualification evidence to check aof-load-truncated=no, no-appen
 
 #### Q1.1a Authority command and ACL matrix (review refinement R6)
 
-The current audit command list and representative strategy-key ACL sample do not qualify all future authority operations. Before accepting Q1 for the intended implementation, pin the actual Lua/reader/writer command inventory and verify capabilities and permissions using the intended isolated principal and exact disposable authority-root/stream key patterns. Use ACL DRYRUN where supported and bounded actual disposable operations to verify the final script, including commands executed inside Lua; a successful EVAL permission alone does not prove permission for its subcommands. Never broaden production ACLs to make an isolated fixture pass. Recheck the matrix when A2.4 adds commands.
+Before accepting Q1, verify the prospective minimum command inventory below with `audit-authority` using the intended isolated principal and exact disposable authority-root and stream key patterns. During A2.2/A2.3 acceptance, verify the actual reader, writer and Lua command inventory with bounded disposable operations, including subcommands invoked inside Lua. Recheck the actual inventory during A2.4 acceptance. A successful EVAL permission alone does not prove permission for its subcommands. Keep production ACLs outside the qualification procedure.
 
 | Required command / family | Purpose / bound |
 |---|---|

@@ -21,11 +21,14 @@ function owned(stat) {
   return stat.uid === 0 || stat.uid === process.getuid();
 }
 
-function trustedStat(file, directory) {
-  const stat = fs.lstatSync(file);
+function requireTrustedStat(stat, directory) {
   if (!owned(stat) || (stat.mode & 0o022) !== 0 ||
       (directory ? !stat.isDirectory() : !stat.isFile())) throw artifactFailure();
   return stat;
+}
+
+function trustedStat(file, directory) {
+  return requireTrustedStat(fs.lstatSync(file), directory);
 }
 
 function trustedDirectory(dir) {
@@ -35,6 +38,37 @@ function trustedDirectory(dir) {
     trustedStat(current, true);
     if (path.dirname(current) === current) break;
   }
+}
+
+function trustedArtifactTarget(file) {
+  let directory = path.dirname(file);
+  const pending = [path.basename(file)];
+  let links = 0;
+  while (pending.length) {
+    const component = pending.pop();
+    if (!component || component === ".") continue;
+    if (component === "..") {
+      directory = path.dirname(directory);
+      continue;
+    }
+    const next = path.join(directory, component);
+    const stat = fs.lstatSync(next);
+    if (stat.isSymbolicLink()) {
+      if (!owned(stat) || ++links > 40) throw artifactFailure();
+      const target = fs.readlinkSync(next);
+      if (/[:\u0000-\u001f]/.test(target)) throw artifactFailure();
+      if (path.isAbsolute(target)) directory = path.sep;
+      // Walk the raw path. Normalizing a symlink target could skip a directory
+      // that the kernel traverses before handling a ".." component.
+      pending.push(...target.split(path.sep).reverse());
+      continue;
+    }
+    const needsDirectory = pending.length > 0;
+    requireTrustedStat(stat, needsDirectory);
+    if (!needsDirectory) return next;
+    directory = next;
+  }
+  throw artifactFailure();
 }
 
 function readArtifact(file, remaining) {
@@ -98,11 +132,9 @@ function libraryTreeDigest(directory, packageRoot) {
       let target = file;
       let link = null;
       if (stat.isSymbolicLink()) {
-        if (!owned(stat)) throw artifactFailure();
         link = fs.readlinkSync(file);
-        target = fs.realpathSync(file);
+        target = trustedArtifactTarget(file);
         if (!within(packageRoot, target)) throw artifactFailure();
-        trustedDirectory(path.dirname(target));
       }
       const { bytes } = readArtifact(target, remaining);
       remaining -= bytes.length;
@@ -154,10 +186,8 @@ function verifyArtifact(approval) {
   const { binary, resolvedBinary, executableSha256, packageRoot, libraryTrees } = approval;
   if (path.basename(binary) !== "redis-server") throw artifactFailure();
   trustedDirectory(path.dirname(binary));
-  if (!owned(fs.lstatSync(binary))) throw artifactFailure();
-  const resolved = fs.realpathSync(binary);
+  const resolved = trustedArtifactTarget(binary);
   if (resolvedBinary !== null && resolved !== resolvedBinary) throw artifactFailure();
-  trustedDirectory(path.dirname(resolved));
   fs.accessSync(resolved, fs.constants.X_OK);
   const { bytes, stat } = readArtifact(resolved, maxArtifactBytes);
   if (digest(bytes) !== executableSha256) throw artifactFailure();

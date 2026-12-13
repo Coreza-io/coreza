@@ -74,6 +74,7 @@ async function smoke() {
     assert.equal(currentDirectory.dev, directoryIdentity.dev);
     assert.equal(currentDirectory.ino, directoryIdentity.ino);
     assertChildExecutable();
+    report.childExecutableVerification = process.platform === "linux" ? "proc-device-inode" : "prelaunch-path-and-connected-pid";
     fs.accessSync(dataDirectory, fs.constants.W_OK);
     report.diskFree = inspectFileSystem(dir);
     assert.equal(report.version, approval.version, "Redis must report the exact approved version.");
@@ -154,9 +155,12 @@ async function smoke() {
       }
     }
     try { if (exited) await waitForExit(); }
-    catch { evidence.status = "failed"; child?.unref(); process.exitCode = 1; }
+    catch { evidence.status = "failed"; child?.unref(); }
     if (evidence.status !== "failed") fs.rmSync(dir, { recursive: true });
-    else fs.writeFileSync(path.join(dir, "failure.json"), JSON.stringify(evidence), { mode: 0o600 });
+    else {
+      process.exitCode = 1;
+      fs.writeFileSync(path.join(dir, "failure.json"), JSON.stringify(evidence), { mode: 0o600 });
+    }
     console.log(JSON.stringify(evidence));
   }
 }

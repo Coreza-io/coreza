@@ -125,6 +125,36 @@ test("exact artifact approval checks digest and preserves multicall invocation",
   }
 });
 
+test("checks intermediate directories traversed by executable and library symlinks", {
+  skip: !["linux", "darwin"].includes(process.platform),
+}, () => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(process.cwd()), ".redis-link-fixture-"));
+  try {
+    const aliases = path.join(root, "aliases");
+    const libraries = path.join(root, "lib");
+    fs.mkdirSync(aliases, { mode: 0o700 });
+    fs.mkdirSync(libraries, { mode: 0o700 });
+    const executable = path.join(root, "redis-check-rdb");
+    const invocation = path.join(root, "redis-server");
+    fs.writeFileSync(executable, "fixture", { mode: 0o700 });
+    fs.symlinkSync("../redis-check-rdb", path.join(aliases, "server"));
+    fs.symlinkSync("aliases/server", invocation);
+    fs.writeFileSync(path.join(root, "libfixture.so.1"), "library", { mode: 0o600 });
+    fs.symlinkSync("../libfixture.so.1", path.join(aliases, "library"));
+    fs.symlinkSync("../aliases/library", path.join(libraries, "libfixture.so"));
+
+    const { approval } = loadApproval([invocation, hash("fixture")]);
+    assert.equal(verifyArtifact(approval).invocation, invocation);
+    assert.match(libraryTreeDigest(libraries, root), /^[a-f0-9]{64}$/);
+
+    fs.chmodSync(aliases, 0o770);
+    assert.throws(() => verifyArtifact(approval), /Unverified Redis smoke artifact/);
+    assert.throws(() => libraryTreeDigest(libraries, root), /Unverified Redis smoke artifact/);
+  } finally {
+    fs.rmSync(root, { recursive: true });
+  }
+});
+
 test("private library tree digest covers bytes and rejects escape symlinks", {
   skip: !["linux", "darwin"].includes(process.platform),
 }, () => {
@@ -155,12 +185,24 @@ test("approved disposable package routes reject the wrong identity and consume o
   const backend = path.resolve(__dirname, "../../coreza-backend");
   const market = path.join(backend, "market-stream-service");
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^REDIS_|^NODE_OPTIONS$/i.test(key)));
-  function run(cwd, script, args, status = 0) {
-    const result = spawnSync(process.execPath, ["--env-file=" + disposableEnv, script, ...args],
+  function run(cwd, script, args, rejection, selectedDb) {
+    const launch = selectedDb === undefined ? [] : ["-e", `
+      const endpoint = new URL(process.env.REDIS_MARKET_STREAM_URL);
+      endpoint.pathname = "/" + process.argv[1];
+      process.env.REDIS_MARKET_STREAM_URL = endpoint.href;
+      process.argv.splice(1, 1);
+      require("node:module").runMain();
+    `, selectedDb];
+    const result = spawnSync(process.execPath, ["--env-file=" + disposableEnv, ...launch, path.join(cwd, script), ...args],
       { cwd, env, encoding: "utf8", timeout: 22000, maxBuffer: 32 * 1024 });
     assert.equal(result.error, undefined);
-    assert.equal(result.status, status);
-    return status === 0 ? JSON.parse(result.stdout) : null;
+    assert.equal(result.status, rejection ? 1 : 0);
+    if (rejection) {
+      assert.equal(result.stdout, "");
+      assert.ok(result.stderr.split(/\r?\n/).includes(JSON.stringify({ rejection })), "Expected probe rejection " + rejection);
+      return;
+    }
+    return JSON.parse(result.stdout);
   }
   const publisher = "redis-market.cjs";
   const reader = "market-stream-service/redis-market.cjs";
@@ -172,13 +214,14 @@ test("approved disposable package routes reject the wrong identity and consume o
   const wrongPrimary = (expected[0] === "0" ? "1" : "0") + expected.slice(1);
   const [runId, db] = expected.split(":");
   const wrongDb = runId + ":" + (db === "0" ? "1" : "0");
-  run(market, publisher, ["produce", wrongPrimary], 1);
-  run(market, publisher, ["produce", wrongDb], 1);
+  run(market, publisher, ["produce", wrongPrimary], "route_unverified");
+  run(market, publisher, ["produce", wrongDb], "route_unverified");
   const produced = run(market, publisher, ["produce", expected]);
   assert.equal(produced.authentication, "verified");
-  run(backend, reader, ["consume", produced.challenge, wrongDb], 1);
+  run(backend, reader, ["consume", produced.challenge, wrongDb], "invalid_arguments");
+  run(backend, reader, ["consume", produced.challenge, expected], "route_unverified", wrongDb.split(":")[1]);
   const consumed = run(backend, reader, ["consume", produced.challenge, expected]);
   assert.equal(consumed.probeTransport, "verified");
   assert.equal(consumed.recovery.authentication, "verified");
-  run(backend, reader, ["consume", produced.challenge, expected], 1);
+  run(backend, reader, ["consume", produced.challenge, expected], "probe_state_unverified");
 });

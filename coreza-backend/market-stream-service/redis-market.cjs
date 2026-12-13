@@ -296,11 +296,13 @@ const primaryDbPattern = new RegExp("^" + primaryDb + "$");
 const challengePattern = new RegExp("^(" + uuid + "):(" + primaryDb + "):((?:0|[1-9][0-9]{0,19})-(?:0|[1-9][0-9]{0,19}))$");
 const rootPattern = new RegExp("^coreza:live:v1:activation:" + uuid + ":" + uuid + ":" + uuid + "$");
 
+class ProbeRejection extends Error {}
+
 function assertDisposableRoute(report, expected) {
   if (!report.runId || report.db !== report.selectedDb || !report.credentialsConfigured ||
       report.mode !== "standalone" || report.role !== "master" || report.replicas !== "0" ||
       expected !== report.runId + ":" + report.selectedDb) {
-    throw new Error("Disposable Redis identity or authentication unverified.");
+    throw new ProbeRejection("route_unverified");
   }
 }
 
@@ -428,7 +430,7 @@ async function probe(action, args) {
     rest.slice(1).every(value => value.length > 0 && value.length <= 1024 &&
       !/[\uD800-\uDFFF]/u.test(value) && Buffer.byteLength(value) <= 1024) && rest[0] !== rest[1];
   if (!validAudit && (!(validProduce || validConsume || validAuthorityAudit) || !primaryDbPattern.test(expected))) {
-    throw new Error("Expected a verified run ID and database, and the arguments documented for this Redis command.");
+    throw new ProbeRejection("invalid_arguments");
   }
 
   const Redis = require("node:module").createRequire(process.cwd() + "/package.json")("ioredis");
@@ -480,7 +482,8 @@ async function probe(action, args) {
     const entry = challenge[3];
     const recoveryConsumer = id + ":recovery";
     const expectedRows = [[Buffer.from(entry), [Buffer.from("nonce"), Buffer.from(id)]]];
-    const groupCreated = await client.eval(`
+    // Check the candidate and establish the first pending delivery in one script.
+    const read = await client.callBuffer("EVAL", `
       ${matchProbeStream}
       ${inspectProbeGroups}
       if groups ~= 0 then return 0 end
@@ -489,10 +492,10 @@ async function probe(action, args) {
          not redis.acl_check_cmd('xautoclaim', KEYS[1], ARGV[2], ARGV[3], '0', '0-0', 'COUNT', '1') or
          not redis.acl_check_cmd('xack', KEYS[1], ARGV[2], ARGV[1]) or
          not redis.acl_check_cmd('del', KEYS[1]) then return 0 end
-      return redis.call('xgroup', 'CREATE', KEYS[1], ARGV[2], '0')`, 1, key, entry, id, recoveryConsumer);
-    if (groupCreated !== "OK") throw new Error();
-    await verifyProbeSession(client, peer, expected);
-    const read = await client.callBuffer("XREADGROUP", "GROUP", id, id, "COUNT", 1, "STREAMS", key, ">");
+      redis.call('xgroup', 'CREATE', KEYS[1], ARGV[2], '0')
+      return redis.call('xreadgroup', 'GROUP', ARGV[2], ARGV[2], 'COUNT', '1', 'STREAMS', KEYS[1], '>')
+    `, 1, key, entry, id, recoveryConsumer);
+    if (read === 0) throw new ProbeRejection("probe_state_unverified");
     if (!isDeepStrictEqual(read, [[Buffer.from(key), expectedRows]])) throw new Error();
     client.disconnect();
     const next = await connect(peer);
@@ -525,6 +528,7 @@ if (require.main === module) {
     console.log(JSON.stringify(result));
     if ("minimumAuthorityAcl" in result && (!result.minimumAuthorityAcl || !result.durabilityCandidate)) process.exitCode = 1;
   }, error => {
+    if (error instanceof ProbeRejection) console.error(JSON.stringify({ rejection: error.message }));
     if (error.authentication === "denied" || error.authentication === "unknown") {
       console.error(JSON.stringify({ authentication: error.authentication }));
     }

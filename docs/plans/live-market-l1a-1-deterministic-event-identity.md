@@ -81,3 +81,27 @@ Use focused pure Jest fixtures in both packages following actual test setup; ind
 ## 8. Exit and next phase
 
 A1 is ready for review when the versioned codec, canonical validation, mirrored producer contract and pure helpers match merged A0 invariants and acceptance cases; no runtime integration, no new DB/Redis calls. Do not equate deterministic identity with duplicate prevention or execution safety. Actual original-claim lookup, durable generation and conflict persistence, execution permits, owner fencing and recovery are A2/A3. A2 only starts after minimum 0V qualification (same authority/DB, disposable transport and restart recovery, storage evidence); current local provider success and Windows CI timeout are not a substitute. B1/B2 OMS and C1/C2 durable outcome/ACK/history still mandatory before protected rollout. Keep current runtime unchanged and protectedReady false. No tests, builds, broker requests or runtime changes performed by this documentation commit.
+
+## Pinned v1 implementation contract
+
+### Binary identity format
+
+Each identity preimage starts with the framed domain string, then framed unsigned integer `1`. String frames use tag `01`, a four-byte unsigned big-endian UTF-8 byte length, then the exact bytes. Unsigned integer frames use tag `02`, the same length prefix and canonical ASCII decimal digits. List frames use tag `03`, a four-byte unsigned big-endian element count and the elements' frames. Frames have no delimiters or implicit Unicode normalization.
+
+| Identity | Remaining fields and digest |
+|---|---|
+| Event, domain `coreza.live.event` | Six strings in order: tenant ID, workflow ID, reporting activation ID, generation, stream key, actual Redis entry ID. Return lowercase SHA-256 hex. |
+| Run | RFC 9562 UUIDv5 using namespace `f9b5d341-9617-5a43-a4f9-4f2efc96b8e5` and UTF-8 name `coreza.live.run.v1/` followed by the lowercase event hash. |
+| Action, domain `coreza.live.action` | Event hash string, node ID string, path list of two-element lists `[nodeId, ordinal]`, then unsigned effect slot. Return lowercase SHA-256 hex. Paths have at most 64 steps. Ordinals and slots are nonnegative safe integers in canonical decimal form. |
+
+The four activation IDs are lowercase hyphenated UUID strings, as guaranteed by the reporting schema. Protected generation also uses that UUID form. Graph revision, authority epoch, stream key, group and node IDs are nonempty, well-formed Unicode strings of at most 1024 UTF-8 bytes. The Redis DB is a nonnegative safe integer. Redis entry IDs contain two canonical uint64 strings and identify a delivered entry, so `0-0` is invalid. The trusted locator includes authority and group. Graph and payload changes, or reuse of one event ID under conflicting authority or group, require reconciliation by the future ledger.
+
+### Protected JSON subset
+
+- The envelope has exactly `version`, `provenance` and `payload`. Payload requires an object-valued `data` and permits an optional object-valued `_timing`. Other JSON fields are retained. Validate exact provenance against registration. For the backend, validate actual Redis delivery context before attributing malformed or missing input to a locator.
+- Accept original event-field bytes with fatal UTF-8 decoding and reject a leading BOM. A bounded validation pass rejects duplicate keys after decoding escapes, malformed or unpaired Unicode, and invalid number tokens before native parsing. Default ceilings are 1 MiB per event field, 32 levels from the root, 20,000 JSON values, 64 KiB UTF-8 per decoded key/string and 128 characters per numeric token. Callers can lower the JSON resource limits. The object digest helper bounds the complete JSON representation, including excluded timing, and accepts plain data properties and dense arrays.
+- Known normalized ID fields within `data` use nonempty strings: `accountId`, `securityId`, `orderId`, `clientOrderId`, `executionId`, `algoId`, `clientAlgoId`, `engineOrderId`, `aggregateTradeId`, `firstTradeId` and `lastTradeId`. `_seq` uses a nonnegative safe integer. Provider normalization must preserve other exact identifiers as strings and represent lossless quantities, prices and money as canonical decimal strings before protected integration.
+- Ordinary numbers use finite ECMAScript binary64 and JSON number serialization. Exponents are accepted within the lexical and precision bounds. Zero spellings, including negative zero, serialize as `0`. Reject nonzero underflow, overflow, unsafe integer results and a fractional token rounded to an integer. Numeric-looking strings remain strings.
+- Hash the canonical JSON bytes with SHA-256. Sort object keys by UTF-16 code units, preserve array order, use JSON string escaping and omit only the payload's top-level `_timing` after validating it. Preserve event timestamps and nested timing fields. The decoder separately retains a defensive copy of the original bytes with their original length and SHA-256 digest.
+
+Maintain the shared wire codec and bounded validation in both source trees and update the independent known-answer fixtures together for additive coverage. Any incompatible v1 encoding change requires a new version. The producer validates wire bytes and its registration assertion. The backend owns trusted delivery context, semantic hashing and action identity. [Backend fixtures](../../coreza-backend/tests/live/eventIdentity.test.ts) · [Producer fixtures](../../coreza-backend/market-stream-service/tests/liveEventIdentity.test.ts)

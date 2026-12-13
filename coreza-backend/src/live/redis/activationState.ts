@@ -3,6 +3,7 @@ import type {
   ActivationRevision, ActivationState, Fence, OwnershipRecord, PersistedRecoveryBlock, RecoveryBlock, SourceBinding,
 } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
+import type { AdmissionClaim } from "./admissionClaim";
 import { ACTIVATION_STATE_FIELDS, isDecodedActivationBootstrap, type DecodedActivationBootstrap } from "./activationBootstrap";
 import { MAX_CHECKPOINT_BYTES, matchesInlineCheckpoint } from "./inlineRecords";
 import { decodeRecord, encodeRecord, inlineRecordByteLimit } from "./recordBytes";
@@ -11,6 +12,7 @@ const COUNTER_DIGITS = 32;
 const DECIMAL_DIGITS = "0123456789";
 const MAX_STATE_RECORD_BYTES = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES) + 64 * 1024;
 const RECORD_FIELDS = ["version", "bootstrapEvidenceRef", "state"] as const;
+const CLAIM_STATE_FIELDS = [...RECORD_FIELDS, "claimDigest"] as const;
 const PROGRESS_FIELDS = ["admittedOrDisposedThrough", "appliedThrough"] as const;
 const HELD_FIELDS = ["kind", "lease"] as const;
 const RELEASED_FIELDS = ["kind", "fence"] as const;
@@ -79,12 +81,17 @@ function readRecoveryBlock(value: unknown, expected: SourceBinding): PersistedRe
   return entryId ? { reason, blockingDelivery: { source: copySourceBinding(expected), entryId }, blockId, recordedAtMs } : null;
 }
 
-function canonicalState(bootstrap: DecodedActivationBootstrap, value: unknown): ActivationState | null {
+function canonicalState(bootstrap: DecodedActivationBootstrap, value: unknown, claim?: AdmissionClaim): ActivationState | null {
   const expected = bootstrap.state.source;
+  const entryId = claim?.claim.delivery.entryId ?? null;
   if (!hasExactFields(value, ACTIVATION_STATE_FIELDS) || !hasExpectedSource(value.source, expected) || !isCounter(value.revision)
     || !matchesInlineCheckpoint(bootstrap.state.checkpoint, value.checkpoint)
-    || !hasExactFields(value.progress, PROGRESS_FIELDS) || value.progress.admittedOrDisposedThrough !== null
-    || value.progress.appliedThrough !== null || value.oldestUnresolved !== null) return null;
+    || !hasExactFields(value.progress, PROGRESS_FIELDS) || value.progress.admittedOrDisposedThrough !== entryId
+    || value.progress.appliedThrough !== null) return null;
+
+  if (entryId === null ? value.oldestUnresolved !== null :
+      (!hasExactFields(value.oldestUnresolved, DELIVERY_FIELDS) || value.oldestUnresolved.entryId !== entryId
+        || !hasExpectedSource(value.oldestUnresolved.source, expected))) return null;
 
   const ownership = readOwnership(value.ownership, expected, value.revision);
   const recoveryBlock = readRecoveryBlock(value.recoveryBlock, expected);
@@ -97,13 +104,13 @@ function canonicalState(bootstrap: DecodedActivationBootstrap, value: unknown): 
     lifecycle: value.lifecycle,
     ownership,
     checkpoint: { ...checkpoint, state: { ...checkpoint.state } },
-    progress: { admittedOrDisposedThrough: null, appliedThrough: null },
-    oldestUnresolved: null,
+    progress: { admittedOrDisposedThrough: entryId, appliedThrough: null },
+    oldestUnresolved: entryId === null ? null : { source: copySourceBinding(expected), entryId },
     recoveryBlock,
   };
   switch (value.lifecycle) {
     case "ready":
-      return state.revision === "1" && ownership === null && recoveryBlock === null
+      return !claim && state.revision === "1" && ownership === null && recoveryBlock === null
         ? { ...state, lifecycle: "ready", recoveryBlock: null } : null;
     case "running":
       return ownership?.kind === "held" && ownership.lease.status === "active" && recoveryBlock === null
@@ -113,7 +120,7 @@ function canonicalState(bootstrap: DecodedActivationBootstrap, value: unknown): 
         && hasRevisionAfterGrant(ownership.lease.fence, state.revision)
         ? { ...state, lifecycle: "draining" } : null;
     case "stopped":
-      return ownership?.kind === "released" && hasRevisionAfterGrant(ownership.fence, state.revision)
+      return (!claim || recoveryBlock) && ownership?.kind === "released" && hasRevisionAfterGrant(ownership.fence, state.revision)
         ? { ...state, lifecycle: "stopped" } : null;
     case "recovery_required":
       return ownership?.kind === "held" && recoveryBlock
@@ -123,25 +130,30 @@ function canonicalState(bootstrap: DecodedActivationBootstrap, value: unknown): 
   }
 }
 
-function encodeStateRecord(bootstrap: DecodedActivationBootstrap, state: ActivationState): Buffer {
-  return encodeRecord({ version: 1, bootstrapEvidenceRef: bootstrap.registrationEvidenceRef, state });
+function encodeStateRecord(bootstrap: DecodedActivationBootstrap, state: ActivationState, claim?: AdmissionClaim): Buffer {
+  const header = { version: claim ? 2 : 1, bootstrapEvidenceRef: bootstrap.registrationEvidenceRef, state };
+  return encodeRecord(claim ? { ...header, claimDigest: claim.digest } : header);
 }
 
-/** Uses a decoded immutable bootstrap record. Ownership-only state may not add event progress. */
-export function encodeActivationState(bootstrap: DecodedActivationBootstrap, value: ActivationState): Buffer | null {
+/** Uses a decoded immutable bootstrap and, for version 2, the exact retained claim. */
+export function encodeActivationState(bootstrap: DecodedActivationBootstrap, value: ActivationState, claim?: AdmissionClaim): Buffer | null {
   if (!isDecodedActivationBootstrap(bootstrap)) return null;
-  const state = canonicalState(bootstrap, value);
+  const state = canonicalState(bootstrap, value, claim);
   if (!state) return null;
-  const bytes = encodeStateRecord(bootstrap, state);
+  const bytes = encodeStateRecord(bootstrap, state, claim);
   return bytes.length <= MAX_STATE_RECORD_BYTES ? bytes : null;
 }
 
 /** Returns matching snapshot evidence only. Lease eligibility is checked separately by the authority. */
-export function decodeActivationState(bootstrap: DecodedActivationBootstrap, bytes: Uint8Array): ActivationState | null {
+export function decodeActivationState(bootstrap: DecodedActivationBootstrap, bytes: Uint8Array, claim?: AdmissionClaim): ActivationState | null {
   if (!isDecodedActivationBootstrap(bootstrap)) return null;
   const decoded = decodeRecord(bytes, MAX_STATE_RECORD_BYTES);
-  if (!decoded || !hasExactFields(decoded.value, RECORD_FIELDS) || decoded.value.version !== 1
-    || decoded.value.bootstrapEvidenceRef !== bootstrap.registrationEvidenceRef) return null;
-  const state = canonicalState(bootstrap, decoded.value.state);
-  return state && encodeStateRecord(bootstrap, state).equals(decoded.bytes) ? state : null;
+  if (!decoded) return null;
+  const { value } = decoded;
+  if (claim) {
+    if (!hasExactFields(value, CLAIM_STATE_FIELDS) || value.version !== 2 || value.claimDigest !== claim.digest) return null;
+  } else if (!hasExactFields(value, RECORD_FIELDS) || value.version !== 1) return null;
+  if (value.bootstrapEvidenceRef !== bootstrap.registrationEvidenceRef) return null;
+  const state = canonicalState(bootstrap, value.state, claim);
+  return state && encodeStateRecord(bootstrap, state, claim).equals(decoded.bytes) ? state : null;
 }

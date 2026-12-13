@@ -9,19 +9,26 @@ import { activationRootKey, type BootstrapRegistrationEvidence } from "./activat
 import { readInitialCheckpointBinding } from "./inlineRecords";
 import { ROOT_LIMIT, RECOVERY_RESERVE } from "./ownershipTransitions";
 
+type AdmissionRegistration = Readonly<{
+  kind: "exclusive_synthetic_v1";
+  registrationRef: string;
+  groupStart: "0-0";
+}>;
+
 export type IsolatedOwnershipManifest = Readonly<{
   journalId: string;
   authorityEpoch: string;
   database: number;
   authorityBudgetBytes: number;
   tenantBudgetBytes: number;
-  scopes: readonly Readonly<{ evidence: BootstrapRegistrationEvidence; quotaBytes: number }>[];
+  scopes: readonly Readonly<{ evidence: BootstrapRegistrationEvidence; quotaBytes: number; admission?: AdmissionRegistration }>[];
 }>;
 
 export type RegisteredScope = Readonly<{
   root: string;
   evidence: BootstrapRegistrationEvidence;
   quotaBytes: number;
+  admission?: AdmissionRegistration;
 }>;
 
 type Attempt = { id: string; bootstrapSha256: string };
@@ -46,7 +53,7 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
   const scopes = new Map<string, RegisteredScope>();
   const tenants = new Map<string, number>();
   let allocated = 0;
-  for (const { evidence, quotaBytes } of input.scopes) {
+  for (const { evidence, quotaBytes, admission } of input.scopes) {
     if (!hasExactFields(evidence, ["source", "evidenceRef", "initialCheckpoint"]) ||
         !isSourceBinding(evidence.source) || !isBoundedIdentityString(evidence.evidenceRef)) {
       throw new Error("Invalid isolated registration");
@@ -64,7 +71,18 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
       throw new Error("Isolated ownership allocation exceeds manifest");
     }
     tenants.set(tenant, tenantBytes);
-    scopes.set(root, { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint } });
+    if (admission !== undefined && (!hasExactFields(admission, ["kind", "registrationRef", "groupStart"])
+        || admission.kind !== "exclusive_synthetic_v1" || admission.groupStart !== "0-0"
+        || !isBoundedIdentityString(admission.registrationRef))) throw new Error("Invalid isolated admission registration");
+    scopes.set(root, { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint },
+      ...(admission && { admission: { ...admission } }) });
+  }
+  for (const { admission, evidence: { source } } of scopes.values()) {
+    const stream = source.provenance.streamKey;
+    if (admission && (scopes.has(stream) ||
+        [...scopes.values()].filter((scope) => scope.evidence.source.provenance.streamKey === stream).length !== 1)) {
+      throw new Error("Isolated admission requires an exclusive stream");
+    }
   }
   const bytes = Buffer.from(JSON.stringify({
     journalId: input.journalId, authorityEpoch: input.authorityEpoch, database: input.database,

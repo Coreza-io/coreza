@@ -47,6 +47,7 @@ export type IsolatedRedisTarget = Readonly<{
 type Arg = string | Buffer | number;
 type Uncertainty = "session" | "snapshot" | "mutation" | "fsync" | "revalidation" | "journal";
 export type TimedSnapshot = OwnershipSnapshot & { started: number; ended: number };
+type ClockSample = Pick<TimedSnapshot, "now" | "started" | "ended">;
 type MutationReply = "stale" | "conflict" | "rejected" | TimedSnapshot;
 type Job = { run: () => Promise<void>; cancel: () => void; timer: ReturnType<typeof setTimeout> };
 const MAX_QUEUED = 16;
@@ -92,7 +93,8 @@ export class DurableOwnershipWriter {
   private readonly jobs: Job[] = [];
   private inFlight = false;
   private failure: Uncertainty | null = null;
-  private lastClock: { now: number; started: number; ended: number } | undefined;
+  private firstClock?: ClockSample;
+  private lastClock?: ClockSample;
 
   private constructor(private readonly writer: Redis, private readonly reader: Redis,
     private readonly writerSocket: Socket, private readonly readerSocket: Socket,
@@ -178,7 +180,9 @@ export class DurableOwnershipWriter {
             return;
           }
           try {
-            resolve(await work());
+            const result = await work();
+            this.checkSockets();
+            resolve(result);
           } catch (error) {
             this.latch(error instanceof OwnershipUncertain ? error.reason : "session");
             resolve(uncertain);
@@ -254,12 +258,17 @@ export class DurableOwnershipWriter {
     this.checkSockets();
   }
 
-  private checkClock(sample: { now: number; started: number; ended: number }, previous = this.lastClock): void {
-    if (previous && (sample.now < previous.now ||
-        sample.now - previous.now < sample.started - previous.ended - CLOCK_TOLERANCE_MS ||
-        sample.now - previous.now > sample.ended - previous.started + CLOCK_TOLERANCE_MS)) {
-      throw new OwnershipUncertain("revalidation");
+  private checkClock(sample: ClockSample, previous = this.lastClock): void {
+    // Keep the session baseline so repeated samples cannot each spend the tolerance.
+    for (const anchor of [previous, this.firstClock]) {
+      if (!anchor) continue;
+      const elapsed = sample.now - anchor.now;
+      if (elapsed < 0 || elapsed < sample.started - anchor.ended - CLOCK_TOLERANCE_MS ||
+          elapsed > sample.ended - anchor.started + CLOCK_TOLERANCE_MS) {
+        throw new OwnershipUncertain("revalidation");
+      }
     }
+    this.firstClock ??= sample;
     this.lastClock = sample;
   }
 

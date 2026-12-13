@@ -13,7 +13,8 @@ import { decodeActivationState, encodeActivationState, incrementOwnershipCounter
 import { DurableOwnershipWriter, OwnershipUncertain, type IsolatedRedisTarget, type TimedSnapshot } from "./durableWriter";
 import { IsolatedOwnershipJournal, type IsolatedOwnershipManifest, type RegisteredScope } from "./isolatedOwnershipJournal";
 import { readInlineCheckpoint } from "./inlineRecords";
-import { CLOCK_TOLERANCE_MS, LEASE_MS, readAuthorityTime, RENEW_MS, type OwnershipOperation } from "./ownershipTransitions";
+import { CLOCK_TOLERANCE_MS, fitsBootstrapQuota, LEASE_MS, readAuthorityTime, RENEW_MS,
+  type OwnershipOperation } from "./ownershipTransitions";
 
 type ActivationTarget = Extract<RecoveryDurabilityTarget, { kind: "activation" }>;
 type OwnershipMethods = Pick<LiveEventAuthority, "readActivation" | "acquire" | "renew" | "beginDrain" | "release" | "markRecoveryRequired">;
@@ -236,9 +237,11 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     const bootstrap = proposed && decodeActivationBootstrap(scope.evidence, proposed.record);
     const state = bootstrap && encodeActivationState(bootstrap, bootstrap.state);
     if (!proposed || !state || !bootstrap) return rejected();
+    if (!fitsBootstrapQuota(scope.root, scope.quotaBytes, proposed.record, state)) return rejected();
 
     return this.writer.run<TransitionResult<ActivationState>>(async () => {
       if (await this.snapshot(scope)) return rejected();
+      await this.writer.checkPermissions(scope.root);
       let attempt;
       try {
         attempt = await this.journal.reserve(scope, proposed.record);

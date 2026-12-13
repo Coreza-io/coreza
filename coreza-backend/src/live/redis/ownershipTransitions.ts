@@ -16,6 +16,13 @@ type Fields = [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer];
 
 export type OwnershipSnapshot = { now: number; fields: Fields | null };
 
+export function fitsBootstrapQuota(root: string, quota: number, bootstrap: Buffer, state: Buffer): boolean {
+  // Reserve the full clock and accounting widths when no authority sample is available yet.
+  const lengths = [1, bootstrap.length, state.length, 1, limits[4], limits[5]];
+  const used = fields.reduce((total, field, i) => total + field.length + lengths[i], Buffer.byteLength(root));
+  return lengths.every((length, i) => length > 0 && length <= limits[i]) && used <= quota - RECOVERY_RESERVE;
+}
+
 const common = `
 local key = KEYS[1]
 local quota = tonumber(ARGV[1])

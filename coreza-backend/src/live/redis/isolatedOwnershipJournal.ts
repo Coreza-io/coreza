@@ -104,12 +104,13 @@ async function readPrivate(path: string, max: number): Promise<Buffer | null> {
   }
 }
 
-async function writeExclusive(directory: string, path: string, bytes: Buffer): Promise<boolean> {
+async function writeExclusive(directory: string, path: string, bytes: Buffer, expectedIdentity?: string): Promise<boolean> {
   const dir = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
-    const pinned = await dir.stat();
-    const current = await stat(directory);
-    if (current.dev !== pinned.dev || current.ino !== pinned.ino) throw new Error("Changed journal directory");
+    const pinned = await dir.stat({ bigint: true });
+    const current = await stat(directory, { bigint: true });
+    if ((expectedIdentity && pinned.dev + ":" + pinned.ino !== expectedIdentity) ||
+        current.dev !== pinned.dev || current.ino !== pinned.ino) throw new Error("Changed journal directory");
     const handle = await open("/proc/self/fd/" + dir.fd + "/" + basename(path), "wx", 0o600).catch((error) => {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
       throw error;
@@ -121,9 +122,9 @@ async function writeExclusive(directory: string, path: string, bytes: Buffer): P
     } finally {
       await handle.close();
     }
-    const after = await stat(directory);
-    if (after.dev !== pinned.dev || after.ino !== pinned.ino) throw new Error("Changed journal directory");
     await dir.sync();
+    const after = await stat(directory, { bigint: true });
+    if (after.dev !== pinned.dev || after.ino !== pinned.ino) throw new Error("Changed journal directory");
     return true;
   } finally {
     await dir.close();
@@ -166,7 +167,8 @@ export class IsolatedOwnershipJournal {
     }
     const identity = await IsolatedOwnershipJournal.directoryIdentity(directory);
     const journal = new IsolatedOwnershipJournal(directory, bytes, scopes, identity, expectedDigest);
-    await journal.checkEnrollment();
+    const enrolled = await journal.openEnrollment();
+    await enrolled.close();
     return journal;
   }
 
@@ -179,10 +181,19 @@ export class IsolatedOwnershipJournal {
     return info.dev + ":" + info.ino;
   }
 
-  private async checkEnrollment(): Promise<void> {
-    if (await IsolatedOwnershipJournal.directoryIdentity(this.directory) !== this.identity ||
-        !(await readPrivate(join(this.directory, "manifest.json"), MAX_MANIFEST_BYTES))?.equals(this.bytes)) {
-      throw new Error("Missing or changed isolated journal enrollment");
+  private async openEnrollment() {
+    const dir = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const pinned = await dir.stat({ bigint: true });
+      if (pinned.dev + ":" + pinned.ino !== this.identity ||
+          pinned.uid !== BigInt(process.getuid?.() ?? -1) || (pinned.mode & 0o077n) ||
+          !(await readPrivate("/proc/self/fd/" + dir.fd + "/manifest.json", MAX_MANIFEST_BYTES))?.equals(this.bytes)) {
+        throw new Error("Missing or changed isolated journal enrollment");
+      }
+      return dir;
+    } catch (error) {
+      await dir.close();
+      throw error;
     }
   }
 
@@ -213,10 +224,20 @@ export class IsolatedOwnershipJournal {
 
   async status(scope: RegisteredScope): Promise<JournalState> {
     if (this.scopes.get(scope.root) !== scope) throw new Error("Unenrolled ownership scope");
-    await this.checkEnrollment();
-    const paths = this.paths(scope);
-    const attempt = await readPrivate(paths.attempt, 8192);
-    const confirmed = await readPrivate(paths.confirmed, 8192);
+    const dir = await this.openEnrollment();
+    let attempt: Buffer | null;
+    let confirmed: Buffer | null;
+    try {
+      const paths = this.paths(scope);
+      const root = "/proc/self/fd/" + dir.fd + "/";
+      attempt = await readPrivate(root + basename(paths.attempt), 8192);
+      confirmed = await readPrivate(root + basename(paths.confirmed), 8192);
+      if (await IsolatedOwnershipJournal.directoryIdentity(this.directory) !== this.identity) {
+        throw new Error("Changed journal directory");
+      }
+    } finally {
+      await dir.close();
+    }
     const previous = this.observed.get(scope.root);
     if (!attempt && !confirmed && !previous) return { kind: "fresh" };
     if (!attempt || (confirmed && !confirmed.equals(attempt))) throw new Error("Inconsistent ownership journal");
@@ -236,7 +257,7 @@ export class IsolatedOwnershipJournal {
   async reserve(scope: RegisteredScope, bootstrap: Buffer): Promise<Attempt | null> {
     if ((await this.status(scope)).kind !== "fresh") return null;
     const attempt = { id: randomUUID(), bootstrapSha256: sha256(bootstrap) };
-    if (!await writeExclusive(this.directory, this.paths(scope).attempt, this.encode(scope, attempt))) return null;
+    if (!await writeExclusive(this.directory, this.paths(scope).attempt, this.encode(scope, attempt), this.identity)) return null;
     this.observed.set(scope.root, { kind: "attempted", attempt });
     return attempt;
   }
@@ -245,7 +266,7 @@ export class IsolatedOwnershipJournal {
     const current = await this.status(scope);
     if (current.kind !== "attempted" || current.attempt.id !== attempt.id ||
         current.attempt.bootstrapSha256 !== attempt.bootstrapSha256 ||
-        !await writeExclusive(this.directory, this.paths(scope).confirmed, this.encode(scope, attempt))) {
+        !await writeExclusive(this.directory, this.paths(scope).confirmed, this.encode(scope, attempt), this.identity)) {
       throw new Error("Ownership reservation confirmation failed");
     }
     this.observed.set(scope.root, { kind: "known", attempt });

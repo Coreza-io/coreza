@@ -52,6 +52,14 @@ export function readInlineCheckpoint(value: unknown): InlineCheckpoint | null {
   };
 }
 
+/** Compares against an already verified checkpoint, including its exact retained bytes. */
+export function matchesInlineCheckpoint(expected: InlineCheckpoint, value: unknown): boolean {
+  if (!hasExactFields(value, CHECKPOINT_FIELDS) || value.stateRevision !== expected.stateRevision
+    || value.variableRevision !== expected.variableRevision || value.appliedThrough !== expected.appliedThrough) return false;
+  const { state } = value;
+  return hasExactFields(state, ARTIFACT_FIELDS) && ARTIFACT_FIELDS.every((field) => state[field] === expected.state[field]);
+}
+
 type InlineEventInput = EventInput & Readonly<{ input: InlineArtifact }>;
 type PreparedEventInput =
   | Exclude<ProtectedDelivery, { kind: "valid" }>

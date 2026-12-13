@@ -6,7 +6,7 @@ import { decodeRecord, encodeRecord, inlineRecordByteLimit } from "./recordBytes
 
 const REGISTRATION_FIELDS = ["kind", "source", "evidenceRef"] as const;
 const RECORD_FIELDS = ["version", "registrationEvidenceRef", "state"] as const;
-const STATE_FIELDS = [
+export const ACTIVATION_STATE_FIELDS = [
   "source", "revision", "lifecycle", "ownership", "checkpoint", "progress", "oldestUnresolved", "recoveryBlock",
 ] as const;
 const MAX_RECORD_BYTES = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
@@ -29,7 +29,7 @@ type InitialActivationState = ActivationState & Readonly<{
   recoveryBlock: null;
 }>;
 
-type ActivationBootstrapRecord = Readonly<{
+export type ActivationBootstrapRecord = Readonly<{
   version: 1;
   registrationEvidenceRef: string;
   state: InitialActivationState;
@@ -92,7 +92,7 @@ export function decodeActivationBootstrap(
   if (!decoded) return null;
   const { value: record } = decoded;
   if (!hasExactFields(record, RECORD_FIELDS) || record.version !== 1 || record.registrationEvidenceRef !== expected.evidenceRef
-    || !hasExactFields(record.state, STATE_FIELDS) || !isSourceBinding(record.state.source)
+    || !hasExactFields(record.state, ACTIVATION_STATE_FIELDS) || !isSourceBinding(record.state.source)
     || !sameSourceBinding(expected.source, record.state.source)) return null;
 
   const canonical = initialRecord(expected.source, expected.evidenceRef, record.state.checkpoint);

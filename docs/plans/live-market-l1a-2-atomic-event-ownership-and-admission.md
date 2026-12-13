@@ -129,3 +129,11 @@ The L1A-0 and L1A-1 prerequisites are merged. The reported WSL2 candidate audits
 - The shared v1 identity encoder accepts dense arrays with at most 64 elements per list, two nested framed-list levels, 256 frames, and 80 KiB of encoded bytes. The depth limit rejects cycles and allows the full 64-step action path. The existing framing and known-answer vectors apply to both packages. [L1A-1 protected delivery](live-market-l1a-1-deterministic-event-identity.md)
 
 The R1 fixtures cover bootstrap, event record readback and shared encoder bounds. Execution evidence for these fixtures remains pending.
+
+### Ownership-state codec
+
+The v1 mutable record is canonical UTF-8 JSON with `version` and `state`, decoded against the independently checked immutable bootstrap. Its byte ceiling is the base64 capacity for a 1 MiB checkpoint plus 128 KiB of metadata. Ownership-only records must retain the exact bootstrap checkpoint and null progress. A recovery block may retain a delivery locator under the same source. A separate unresolved claim requires the A2.4 reader. The codec checks record bytes and scope before returning snapshot evidence. [Ownership-state codec](../../coreza-backend/src/live/redis/activationState.ts)
+
+The ready record has revision `1` and no owner. Running requires an active held lease, draining requires a draining held lease, stopped retains its released fence, and recovery-required retains a held lease and a recorded block. Held and released fences are strictly below the snapshot revision. Both counters are positive decimals of at most 32 digits, with exact increment and rejection on exhaustion. Lease and block timestamps are positive safe integers in authority milliseconds. The future Redis authority checks expiry, monotonic transitions and eligibility to use a lease.
+
+The ownership-state fixtures are included for later execution. Redis transitions and the dedicated durable writer still require the outstanding V1.3 evidence and verified prerequisite merge. Lease duration policy, mutation and reaffirmation fields, and recovery capacity are part of that implementation. [Ownership and durable writer plan](live-market-l1a-2-ownership-fencing-and-durable-writer.md)

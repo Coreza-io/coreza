@@ -1,5 +1,6 @@
-import { hasExactFields, isBoundedIdentityString } from "../eventIdentity";
-import type { ActivationRevision, ActivationState, Checkpoint, SourceBinding } from "../eventLedger";
+import { TextDecoder, types } from "node:util";
+import { hasExactFields, isBoundedIdentityString, isCanonicalUuid } from "../eventIdentity";
+import type { ActivationBinding, ActivationRevision, ActivationState, Checkpoint, SourceBinding } from "../eventLedger";
 import { isSourceBinding, sameSourceBinding } from "../protectedDelivery";
 import { MAX_CHECKPOINT_BYTES, readInlineCheckpoint, type InlineCheckpoint } from "./inlineRecords";
 
@@ -10,13 +11,16 @@ const STATE_FIELDS = [
 ] as const;
 const MAX_RECORD_BYTES = 4 * Math.ceil(MAX_CHECKPOINT_BYTES / 3) + 64 * 1024;
 const INITIAL_REVISION = "1" as ActivationRevision;
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const getByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength")!.get!;
 
-/** The future authority must verify newness independently of Redis key absence. */
-export type NewActivationRegistration = Readonly<{
-  kind: "new_scope";
+type BootstrapRegistrationEvidence = Readonly<{
   source: SourceBinding;
   evidenceRef: string;
 }>;
+
+/** The future authority must verify newness independently of Redis key absence. */
+export type NewActivationRegistration = BootstrapRegistrationEvidence & Readonly<{ kind: "new_scope" }>;
 
 type InitialActivationState = ActivationState & Readonly<{
   lifecycle: "ready";
@@ -33,13 +37,14 @@ type ActivationBootstrapRecord = Readonly<{
   state: InitialActivationState;
 }>;
 
-function rootKey({ provenance: { activation } }: SourceBinding): string {
-  // The three components are canonical UUIDs, so delimiters cannot change the partitioning.
-  return `coreza:live:v1:activation:${activation.tenantId}:${activation.workflowId}:${activation.reportingActivationId}`;
-}
+type ActivationScope = Pick<ActivationBinding, "tenantId" | "workflowId" | "reportingActivationId">;
 
-export function activationRootKey(source: SourceBinding): string | null {
-  return isSourceBinding(source) ? rootKey(source) : null;
+export function activationRootKey(scope: ActivationScope): string | null {
+  if (!scope) return null;
+  const { tenantId, workflowId, reportingActivationId } = scope;
+  // The three components are canonical UUIDs, so delimiters cannot change the partitioning.
+  if (!isCanonicalUuid(tenantId) || !isCanonicalUuid(workflowId) || !isCanonicalUuid(reportingActivationId)) return null;
+  return `coreza:live:v1:activation:${tenantId}:${workflowId}:${reportingActivationId}`;
 }
 
 function canonicalSource({ provenance, authority }: SourceBinding): SourceBinding {
@@ -83,30 +88,38 @@ function initialRecord(
 export function prepareActivationBootstrap(
   registration: NewActivationRegistration,
   checkpoint: Checkpoint,
-): Readonly<{ key: string; record: string }> | null {
+): Readonly<{ key: string; record: Buffer }> | null {
   if (!hasExactFields(registration, REGISTRATION_FIELDS) || registration.kind !== "new_scope"
     || !isSourceBinding(registration.source)) return null;
   const record = initialRecord(registration.source, registration.evidenceRef, checkpoint);
-  return record ? { key: rootKey(record.state.source), record: JSON.stringify(record) } : null;
+  if (!record) return null;
+  const key = activationRootKey(record.state.source.provenance.activation);
+  return key ? { key, record: Buffer.from(JSON.stringify(record), "utf8") } : null;
 }
 
-/** Decodes only the initial record under the exact expected binding. Never use a failed decode to recreate state. */
+/** Checks the original bytes against independently supplied registration evidence. */
 export function decodeActivationBootstrap(
-  expected: SourceBinding,
-  serialized: string,
+  expected: BootstrapRegistrationEvidence,
+  bytes: Uint8Array,
 ): ActivationBootstrapRecord | null {
-  if (!isSourceBinding(expected) || typeof serialized !== "string" || serialized.length > MAX_RECORD_BYTES
-    || Buffer.byteLength(serialized, "utf8") > MAX_RECORD_BYTES) return null;
+  if (!isSourceBinding(expected?.source) || !isBoundedIdentityString(expected.evidenceRef)
+    || !types.isUint8Array(bytes)) return null;
+  const byteLength: number = getByteLength.call(bytes);
+  if (byteLength === 0 || byteLength > MAX_RECORD_BYTES) return null;
+  let serialized: string;
   let record: unknown;
   try {
+    const snapshot = Buffer.alloc(byteLength);
+    snapshot.set(bytes);
+    serialized = decoder.decode(snapshot);
     record = JSON.parse(serialized);
   } catch {
     return null;
   }
-  if (!hasExactFields(record, RECORD_FIELDS) || record.version !== 1
+  if (!hasExactFields(record, RECORD_FIELDS) || record.version !== 1 || record.registrationEvidenceRef !== expected.evidenceRef
     || !hasExactFields(record.state, STATE_FIELDS) || !isSourceBinding(record.state.source)
-    || !sameSourceBinding(expected, record.state.source)) return null;
+    || !sameSourceBinding(expected.source, record.state.source)) return null;
 
-  const canonical = initialRecord(expected, record.registrationEvidenceRef, record.state.checkpoint);
+  const canonical = initialRecord(expected.source, expected.evidenceRef, record.state.checkpoint);
   return canonical && JSON.stringify(canonical) === serialized ? canonical : null;
 }

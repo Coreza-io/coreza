@@ -10,6 +10,7 @@ export const CHECKPOINT_ARTIFACT_VERSION = "live-checkpoint/v1";
 const INPUT_ARTIFACT_VERSION = "live-envelope/v1";
 const CHECKPOINT_FIELDS = ["stateRevision", "variableRevision", "appliedThrough", "state"] as const;
 const ARTIFACT_FIELDS = ["kind", "version", "byteLength", "digest", "base64"] as const;
+const CHECKPOINT_BINDING_ARTIFACT_FIELDS = ["version", "byteLength", "digest"] as const;
 const EVENT_INPUT_FIELDS = ["delivery", "identity", "payloadDigest", "input"] as const;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const EVENT_INDEX_FIELD = /^event:[0-9a-f]{64}$/;
@@ -18,18 +19,46 @@ const MAX_EVENT_RECORD_BYTES = inlineRecordByteLimit(MAX_EVENT_BYTES);
 
 type InlineArtifact = Extract<DurableArtifact, { kind: "inline" }>;
 export type InlineCheckpoint = Checkpoint & Readonly<{ state: InlineArtifact }>;
+export type InitialCheckpointBinding = Readonly<{
+  stateRevision: string;
+  variableRevision: string;
+  appliedThrough: null;
+  state: Readonly<{
+    version: typeof CHECKPOINT_ARTIFACT_VERSION;
+    byteLength: number;
+    digest: InlineArtifact["digest"];
+  }>;
+}>;
+
+function isArtifactByteLength(value: unknown, maxBytes: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= maxBytes;
+}
+
+function isArtifactDigest(value: unknown): value is InlineArtifact["digest"] {
+  return typeof value === "string" && value.length === 64 && SHA256_HEX.test(value);
+}
 
 function readInlineArtifact(value: unknown, expectedVersion: string, maxBytes: number) {
   if (!hasExactFields(value, ARTIFACT_FIELDS)) return null;
   const { kind, version, byteLength, digest, base64 } = value;
   if (kind !== "inline" || version !== expectedVersion
-    || typeof byteLength !== "number" || !Number.isSafeInteger(byteLength)
-    || byteLength < 1 || byteLength > maxBytes
-    || typeof digest !== "string" || digest.length !== 64 || !SHA256_HEX.test(digest)
+    || !isArtifactByteLength(byteLength, maxBytes) || !isArtifactDigest(digest)
     || typeof base64 !== "string" || base64.length !== 4 * Math.ceil(byteLength / 3)) return null;
 
   const bytes = Buffer.from(base64, "base64");
   return bytes.length === byteLength ? { artifact: { kind, version, byteLength, digest, base64 }, bytes } : null;
+}
+
+/** Snapshots independently supplied metadata for the initial inline checkpoint. */
+export function readInitialCheckpointBinding(value: unknown): InitialCheckpointBinding | null {
+  if (!hasExactFields(value, CHECKPOINT_FIELDS)) return null;
+  const { stateRevision, variableRevision, appliedThrough, state } = value;
+  if (!isBoundedIdentityString(stateRevision) || !isBoundedIdentityString(variableRevision)
+    || appliedThrough !== null || !hasExactFields(state, CHECKPOINT_BINDING_ARTIFACT_FIELDS)) return null;
+  const { version, byteLength, digest } = state;
+  if (version !== CHECKPOINT_ARTIFACT_VERSION || !isArtifactByteLength(byteLength, MAX_CHECKPOINT_BYTES)
+    || !isArtifactDigest(digest)) return null;
+  return { stateRevision, variableRevision, appliedThrough, state: { version, byteLength, digest } };
 }
 
 /** Checks an inline snapshot and its position. Engine recovery still has to verify the snapshot's meaning. */
@@ -48,7 +77,7 @@ export function readInlineCheckpoint(value: unknown): InlineCheckpoint | null {
     stateRevision,
     variableRevision,
     appliedThrough: entryId,
-    state: { ...artifact, kind: "inline", digest: artifact.digest as InlineArtifact["digest"] },
+    state: { ...artifact, kind: "inline" },
   };
 }
 

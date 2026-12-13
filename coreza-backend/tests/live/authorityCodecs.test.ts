@@ -4,10 +4,13 @@ import type {
 } from "../../src/live/eventLedger";
 import { isCanonicalUuid } from "../../src/live/eventIdentity";
 import { isSourceBinding, sameSourceBinding } from "../../src/live/protectedDelivery";
-import { activationRootKey, decodeActivationBootstrap, prepareActivationBootstrap } from "../../src/live/redis/activationBootstrap";
+import {
+  activationRootKey, decodeActivationBootstrap, isDecodedActivationBootstrap, prepareActivationBootstrap,
+  type BootstrapRegistrationEvidence, type NewActivationRegistration,
+} from "../../src/live/redis/activationBootstrap";
 import { decodeActivationState, encodeActivationState, incrementOwnershipCounter } from "../../src/live/redis/activationState";
 import {
-  CHECKPOINT_ARTIFACT_VERSION, MAX_CHECKPOINT_BYTES, prepareEventInput, readInlineCheckpoint, readInlineEventInput,
+  MAX_CHECKPOINT_BYTES, prepareEventInput, readInlineCheckpoint, readInlineEventInput,
 } from "../../src/live/redis/inlineRecords";
 
 const activation = {
@@ -22,7 +25,6 @@ const provenance = {
 };
 const authority = { epoch: "storage:1", database: 2 };
 const source = { provenance, authority };
-const registration = { kind: "new_scope" as const, source, evidenceRef: "registration:fixture" };
 const entryId = "9007199254740993-18446744073709551615";
 const delivery = { entryId, streamKey: provenance.streamKey, consumerGroup: provenance.consumerGroup, authority };
 const eventId = "e5f2527c20547997250b4d6a357497d4ff2bb094047c559327d8283b94c34226";
@@ -38,11 +40,19 @@ function checkpoint(bytes = Buffer.from("state")) {
     variableRevision: "variables:1",
     appliedThrough: null,
     state: {
-      kind: "inline" as const, version: CHECKPOINT_ARTIFACT_VERSION,
+      kind: "inline" as const, version: "live-checkpoint/v1" as const,
       byteLength: bytes.length, digest: digest(bytes), base64: bytes.toString("base64"),
     },
   };
 }
+
+function checkpointBinding({ stateRevision, variableRevision, appliedThrough, state }: ReturnType<typeof checkpoint>) {
+  const { version, byteLength, digest } = state;
+  return { stateRevision, variableRevision, appliedThrough, state: { version, byteLength, digest } };
+}
+
+const evidence = { source, evidenceRef: "registration:fixture", initialCheckpoint: checkpointBinding(checkpoint()) };
+const registration = { ...evidence, kind: "new_scope" as const };
 
 function json(value: object): Buffer {
   return Buffer.from(JSON.stringify(value), "utf8");
@@ -99,45 +109,137 @@ test("round-trips an exact initial checkpoint without retaining caller object al
   const initial = checkpoint();
   const input = {
     ...registration, source: { authority: { ...authority }, provenance: { ...provenance, activation: { ...activation } } },
+    initialCheckpoint: checkpointBinding(initial),
   };
   const prepared = requireBootstrap(initial, input);
   initial.state.base64 = "";
   input.source.provenance.activation.graphRevision = "changed";
-  const read = decodeActivationBootstrap(registration, prepared.record);
-  expect(read).toEqual({
-    version: 1, registrationEvidenceRef: registration.evidenceRef,
-    state: {
-      source, revision: "1", lifecycle: "ready", ownership: null, checkpoint: checkpoint(),
-      progress: { admittedOrDisposedThrough: null, appliedThrough: null },
-      oldestUnresolved: null, recoveryBlock: null,
+  input.initialCheckpoint.state.digest = digest(Buffer.from("changed"));
+  const expectedState = {
+    source: {
+      provenance: { activation, streamKey: provenance.streamKey, generation: provenance.generation, consumerGroup: provenance.consumerGroup },
+      authority,
     },
-  });
-  expect(prepared.record).toEqual(requireBootstrap().record);
+    revision: "1", lifecycle: "ready", ownership: null, checkpoint: checkpoint(),
+    progress: { admittedOrDisposedThrough: null, appliedThrough: null },
+    oldestUnresolved: null, recoveryBlock: null,
+  };
+  const expectedRecord = { version: 1, registrationEvidenceRef: evidence.evidenceRef, state: expectedState };
+  expect(prepared.record).toEqual(json(expectedRecord));
+  const read = decodeActivationBootstrap(evidence, prepared.record);
+  expect(read).toEqual(expectedRecord);
   expect(prepareActivationBootstrap({ ...registration, evidenceRef: "" }, checkpoint())).toBeNull();
   if (!read) throw new Error("Expected an immutable bootstrap");
+  expect(encodeActivationState(read, read.state)).toEqual(json({
+    version: 1, bootstrapEvidenceRef: evidence.evidenceRef, state: expectedState,
+  }));
+  expect(Reflect.set(read.state.checkpoint, "stateRevision", "changed")).toBe(false);
   expect(Reflect.set(read.state.checkpoint.state, "base64", "changed")).toBe(false);
+  expect(Reflect.set(read.state.source.provenance.activation, "graphRevision", "changed")).toBe(false);
   expect(Reflect.set(read.state.source.authority, "epoch", "changed")).toBe(false);
+  expect(Reflect.set(read.state.progress, "appliedThrough", entryId)).toBe(false);
 });
 
 test("rejects bootstrap binding, evidence and state substitutions", () => {
   const { record } = requireBootstrap();
-  expect(decodeActivationBootstrap({ ...registration, evidenceRef: "other" }, record)).toBeNull();
+  expect(decodeActivationBootstrap({ ...evidence, evidenceRef: "other" }, record)).toBeNull();
   for (const candidate of changedSources) {
-    expect(decodeActivationBootstrap({ ...registration, source: candidate }, record)).toBeNull();
+    expect(decodeActivationBootstrap({ ...evidence, source: candidate }, record)).toBeNull();
   }
-  const stored = decodeActivationBootstrap(registration, record);
+  const stored = decodeActivationBootstrap(evidence, record);
   if (!stored) throw new Error("Expected decoded bootstrap fixture");
+  const initial = stored.state.checkpoint;
   const invalidStates = [
     { lifecycle: "running" }, { revision: "2" }, { ownership: { kind: "released", fence: "1" } },
     { progress: { admittedOrDisposedThrough: entryId, appliedThrough: null } },
     { oldestUnresolved: entryId }, { recoveryBlock: { reason: "source_gap" } },
+    { checkpoint: { ...initial, state: { ...initial.state, base64: Buffer.from("other").toString("base64") } } },
   ];
   for (const state of invalidStates) {
-    expect(decodeActivationBootstrap(registration, json({ ...stored, state: { ...stored.state, ...state } }))).toBeNull();
+    expect(decodeActivationBootstrap(evidence, json({ ...stored, state: { ...stored.state, ...state } }))).toBeNull();
   }
   const { registrationEvidenceRef, ...missing } = stored;
-  expect(decodeActivationBootstrap(registration, json(missing))).toBeNull();
-  expect(decodeActivationBootstrap(registration, json({ ...stored, registrationEvidenceRef: "" }))).toBeNull();
+  expect(decodeActivationBootstrap(evidence, json(missing))).toBeNull();
+  expect(decodeActivationBootstrap(evidence, json({ ...stored, registrationEvidenceRef: "" }))).toBeNull();
+});
+
+test("requires valid independent checkpoint metadata at both bootstrap boundaries", () => {
+  const { record } = requireBootstrap();
+  const binding = evidence.initialCheckpoint;
+  const { source, evidenceRef } = evidence;
+  const legacyEvidence = { source, evidenceRef };
+  const legacyRegistration = { ...legacyEvidence, kind: "new_scope" };
+  expect(decodeActivationBootstrap(legacyEvidence as BootstrapRegistrationEvidence, record)).toBeNull();
+  expect(prepareActivationBootstrap(legacyRegistration as NewActivationRegistration, checkpoint())).toBeNull();
+  const differentDigest = checkpointBinding(checkpoint(Buffer.from("other"))).state.digest;
+  const invalid = [
+    undefined,
+    null,
+    { ...binding, state: undefined },
+    { ...binding, stateRevision: "" },
+    { ...binding, stateRevision: "state:2" },
+    { ...binding, variableRevision: "x".repeat(1025) },
+    { ...binding, variableRevision: "variables:2" },
+    { ...binding, appliedThrough: entryId },
+    { ...binding, state: { ...binding.state, version: "live-checkpoint/v2" } },
+    { ...binding, state: { ...binding.state, byteLength: 0 } },
+    { ...binding, state: { ...binding.state, byteLength: 1.5 } },
+    { ...binding, state: { ...binding.state, byteLength: MAX_CHECKPOINT_BYTES + 1 } },
+    { ...binding, state: { ...binding.state, byteLength: binding.state.byteLength + 1 } },
+    { ...binding, state: { ...binding.state, digest: binding.state.digest.toUpperCase() } },
+    { ...binding, state: { ...binding.state, digest: differentDigest } },
+  ];
+  for (const initialCheckpoint of invalid) {
+    expect(prepareActivationBootstrap({ ...registration, initialCheckpoint } as NewActivationRegistration, checkpoint())).toBeNull();
+    expect(decodeActivationBootstrap({ ...evidence, initialCheckpoint } as BootstrapRegistrationEvidence, record)).toBeNull();
+  }
+});
+
+test("rejects bootstrap evidence with unexpected fields, accessors, inherited fields or proxies", () => {
+  const { record } = requireBootstrap();
+  const binding = evidence.initialCheckpoint;
+  const getter = jest.fn(() => binding.state.digest);
+  const withGetter = { ...binding, state: Object.defineProperty({ ...binding.state }, "digest", { get: getter }) };
+  const proxyTrap = jest.fn(() => Reflect.ownKeys(binding));
+  const invalid = [
+    { ...evidence, initialCheckpoint: { ...binding, extra: true } },
+    { ...evidence, initialCheckpoint: { ...binding, state: { ...binding.state, base64: checkpoint().state.base64 } } },
+    { ...evidence, initialCheckpoint: withGetter },
+    { ...evidence, initialCheckpoint: Object.create(binding) },
+    { ...evidence, initialCheckpoint: new Proxy(binding, { ownKeys: proxyTrap }) },
+    { ...evidence, source: new Proxy(source, { ownKeys: proxyTrap }) },
+  ];
+  for (const candidate of invalid) {
+    expect(prepareActivationBootstrap({ ...candidate, kind: "new_scope" }, checkpoint())).toBeNull();
+    expect(decodeActivationBootstrap(candidate, record)).toBeNull();
+  }
+  expect(prepareActivationBootstrap(evidence as NewActivationRegistration, checkpoint())).toBeNull();
+  expect(prepareActivationBootstrap({ ...registration, kind: "existing" } as unknown as NewActivationRegistration, checkpoint())).toBeNull();
+  expect(decodeActivationBootstrap(registration, record)).toBeNull();
+  expect(decodeActivationBootstrap(Object.create(evidence), record)).toBeNull();
+  expect(decodeActivationBootstrap(new Proxy(evidence, { ownKeys: proxyTrap }), record)).toBeNull();
+  expect(prepareActivationBootstrap(new Proxy(registration, { ownKeys: proxyTrap }), checkpoint())).toBeNull();
+  expect(decodeActivationBootstrap(Object.defineProperty({ ...evidence }, "initialCheckpoint", { get: getter }), record)).toBeNull();
+  const extra = { ...registration, extra: true };
+  expect(prepareActivationBootstrap(extra, checkpoint())).toBeNull();
+  expect(getter).not.toHaveBeenCalled();
+  expect(proxyTrap).not.toHaveBeenCalled();
+});
+
+test("rejects valid substitute checkpoints approved under different evidence", () => {
+  const initial = checkpoint();
+  const substitutes = [
+    checkpoint(Buffer.from("other")),
+    { ...initial, stateRevision: "state:2" },
+    { ...initial, variableRevision: "variables:2" },
+  ];
+  for (const substitute of substitutes) {
+    const alternative = { ...evidence, initialCheckpoint: checkpointBinding(substitute) };
+    const { record } = requireBootstrap(substitute, { ...alternative, kind: "new_scope" });
+    expect(decodeActivationBootstrap(alternative, record)?.state.checkpoint).toEqual(substitute);
+    expect(prepareActivationBootstrap(registration, substitute)).toBeNull();
+    expect(decodeActivationBootstrap(evidence, record)).toBeNull();
+  }
 });
 
 test("rejects bootstrap encoding changes and allows bounded JSON escapes at the byte limit", () => {
@@ -149,23 +251,24 @@ test("rejects bootstrap encoding changes and allows bounded JSON escapes at the 
     Buffer.from(record.toString().replace('{"version":1,', '{"version":1,"version":1,')),
     Buffer.from(record.toString().replace('{"version":1,', '{ "version":1,')),
   ];
-  for (const bytes of invalidBytes) expect(decodeActivationBootstrap(registration, bytes)).toBeNull();
+  for (const bytes of invalidBytes) expect(decodeActivationBootstrap(evidence, bytes)).toBeNull();
 
   const escaped = "\u0001".repeat(1024);
   const largeBinding = {
-    ...registration, evidenceRef: escaped,
+    ...evidence, evidenceRef: escaped,
     source: {
       authority: { ...authority, epoch: escaped },
       provenance: { ...provenance, streamKey: escaped, consumerGroup: escaped, activation: { ...activation, graphRevision: escaped } },
     },
   };
   const initial = { ...checkpoint(Buffer.alloc(MAX_CHECKPOINT_BYTES)), stateRevision: escaped, variableRevision: escaped };
-  const large = requireBootstrap(initial, largeBinding);
+  const largeEvidence = { ...largeBinding, initialCheckpoint: checkpointBinding(initial) };
+  const large = requireBootstrap(initial, { ...largeEvidence, kind: "new_scope" });
   const limit = 4 * Math.ceil(MAX_CHECKPOINT_BYTES / 3) + 64 * 1024;
   expect(large.record.length).toBeGreaterThan(initial.state.base64.length + 7 * escaped.length);
   expect(large.record.length).toBeLessThanOrEqual(limit);
-  expect(decodeActivationBootstrap(largeBinding, large.record)?.state.checkpoint).toEqual(initial);
-  expect(decodeActivationBootstrap(largeBinding, Buffer.alloc(limit + 1))).toBeNull();
+  expect(decodeActivationBootstrap(largeEvidence, large.record)?.state.checkpoint).toEqual(initial);
+  expect(decodeActivationBootstrap(largeEvidence, Buffer.alloc(limit + 1))).toBeNull();
 });
 
 test("checks inline checkpoint versions, canonical bytes, digests, revisions and bounds", () => {
@@ -266,7 +369,7 @@ test("rejects corrupted retained evidence and noncanonical record bytes", () => 
 });
 
 function ownershipStateFixture() {
-  const bootstrap = decodeActivationBootstrap(registration, requireBootstrap().record);
+  const bootstrap = decodeActivationBootstrap(evidence, requireBootstrap().record);
   if (!bootstrap) throw new Error("Expected matching bootstrap");
   const fence = "9007199254740993" as Fence;
   const revision = "9007199254740994" as ActivationRevision;
@@ -353,7 +456,7 @@ test("keeps bootstrap and mutable state formats distinct and rejects noncanonica
   const encoded = encodeActivationState(bootstrap, running);
   if (!encoded) throw new Error("Expected valid state encoding");
   expect(decodeActivationState(bootstrap, requireBootstrap().record)).toBeNull();
-  expect(decodeActivationBootstrap(registration, encoded)).toBeNull();
+  expect(decodeActivationBootstrap(evidence, encoded)).toBeNull();
   expect(decodeActivationState(bootstrap, Buffer.concat([encoded, Buffer.from(" ")]))).toBeNull();
   expect(decodeActivationState(bootstrap, json({
     version: 2, bootstrapEvidenceRef: bootstrap.registrationEvidenceRef, state: running,
@@ -364,12 +467,63 @@ test("binds the mutable snapshot to the independently decoded bootstrap evidence
   const { bootstrap, running } = ownershipStateFixture();
   const encoded = encodeActivationState(bootstrap, running);
   if (!encoded) throw new Error("Expected valid state encoding");
-  const otherRegistration = { ...registration, evidenceRef: "registration:other" };
-  const other = decodeActivationBootstrap(otherRegistration, requireBootstrap(checkpoint(), otherRegistration).record);
+  const otherEvidence = { ...evidence, evidenceRef: "registration:other" };
+  const other = decodeActivationBootstrap(otherEvidence, requireBootstrap(checkpoint(), { ...otherEvidence, kind: "new_scope" }).record);
   if (!other) throw new Error("Expected valid alternate bootstrap");
   expect(decodeActivationState(other, encoded)).toBeNull();
-  const unmarked = { ...bootstrap } as typeof bootstrap;
-  expect(decodeActivationState(unmarked, encoded)).toBeNull();
-  expect(encodeActivationState(unmarked, running)).toBeNull();
-  expect(decodeActivationState(Object.freeze(Object.create(bootstrap)), encoded)).toBeNull();
+});
+
+test("accepts only the exact decoded bootstrap object, including a separate successful decode", () => {
+  const { bootstrap, running } = ownershipStateFixture();
+  const encoded = encodeActivationState(bootstrap, running);
+  if (!encoded) throw new Error("Expected valid state encoding");
+  const proposal = requireBootstrap();
+  const separate = decodeActivationBootstrap(evidence, proposal.record);
+  if (!separate) throw new Error("Expected independent decode to succeed");
+  expect(separate).not.toBe(bootstrap);
+  for (const decoded of [bootstrap, separate]) {
+    expect(isDecodedActivationBootstrap(decoded)).toBe(true);
+    expect(encodeActivationState(decoded, running)).toEqual(encoded);
+    expect(decodeActivationState(decoded, encoded)).toEqual(running);
+  }
+
+  const modifiedCopy = { ...bootstrap, state: { ...bootstrap.state, revision: "2" } };
+  for (const key of Object.getOwnPropertySymbols(bootstrap)) {
+    Object.defineProperty(modifiedCopy, key, Object.getOwnPropertyDescriptor(bootstrap, key)!);
+  }
+  const revoked = Proxy.revocable(bootstrap, {});
+  revoked.revoke();
+  const candidates: unknown[] = [
+    Object.freeze({ ...bootstrap }),
+    Object.freeze(modifiedCopy),
+    Object.freeze(Object.create(bootstrap)),
+    new Proxy(bootstrap, {}),
+    revoked.proxy,
+    Object.freeze({ version: 1 }),
+    proposal,
+    JSON.parse(proposal.record.toString()),
+    decodeActivationBootstrap(evidence, Buffer.from("{}")),
+    undefined,
+    "bootstrap",
+  ];
+  for (const candidate of candidates) {
+    expect(isDecodedActivationBootstrap(candidate)).toBe(false);
+    expect(encodeActivationState(candidate as typeof bootstrap, running)).toBeNull();
+    expect(decodeActivationState(candidate as typeof bootstrap, encoded)).toBeNull();
+  }
+});
+
+test("rejects coordinated replacement of bootstrap and mutable state under the original evidence", () => {
+  const { bootstrap, running } = ownershipStateFixture();
+  const substitute = checkpoint(Buffer.from("other"));
+  const alternative = { ...evidence, initialCheckpoint: checkpointBinding(substitute) };
+  const { record } = requireBootstrap(substitute, { ...alternative, kind: "new_scope" });
+  const replacement = decodeActivationBootstrap(alternative, record);
+  if (!replacement) throw new Error("Expected valid bootstrap under the alternative checkpoint binding");
+  const substitutedState = { ...running, checkpoint: substitute };
+  const encoded = encodeActivationState(replacement, substitutedState);
+  if (!encoded) throw new Error("Expected state bytes under the alternative checkpoint binding");
+  expect(decodeActivationState(replacement, encoded)).toEqual(substitutedState);
+  expect(decodeActivationBootstrap(evidence, record)).toBeNull();
+  expect(decodeActivationState(bootstrap, encoded)).toBeNull();
 });

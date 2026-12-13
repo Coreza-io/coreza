@@ -1,22 +1,27 @@
-import { types } from "node:util";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid } from "../eventIdentity";
 import type { ActivationBinding, ActivationRevision, ActivationState, Checkpoint, SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
-import { MAX_CHECKPOINT_BYTES, readInlineCheckpoint, type InlineCheckpoint } from "./inlineRecords";
+import {
+  MAX_CHECKPOINT_BYTES, readInitialCheckpointBinding, readInlineCheckpoint,
+  type InitialCheckpointBinding, type InlineCheckpoint,
+} from "./inlineRecords";
 import { decodeRecord, encodeRecord, inlineRecordByteLimit } from "./recordBytes";
 
-const REGISTRATION_FIELDS = ["kind", "source", "evidenceRef"] as const;
+const EVIDENCE_FIELDS = ["source", "evidenceRef", "initialCheckpoint"] as const;
+const REGISTRATION_FIELDS = ["kind", ...EVIDENCE_FIELDS] as const;
 const RECORD_FIELDS = ["version", "registrationEvidenceRef", "state"] as const;
 export const ACTIVATION_STATE_FIELDS = [
   "source", "revision", "lifecycle", "ownership", "checkpoint", "progress", "oldestUnresolved", "recoveryBlock",
 ] as const;
 const MAX_RECORD_BYTES = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
 const INITIAL_REVISION = "1" as ActivationRevision;
-const decodedBootstrap = Symbol("decodedActivationBootstrap");
+declare const decodedBootstrapBrand: unique symbol;
+const decodedBootstraps = new WeakSet<object>();
 
-type BootstrapRegistrationEvidence = Readonly<{
+export type BootstrapRegistrationEvidence = Readonly<{
   source: SourceBinding;
   evidenceRef: string;
+  initialCheckpoint: InitialCheckpointBinding;
 }>;
 
 /** The future authority must verify newness independently of Redis key absence. */
@@ -37,11 +42,10 @@ type ActivationBootstrapRecord = Readonly<{
   state: InitialActivationState;
 }>;
 
-export type DecodedActivationBootstrap = ActivationBootstrapRecord & Readonly<{ [decodedBootstrap]: true }>;
+export type DecodedActivationBootstrap = ActivationBootstrapRecord & Readonly<{ [decodedBootstrapBrand]: true }>;
 
 export function isDecodedActivationBootstrap(value: unknown): value is DecodedActivationBootstrap {
-  return value !== null && typeof value === "object" && !types.isProxy(value) && Object.isFrozen(value)
-    && Object.getOwnPropertyDescriptor(value, decodedBootstrap)?.value === true;
+  return value !== null && typeof value === "object" && decodedBootstraps.has(value);
 }
 
 type ActivationScope = Pick<ActivationBinding, "tenantId" | "workflowId" | "reportingActivationId">;
@@ -54,19 +58,25 @@ export function activationRootKey(scope: ActivationScope): string | null {
   return `coreza:live:v1:activation:${tenantId}:${workflowId}:${reportingActivationId}`;
 }
 
-function initialRecord(
-  source: SourceBinding,
-  registrationEvidenceRef: unknown,
-  checkpoint: unknown,
-): ActivationBootstrapRecord | null {
-  if (!isBoundedIdentityString(registrationEvidenceRef)) return null;
+function snapshotEvidence(value: Record<typeof EVIDENCE_FIELDS[number], unknown>): BootstrapRegistrationEvidence | null {
+  const { source, evidenceRef } = value;
+  if (!isSourceBinding(source) || !isBoundedIdentityString(evidenceRef)) return null;
+  const initialCheckpoint = readInitialCheckpointBinding(value.initialCheckpoint);
+  return initialCheckpoint ? { source: copySourceBinding(source), evidenceRef, initialCheckpoint } : null;
+}
+
+function initialRecord(evidence: BootstrapRegistrationEvidence, checkpoint: unknown): ActivationBootstrapRecord | null {
+  const { source, evidenceRef, initialCheckpoint } = evidence;
   const snapshot = readInlineCheckpoint(checkpoint);
-  if (!snapshot || snapshot.appliedThrough !== null) return null;
+  if (!snapshot || snapshot.appliedThrough !== initialCheckpoint.appliedThrough
+    || snapshot.stateRevision !== initialCheckpoint.stateRevision || snapshot.variableRevision !== initialCheckpoint.variableRevision
+    || snapshot.state.version !== initialCheckpoint.state.version || snapshot.state.byteLength !== initialCheckpoint.state.byteLength
+    || snapshot.state.digest !== initialCheckpoint.state.digest) return null;
   return {
     version: 1,
-    registrationEvidenceRef,
+    registrationEvidenceRef: evidenceRef,
     state: {
-      source: copySourceBinding(source),
+      source,
       revision: INITIAL_REVISION,
       lifecycle: "ready",
       ownership: null,
@@ -83,9 +93,9 @@ export function prepareActivationBootstrap(
   registration: NewActivationRegistration,
   checkpoint: Checkpoint,
 ): Readonly<{ key: string; record: Buffer }> | null {
-  if (!hasExactFields(registration, REGISTRATION_FIELDS) || registration.kind !== "new_scope"
-    || !isSourceBinding(registration.source)) return null;
-  const record = initialRecord(registration.source, registration.evidenceRef, checkpoint);
+  if (!hasExactFields(registration, REGISTRATION_FIELDS) || registration.kind !== "new_scope") return null;
+  const evidence = snapshotEvidence(registration);
+  const record = evidence && initialRecord(evidence, checkpoint);
   if (!record) return null;
   const key = activationRootKey(record.state.source.provenance.activation);
   return key ? { key, record: encodeRecord(record) } : null;
@@ -96,15 +106,17 @@ export function decodeActivationBootstrap(
   expected: BootstrapRegistrationEvidence,
   bytes: Uint8Array,
 ): DecodedActivationBootstrap | null {
-  if (!isSourceBinding(expected?.source) || !isBoundedIdentityString(expected.evidenceRef)) return null;
+  if (!hasExactFields(expected, EVIDENCE_FIELDS)) return null;
+  const evidence = snapshotEvidence(expected);
+  if (!evidence) return null;
   const decoded = decodeRecord(bytes, MAX_RECORD_BYTES);
   if (!decoded) return null;
   const { value: record } = decoded;
-  if (!hasExactFields(record, RECORD_FIELDS) || record.version !== 1 || record.registrationEvidenceRef !== expected.evidenceRef
+  if (!hasExactFields(record, RECORD_FIELDS) || record.version !== 1 || record.registrationEvidenceRef !== evidence.evidenceRef
     || !hasExactFields(record.state, ACTIVATION_STATE_FIELDS) || !isSourceBinding(record.state.source)
-    || !sameSourceBinding(expected.source, record.state.source)) return null;
+    || !sameSourceBinding(evidence.source, record.state.source)) return null;
 
-  const canonical = initialRecord(expected.source, expected.evidenceRef, record.state.checkpoint);
+  const canonical = initialRecord(evidence, record.state.checkpoint);
   if (!canonical || !encodeRecord(canonical).equals(decoded.bytes)) return null;
 
   const { state } = canonical;
@@ -113,6 +125,7 @@ export function decodeActivationBootstrap(
     source.provenance.activation, source.provenance, source.authority, source,
     checkpoint.state, checkpoint, state.progress, state,
   ]) Object.freeze(value);
-  Object.defineProperty(canonical, decodedBootstrap, { value: true });
-  return Object.freeze(canonical) as DecodedActivationBootstrap;
+  Object.freeze(canonical);
+  decodedBootstraps.add(canonical);
+  return canonical as DecodedActivationBootstrap;
 }

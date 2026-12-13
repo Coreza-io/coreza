@@ -49,6 +49,10 @@ export type OwnerLease = OwnerFence & Readonly<{
   expiresAtMs: number; // Authority clock.
 }>;
 
+export type OwnershipRecord =
+  | Readonly<{ kind: "held"; lease: OwnerLease }>
+  | Readonly<{ kind: "released"; fence: Fence }>;
+
 /** Logical content contract. References must keep exact immutable bytes available in verified durable storage. */
 export type DurableArtifact = Readonly<{
   version: string;
@@ -57,22 +61,26 @@ export type DurableArtifact = Readonly<{
 }> & (Readonly<{ kind: "inline"; base64: string }>
   | Readonly<{ kind: "reference"; ref: string }>);
 
-export type Checkpoint = Readonly<{
+export type CheckpointPosition = Readonly<{
   stateRevision: string;
   variableRevision: string;
   appliedThrough: RedisEntryId | null;
-  state: DurableArtifact;
 }>;
+
+export type Checkpoint = CheckpointPosition & Readonly<{ state: DurableArtifact }>;
 
 export type EventInput = Readonly<{
   delivery: DeliveryLocator;
   identity: EventIdentity;
   payloadDigest: Sha256Digest;
   input: DurableArtifact;
-  predecessor: Checkpoint;
 }>;
 
-export type EventClaim = EventInput & Readonly<{ admittedBy: OwnerFence; admittedAtMs: number }>;
+export type EventClaim = EventInput & Readonly<{
+  predecessor: Checkpoint;
+  admittedBy: OwnerFence;
+  admittedAtMs: number;
+}>;
 
 export type OrderedProgress = Readonly<{
   admittedOrDisposedThrough: RedisEntryId | null;
@@ -80,14 +88,20 @@ export type OrderedProgress = Readonly<{
 }>;
 
 export type SourceRetention = Readonly<{
+  source: SourceBinding;
   oldestUnread: RedisEntryId | null;
   oldestPending: RedisEntryId | null;
   oldestRecoveryReference: RedisEntryId | null;
-  /** Trim only IDs strictly older than this verified bound. Null authorizes no trim. */
+  /** Exclusive bound for this snapshot. Reverify it atomically before trimming. */
   trimBefore: RedisEntryId | null;
 }>;
 
-export type FullHistoryVersion = Readonly<{ runId: RunId; version: string; digest: Sha256Digest }>;
+export type FullHistoryVersion = Readonly<{
+  tenantId: string;
+  runId: RunId;
+  version: string;
+  digest: Sha256Digest;
+}>;
 
 export type HistoryPublicationReceipt = Readonly<{
   history: FullHistoryVersion;
@@ -164,6 +178,7 @@ export type RecoveryBlock = Readonly<{
     | "source_gap"
     | "missing_artifact"
     | "unverified_authority"
+    | "ack_unverified"
     | "capacity_exhausted"
     | "unknown_effect";
   blockingDelivery: DeliveryLocator | null;
@@ -188,12 +203,18 @@ export type AdmissionResult =
 
 /** Logical transitions. Fresh permits require an acknowledged, durable transition on the writing connection. */
 export interface LiveEventAuthority {
-  /** A null expected fence is valid only for a proven new ownership scope. */
-  acquire(source: SourceBinding, ownerId: string, expectedFence: Fence | null): Promise<TransitionResult<OwnerLease>>;
+  /** Returns ownership evidence, including the retained fence after release. Null means verified absence. */
+  readOwnership(source: SourceBinding): Promise<OwnershipRecord | null>;
+  /** Atomically compare the observed ownership and check eligibility using authority time. */
+  acquire(
+    source: SourceBinding,
+    ownerId: string,
+    expected: OwnershipRecord | null,
+  ): Promise<TransitionResult<OwnerLease>>;
   renew(owner: OwnerFence): Promise<TransitionResult<OwnerLease>>;
   beginDrain(owner: OwnerFence): Promise<TransitionResult<OwnerLease>>;
   release(owner: OwnerFence): Promise<TransitionResult<void>>;
-  admit(owner: OwnerFence, input: EventInput): Promise<AdmissionResult>;
+  admit(owner: OwnerFence, input: EventInput, expectedPredecessor: CheckpointPosition): Promise<AdmissionResult>;
   /** Null is verified absence. An unavailable or ambiguous read must fail. */
   readDelivery(delivery: DeliveryLocator): Promise<DeliveryRecord | null>;
   quarantine(
@@ -202,12 +223,12 @@ export interface LiveEventAuthority {
     reason: InvalidDelivery,
   ): Promise<TransitionResult<Readonly<{ disposition: Quarantine; ack: AckAuthorization }>>>;
   commitOutcome(
-    owner: OwnerFence,
-    claim: EventClaim,
+    permit: ExecutionPermit,
     outcome: EventOutcome,
   ): Promise<TransitionResult<AckAuthorization>>;
   authorizeAck(owner: OwnerFence, target: AckTarget): Promise<TransitionResult<AckAuthorization>>;
-  recordAck(authorization: AckAuthorization, evidence: AckEvidence): Promise<TransitionResult<AckReceipt>>;
+  /** Checks the live fence, group continuity and exact disposition inside the XACK transition. */
+  acknowledge(authorization: AckAuthorization): Promise<TransitionResult<AckReceipt>>;
 }
 
 /** The logical effect is independent of its resolved account, operation and order parameters. */

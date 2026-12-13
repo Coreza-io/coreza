@@ -6,6 +6,8 @@
 
 **Review refinement (2026-12-13):** reviewed again against the unchanged #1075 head a1a3d823, actual smoke/probe implementation and V1.3 gate. All major remaining phases are covered. The refinements below close specific ambiguity in target qualification, invocation/dependency identity, authentication after reconnect, regression verification, command consumers, and phase handoff. The existing ADR and EventLedger control invariants; this plan controls the current execution order and supersedes older CLI/status instructions. Resolve any genuine conflict against the stronger documented safety contract, not a weaker convenience path.
 
+The state below describes that review snapshot. Subsequent fixes, verified results and remaining Q1 evidence are tracked in the [qualification record](live-market-l1a-2-redis-qualification-record.md).
+
 ## 1. Current state and scope
 
 The latest #1075 adds qualification tooling on top of previously reviewed #1075 head 987d83c744d5c312f30cce0dec50ed1d0dcd28ee. The incremental diff changes four files: redis-market.cjs, redis-recovery-smoke.cjs, docs/redis.md, and the qualification record. Existing codec/identity implementation and F1/F2 are retained.

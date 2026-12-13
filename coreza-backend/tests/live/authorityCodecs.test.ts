@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
-import type { Checkpoint, Sha256Digest } from "../../src/live/eventLedger";
+import type {
+  ActivationRevision, ActivationState, Checkpoint, Fence, PersistedRecoveryBlock, RedisEntryId, Sha256Digest,
+} from "../../src/live/eventLedger";
 import { isCanonicalUuid } from "../../src/live/eventIdentity";
 import { isSourceBinding, sameSourceBinding } from "../../src/live/protectedDelivery";
 import { activationRootKey, decodeActivationBootstrap, prepareActivationBootstrap } from "../../src/live/redis/activationBootstrap";
+import { decodeActivationState, encodeActivationState, incrementOwnershipCounter } from "../../src/live/redis/activationState";
 import {
   CHECKPOINT_ARTIFACT_VERSION, MAX_CHECKPOINT_BYTES, prepareEventInput, readInlineCheckpoint, readInlineEventInput,
 } from "../../src/live/redis/inlineRecords";
@@ -257,4 +260,88 @@ test("rejects corrupted retained evidence and noncanonical record bytes", () => 
     Buffer.alloc(4 * Math.ceil(MAX_CHECKPOINT_BYTES / 3) + 64 * 1024 + 1),
   ];
   for (const bytes of invalidRecords) expect(readInlineEventInput(source, fields, bytes)).toBeNull();
+});
+
+function ownershipStateFixture() {
+  const bootstrap = decodeActivationBootstrap(registration, requireBootstrap().record);
+  if (!bootstrap) throw new Error("Expected matching bootstrap");
+  const fence = "9007199254740993" as Fence;
+  const revision = "9007199254740994" as ActivationRevision;
+  const lease = { source, ownerId: "runner:fixture", fence, status: "active" as const, expiresAtMs: 1800000000000 };
+  const ownership = { kind: "held" as const, lease };
+  const running = { ...bootstrap.state, lifecycle: "running" as const, revision, ownership };
+  const block: PersistedRecoveryBlock = {
+    reason: "source_gap",
+    blockingDelivery: { source, entryId: entryId as RedisEntryId },
+    blockId: "recovery:fixture",
+    recordedAtMs: 1799999999999,
+  };
+  return { bootstrap, running, block };
+}
+
+test("increments canonical decimal counters without unsafe integer rounding or wrap", () => {
+  expect(incrementOwnershipCounter("9007199254740993")).toBe("9007199254740994");
+  expect(incrementOwnershipCounter("999")).toBe("1000");
+  expect(incrementOwnershipCounter("9".repeat(31))).toBe(`1${"0".repeat(31)}`);
+  for (const invalid of ["0", "01", "1\n", "1e1", "+1", "9".repeat(32), "1".repeat(33)]) {
+    expect(incrementOwnershipCounter(invalid)).toBeNull();
+  }
+});
+
+test("round-trips ownership states and keeps the checkpoint, fence and recovery evidence", () => {
+  const { bootstrap, running, block } = ownershipStateFixture();
+  const states: ActivationState[] = [
+    bootstrap.state,
+    running,
+    {
+      ...running, lifecycle: "draining",
+      ownership: { ...running.ownership, lease: { ...running.ownership.lease, status: "draining" } },
+      recoveryBlock: block,
+    },
+    { ...running, lifecycle: "recovery_required", recoveryBlock: block },
+    { ...running, lifecycle: "stopped", ownership: { kind: "released", fence: running.ownership.lease.fence }, recoveryBlock: block },
+  ];
+  for (const state of states) {
+    const encoded = encodeActivationState(bootstrap, state);
+    if (!encoded) throw new Error("Expected a valid ownership snapshot");
+    expect(decodeActivationState(bootstrap, encoded)).toEqual(state);
+  }
+});
+
+test("rejects inconsistent lifecycle, lease, source and recovery block combinations", () => {
+  const { bootstrap, running, block } = ownershipStateFixture();
+  const other = { ...source, authority: { ...authority, epoch: "other" } };
+  const badStates: ActivationState[] = [
+    { ...running, lifecycle: "stopped", recoveryBlock: null },
+    { ...running, lifecycle: "draining", recoveryBlock: null },
+    { ...running, revision: "9007199254740993" as ActivationRevision },
+    { ...running, ownership: { ...running.ownership, lease: { ...running.ownership.lease, expiresAtMs: -1 } } },
+    { ...running, ownership: { ...running.ownership, lease: { ...running.ownership.lease, source: other } } },
+    {
+      ...running, lifecycle: "recovery_required",
+      recoveryBlock: { ...block, blockingDelivery: { source: other, entryId: entryId as RedisEntryId } },
+    },
+  ];
+  for (const state of badStates) expect(encodeActivationState(bootstrap, state)).toBeNull();
+});
+
+test("rejects mutable state that changes the bootstrap checkpoint or invents event progress", () => {
+  const { bootstrap, running } = ownershipStateFixture();
+  const badStates: ActivationState[] = [
+    { ...running, checkpoint: { ...running.checkpoint, variableRevision: "other" } },
+    { ...running, checkpoint: checkpoint(Buffer.from("other")) },
+    { ...running, progress: { ...running.progress, admittedOrDisposedThrough: entryId as RedisEntryId } },
+    { ...running, oldestUnresolved: { source, entryId: entryId as RedisEntryId } },
+  ];
+  for (const state of badStates) expect(encodeActivationState(bootstrap, state)).toBeNull();
+});
+
+test("keeps bootstrap and mutable state formats distinct and rejects noncanonical state bytes", () => {
+  const { bootstrap, running } = ownershipStateFixture();
+  const encoded = encodeActivationState(bootstrap, running);
+  if (!encoded) throw new Error("Expected valid state encoding");
+  expect(decodeActivationState(bootstrap, requireBootstrap().record)).toBeNull();
+  expect(decodeActivationBootstrap(registration, encoded)).toBeNull();
+  expect(decodeActivationState(bootstrap, Buffer.concat([encoded, Buffer.from(" ")]))).toBeNull();
+  expect(decodeActivationState(bootstrap, json({ version: 2, state: running }))).toBeNull();
 });

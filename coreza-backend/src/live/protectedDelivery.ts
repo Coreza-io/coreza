@@ -152,6 +152,19 @@ export function sameSourceBinding(left: SourceBinding, right: SourceBinding): bo
     && sameStreamProvenance(left.provenance, right.provenance);
 }
 
+export function copySourceBinding({ provenance, authority }: SourceBinding): SourceBinding {
+  const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = provenance.activation;
+  return {
+    provenance: {
+      activation: { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision },
+      streamKey: provenance.streamKey,
+      generation: provenance.generation,
+      consumerGroup: provenance.consumerGroup,
+    },
+    authority: { epoch: authority.epoch, database: authority.database },
+  };
+}
+
 /** The caller supplies trusted registration and actual read context, separately from the event field. */
 export function decodeProtectedDelivery(
   expected: SourceBinding,
@@ -165,14 +178,7 @@ export function decodeProtectedDelivery(
     || actual.authority.database !== expected.authority.database || actual.streamKey !== expected.provenance.streamKey
     || actual.consumerGroup !== expected.provenance.consumerGroup) return { kind: "invalid_context" };
 
-  const { provenance } = expected;
-  const delivery: DeliveryLocator = {
-    source: {
-      provenance: { ...provenance, activation: { ...provenance.activation } },
-      authority: { ...expected.authority },
-    },
-    entryId,
-  };
+  const delivery: DeliveryLocator = { source: copySourceBinding(expected), entryId };
   const invalid = (reason: InvalidDelivery): ProtectedDelivery => ({ kind: "invalid", delivery, reason });
   if (raw === null) return invalid("missing_payload");
   const result = readProtectedEnvelope(raw, overrides);

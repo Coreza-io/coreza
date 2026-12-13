@@ -119,6 +119,35 @@ test("revalidates provenance at encoding and rejects lossy field representations
   expect(() => encodeIdentity("coreza.live.event", [1.5])).toThrow(TypeError);
 });
 
+test("bounds identity lists, frame counts and total bytes", () => {
+  type Field = string | number | readonly Field[];
+  const cyclic: Field[] = [];
+  cyclic.push(cyclic);
+  const oversized = Array.from({ length: 64 }, () => ["x".repeat(1024), "y".repeat(1024)]);
+  const tooManyFrames = Array.from({ length: 64 }, () => [0, 1, 2, 3]);
+  for (const field of [cyclic, [[["x"]]], Array(65).fill("x"), oversized, tooManyFrames]) {
+    expect(() => encodeIdentity("coreza.live.fixture", [field])).toThrow();
+  }
+  expect(() => encodeIdentity("coreza.live.fixture", Array(65).fill("x"))).toThrow();
+
+  const fullPath = Array.from({ length: 64 }, () => ["x".repeat(1024), Number.MAX_SAFE_INTEGER]);
+  expect(encodeIdentity("coreza.live.action", [
+    expectedIdentity.eventId, "x".repeat(1024), fullPath, Number.MAX_SAFE_INTEGER,
+  ])).toHaveLength(68673);
+});
+
+test("rejects sparse arrays, extra fields and accessors without invoking them", () => {
+  const getter = jest.fn(() => "x");
+  const accessor = Object.defineProperty(["x"], "0", { get: getter });
+  const trap = jest.fn(() => Array.prototype);
+  const proxy = new Proxy(["x"], { getPrototypeOf: trap });
+  for (const list of [Array<string>(1), Object.assign(["x"], { extra: true }), accessor, proxy]) {
+    expect(() => encodeIdentity("coreza.live.fixture", [list])).toThrow(TypeError);
+  }
+  expect(getter).not.toHaveBeenCalled();
+  expect(trap).not.toHaveBeenCalled();
+});
+
 const authority = { epoch: "storage:1", database: 2 };
 const expected = { authority, provenance };
 const actual = { authority, entryId: streamId, streamKey: provenance.streamKey, consumerGroup: provenance.consumerGroup };
@@ -248,4 +277,7 @@ test("matches the action vector and separates intentional invocation paths and e
   expect(deriveActionIdentity({ ...action, effectSlot: 3 }).actionId).not.toBe(knownId);
   expect(deriveActionIdentity({ ...action, invocationPath: [...action.invocationPath].reverse() }).actionId).not.toBe(knownId);
   expect(() => deriveActionIdentity({ ...action, effectSlot: Number.MAX_SAFE_INTEGER + 1 })).toThrow(TypeError);
+  const fullPath = Array.from({ length: 64 }, () => ({ nodeId: "x".repeat(1024), ordinal: Number.MAX_SAFE_INTEGER }));
+  expect(deriveActionIdentity({ ...action, invocationPath: fullPath }).invocationPath).toHaveLength(64);
+  expect(() => deriveActionIdentity({ ...action, invocationPath: [...fullPath, fullPath[0]] })).toThrow(TypeError);
 });

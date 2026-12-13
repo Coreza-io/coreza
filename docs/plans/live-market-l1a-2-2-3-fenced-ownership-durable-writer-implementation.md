@@ -37,8 +37,7 @@ Reuse one stable activation hash and existing canonical bytes. Compare alternati
 
 Suggested implementation files under coreza-backend/src/live/redis/:
 - ownershipTransitions.ts (operation-specific bundled Lua, bounded snapshot and transition protocol);
-- durableWriter.ts (actual ioredis connection, exclusive queue, mutation/barrier/revalidation and uncertainty state);
-- redisOwnershipAuthority.ts (supported typed façade, verifier, operation results);
+- redisOwnershipAuthority.ts (supported typed façade, verifier and private ioredis writer with its exclusive mutation, barrier and revalidation queue);
 - authorityKeys.ts only if useful for shared layout/limits; minimal additions to existing codec exports if needed.
 - tests/live/ ownership/durable writer focused suites and reusable test-support isolated registration proof/journal and Redis fixture. Follow actual Jest scripts/dependency conventions. No active imports from WorkflowRunner, manager, market producer or setup startup.
 
@@ -126,4 +125,17 @@ Implementation order: A then B and C coupled in same PR, tests throughout, actua
 
 Next A2.4 uses same root/authority/writer, extends versioned claim/progress validator and actual stream/PEL ordering, duplicate mapping, one-use permits and renewal coordination; then combined A2.5/A2.6, A3 and B/C phases. Do not start admission in this PR or leave ownership/writer as stubs. Current active execution, PortfolioManager, FillSyncWorker, RunSyncService, financial quantities and $vars untouched. ProtectedReady remains false.
 
-Plan only, no source code, test execution or runtime operations performed. Consulted root AGENTS.md, architecture analysis, software architecture, planning/task breakdown and Redis core repository skills and current dev source. No production authority or target qualification claimed.
+## 9. Inactive implementation and acceptance status
+
+The [isolated authority](../../coreza-backend/src/live/redis/redisOwnershipAuthority.ts) exposes the supported ownership methods, bootstrap, activation reaffirmation and shutdown. It has no active runtime caller. The [Lua protocol](../../coreza-backend/src/live/redis/ownershipTransitions.ts) uses six hash fields including `clockMs` and retains the merged bootstrap and state codecs. It bounds each root at 3 MiB, reserves 64 KiB of each root quota for recovery, and caps transition arguments at 5 MiB. The provisioned manifest limits the scope count to 32 and bounds total charges by tenant and authority. These are isolated fixture limits. The provider's measured memory and disk headroom still control its actual budget.
+
+The [journal enrollment entry point](../../coreza-backend/src/live/redis/isolatedOwnershipJournal.ts) creates a new private directory and returns the manifest digest for independent retention. Opening an authority requires the expected digest, an owned Linux Redis process on an explicit authenticated IPv4 loopback port, exact executable and private storage identities, and a fixture owner's independent authorization binding the proposed owner and its consumers to the journal and Redis history. The authorization must distinguish a fresh session from a recovery-only session and attest each scope's reservation state. The writer also checks the Redis user, DB, durability settings, a finite configured maxmemory, disk headroom and the root command permissions. The journal never recreates an enrollment or removes a reservation.
+
+The [private writer](../../coreza-backend/src/live/redis/redisOwnershipAuthority.ts) uses a 30-second lease, a 10-second renewal window, a one-second clock sample and queue limit, and a 1.5-second same-connection local fsync barrier. State readback and lease validity are checked before returning a usable result. Uncertainty quarantines the writer and settles queued work with an uncertain result. Session restart or possible journal rollback requires independent continuity evidence. The implementation does not support Windows, Redis failover, or active protected execution.
+
+### PR #1088 minimal review follow-up
+
+- **F1 implemented.** The writer lives in the authority module so raw construction and mutation stay module-private. The approved factory returns only bound authority methods. Both mutation paths run in the writer queue, and bootstrap reserves its enrolled scope durably before sending the mutation.
+- **F2 and F5 implemented.** An approved recovery session may take over an expired, clean held lease only by persisting a first recovery block and a higher draining fence. A current blocked active owner may also drain and then release while preserving the original block. Confirmed blocked transitions return `recovery_required`.
+- **F3/F4 deferred.** The writer retains repeated target checks. `memoryBudgetBytes` is the spare physical headroom required at each check, in addition to the manifest's payload accounting. A fit within the payload quota can still fail the physical headroom check. Measurement is required before changing either guard.
+- **F6 and D1/D2 open.** No fixtures or tests were added. No tests, Redis operations, builds or benchmarks ran for this follow-up. The TypeScript and Lua checks and 62 matching full-backend diagnostics reported for the original implementation are historical. Actual Redis execution, contention, fault recovery, ACL denial, and capacity and timing remain unverified. Full intended-deployment Q1 remains required before protected integration.

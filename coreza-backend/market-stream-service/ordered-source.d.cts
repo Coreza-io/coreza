@@ -1,0 +1,75 @@
+export const MAX_ROWS: number;
+export const MAX_BYTES: number;
+export const MAX_CONSUMERS: number;
+export const CONTROL_BYTES: number;
+export const FIELD: string;
+export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
+export function orderedProvenanceDigest(provenance: Readonly<{
+  activation: Readonly<{ tenantId: string; workflowId: string; reportingActivationId: string;
+    workflowVersionId: string; graphRevision: string }>;
+  streamKey: string; generation: string; consumerGroup: string;
+}>): string;
+export const controlProof: string;
+export const coverageProof: string;
+export const publisherTimeScript: string;
+export const appendScript: string;
+export const confirmAppendScript: string;
+
+export type OrderedEnrollment = Readonly<{
+  kind: "ordered_synthetic_v1";
+  registrationRef: string;
+  groupStart: "0-0";
+  producerSession: string;
+  consumers: readonly string[];
+  maxEntries: number;
+  maxAgeMs: number;
+  sourceBudgetBytes: number;
+}>;
+
+export type SourceControl = Readonly<{
+  version: 1;
+  manifest: string;
+  reservation: string;
+  registration: string;
+  stream: string;
+  group: string;
+  generation: string;
+  epoch: string;
+  database: number;
+  maxEntries: number;
+  maxAgeMs: number;
+  consumers: readonly string[];
+  producerSession: string;
+  revision: "1" | "2" | "3" | "4" | "5";
+  lifecycle: "reserved" | "ready" | "publishing" | "paused" | "retired";
+  producerFence: "0" | "1";
+  expiresAtMs: number;
+  gap: Readonly<{ reason: "capacity" | "age" | "gap" | "uncertain"; recordedAtMs: number; entryId: string | null }> | null;
+}>;
+
+export type PublisherTarget = Readonly<{
+  host: "127.0.0.1";
+  port: number;
+  version: string;
+  runId: string;
+  processId: number;
+  database: number;
+  executable: string;
+  executableSha256: string;
+  dataDirectory: string;
+  memoryBudgetBytes: number;
+  diskReserveBytes: number;
+}>;
+
+export type SourceGap = NonNullable<SourceControl["gap"]>["reason"];
+
+export type PublisherIdentity = Readonly<{
+  connectionId: string;
+  provenanceSha256: string;
+  manifest: string;
+  journalIdentity: string;
+  journalId: string;
+  control: string;
+  target: PublisherTarget;
+  principal: string;
+}>;

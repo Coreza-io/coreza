@@ -1,0 +1,326 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants, createReadStream } from "node:fs";
+import { access, realpath, stat, statfs } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import type { Socket } from "node:net";
+import type { TLSSocket } from "node:tls";
+import Redis from "ioredis";
+import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, orderedProvenanceDigest, orderedSourceKeys, publisherTimeScript,
+  type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
+import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
+  parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
+import type { RedisEntryId, StreamProvenance } from "./eventWire";
+import { readProtectedEnvelope } from "./protectedJson";
+
+const { openRedis, inspectRedis, requireLocalFsync, verifyAuthenticationRequired } = require("../../redis-market.cjs") as {
+  openRedis(redis: typeof Redis, route: { REDIS_MARKET_STREAM_URL: string }, usage: "market_stream"): Redis;
+  inspectRedis(redis: Redis): Promise<{
+    version: string | null; runId: string | null; processId: string | null; selectedDb: number | null;
+    durabilityCandidate: boolean; credentialsConfigured: boolean; capabilities: Record<string, boolean | null>;
+    maxmemory: string | null; usedMemory: string | null;
+  }>;
+  requireLocalFsync(reply: unknown): void;
+  verifyAuthenticationRequired(redis: typeof Redis, peer: { address: string; port: number; socket: Socket },
+    tls: Redis["options"]["tls"]): Promise<string>;
+};
+
+type Pause = "capacity" | "age" | "gap" | "inactive" | "invalid" | "uncertain";
+type AppendResult = Readonly<{ kind: "appended"; id: RedisEntryId } |
+  { kind: "paused"; reason: Pause } | { kind: "uncertain" }>;
+type Options = Readonly<{
+  marketUrl: string;
+  target: PublisherTarget;
+  principal: string;
+  provenance: StreamProvenance;
+  control: string;
+  manifest: string;
+  journalId: string;
+  journalIdentity: string;
+  authorize: (identity: PublisherIdentity) => Promise<Readonly<{ connectionId: string }> | null>;
+  requestPause: (evidence: Readonly<{
+    reason: SourceGap; localReason: Pause; publisher: PublisherIdentity; entryId: RedisEntryId | null;
+  }>) => void | Promise<void>;
+}>;
+
+const UNCONFIRMED = { kind: "uncertain" } as const;
+const CLOCK_TOLERANCE_MS = 250;
+type PublisherClock = Readonly<{ now: number; started: number; ended: number }>;
+
+function socketOf(client: Redis): Socket | undefined {
+  const socket = (client as unknown as { connector?: { stream?: Socket } }).connector?.stream;
+  if (client.status !== "ready" || !socket || socket.destroyed || socket.remoteAddress !== "127.0.0.1" ||
+      socket.remotePort !== client.options.port || (client.options.tls && (socket as TLSSocket).authorized !== true)) return undefined;
+  return socket;
+}
+
+async function verifyPublisherExecutable(target: PublisherTarget): Promise<void> {
+  const proc = "/proc/" + target.processId;
+  const executable = proc + "/exe";
+  if (process.platform !== "linux" || (await stat(proc)).uid !== process.getuid?.() ||
+      await realpath(executable) !== target.executable || await realpath(proc + "/cwd") !== target.dataDirectory ||
+      await realpath(target.dataDirectory) !== target.dataDirectory) throw new Error("Ordered publisher target is not local");
+  const info = await stat(executable);
+  if (!info.isFile() || info.size < 1 || info.size > 256 * 1024 * 1024) throw new Error("Invalid ordered publisher executable");
+  const digest = createHash("sha256");
+  for await (const chunk of createReadStream(executable, { end: info.size - 1 })) digest.update(chunk);
+  if (digest.digest("hex") !== target.executableSha256) throw new Error("Unapproved ordered publisher executable");
+}
+
+/** Inactive synthetic publisher. The authority must consume independent authorization for this connection. */
+export async function openOrderedSourcePublisher(options: Options) {
+  const { marketUrl, control, manifest, journalId, journalIdentity, authorize, requestPause, principal } = options;
+  if (!hasExactFields(options.target, ["host", "port", "version", "runId", "processId", "database",
+    "executable", "executableSha256", "dataDirectory", "memoryBudgetBytes", "diskReserveBytes"])) {
+    throw new Error("Invalid ordered publisher target");
+  }
+  const target = Object.freeze({ ...options.target });
+  if (!isStreamProvenance(options.provenance) || typeof control !== "string" ||
+      !control.length || Buffer.byteLength(control) > CONTROL_BYTES) throw new Error("Invalid ordered publisher registration");
+  const provenance = { ...options.provenance, activation: { ...options.provenance.activation } };
+  const { tenantId, workflowId, reportingActivationId } = provenance.activation;
+  const root = `coreza:live:v1:activation:${tenantId}:${workflowId}:${reportingActivationId}`;
+  const keys = orderedSourceKeys(root, provenance.generation);
+  let record: unknown;
+  try {
+    record = JSON.parse(control);
+  } catch {
+    throw new Error("Invalid ordered publisher control");
+  }
+  if (!hasExactFields(record, ["version", "manifest", "reservation", "registration", "stream", "group", "generation",
+      "epoch", "database", "maxEntries", "maxAgeMs", "consumers", "producerSession", "revision", "lifecycle",
+      "producerFence", "expiresAtMs", "gap"]) || record.version !== 1 || record.manifest !== manifest ||
+      record.stream !== keys.stream || keys.stream !== provenance.streamKey || record.group !== provenance.consumerGroup ||
+      record.generation !== provenance.generation || record.database !== target.database || record.lifecycle !== "publishing" ||
+      record.revision !== "3" || record.producerFence !== "1" || record.gap !== null || !isCanonicalUuid(record.producerSession) ||
+      typeof record.expiresAtMs !== "number" || !Number.isSafeInteger(record.expiresAtMs) || record.expiresAtMs <= 0 ||
+      !isCanonicalUuid(journalId) || !isCanonicalUuid(record.reservation) || !/^[0-9a-f]{64}$/.test(manifest)) {
+    throw new Error("Unapproved ordered publisher control");
+  }
+  const grantExpiry = record.expiresAtMs;
+  const endpoint = new URL(marketUrl);
+  if (target.host !== "127.0.0.1" || endpoint.hostname !== target.host || !endpoint.password ||
+      !Number.isSafeInteger(target.port) || Number(endpoint.port) !== target.port || target.port < 1024 || target.port === 6379 ||
+      typeof target.version !== "string" || !/^\d+\.\d+\.\d+$/.test(target.version) ||
+      typeof target.runId !== "string" || !/^[a-f0-9]{40}$/.test(target.runId) ||
+      !Number.isSafeInteger(target.processId) || target.processId <= 1 ||
+      !Number.isSafeInteger(target.database) || target.database < 0 ||
+      !isBoundedIdentityString(principal) || principal.length > 128 ||
+      typeof target.executable !== "string" || !isAbsolute(target.executable) ||
+      typeof target.executableSha256 !== "string" || !/^[a-f0-9]{64}$/.test(target.executableSha256) ||
+      typeof target.dataDirectory !== "string" || !isAbsolute(target.dataDirectory) ||
+      !Number.isSafeInteger(target.memoryBudgetBytes) || target.memoryBudgetBytes < 1 ||
+      !Number.isSafeInteger(target.diskReserveBytes) || target.diskReserveBytes < target.memoryBudgetBytes) {
+    throw new Error("Unsafe isolated publisher target");
+  }
+  const connectionId = randomUUID();
+  const identity = Object.freeze({ connectionId, provenanceSha256: orderedProvenanceDigest(provenance),
+    manifest, journalIdentity, journalId, control, target, principal });
+  const client = openRedis(Redis, { REDIS_MARKET_STREAM_URL: marketUrl }, "market_stream");
+  let stopped: Pause | undefined;
+  let pending = false;
+  let attempted = false;
+  let authorized = false;
+  let entryId: RedisEntryId | null = null;
+  let writingSocket: Socket | undefined;
+  let storageIdentity: Readonly<{ dev: bigint; ino: bigint }> | undefined;
+  let firstClock: PublisherClock | undefined;
+  let lastClock: PublisherClock | undefined;
+  const observeClock = (reply: unknown, started: number, ended: number) => {
+    if (typeof reply !== "string" || !/^[1-9]\d{0,15}$/.test(reply) || !Number.isSafeInteger(Number(reply))) {
+      throw new Error("Ordered publisher clock unverified");
+    }
+    const now = Number(reply);
+    for (const anchor of [firstClock, lastClock]) {
+      if (!anchor) continue;
+      const elapsed = now - anchor.now;
+      if (elapsed < 0 || elapsed < started - anchor.ended - CLOCK_TOLERANCE_MS ||
+          elapsed > ended - anchor.started + CLOCK_TOLERANCE_MS) throw new Error("Ordered publisher clock changed");
+    }
+    const sample = { now, started, ended };
+    firstClock ??= sample;
+    lastClock = sample;
+  };
+  const withinGrant = () => !!firstClock && !!lastClock && Math.max(
+    firstClock.now + performance.now() - firstClock.started + CLOCK_TOLERANCE_MS,
+    lastClock.now + performance.now() - lastClock.started + CLOCK_TOLERANCE_MS,
+  ) < grantExpiry;
+  const pause = (reason: Pause) => {
+    if (stopped) return;
+    stopped = reason;
+    client.disconnect();
+    if (attempted) {
+      try {
+        const durableReason = reason === "inactive" || reason === "invalid" ? "uncertain" : reason;
+        void Promise.resolve(requestPause(Object.freeze({ reason: durableReason, localReason: reason, publisher: identity, entryId }))).catch(() => {
+          // A requested pause is never reported as a confirmed control transition.
+        });
+      } catch {
+        // The connection stays latched even when the control authority is unavailable.
+      }
+    }
+  };
+  const verify = async () => {
+    if (!writingSocket || socketOf(client) !== writingSocket || stopped) throw new Error("Ordered publisher socket changed");
+    const [report, directory, space, storage, processDirectory, actualPrincipal] = await Promise.all([
+      inspectRedis(client), client.config("GET", "dir"), statfs(target.dataDirectory, { bigint: true }),
+      stat(target.dataDirectory, { bigint: true }), stat("/proc/" + target.processId + "/cwd", { bigint: true }),
+      client.call("ACL", "WHOAMI"), access(target.dataDirectory, constants.W_OK),
+    ] as const);
+    const uid = process.getuid?.();
+    if (uid === undefined || !storage.isDirectory() || storage.uid !== BigInt(uid) || (storage.mode & 0o077n) ||
+        processDirectory.dev !== storage.dev || processDirectory.ino !== storage.ino ||
+        (storageIdentity && (storage.dev !== storageIdentity.dev || storage.ino !== storageIdentity.ino)) ||
+        await realpath(target.dataDirectory) !== target.dataDirectory) throw new Error("Ordered publisher storage changed");
+    if (!report.durabilityCandidate || !report.credentialsConfigured || report.runId !== target.runId ||
+        report.version !== target.version || report.processId !== String(target.processId) || report.selectedDb !== target.database ||
+        !Array.isArray(directory) || directory.length !== 2 || directory[0] !== "dir" || directory[1] !== target.dataDirectory ||
+        space.bavail * space.bsize < BigInt(target.diskReserveBytes) || report.capabilities.eval !== true || report.capabilities.waitaof !== true ||
+        actualPrincipal !== principal || !/^[1-9]\d{0,20}$/.test(report.maxmemory ?? "") ||
+        !/^\d{1,21}$/.test(report.usedMemory ?? "") ||
+        BigInt(report.maxmemory!) - BigInt(report.usedMemory!) < BigInt(target.memoryBudgetBytes) ||
+        socketOf(client) !== writingSocket || stopped) throw new Error("Ordered publisher target changed");
+    storageIdentity ??= { dev: storage.dev, ino: storage.ino };
+  };
+
+  const readClock = async () => {
+    const started = performance.now();
+    const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, control);
+    observeClock(reply, started, performance.now());
+  };
+
+  client.on("error", () => {});
+  client.on("close", () => pause("uncertain"));
+  client.on("end", () => pause("uncertain"));
+  const openDeadline = performance.now() + 10_000;
+  const openTimer = setTimeout(() => pause("uncertain"), 10_000);
+  try {
+    await verifyPublisherExecutable(target);
+    if (stopped || performance.now() >= openDeadline) throw new Error("Ordered publisher opening expired");
+    await client.connect();
+    writingSocket = socketOf(client);
+    await verify();
+    if (!writingSocket || await verifyAuthenticationRequired(Redis, { address: "127.0.0.1",
+      port: target.port, socket: writingSocket }, client.options.tls) !== "verified") {
+      throw new Error("Ordered publisher authentication unverified");
+    }
+    const permissions = client.pipeline();
+    const required = [
+      ["EVAL", "return 1", 2, keys.control, keys.stream], ["GET", keys.control],
+      ["XADD", keys.stream, "NOMKSTREAM", "*", FIELD, "fixture"], ["WAITAOF", 1, 0, 1500],
+    ] as const;
+    const forbidden = [
+      ["SET", keys.control, "fixture"], ["HSET", root, "state", "fixture"], ["DEL", keys.stream],
+      ["XGROUP", "CREATE", keys.stream, provenance.consumerGroup, "0-0", "MKSTREAM"],
+      ["XGROUP", "SETID", keys.stream, provenance.consumerGroup, "0-0"],
+      ["XGROUP", "DESTROY", keys.stream, provenance.consumerGroup], ["XSETID", keys.stream, "1-0"],
+      ["DEL", keys.control], ["PEXPIRE", keys.control, 1], ["PEXPIRE", keys.stream, 1],
+      ["XREADGROUP", "GROUP", provenance.consumerGroup, "fixture", "STREAMS", keys.stream, ">"],
+      ["XAUTOCLAIM", keys.stream, provenance.consumerGroup, "fixture", 1000, "0-0"],
+      ["XTRIM", keys.stream, "MINID", "1-0"], ["XACK", keys.stream, provenance.consumerGroup, "1-0"], ["XDEL", keys.stream, "1-0"],
+    ] as const;
+    for (const args of [...required, ...forbidden]) permissions.call("ACL", "DRYRUN", principal, ...args);
+    const replies = await permissions.exec();
+    if (!replies || replies.length !== required.length + forbidden.length ||
+        replies.slice(0, required.length).some(([error, result]) => error || result !== "OK") ||
+        replies.slice(required.length).some(([error]) => !error || !/^ERR (?:This user|User)/.test(error.message))) {
+      throw new Error("Ordered publisher permissions unverified");
+    }
+    await readClock();
+    if (!withinGrant() || stopped || socketOf(client) !== writingSocket || performance.now() >= openDeadline) {
+      throw new Error("Ordered publisher opening expired");
+    }
+    attempted = true;
+    const grant = await authorize(identity);
+    if (!hasExactFields(grant, ["connectionId"]) || grant.connectionId !== connectionId) throw new Error("Ordered publisher not authorized");
+    await verify();
+    await readClock();
+    if (!withinGrant() || stopped || socketOf(client) !== writingSocket || performance.now() >= openDeadline) {
+      throw new Error("Ordered publisher opening expired");
+    }
+    authorized = true;
+  } catch {
+    pause("uncertain");
+    throw new Error("Ordered publisher unavailable");
+  } finally {
+    clearTimeout(openTimer);
+  }
+
+  return Object.freeze({
+    get status() { return stopped ?? "ready"; },
+    continuity() {
+      if (!authorized || stopped || socketOf(client) !== writingSocket) return null;
+      if (withinGrant()) return identity;
+      pause(pending ? "uncertain" : "inactive");
+      return null;
+    },
+    close() { pause(pending ? "uncertain" : "inactive"); },
+    async append(raw: Uint8Array): Promise<AppendResult> {
+      if (stopped) return stopped === "uncertain" ? UNCONFIRMED : { kind: "paused", reason: stopped };
+      // No queue: a concurrent attempt can be the first missed source event.
+      if (pending) {
+        pause("uncertain");
+        return UNCONFIRMED;
+      }
+      if (!(raw instanceof Uint8Array) || !raw.length || raw.length > MAX_BYTES) {
+        pause("invalid");
+        return { kind: "paused", reason: "invalid" };
+      }
+      const bytes = Buffer.from(raw);
+      const decoded = readProtectedEnvelope(bytes);
+      if (decoded.kind !== "valid" || !sameStreamProvenance(provenance, decoded.envelope.provenance)) {
+        pause("invalid");
+        return { kind: "paused", reason: "invalid" };
+      }
+      const { payload } = decoded.envelope;
+      if (!(hasExactFields(payload, ["data"]) || hasExactFields(payload, ["data", "_timing"])) ||
+          !hasExactFields(payload.data, ["kind", "id"]) || payload.data.kind !== "synthetic_admission" ||
+          !isBoundedIdentityString(payload.data.id) || payload.data.id.length > 64) {
+        pause("invalid");
+        return { kind: "paused", reason: "invalid" };
+      }
+      pending = true;
+      entryId = null;
+      const deadline = performance.now() + 10_000;
+      const timer = setTimeout(() => pause("uncertain"), 10_000);
+      try {
+        await verify();
+        if (performance.now() >= deadline) throw new Error("Ordered append deadline elapsed");
+        if (!withinGrant()) {
+          pause("inactive");
+          return { kind: "paused", reason: "inactive" };
+        }
+        const started = performance.now();
+        const reply: unknown = await client.call("EVAL", appendScript, 2, keys.control, keys.stream, control, bytes);
+        const ended = performance.now();
+        const appended = Array.isArray(reply) && reply.length === 3 && reply[0] === "appended" ? reply : null;
+        entryId = appended ? parseRedisEntryId(appended[1]) : null;
+        if (stopped || socketOf(client) !== writingSocket || performance.now() >= deadline) {
+          throw new Error("Ordered append reply unconfirmed");
+        }
+        if (reply === "inactive" || reply === "capacity" || reply === "age" || reply === "gap" || reply === "invalid") {
+          pause(reply);
+          return { kind: "paused", reason: reply };
+        }
+        if (!appended || !entryId) throw new Error("Unknown ordered append reply");
+        observeClock(appended[2], started, ended);
+        requireLocalFsync(await client.call("WAITAOF", 1, 0, 1500));
+        await verify();
+        const beforeConfirm = performance.now();
+        const confirmed: unknown = await client.call("EVAL", confirmAppendScript, 2, keys.control, keys.stream, control, entryId, bytes);
+        observeClock(confirmed, beforeConfirm, performance.now());
+        if (!withinGrant() || stopped || socketOf(client) !== writingSocket || performance.now() >= deadline) {
+          throw new Error("Ordered append unconfirmed");
+        }
+        return { kind: "appended", id: entryId };
+      } catch {
+        pause("uncertain");
+        return UNCONFIRMED;
+      } finally {
+        clearTimeout(timer);
+        pending = false;
+        // The ID is useful only for an uncertain or unconfirmed append.
+        entryId = null;
+      }
+    },
+  });
+}

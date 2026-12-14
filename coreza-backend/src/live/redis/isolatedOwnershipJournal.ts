@@ -7,9 +7,10 @@ import type { SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
 import { activationRootKey, type BootstrapRegistrationEvidence } from "./activationBootstrap";
 import { readInitialCheckpointBinding } from "./inlineRecords";
+import { MAX_BYTES, MAX_CONSUMERS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
 import { ROOT_LIMIT, RECOVERY_RESERVE } from "./ownershipTransitions";
 
-type AdmissionRegistration = Readonly<{
+type AdmissionRegistration = OrderedEnrollment | Readonly<{
   kind: "exclusive_synthetic_v1";
   registrationRef: string;
   groupStart: "0-0";
@@ -31,6 +32,7 @@ export type RegisteredScope = Readonly<{
   admission?: AdmissionRegistration;
 }>;
 
+type JournalSlot = "source" | "producer" | "publisher" | "reader";
 type Attempt = { id: string; bootstrapSha256: string };
 export type JournalState =
   | { kind: "fresh" }
@@ -64,23 +66,50 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
     if (!root || scopes.has(root) || !initialCheckpoint || source.authority.epoch !== input.authorityEpoch ||
         source.authority.database !== input.database || !Number.isSafeInteger(quotaBytes) ||
         quotaBytes <= RECOVERY_RESERVE || quotaBytes > ROOT_LIMIT) throw new Error("Invalid isolated allocation");
+    let registration: AdmissionRegistration | undefined;
+    if (admission?.kind === "ordered_synthetic_v1") {
+      if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart", "producerSession", "consumers",
+          "maxEntries", "maxAgeMs", "sourceBudgetBytes"]) ||
+          !isCanonicalUuid(admission.producerSession) || !Array.isArray(admission.consumers) ||
+          admission.consumers.length < 1 || admission.consumers.length > MAX_CONSUMERS ||
+          !admission.consumers.every(isCanonicalUuid) || new Set(admission.consumers).size !== admission.consumers.length ||
+          !Number.isSafeInteger(admission.maxEntries) || admission.maxEntries < 1 || admission.maxEntries > MAX_ROWS ||
+          !Number.isSafeInteger(admission.maxAgeMs) || admission.maxAgeMs < 1 || admission.maxAgeMs > 3_600_000 ||
+          !Number.isSafeInteger(admission.sourceBudgetBytes) ||
+          admission.sourceBudgetBytes < admission.maxEntries * (MAX_BYTES + 1024) + RECOVERY_RESERVE ||
+          orderedSourceKeys(root, source.provenance.generation).stream !== source.provenance.streamKey) {
+        throw new Error("Invalid ordered source allocation");
+      }
+      const { kind, registrationRef, groupStart, producerSession, consumers, maxEntries, maxAgeMs, sourceBudgetBytes } = admission;
+      registration = { kind, registrationRef, groupStart, producerSession, consumers: [...consumers], maxEntries, maxAgeMs, sourceBudgetBytes };
+    } else if (admission !== undefined) {
+      if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart"]) ||
+          admission.kind !== "exclusive_synthetic_v1") throw new Error("Invalid isolated admission registration");
+      registration = { kind: admission.kind, registrationRef: admission.registrationRef, groupStart: admission.groupStart };
+    }
+    if (registration && (registration.groupStart !== "0-0" || !isBoundedIdentityString(registration.registrationRef))) {
+      throw new Error("Invalid isolated stream registration");
+    }
     const tenant = source.provenance.activation.tenantId;
-    const tenantBytes = (tenants.get(tenant) ?? 0) + quotaBytes;
-    allocated += quotaBytes;
+    const allocation = quotaBytes + (registration?.kind === "ordered_synthetic_v1" ? registration.sourceBudgetBytes : 0);
+    const tenantBytes = (tenants.get(tenant) ?? 0) + allocation;
+    allocated += allocation;
     if (allocated > input.authorityBudgetBytes || tenantBytes > input.tenantBudgetBytes) {
       throw new Error("Isolated ownership allocation exceeds manifest");
     }
     tenants.set(tenant, tenantBytes);
-    if (admission !== undefined && (!hasExactFields(admission, ["kind", "registrationRef", "groupStart"])
-        || admission.kind !== "exclusive_synthetic_v1" || admission.groupStart !== "0-0"
-        || !isBoundedIdentityString(admission.registrationRef))) throw new Error("Invalid isolated admission registration");
     scopes.set(root, { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint },
-      ...(admission && { admission: { kind: admission.kind, registrationRef: admission.registrationRef,
-        groupStart: admission.groupStart } }) });
+      ...(registration && { admission: registration }) });
+  }
+  const reservedKeys = new Set(scopes.keys());
+  for (const { root, admission, evidence: { source } } of scopes.values()) {
+    if (admission?.kind === "ordered_synthetic_v1") {
+      reservedKeys.add(orderedSourceKeys(root, source.provenance.generation).control);
+    }
   }
   for (const { admission, evidence: { source } } of scopes.values()) {
     const stream = source.provenance.streamKey;
-    if (admission && (scopes.has(stream) ||
+    if (admission && (reservedKeys.has(stream) ||
         [...scopes.values()].filter((scope) => scope.evidence.source.provenance.streamKey === stream).length !== 1)) {
       throw new Error("Isolated admission requires an exclusive stream");
     }
@@ -226,28 +255,28 @@ export class IsolatedOwnershipJournal {
     return [...this.scopes.keys()];
   }
 
-  private paths(scope: RegisteredScope) {
-    const name = sha256(scope.root);
+  private paths(scope: RegisteredScope, slot?: JournalSlot) {
+    const name = sha256(scope.root) + (slot ? "." + slot : "");
     return {
       attempt: join(this.directory, name + ".attempt"),
       confirmed: join(this.directory, name + ".confirmed"),
     };
   }
 
-  private encode(scope: RegisteredScope, attempt: Attempt): Buffer {
+  private encode(scope: RegisteredScope, attempt: Attempt, slot?: JournalSlot): Buffer {
     return Buffer.from(JSON.stringify({
       manifest: this.manifestSha256, root: scope.root, evidenceRef: scope.evidence.evidenceRef,
-      id: attempt.id, bootstrapSha256: attempt.bootstrapSha256,
+      id: attempt.id, bootstrapSha256: attempt.bootstrapSha256, ...(slot && { slot }),
     }));
   }
 
-  async status(scope: RegisteredScope): Promise<JournalState> {
-    if (this.scopes.get(scope.root) !== scope) throw new Error("Unenrolled ownership scope");
+  async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
+    if (this.scopes.get(scope.root) !== scope || (slot && scope.admission?.kind !== "ordered_synthetic_v1")) throw new Error("Unenrolled ownership scope");
     const dir = await this.openEnrollment();
     let attempt: Buffer | null;
     let confirmed: Buffer | null;
     try {
-      const paths = this.paths(scope);
+      const paths = this.paths(scope, slot);
       const root = "/proc/self/fd/" + dir.fd + "/";
       attempt = await readPrivate(root + basename(paths.attempt), 8192);
       confirmed = await readPrivate(root + basename(paths.confirmed), 8192);
@@ -257,37 +286,38 @@ export class IsolatedOwnershipJournal {
     } finally {
       await dir.close();
     }
-    const previous = this.observed.get(scope.root);
+    const key = this.paths(scope, slot).attempt;
+    const previous = this.observed.get(key);
     if (!attempt && !confirmed && !previous) return { kind: "fresh" };
     if (!attempt || (confirmed && !confirmed.equals(attempt))) throw new Error("Inconsistent ownership journal");
     const value: unknown = JSON.parse(attempt.toString("utf8"));
-    if (!hasExactFields(value, ["manifest", "root", "evidenceRef", "id", "bootstrapSha256"]) ||
+    if (!hasExactFields(value, ["manifest", "root", "evidenceRef", "id", "bootstrapSha256", ...(slot ? ["slot"] as const : [])]) ||
         !isCanonicalUuid(value.id) || typeof value.bootstrapSha256 !== "string" ||
         !digestPattern.test(value.bootstrapSha256)) throw new Error("Invalid ownership reservation");
     const parsed = { id: value.id, bootstrapSha256: value.bootstrapSha256 };
-    if (!attempt.equals(this.encode(scope, parsed))) throw new Error("Ownership reservation binding changed");
+    if (!attempt.equals(this.encode(scope, parsed, slot))) throw new Error("Ownership reservation binding changed");
     if (previous && (previous.attempt.id !== parsed.id || previous.attempt.bootstrapSha256 !== parsed.bootstrapSha256 ||
         (previous.kind === "known" && !confirmed))) throw new Error("Ownership journal history moved backwards");
     const observed = { kind: confirmed ? "known" : "attempted", attempt: parsed } as const;
-    this.observed.set(scope.root, observed);
+    this.observed.set(key, observed);
     return observed;
   }
 
-  async reserve(scope: RegisteredScope, bootstrap: Buffer): Promise<Attempt | null> {
-    if ((await this.status(scope)).kind !== "fresh") return null;
+  async reserve(scope: RegisteredScope, bootstrap: Buffer, slot?: JournalSlot): Promise<Attempt | null> {
+    if ((await this.status(scope, slot)).kind !== "fresh") return null;
     const attempt = { id: randomUUID(), bootstrapSha256: sha256(bootstrap) };
-    if (!await writeExclusive(this.directory, this.paths(scope).attempt, this.encode(scope, attempt), this.identity)) return null;
-    this.observed.set(scope.root, { kind: "attempted", attempt });
+    if (!await writeExclusive(this.directory, this.paths(scope, slot).attempt, this.encode(scope, attempt, slot), this.identity)) return null;
+    this.observed.set(this.paths(scope, slot).attempt, { kind: "attempted", attempt });
     return attempt;
   }
 
-  async confirm(scope: RegisteredScope, attempt: Attempt): Promise<void> {
-    const current = await this.status(scope);
+  async confirm(scope: RegisteredScope, attempt: Attempt, slot?: JournalSlot): Promise<void> {
+    const current = await this.status(scope, slot);
     if (current.kind !== "attempted" || current.attempt.id !== attempt.id ||
         current.attempt.bootstrapSha256 !== attempt.bootstrapSha256 ||
-        !await writeExclusive(this.directory, this.paths(scope).confirmed, this.encode(scope, attempt), this.identity)) {
+        !await writeExclusive(this.directory, this.paths(scope, slot).confirmed, this.encode(scope, attempt, slot), this.identity)) {
       throw new Error("Ownership reservation confirmation failed");
     }
-    this.observed.set(scope.root, { kind: "known", attempt });
+    this.observed.set(this.paths(scope, slot).attempt, { kind: "known", attempt });
   }
 }

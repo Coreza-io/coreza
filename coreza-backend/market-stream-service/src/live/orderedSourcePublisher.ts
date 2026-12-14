@@ -220,9 +220,13 @@ export async function openOrderedSourcePublisher(options: Options) {
     ] as const;
     for (const args of [...required, ...forbidden]) permissions.call("ACL", "DRYRUN", principal, ...args);
     const replies = await permissions.exec();
+    // Redis ACL DRYRUN reports permission denials as bulk strings, not errors.
+    const prefix = `User ${principal} has no permissions to `;
     if (!replies || replies.length !== required.length + forbidden.length ||
         replies.slice(0, required.length).some(([error, result]) => error || result !== "OK") ||
-        replies.slice(required.length).some(([error]) => !error || !/^ERR (?:This user|User)/.test(error.message))) {
+        replies.slice(required.length).some(([error, result]) =>
+          error || typeof result !== "string" || !result.startsWith(prefix) ||
+          !/^(?:run the '[^\r\n]+' command|access the '[^\r\n]+' key)$/.test(result.slice(prefix.length)))) {
       throw new Error("Ordered publisher permissions unverified");
     }
     await readClock();

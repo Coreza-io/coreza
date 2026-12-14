@@ -9,7 +9,7 @@ import type { RedisEntryId } from "../eventLedger";
 import { sourceScripts, type OrderedProof } from "./orderedSourceRecovery";
 import { MAX_ADMISSION_BYTES, type AdmissionClaim } from "./admissionClaim";
 import {
-  CLOCK_TOLERANCE_MS, decodeOwnershipSnapshot, FSYNC_MS, OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
+  ADMISSION_LEASE_BUDGET_MS, CLOCK_TOLERANCE_MS, decodeOwnershipSnapshot, FSYNC_MS, OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
   readOwnershipScript, type OwnershipOperation, type OwnershipSnapshot,
@@ -53,8 +53,8 @@ type SourceKeys = readonly [root: string, stream: string, control: string];
 type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
 type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
-  { kind: "oldest"; row: OrderedRow } | { kind: "scanned"; cursor: RedisEntryId | "0-0" } |
-  { kind: "delivered"; row: OrderedRow };
+  { kind: "oldest"; row: OrderedRow; sample: ClockSample } | { kind: "scanned"; cursor: RedisEntryId | "0-0"; sample: ClockSample } |
+  { kind: "delivered"; row: OrderedRow; sample: ClockSample };
 
 function orderedRow(value: unknown): OrderedRow {
   if (!Array.isArray(value) || value.length !== 2 || !Buffer.isBuffer(value[0]) || value[0].length > 41) {
@@ -69,7 +69,7 @@ function orderedRow(value: unknown): OrderedRow {
   return { id, raw };
 }
 
-type StreamProof = StreamDelivery & Readonly<{ raw: Buffer }>;
+type StreamProof = StreamDelivery & Readonly<{ raw: Buffer; leaseExpiry?: number }>;
 
 type Arg = string | Buffer | number;
 export type Uncertainty = "session" | "snapshot" | "mutation" | "fsync" | "revalidation" | "journal";
@@ -80,9 +80,27 @@ type Job = { run: () => Promise<void>; cancel: () => void; timer: ReturnType<typ
 const MAX_QUEUED = 16;
 const MAX_ARGUMENT_BYTES = 5 * 1024 * 1024;
 
+function argumentsFit(keys: readonly string[], args: readonly Arg[], extraBytes = 0): boolean {
+  return [...keys, ...args].reduce<number>((sum, arg) =>
+    sum + (Buffer.isBuffer(arg) ? arg.length : Buffer.byteLength(String(arg))), extraBytes) <= MAX_ARGUMENT_BYTES;
+}
+
+export function conservativeAuthorityTime(prior: ClockSample, current: ClockSample): number {
+  const elapsed = performance.now() + CLOCK_TOLERANCE_MS;
+  return Math.max(prior.now + elapsed - prior.started, current.now + elapsed - current.started);
+}
+
 export class OwnershipUncertain extends Error {
   constructor(readonly reason: Uncertainty) {
     super("Isolated Redis ownership is uncertain");
+  }
+}
+
+function orderedAuthorityTime(bytes: Buffer): number {
+  try {
+    return readAuthorityTime(bytes);
+  } catch {
+    throw new OwnershipUncertain("revalidation");
   }
 }
 
@@ -198,7 +216,7 @@ class DurableOwnershipWriter {
     this.reader.disconnect();
   }
 
-  run<T>(work: () => Promise<T>, rejected: T, uncertain: T, workMs?: number): Promise<T> {
+  run<T>(work: (deadline: number) => Promise<T>, rejected: T, uncertain: T, workMs?: number): Promise<T> {
     if (this.failure) return Promise.resolve(uncertain);
     if (this.jobs.length >= MAX_QUEUED) return Promise.resolve(rejected);
     return new Promise((resolve) => {
@@ -218,14 +236,14 @@ class DurableOwnershipWriter {
             resolve(rejected);
             return;
           }
-          const deadline = workMs === undefined ? undefined : performance.now() + workMs;
+          const deadline = workMs === undefined ? Infinity : performance.now() + workMs;
           const timeout = workMs === undefined ? undefined : setTimeout(() => {
             this.latch("session");
             resolve(uncertain);
           }, workMs);
           try {
-            const result = await work();
-            if (deadline !== undefined && performance.now() >= deadline) throw new OwnershipUncertain("session");
+            const result = await work(deadline);
+            if (performance.now() >= deadline) throw new OwnershipUncertain("session");
             this.checkSockets();
             resolve(result);
           } catch (error) {
@@ -421,12 +439,17 @@ class DurableOwnershipWriter {
     if (proof) args.push(proof.group, proof.consumer, proof.entry, proof.raw);
     if (proof?.ordered) args.push(proof.ordered.bytes);
     if (acquire) args.push(acquire.proof.bytes);
-    if ([...keys, ...args].reduce<number>((sum, arg) => sum + (Buffer.isBuffer(arg) ? arg.length : Buffer.byteLength(String(arg))), 0)
-        > MAX_ARGUMENT_BYTES) return "rejected";
+    if (!argumentsFit(keys, args)) return "rejected";
     if (performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS) return "rejected";
 
     this.checkSockets();
-    this.checkOrdered(proof?.ordered ?? acquire?.proof);
+    const ordered = proof?.ordered ?? acquire?.proof;
+    this.checkOrdered(ordered);
+    if (ordered?.expiresAtMs !== undefined) {
+      const now = conservativeAuthorityTime(prior, prior);
+      if (now >= ordered.expiresAtMs || (op === "admit" &&
+          Math.min(ordered.expiresAtMs, proof?.leaseExpiry ?? 0) - now < ADMISSION_LEASE_BUDGET_MS)) return "rejected";
+    }
     const started = performance.now();
     let reply: unknown;
     try {
@@ -444,12 +467,17 @@ class DurableOwnershipWriter {
 
     await this.confirmWrite();
     await this.verify();
-    const current = await this.read(root, quota, true, op === "quarantine" ? undefined : proof);
+    let current = await this.read(root, quota, true, op === "quarantine" ? undefined : proof);
     if (acquire) {
       this.checkOrdered(acquire.proof);
-      const confirmed = op === "acquireOrdered" ? await this.writingSourceMatches(keys, acquire.proof.bytes) :
-        await this.writer.call("EVAL", sourceScripts.control, keys.length, ...keys) === acquire.proof.bytes;
-      if (!confirmed) throw new OwnershipUncertain("revalidation");
+      if (op === "acquireOrdered") {
+        const sample = await this.readProducerClock(keys, acquire.proof.bytes, true);
+        if (!sample || acquire.proof.expiresAtMs === undefined ||
+            conservativeAuthorityTime(prior, sample) >= acquire.proof.expiresAtMs) throw new OwnershipUncertain("revalidation");
+        current = { ...current, ...sample };
+      } else if (await this.writer.call("EVAL", sourceScripts.control, keys.length, ...keys) !== acquire.proof.bytes) {
+        throw new OwnershipUncertain("revalidation");
+      }
       this.checkOrdered(acquire.proof);
     }
     if (op === "quarantine" && proof?.ordered) {
@@ -480,10 +508,18 @@ class DurableOwnershipWriter {
     this.checkSockets();
   }
 
-  private async writingSourceMatches(keys: readonly string[], expected: string): Promise<boolean> {
-    const current: unknown = await this.writer.call("EVAL", sourceScripts.eligible, keys.length, ...keys, expected);
+  async readProducerClock(keys: readonly string[], expected: string, writingConnection = false): Promise<ClockSample | null> {
     this.checkSockets();
-    return current === 1;
+    const client = writingConnection ? this.writer : this.reader;
+    const started = performance.now();
+    const reply: unknown = await client.callBuffer("EVAL", sourceScripts.eligibleTime, keys.length, ...keys, expected);
+    const ended = performance.now();
+    this.checkSockets();
+    if (reply === null) return null;
+    if (!Buffer.isBuffer(reply) || reply.length > 16) throw new OwnershipUncertain("revalidation");
+    const sample = { now: orderedAuthorityTime(reply), started, ended };
+    this.checkClock(sample);
+    return sample;
   }
 
   async blockedRaw(keys: SourceKeys, expected: string, entry: RedisEntryId): Promise<Buffer> {
@@ -535,8 +571,17 @@ class DurableOwnershipWriter {
   }
 
   async orderedStep(operation: "oldest" | "fresh" | "reclaim" | "recoverPending", keys: SourceKeys, quota: number, prior: TimedSnapshot,
-    proof: OrderedProof, group: string, consumer: string, cursor: RedisEntryId | "0-0"): Promise<ReaderResult> {
+    proof: OrderedProof, group: string, consumer: string, cursor: RedisEntryId | "0-0", leaseExpiry: number,
+    deadline: number): Promise<ReaderResult> {
     if (!prior.fields) throw new OwnershipUncertain("snapshot");
+    decodeOwnershipSnapshot([Buffer.from(String(prior.now)), ...prior.fields]);
+    const slots = Array.from({ length: 9 }, (_, index) => prior.fields?.[index] ?? "");
+    const args: Arg[] = [quota, prior.now, ...slots, proof.bytes, consumer];
+    // Preflight the biggest confirmation before issuing any possible PEL mutation.
+    const confirmationPayloadBytes = (operation === "fresh" ? 1 : 10) * (41 + MAX_ADMISSION_BYTES);
+    if (!argumentsFit(keys, [...args, cursor]) || !argumentsFit(keys, args, confirmationPayloadBytes + 2)) {
+      return "inactive";
+    }
     const [, stream] = keys;
     if (operation !== "oldest") {
       const mutation: Arg[] = operation === "fresh"
@@ -545,31 +590,43 @@ class DurableOwnershipWriter {
       await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS]]);
     }
     this.checkSockets();
-    this.checkOrdered(proof);
-    const args: Arg[] = [quota, prior.fields[2], proof.bytes, consumer];
+    if (proof.live && !proof.live()) return "source_inactive";
+    if (performance.now() >= deadline || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS) return "inactive";
+    const before = conservativeAuthorityTime(prior, prior);
+    if (before >= leaseExpiry) return "inactive";
+    if (proof.expiresAtMs !== undefined && before >= proof.expiresAtMs) return "source_inactive";
+
+    const started = performance.now();
     const reply: unknown = await this.writer.callBuffer("EVAL", orderedReaderScripts[operation],
       keys.length, ...keys, ...args, cursor);
+    const ended = performance.now();
     this.checkSockets();
-    if (Buffer.isBuffer(reply)) {
-      const status = reply.toString("utf8");
-      if (status === "conflict" || status === "inactive" || status === "source_inactive" ||
-          status === "waiting" || status === "gap" || status === "age") return status;
-      throw new OwnershipUncertain("mutation");
-    }
-    if (!Array.isArray(reply) || !Buffer.isBuffer(reply[0])) throw new OwnershipUncertain("mutation");
+    if (!Array.isArray(reply) || !Buffer.isBuffer(reply[0]) || !Buffer.isBuffer(reply[1]) ||
+        reply[0].length > 16 || reply[1].length > 16) throw new OwnershipUncertain("mutation");
+    const sample = { now: orderedAuthorityTime(reply[1]), started, ended };
+    this.checkClock(sample, prior);
     const tag = reply[0].toString("utf8");
-    if (operation === "oldest" && tag === "oldest" && reply.length === 2) {
-      return { kind: "oldest", row: orderedRow(reply[1]) };
+    if (tag === "conflict" || tag === "inactive" || tag === "source_inactive" || tag === "waiting" || tag === "gap" || tag === "age") {
+      if (reply.length !== 2) throw new OwnershipUncertain("mutation");
+      return tag;
+    }
+    if (operation === "oldest" && tag === "oldest" && reply.length === 3) {
+      const row = orderedRow(reply[2]);
+      if (proof.live && !proof.live()) return "source_inactive";
+      const now = conservativeAuthorityTime(prior, sample);
+      if (performance.now() >= deadline || now >= leaseExpiry) return "inactive";
+      if (proof.expiresAtMs !== undefined && now >= proof.expiresAtMs) return "source_inactive";
+      return { kind: "oldest", row, sample };
     }
 
     let rows: OrderedRow[];
     let nextCursor: RedisEntryId | "0-0" = "0-0";
-    if (operation === "fresh" && tag === "read" && reply.length === 3 && Buffer.isBuffer(reply[2])) {
-      const row = orderedRow(reply[1]);
-      if (!reply[2].equals(Buffer.from(row.id))) throw new OwnershipUncertain("mutation");
+    if (operation === "fresh" && tag === "read" && reply.length === 4 && Buffer.isBuffer(reply[3])) {
+      const row = orderedRow(reply[2]);
+      if (!reply[3].equals(Buffer.from(row.id))) throw new OwnershipUncertain("mutation");
       rows = [row];
-    } else if ((operation === "reclaim" || operation === "recoverPending") && tag === "reclaimed" && reply.length === 2) {
-      const scan: unknown = reply[1];
+    } else if ((operation === "reclaim" || operation === "recoverPending") && tag === "reclaimed" && reply.length === 3) {
+      const scan: unknown = reply[2];
       if (!Array.isArray(scan) || scan.length !== 3 || !Buffer.isBuffer(scan[0]) || scan[0].length > 41 ||
           !Array.isArray(scan[1]) || scan[1].length > 10 || !Array.isArray(scan[2]) || scan[2].length > 100) {
         throw new OwnershipUncertain("mutation");
@@ -599,16 +656,29 @@ class DurableOwnershipWriter {
     } else {
       throw new OwnershipUncertain("mutation");
     }
+
     await this.confirmWrite();
     await this.verify();
-    const confirmed = await this.writer.call("EVAL", operation === "recoverPending" ? orderedReaderScripts.confirmRecovery : orderedReaderScripts.confirm, keys.length, ...keys,
-      ...args, rows.length, ...rows.flatMap(({ id, raw }) => [id, raw ?? ""]));
+    const confirmation = operation === "recoverPending" ? orderedReaderScripts.confirmRecovery : orderedReaderScripts.confirm;
+    const confirmationArgs = [...args, rows.length, ...rows.flatMap(({ id, raw }) => [id, raw ?? ""])];
+    if (!argumentsFit(keys, confirmationArgs)) throw new OwnershipUncertain("revalidation");
+    const beforeConfirm = performance.now();
+    const confirmed: unknown = await this.writer.callBuffer("EVAL", confirmation, keys.length, ...keys, ...confirmationArgs);
+    const afterConfirm = performance.now();
     this.checkSockets();
-    if (confirmed !== 1) throw new OwnershipUncertain("revalidation");
+    if (!Array.isArray(confirmed) || confirmed.length !== 2 || !Buffer.isBuffer(confirmed[0]) ||
+        !confirmed[0].equals(Buffer.from("confirmed")) || !Buffer.isBuffer(confirmed[1]) || confirmed[1].length > 16) {
+      throw new OwnershipUncertain("revalidation");
+    }
+    const finalSample = { now: orderedAuthorityTime(confirmed[1]), started: beforeConfirm, ended: afterConfirm };
+    this.checkClock(finalSample, sample);
     this.checkOrdered(proof);
-    return operation === "fresh" ? { kind: "delivered", row: rows[0] } : { kind: "scanned", cursor: nextCursor };
+    const finalTime = conservativeAuthorityTime(prior, finalSample);
+    if (performance.now() >= deadline || finalTime >= leaseExpiry ||
+        (proof.expiresAtMs !== undefined && finalTime >= proof.expiresAtMs)) throw new OwnershipUncertain("revalidation");
+    return operation === "fresh" ? { kind: "delivered", row: rows[0], sample: finalSample } :
+      { kind: "scanned", cursor: nextCursor, sample: finalSample };
   }
-
 }
 
 export type { DurableOwnershipWriter };

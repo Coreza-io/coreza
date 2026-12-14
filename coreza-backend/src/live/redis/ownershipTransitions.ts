@@ -154,90 +154,112 @@ return result or false
 `;
 
 const orderedReader = common + orderedProof + `
-local function readerEligibility(recovery)
+-- ARGV: quota, prior time, nine root slots, source control, consumer, cursor or confirmation count, then ID/raw pairs.
+local function readerReply(tag, now, ...)
+  if not now then return false end
+  return {tag, string.format('%.0f', now), ...}
+end
+local function readerTime(previous)
+  local now = clock()
+  if now < previous or now > 9007199254740991 then return nil end
+  return now
+end
+local function readerEligibility(recovery, confirming)
+  if not positive(ARGV[2], 16, '9007199254740991') then return nil end
+  local sample = tonumber(ARGV[2])
   local row = loadRoot()
-  if not row or row[3] ~= ARGV[2] then return nil, 'conflict' end
-  local record = cjson.decode(row[3])
-  local state = record.state
-  local now = sourceTime()
-  if state.ownership == cjson.null or state.ownership.kind ~= 'held'
-    or state.ownership.lease.expiresAtMs <= now or state.oldestUnresolved ~= cjson.null then return nil, 'inactive' end
+  if not row then return nil end
+  local now = readerTime(math.max(sample, tonumber(row[5])))
+  if not now then return nil end
+  for i = 1, 9 do
+    if (row[i] or '') ~= ARGV[i+2] then return nil, 'conflict', nil, now end
+  end
+  if not confirming and now - sample >= ${OWNERSHIP_SAMPLE_MS} then return nil, 'inactive', nil, now end
+
+  local state = cjson.decode(row[3]).state
+  if state.ownership == cjson.null or state.ownership.kind ~= 'held' or state.oldestUnresolved ~= cjson.null then
+    return nil, 'inactive', nil, now
+  end
+  local leaseEnd = state.ownership.lease.expiresAtMs
+  if leaseEnd <= now then return nil, 'inactive', nil, now end
   local source
   if recovery then
     if state.lifecycle ~= 'recovery_required' or state.ownership.lease.status ~= 'draining'
-      or state.recoveryBlock == cjson.null or not controlMatches(KEYS[3], ARGV[3]) then return nil, 'inactive' end
-    source = cjson.decode(ARGV[3])
-    if source.stream ~= KEYS[2] or source.lifecycle == 'reserved' then return nil, 'inactive' end
+      or state.recoveryBlock == cjson.null or not controlMatches(KEYS[3], ARGV[12]) then return nil, 'inactive', nil, now end
+    source = cjson.decode(ARGV[12])
+    if source.stream ~= KEYS[2] or source.lifecycle == 'reserved' then return nil, 'inactive', nil, now end
   else
     if state.lifecycle ~= 'running' or state.ownership.lease.status ~= 'active'
-      or state.recoveryBlock ~= cjson.null then return nil, 'inactive' end
-    source = publishing(KEYS[3], KEYS[2], ARGV[3])
-    if not source then return nil, 'source_inactive' end
+      or state.recoveryBlock ~= cjson.null then return nil, 'inactive', nil, now end
+    source = publishing(KEYS[3], KEYS[2], ARGV[12], now)
+    if not source then return nil, 'source_inactive', nil, now end
   end
-  if not source or state.source.provenance.streamKey ~= KEYS[2]
-    or state.source.provenance.consumerGroup ~= source.group or not enrolledConsumer(source, ARGV[4])
-    then return nil, 'inactive' end
+  if state.source.provenance.streamKey ~= KEYS[2] or state.source.provenance.consumerGroup ~= source.group
+    or not enrolledConsumer(source, ARGV[13]) then return nil, 'inactive', nil, now end
   local rows, pending = sourceCoverage(KEYS[2], source)
-  if not rows then return nil, 'gap' end
-  now = sourceTime()
-  if state.ownership.lease.expiresAtMs <= now then return nil, 'inactive' end
-  if not recovery and source.expiresAtMs <= now then return nil, 'source_inactive' end
-  if not recovery and #rows > 0 and aged(rows[1][1], now, source.maxAgeMs) then return nil, 'age' end
-  return source, rows, pending
+  now = readerTime(now)
+  if not now then return nil end
+  if not rows then return nil, 'gap', nil, now end
+  if leaseEnd <= now or (not confirming and now - sample >= ${OWNERSHIP_SAMPLE_MS}) then return nil, 'inactive', nil, now end
+  if not recovery and source.expiresAtMs <= now then return nil, 'source_inactive', nil, now end
+  if not recovery and #rows > 0 and aged(rows[1][1], now, source.maxAgeMs) then return nil, 'age', nil, now end
+  return source, rows, pending, now, leaseEnd
 end
 `;
 
 function reclaimPending(recovery: boolean): string {
   return `
-    local source, rows, pending = readerEligibility(${recovery})
-    if not source then return rows end
-    if #pending == 0 or pending[1][2] == ARGV[4] then return 'waiting' end
-    local claimed = redis.call('XAUTOCLAIM', KEYS[2], source.group, ARGV[4], 1000, ARGV[5], 'COUNT', 10)
+    local source, rows, pending, now = readerEligibility(${recovery}, false)
+    if not source then return readerReply(rows, now) end
+    if #pending == 0 or pending[1][2] == ARGV[13] then return readerReply('waiting', now) end
+    local claimed = redis.call('XAUTOCLAIM', KEYS[2], source.group, ARGV[13], 1000, ARGV[14], 'COUNT', 10)
     if #claimed ~= 3 or #claimed[2] > 10 or #claimed[3] > 100 then return false end
     local projected = {}
     for i, row in ipairs(claimed[2]) do projected[i] = {row[1], orderedRaw(row[2]) or false} end
-    return {'reclaimed', {claimed[1], projected, claimed[3]}}
+    return readerReply('reclaimed', now, {claimed[1], projected, claimed[3]})
   `;
 }
 
 function confirmPending(recovery: boolean): string {
   return `
-    local source, rows, pending = readerEligibility(${recovery})
+    local source, rows, pending, now, leaseEnd = readerEligibility(${recovery}, true)
     if not source then return false end
     local consumers = {}
     for _, item in ipairs(pending) do consumers[item[1]] = item[2] end
-    local count = tonumber(ARGV[5])
+    local count = tonumber(ARGV[14])
+    if not count or count < 0 or count > 10 or #ARGV ~= 14 + count * 2 then return false end
     for i = 1, count do
-      local id, raw = ARGV[4 + i * 2], ARGV[5 + i * 2]
-      if consumers[id] ~= ARGV[4] then return false end
+      local id, raw = ARGV[13 + i * 2], ARGV[14 + i * 2]
+      if consumers[id] ~= ARGV[13] then return false end
       local row = redis.call('XRANGE', KEYS[2], id, id, 'COUNT', 1)
       if #row ~= 1 or (orderedRaw(row[1][2]) or '') ~= raw then return false end
     end
-    return 1
+    now = readerTime(now)
+    if not now or now >= leaseEnd or (not ${recovery} and now >= source.expiresAtMs) then return false end
+    return readerReply('confirmed', now)
   `;
 }
 
 export const orderedReaderScripts = {
   oldest: orderedReader + `
-    local source, rows, pending = readerEligibility()
-    if not source then return rows end
-    if #pending == 0 or pending[1][2] ~= ARGV[4] then return 'waiting' end
-    return {'oldest', {rows[1][1], orderedRaw(rows[1][2]) or false}}
+    local source, rows, pending, now = readerEligibility(false, false)
+    if not source then return readerReply(rows, now) end
+    if #pending == 0 or pending[1][2] ~= ARGV[13] then return readerReply('waiting', now) end
+    return readerReply('oldest', now, {rows[1][1], orderedRaw(rows[1][2]) or false})
   `,
   fresh: orderedReader + `
-    local source, rows, pending = readerEligibility()
-    if not source then return rows end
-    if #pending ~= 0 or #rows == 0 then return 'waiting' end
-    local delivery = redis.call('XREADGROUP', 'GROUP', source.group, ARGV[4], 'COUNT', 1, 'STREAMS', KEYS[2], '>')
+    local source, rows, pending, now = readerEligibility(false, false)
+    if not source then return readerReply(rows, now) end
+    if #pending ~= 0 or #rows == 0 then return readerReply('waiting', now) end
+    local delivery = redis.call('XREADGROUP', 'GROUP', source.group, ARGV[13], 'COUNT', 1, 'STREAMS', KEYS[2], '>')
     if not delivery or #delivery ~= 1 or delivery[1][1] ~= KEYS[2] or #delivery[1][2] ~= 1 then return false end
     local row = delivery[1][2][1]
-    return {'read', {row[1], orderedRaw(row[2]) or false}, rows[1][1]}
+    return readerReply('read', now, {row[1], orderedRaw(row[2]) or false}, rows[1][1])
   `,
   reclaim: orderedReader + reclaimPending(false),
   recoverPending: orderedReader + reclaimPending(true),
   confirm: orderedReader + confirmPending(false),
   confirmRecovery: orderedReader + confirmPending(true),
-
 } as const;
 
 export const readAdmissionStreamScript = common + streamProof + `
@@ -454,7 +476,12 @@ if op == 'admit' or op == 'admissionBlock' or op == 'quarantine' then
   if beforeWrite - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
   local remaining = next.ownership.lease.expiresAtMs - beforeWrite
   if remaining <= 0 then return 'stale' end
-  if #KEYS == 3 and not publishing(KEYS[3], KEYS[2], ARGV[22]) then return 'rejected' end
+  if #KEYS == 3 then
+    local producer = publishing(KEYS[3], KEYS[2], ARGV[22], beforeWrite)
+    if not producer or (op == 'admit' and producer.expiresAtMs - beforeWrite < ${ADMISSION_LEASE_BUDGET_MS}) then
+      return 'rejected'
+    end
+  end
   if op == 'admit' and remaining < ${ADMISSION_LEASE_BUDGET_MS} then return 'rejected' end
   clockMs = string.format('%.0f', beforeWrite)
 end

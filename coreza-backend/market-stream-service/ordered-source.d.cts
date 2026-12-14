@@ -11,6 +11,7 @@ export function orderedProvenanceDigest(provenance: Readonly<{
 }>): string;
 export const controlProof: string;
 export const coverageProof: string;
+export const publisherTimeScript: string;
 export const appendScript: string;
 export const confirmAppendScript: string;
 
@@ -46,6 +47,22 @@ export type SourceControl = Readonly<{
   gap: Readonly<{ reason: "capacity" | "age" | "gap" | "uncertain"; recordedAtMs: number; entryId: string | null }> | null;
 }>;
 
+export type PublisherTarget = Readonly<{
+  host: "127.0.0.1";
+  port: number;
+  version: string;
+  runId: string;
+  processId: number;
+  database: number;
+  executable: string;
+  executableSha256: string;
+  dataDirectory: string;
+  memoryBudgetBytes: number;
+  diskReserveBytes: number;
+}>;
+
+export type SourceGap = NonNullable<SourceControl["gap"]>["reason"];
+
 export type PublisherIdentity = Readonly<{
   connectionId: string;
   provenanceSha256: string;
@@ -53,9 +70,6 @@ export type PublisherIdentity = Readonly<{
   journalIdentity: string;
   journalId: string;
   control: string;
-  runId: string;
-  processId: number;
-  database: number;
-  port: number;
+  target: PublisherTarget;
   principal: string;
 }>;

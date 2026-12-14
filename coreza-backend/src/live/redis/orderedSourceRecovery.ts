@@ -5,7 +5,9 @@ import type { ActivationState, RedisEntryId, SourceRetention } from "../eventLed
 import type { RegisteredScope } from "./isolatedOwnershipJournal";
 
 export type OrderedScope = RegisteredScope & { admission: OrderedEnrollment };
-export type OrderedProof = Readonly<{ control: string; bytes: string; live?: () => boolean }>;
+export type OrderedProof = Readonly<{ control: string; bytes: string } & (
+  { live: () => boolean; expiresAtMs: number } | { live?: never; expiresAtMs?: never }
+)>;
 export type SourceGap = NonNullable<SourceControl["gap"]>["reason"];
 
 export function orderedScope(scope: RegisteredScope): scope is OrderedScope {
@@ -142,8 +144,9 @@ export const sourceScripts = {
     if not rows or #rows ~= 0 or next.expiresAtMs <= now or next.expiresAtMs - now > 30000 then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
-  pause: controlProof + `
-    if not controlMatches(KEYS[3], ARGV[1]) or cjson.decode(ARGV[1]).lifecycle ~= 'publishing' then return 'conflict' end
+  pause: controlProof + sourceRoot + `
+    if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1])
+      or cjson.decode(ARGV[1]).lifecycle ~= 'publishing' then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   retire: controlProof + sourceRoot + `
@@ -160,6 +163,11 @@ export const sourceScripts = {
       pending[1] and pending[1][2] or '', rows[1] and rows[1][1] or '', #rows}
   `,
   eligible: controlProof + "return publishing(KEYS[3], KEYS[2], ARGV[1]) and 1 or 0",
+  eligibleTime: controlProof + `
+    local now = sourceTime()
+    if now <= 0 or now > 9007199254740991 or not publishing(KEYS[3], KEYS[2], ARGV[1], now) then return false end
+    return string.format('%.0f', now)
+  `,
   blockedRaw: controlProof + coverageProof + `
     if not controlMatches(KEYS[3], ARGV[1]) then return false end
     local rows, pending = sourceCoverage(KEYS[2], cjson.decode(ARGV[1]))

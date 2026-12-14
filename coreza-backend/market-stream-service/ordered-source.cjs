@@ -29,11 +29,11 @@ local function controlMatches(control, expected)
     and redis.call('TYPE', control).ok == 'string' and redis.call('PTTL', control) == -1
     and redis.call('STRLEN', control) == #expected and redis.call('GET', control) == expected
 end
-local function publishing(control, stream, expected)
+local function publishing(control, stream, expected, now)
   if not controlMatches(control, expected) then return nil end
   local record = cjson.decode(expected)
   if record.version ~= 1 or record.stream ~= stream or record.lifecycle ~= 'publishing'
-    or record.gap ~= cjson.null or record.expiresAtMs <= sourceTime() then return nil end
+    or record.gap ~= cjson.null or record.expiresAtMs <= (now or sourceTime()) then return nil end
   return record
 end
 `;
@@ -89,26 +89,39 @@ local function aged(id, now, maxAge)
 end
 `;
 
+const publisherTimeScript = controlProof + `
+local now = sourceTime()
+if now <= 0 or now > 9007199254740991 or not publishing(KEYS[1], KEYS[2], ARGV[1], now) then return false end
+return string.format('%.0f', now)
+`;
+
 const appendScript = controlProof + coverageProof + `
-local source = publishing(KEYS[1], KEYS[2], ARGV[1])
+local started = sourceTime()
+if started <= 0 or started > 9007199254740991 then return false end
+local source = publishing(KEYS[1], KEYS[2], ARGV[1], started)
 if not source then return 'inactive' end
 local rows = sourceCoverage(KEYS[2], source)
 if not rows then return 'gap' end
 if #ARGV[2] == 0 or #ARGV[2] > ${MAX_BYTES} then return 'invalid' end
 if #rows >= source.maxEntries then return 'capacity' end
 local now = sourceTime()
+if now < started or now > 9007199254740991 then return false end
 if now >= source.expiresAtMs then return 'inactive' end
 if #rows > 0 and aged(rows[1][1], now, source.maxAgeMs) then return 'age' end
-return {'appended', redis.call('XADD', KEYS[2], 'NOMKSTREAM', '*', '${FIELD}', ARGV[2])}
+return {'appended', redis.call('XADD', KEYS[2], 'NOMKSTREAM', '*', '${FIELD}', ARGV[2]), string.format('%.0f', now)}
 `;
 
 const confirmAppendScript = controlProof + coverageProof + `
-local source = publishing(KEYS[1], KEYS[2], ARGV[1])
+local started = sourceTime()
+if started <= 0 or started > 9007199254740991 then return false end
+local source = publishing(KEYS[1], KEYS[2], ARGV[1], started)
 if not source or not sourceCoverage(KEYS[2], source) then return false end
 local rows = redis.call('XRANGE', KEYS[2], ARGV[2], ARGV[2], 'COUNT', 1)
 if #rows ~= 1 or rows[1][1] ~= ARGV[2] or orderedRaw(rows[1][2]) ~= ARGV[3] then return false end
-return 1
+local now = sourceTime()
+if now < started or now >= source.expiresAtMs or now > 9007199254740991 then return false end
+return string.format('%.0f', now)
 `;
 
 module.exports = { MAX_ROWS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, FIELD, orderedSourceKeys, orderedProvenanceDigest,
-  controlProof, coverageProof, appendScript, confirmAppendScript };
+  controlProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

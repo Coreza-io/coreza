@@ -1527,7 +1527,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     const outcome = scope.admission.kind === "ordered_synthetic_v2";
     const state = outcome ? Buffer.from(EMPTY_OUTCOME_STATE) : bootstrap && encodeActivationState(bootstrap, bootstrap.state);
     if (!proposed || !bootstrap || !state || !(outcome
-      ? fitsOutcomeBootstrapQuota(scope.root, scope.quotaBytes, proposed.record)
+      ? fitsOutcomeBootstrapQuota(scope.root, scope.quotaBytes, proposed.record.length)
       : fitsBootstrapQuota(scope.root, scope.quotaBytes, proposed.record, state))) {
       return rejected();
     }
@@ -1616,6 +1616,11 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       if (!snap || !current || current.raw !== approval.control || snap.state.revision !== approval.activationRevision) {
         return rejected("revision_conflict");
       }
+      if (scope.admission.kind === "ordered_synthetic_v2") {
+        const registration = await this.journal.status(scope, "source");
+        if (registration.kind === "fresh" || registration.attempt.id !== approval.reservationId ||
+            registration.attempt.bootstrapSha256 !== sha256(snap.prior.fields![1])) throw new OwnershipUncertain("journal");
+      }
       const { record, raw, keys } = current;
       const { lifecycle } = record;
       let next: SourceControl;
@@ -1672,6 +1677,9 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       await this.writer.checkCurrent(scope.root, scope.quotaBytes, snap.prior);
       if ((await this.sourceControl(scope, approval.reservationId))?.raw !== current.raw) return uncertain;
       const registration = await this.journal.status(scope, "source");
+      if (scope.admission.kind === "ordered_synthetic_v2" && (registration.kind === "fresh" ||
+          registration.attempt.id !== approval.reservationId ||
+          registration.attempt.bootstrapSha256 !== sha256(snap.prior.fields![1]))) throw new OwnershipUncertain("journal");
       const producer = scope.admission.kind === "ordered_synthetic_v1" ? await this.journal.status(scope, "producer") : null;
       const publisher = scope.admission.kind === "ordered_synthetic_v1" ? await this.journal.status(scope, "publisher") : null;
       const now = await this.writer.readSource("time", current.keys);

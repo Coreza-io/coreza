@@ -106,9 +106,9 @@ export class StreamingLifecycleAdapter {
     triggerNode: WorkflowNode,
     allNodes: WorkflowNode[],
     allEdges: WorkflowEdge[],
-    executionId?: string,
+    requestedId?: string,
   ): Promise<string> {
-    await LiveStrategiesRepository.resolveLegacyRunnerActivation(userId, workflowId, executionId);
+    const { executionId } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(userId, workflowId, requestedId);
     await this.clearSessionData(userId, workflowId, true);
     const redis = getRedisCache();
     const nodeValues = ((

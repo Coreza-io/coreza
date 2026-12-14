@@ -34,7 +34,7 @@ type TargetReport = {
 
 const { inspectRedis, requireLocalFsync, verifyAuthenticationRequired } =
   require("../../../market-stream-service/redis-market.cjs") as {
-    inspectRedis(redis: Redis): Promise<TargetReport>;
+    inspectRedis(redis: Redis, expectedTarget: Pick<IsolatedRedisTarget, "dataDirectory" | "principal">): Promise<TargetReport>;
     requireLocalFsync(reply: unknown): void;
     verifyAuthenticationRequired(redis: typeof Redis, peer: { address: string; port: number; socket: Socket },
       tls: Redis["options"]["tls"]): Promise<string>;
@@ -361,23 +361,18 @@ class DurableOwnershipWriter {
     const [directory, space, ...sessions] = await Promise.all([
       stat(target.dataDirectory),
       statfs(target.dataDirectory, { bigint: true }),
-      ...[this.writer, this.reader].map(async (client) => ({
-        audit: await inspectRedis(client),
-        directory: await client.config("GET", "dir"),
-        principal: await client.call("ACL", "WHOAMI"),
-      })),
+      inspectRedis(this.writer, target),
+      inspectRedis(this.reader, target),
     ] as const);
     await access(target.dataDirectory, constants.W_OK);
     const processDirectory = await stat(serverDirectory);
     if (!directory.isDirectory() || directory.uid !== process.getuid?.() || (directory.mode & 0o077) ||
         processDirectory.dev !== directory.dev || processDirectory.ino !== directory.ino ||
         space.bavail * space.bsize < BigInt(target.diskReserveBytes)) throw new OwnershipUncertain("session");
-    for (const { audit, directory: config, principal } of sessions) {
+    for (const audit of sessions) {
       if (!audit.durabilityCandidate || !audit.credentialsConfigured || audit.runId !== target.runId ||
           audit.processId !== String(target.processId) || audit.version !== target.version ||
-          audit.selectedDb !== target.database || !Array.isArray(config) || config.length !== 2 ||
-          config[0] !== "dir" || config[1] !== target.dataDirectory ||
-          principal !== target.principal || audit.capabilities.eval !== true || audit.capabilities.waitaof !== true ||
+          audit.selectedDb !== target.database || audit.capabilities.eval !== true || audit.capabilities.waitaof !== true ||
           !/^[1-9]\d{0,20}$/.test(audit.maxmemory ?? "") || !/^\d{1,21}$/.test(audit.usedMemory ?? "") ||
           BigInt(audit.maxmemory!) - BigInt(audit.usedMemory!) < BigInt(target.memoryBudgetBytes)) {
         throw new OwnershipUncertain("session");
@@ -851,9 +846,9 @@ class DurableOwnershipWriter {
     const current = operation === "initialize" ? expected : next;
     const readback: unknown = await this.writer.call("EVAL", sourceScripts.control, keys.length, ...keys);
     if (readback !== current) throw new OwnershipUncertain("revalidation");
-    if (operation === "initialize" || operation === "ready" || operation === "grant") {
+    if (operation === "initialize" || operation === "ready" || operation === "grant" || (operation === "retire" && outcome)) {
       const inspection: unknown = await this.writer.call("EVAL", sourceScripts.inspect, keys.length, ...keys, current);
-      // The producer cannot be handed this grant before the empty group is confirmed.
+      // Source initialization, grant and unused retirement require confirmed empty source coverage.
       if (!Array.isArray(inspection) || inspection.length !== 5 ||
           inspection[4] !== 0 || inspection.slice(0, 4).some((value) => value !== "")) {
         throw new OwnershipUncertain("revalidation");

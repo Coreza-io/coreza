@@ -5,10 +5,10 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid } from "../eventIdentity";
 import type { SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
-import { activationRootKey, type BootstrapRegistrationEvidence } from "./activationBootstrap";
+import { activationRootKey, initialBootstrapByteLength, type BootstrapRegistrationEvidence } from "./activationBootstrap";
 import { readInitialCheckpointBinding } from "./inlineRecords";
 import { MAX_BYTES, MAX_CONSUMERS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
-import { ROOT_LIMIT, RECOVERY_RESERVE, OUTCOME_ROOT_LIMIT, OUTCOME_CHECKPOINT_LIMIT } from "./ownershipTransitions";
+import { ROOT_LIMIT, RECOVERY_RESERVE, OUTCOME_CHECKPOINT_LIMIT, fitsOutcomeBootstrapQuota } from "./ownershipTransitions";
 import { FINANCIAL_ROOT, snapshotFinancialEnrollment, type FinancialEnrollment } from "./orderIntentState";
 
 type AdmissionRegistration = OrderedEnrollment | Readonly<{
@@ -68,6 +68,7 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
     if (!root || scopes.has(root) || !initialCheckpoint || source.authority.epoch !== input.authorityEpoch ||
         source.authority.database !== input.database || !Number.isSafeInteger(quotaBytes) ||
         quotaBytes <= RECOVERY_RESERVE || quotaBytes > ROOT_LIMIT) throw new Error("Invalid isolated allocation");
+    const bootstrapEvidence = { source, evidenceRef: evidence.evidenceRef, initialCheckpoint };
     let registration: AdmissionRegistration | undefined;
     if (admission?.kind === "ordered_synthetic_v1" || admission?.kind === "ordered_synthetic_v2") {
       if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart", "producerSession", "consumers",
@@ -83,8 +84,8 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         throw new Error("Invalid ordered source allocation");
       }
       const { kind, registrationRef, groupStart, producerSession, consumers, maxEntries, maxAgeMs, sourceBudgetBytes } = admission;
-      if (kind === "ordered_synthetic_v2" && (quotaBytes > OUTCOME_ROOT_LIMIT ||
-          initialCheckpoint.state.byteLength > OUTCOME_CHECKPOINT_LIMIT || initialCheckpoint.variableRevision !== "0" ||
+      if (kind === "ordered_synthetic_v2" && (initialCheckpoint.state.byteLength > OUTCOME_CHECKPOINT_LIMIT ||
+          !fitsOutcomeBootstrapQuota(root, quotaBytes, initialBootstrapByteLength(bootstrapEvidence)) || initialCheckpoint.variableRevision !== "0" ||
           !/^(0|[1-9][0-9]{0,15})$/.test(source.provenance.activation.graphRevision) ||
           String(Number(source.provenance.activation.graphRevision)) !== source.provenance.activation.graphRevision ||
           !Number.isSafeInteger(Number(source.provenance.activation.graphRevision)))) {
@@ -107,7 +108,7 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
       throw new Error("Isolated ownership allocation exceeds manifest");
     }
     tenants.set(tenant, tenantBytes);
-    const scope = { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint },
+    const scope = { root, quotaBytes, evidence: bootstrapEvidence,
       ...(registration && { admission: registration }) };
     if (registration?.kind === "ordered_synthetic_v2") {
       Object.freeze(source.provenance.activation);

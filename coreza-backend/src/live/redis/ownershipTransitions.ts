@@ -31,7 +31,7 @@ export const EMPTY_OUTCOME_LEDGER = '[]';
 
 /** Conservative budget of the current helpers, before reducer, startup or new C-only work. */
 export function outcomeBudgetMs(financial: boolean): number {
-  const verifyStages = 4;
+  const verifyStages = 2; // Target inspection pipeline and its ACL pipeline.
   const completionStages = 2 * verifyStages + 4; // ACL, mutation, WAITAOF and exact readback.
   const noEffect = ADMISSION_LEASE_BUDGET_MS + 2 * OWNERSHIP_QUEUE_MS + completionStages * COMMAND_MS;
   return financial ? noEffect + 3 * OWNERSHIP_QUEUE_MS + 2 * ADMISSION_WORK_MS + CONSUMPTION_WORK_MS : noEffect;
@@ -297,10 +297,10 @@ export const readOwnershipScript = common + readRoot;
 const outcomeFields = [...fields, "ledger"];
 const outcomeLimits = [1, inlineRecordByteLimit(OUTCOME_CHECKPOINT_LIMIT), EMPTY_OUTCOME_STATE.length, 1, 16, 7,
   EMPTY_OUTCOME_LEDGER.length];
-export function fitsOutcomeBootstrapQuota(root: string, quota: number, bootstrap: Buffer): boolean {
-  const used = outcomeFields.reduce((total, name, i) => total + name.length + (i === 1 ? bootstrap.length : outcomeLimits[i]),
+export function fitsOutcomeBootstrapQuota(root: string, quota: number, bootstrapBytes: number): boolean {
+  const used = outcomeFields.reduce((total, name, i) => total + name.length + (i === 1 ? bootstrapBytes : outcomeLimits[i]),
     Buffer.byteLength(root));
-  return bootstrap.length > 0 && bootstrap.length <= outcomeLimits[1] && quota <= OUTCOME_ROOT_LIMIT && used <= quota - RECOVERY_RESERVE;
+  return bootstrapBytes > 0 && bootstrapBytes <= outcomeLimits[1] && quota <= OUTCOME_ROOT_LIMIT && used <= quota - RECOVERY_RESERVE;
 }
 
 const initialOutcomeRoot = common + `

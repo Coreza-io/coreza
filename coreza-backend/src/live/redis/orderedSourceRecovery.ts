@@ -169,15 +169,29 @@ export const sourceScripts = {
       or cjson.decode(ARGV[1]).lifecycle ~= 'publishing' or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
-  retire: controlProof + sourceRoot + `
+  retire: controlProof + coverageProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
-    local state = cjson.decode(ARGV[1]).lifecycle
-    if (state ~= 'paused' and state ~= 'ready' and state ~= 'reserved') or not withinSourceDeadline() then return 'conflict' end
+    local prior = cjson.decode(ARGV[1])
+    local state = prior.lifecycle
+    if state ~= 'paused' and state ~= 'ready' and state ~= 'reserved' then return 'conflict' end
+    if prior.version == 2 then
+      if prior.stream ~= KEYS[2] or prior.producerFence ~= '0' or state == 'paused' then return 'conflict' end
+      if state ~= 'reserved' or redis.call('EXISTS', KEYS[2]) ~= 0 then
+        local rows = sourceCoverage(KEYS[2], prior)
+        if not rows or #rows ~= 0 then return 'conflict' end
+      end
+    end
+    if not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   inspect: controlProof + coverageProof + `
     if not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
-    local rows, pending, disposed, delivered = sourceCoverage(KEYS[2], cjson.decode(ARGV[1]))
+    local record = cjson.decode(ARGV[1])
+    if record.version == 2 and record.stream == KEYS[2] and record.lifecycle == 'retired'
+      and record.revision == '2' and record.producerFence == '0' and redis.call('EXISTS', KEYS[2]) == 0 then
+      return {'', '', '', '', 0}
+    end
+    local rows, pending, disposed, delivered = sourceCoverage(KEYS[2], record)
     -- This reader has no activation ledger receipt proof for a disposed prefix.
     if not rows or disposed ~= 0 then return 'gap' end
     return {pending[1] and pending[1][1] or '', rows[delivered+1] and rows[delivered+1][1] or '',

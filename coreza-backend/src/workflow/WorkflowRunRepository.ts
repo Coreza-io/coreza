@@ -10,7 +10,7 @@ import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { WorkflowExecutionResult } from "../engine/types";
 import { deriveEventIdentity, hasExactFields, parseRedisEntryId } from "../live/eventIdentity";
 import type { DeliveryLocator } from "../live/eventLedger";
-import { isSourceBinding, protectedHistorySourceDigest } from "../live/protectedDelivery";
+import { copySourceBinding, isSourceBinding, protectedHistorySourceDigest, sameSourceBinding } from "../live/protectedDelivery";
 import { readProtectedJson } from "../live/protectedJson";
 import { readVerifiedInlineArtifact } from "../live/redis/inlineRecords";
 import { encodeRecord } from "../live/redis/recordBytes";
@@ -28,25 +28,27 @@ const PROTECTED_FULL_FIELDS = ["version", "tenantId", "workflowId", "activationI
   "sourceDigest", "entryId", "eventId", "runId", "status", "startedAt", "completedAt", "result", "errorMessage",
   "variableRevision", "nodes", "edges", "nodeClusters"] as const;
 
-type ProtectedPublication = "verified" | "absent" | "conflict" | "ineligible" | "unconfirmed";
+type ProtectedPublication = "verified" | "conflict" | "ineligible" | "unconfirmed";
 
 export class WorkflowRunRepository {
   /** Reads committed evidence before SQL. Publication does not mutate the Redis ledger. */
-  async publishProtectedLiveHistory(authority: IsolatedRedisOwnershipAuthority, delivery: DeliveryLocator): Promise<ProtectedPublication> {
+  async publishProtectedLiveHistory(authority: IsolatedRedisOwnershipAuthority, delivery: DeliveryLocator,
+    mode: "publish" | "verify" = "publish"): Promise<ProtectedPublication> {
     const entryId = parseRedisEntryId(delivery.entryId);
     if (!entryId || !isSourceBinding(delivery.source)) return "ineligible";
-    const sourceDigest = protectedHistorySourceDigest(delivery.source);
-    const { provenance } = delivery.source;
+    const source = copySourceBinding(delivery.source);
+    const sourceDigest = protectedHistorySourceDigest(source);
+    const { provenance } = source;
     const { tenantId, workflowId, reportingActivationId, workflowVersionId } = provenance.activation;
     const { eventId, runId } = deriveEventIdentity(provenance, entryId);
     let record;
     try {
       const { readIsolatedCommittedDelivery } = await import("../live/redis/redisOwnershipAuthority");
-      record = await readIsolatedCommittedDelivery(authority, delivery);
+      record = await readIsolatedCommittedDelivery(authority, { source, entryId });
     } catch { return "unconfirmed"; }
     const obligation = record?.outcome.fullHistory;
     if (!record || obligation?.kind !== "pending") return "ineligible";
-    if (record.claim.delivery.entryId !== entryId || protectedHistorySourceDigest(record.claim.delivery.source) !== sourceDigest ||
+    if (record.claim.delivery.entryId !== entryId || !sameSourceBinding(record.claim.delivery.source, source) ||
         record.claim.identity.eventId !== eventId || record.claim.identity.runId !== runId) return "conflict";
     const artifact = readVerifiedInlineArtifact(obligation.payload, PROTECTED_FULL_VERSION, MAX_PROTECTED_FULL_BYTES);
     const history = obligation.history;
@@ -58,20 +60,21 @@ export class WorkflowRunRepository {
         content.version !== PROTECTED_FULL_VERSION || content.tenantId !== tenantId || content.workflowId !== workflowId ||
         content.activationId !== reportingActivationId || content.workflowVersionId !== workflowVersionId ||
         content.sourceDigest !== sourceDigest || content.entryId !== entryId || content.eventId !== eventId ||
-        content.runId !== runId) return "conflict";
+        content.runId !== runId || content.status !== (record.outcome.status === "succeeded" ? "success" : "failed") ||
+        content.variableRevision !== record.outcome.checkpoint.variableRevision) return "conflict";
     const args = {
       p_user_id: tenantId, p_workflow_id: workflowId, p_activation_id: reportingActivationId,
       p_version_id: workflowVersionId, p_source_digest: sourceDigest, p_run_id: runId, p_event_id: eventId,
       p_digest: history.digest, p_full: full.bytes.toString("utf8"),
     };
-    // If the insert reply is lost, ask SQL to compare the exact existing row without inserting again.
-    for (const verifyOnly of [false, true]) {
+    // Recovery can compare the exact existing row without issuing an insert.
+    for (const verifyOnly of mode === "verify" ? [true] : [false, true]) {
       try {
         const { data, error } = await supabase.rpc("publish_protected_live_history", { ...args, p_verify_only: verifyOnly })
           .abortSignal(AbortSignal.timeout(5_000));
         if (error) continue;
         if (data === "verified" || data === "conflict" || data === "ineligible") return data;
-        if (data === "absent") return verifyOnly ? "unconfirmed" : "absent";
+        if (data === "absent" && verifyOnly) return "unconfirmed";
       } catch {
         // Unavailable or ambiguous SQL responses leave the Redis obligation pending.
       }

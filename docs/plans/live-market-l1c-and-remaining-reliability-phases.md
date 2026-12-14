@@ -537,3 +537,49 @@ Reviewed both attached plans against dev `88c6932d` and PR head `ff95214d`. The 
 | SQL readiness could accept drift that the installer already rejected. | Check protected column definitions, trigger functions, partial index predicates and TRUNCATE grants at the runtime readiness boundary. |
 
 H1/H2 and M1/M2 remain implemented at source level. Full C1 requires a bounded no-effect completion path, a nonempty ledger, checkpoint restore and a confirmed ACK transition. The separate financial time contract, the R4 durable ACK predicate for receipt/cleanup/retention mutations, and RunSync integration remain open. The review left publisher grants and protected execution gated. The previous interrupted-bootstrap fixture still describes the old manifest. No tests, compiler checks, builds, migrations, Redis/SQL operations or broker requests were run. Migration replay, concurrent routing, deadline behavior and Redis ACL/durability remain unverified.
+
+## 21. Remaining fixes and legacy removal review
+
+[Follow-up plan](live-market-l1c-remaining-fixes-and-legacy-removal.md) reviewed against [PR #1093](https://github.com/Coreza-io/coreza/pull/1093) starting at `cfef90ccfc8b664fbfbbdec5607985e99551a960` and `dev` at `88c6932df010f7bed82a2a91032b61810671819d`. Protected readiness remains false. The cutover and removal depend on a complete replacement for every supported activation, including paper broker configurations on the streaming route.
+
+### P0 caller inventory
+
+| Boundary | Current caller and ownership | Cutover disposition |
+|---|---|---|
+| Activation | `routes/workflow.ts` calls `WorkflowLifecycleService.setActivationState`. `LiveStrategiesRepository.claim` calls `claim_reporting_activation`. Scheduling and webhooks have separate trigger handling in the lifecycle service. The protected claim entry point uses the independent reporting journal and the shared SQL activation transaction. | Retire the ordinary live claim entry point only after all activation callers move. Keep the protected claim, lock order, pinned graph and immutable marker/link guards. |
+| Streaming start and restart | `StreamingLifecycleAdapter.activateStreaming` registers through `RegistrationService`, then calls `BullMQJobQueue.startWorkflowRunner`. `WorkflowRunnerManager.startRunner` owns runner reuse/replacement and is the only production constructor of `WorkflowRunner`. `WorkflowRunner` owns legacy consumer-group creation, reclaim, polling, event execution, Redis history and `ack`. | Retire the legacy streaming execution and ACK after protected cutover. The same lifecycle can register a paper broker environment. Preserve supported paper traffic and shared execution services. |
+| Stop and cleanup | `WorkflowLifecycleService` deactivation/deletion calls streaming stop and cleanup. `StreamingLifecycleAdapter` delegates runner stop and drains fills. `BullMQJobQueue` cancellation and `GracefulShutdownHandler` reach the same manager. | Keep the shared lifecycle and teardown boundaries. Replace live-specific stop only after protected drain, fencing and evidence retention are available. |
+| Scheduled, webhook and recovery execution | `scheduledWorkflowWorker` and `WebhookService` resolve the active execution graph before their normal workflow job. `WorkflowRecoveryService.requeue` checks the current activation before creating its manual retry job. Direct backtest recovery uses separate SQL/lease handling. | Preserve non-live job execution and recovery. Move only protected/live routes once the replacement can resolve the same bound activation and preserve interruption behavior. |
+| Ingress | `MarketControlHandler` dispatches registration/unregistration. `MarketDataSubscriber` restores registrations, guards ownership with `WorkflowCache`, then appends to the legacy strategy stream or serves manual listeners. `orderedSourcePublisher` and `ordered-source.cjs` own isolated publisher proof and structural stream coverage. | Replace live registration/append only after the protected publisher and reader are ready. Preserve shared data subscriptions, manual listeners and version 1 qualification dependencies. |
+| Authority and reporting | `RedisOwnershipAuthority` is the scoped façade over `DurableOwnershipWriter`. `WorkflowRunRepository.publishProtectedLiveHistory` uses the protected FULL RPC. `RunSyncService.syncPendingRuns` still consumes the legacy cache registry. `FillSyncWorker` separately consumes order updates. | Add C receipts and worker inventory before narrowing legacy sync. Preserve backtest/history readers, financial reconciliation, applied migrations and installer lineage. |
+
+The source cutover order is protected admission, outcome and ACK, then reporting/retention, then start/restart and stop/recovery. Publisher/runner routes and unused flags can be removed after callers move. Review any obsolete SQL grants last in a forward migration. No removal or rollout is eligible at this revision.
+
+### P1 and P5 deadline accounting
+
+| Phase | Remaining conservative allowance |
+|---|---:|
+| Admission queue and job watchdog | 1 s + 10 s |
+| Consume queue and job watchdog, including clock allowance | 1 s + 6 s + 0.25 s |
+| Completion queue | 1 s |
+| Prewrite verification on writer and reader in parallel | 6 s for the inspection and ACL pipelines. The inspection obtains the exact directory and principal on each connection. Local filesystem checks are additional. |
+| Scoped mutation ACL, exact CAS EVAL, same-socket WAITAOF, exact readback | 12 s in total at current command limits. The 1.5 s fsync window is inside its command. |
+| Postwrite verification on both connections | 6 s plus local filesystem work |
+| No-effect subtotal before completion journal work and reducer/capture | **43.25 s** |
+| One synthetic financial action | 29 s additional for intent, dispatch authorization, consumption and their queues. The subtotal is **72.25 s** before any additional final financial proof or retries. |
+
+The existing execution and producer grant is 30 s. The writer now makes two fewer Redis round trips per verification, with exact directory/principal checks in its existing inspection pipeline. These allowances provide no latency measurement. The remaining contract needs a genuine C completion writer with a trusted watchdog and final Redis/local deadline, exact source/root/owner proof and confirmation. Financial enrollment also still requires the existing nine-slot financial proof and its 17.25 s Lua margin ceiling to be reconciled with schema 4. Both protected modes reject before issuing execution, reservation or dispatch authority for schema 4. The later ACK, reporting and retention windows are independent of the execution grant.
+
+### Static implementation status
+
+| Plan phase | Result |
+|---|---|
+| P0 / P9 | Traced the call graph and current runtime boundaries above. Reviewed root instructions, the storage decision, the consolidated and R1–R4 plans and existing test contracts. No installer or indicator behavior was edited. |
+| P1 / P5 | Removed redundant target verification requests with exact scope validation preserved. Completion for no-effect and synthetic financial modes remains gated. |
+| P2 | Version 2 enrollment preflights the exact encoded bootstrap length, including base64 and the reserved bytes, before the SQL reporting claim is eligible. Actual writer size validation remains in place. Nonempty records, retained-capacity proof and supported checkpoint restore remain open. |
+| P3 / P4 | Durable outcome, reducer integration, ACK, recovery and retained receipts remain open. The existing empty root cannot authorize an event. |
+| P6 | The existing FULL SQL entry accepts verification-only recovery and keeps an absent readback unconfirmed. Before SQL it checks the exact committed source, result status and checkpoint variable revision. RunSync inventory, confirmed Redis receipt and the all-record mutation predicate remain open. |
+| P7 | Empty version 2 retirement requires matching source journal/bootstrap evidence, exact root and control, and unused source coverage in Lua and during confirmed readback. Retirement can seal a reserved source before group creation. FULL cleanup and trim remain open. |
+| P8 | Streaming startup carries the resolved activation ID through the stream group, registration and runner. Full inactive composition, single-path cutover and legacy removal remain open. |
+
+Applied repository skills `software-architecture-analysis`, `software-architecture`, `planning-and-task-breakdown`, `redis-core`, `accelint-ts-best-practices`, `code-review-and-quality`, and Karpathy guidance in `AGENTS.md`. Verification was source and Git diff review only. No tests or fixtures were added or run. Compiler/build, migration replay, Redis ACL/durability and deadline behavior, SQL concurrency, provider behavior and runtime parity remain unverified. The existing interrupted-bootstrap fixture still reflects the old manifest. The qualification and later phases in §§9–13 remain pending.

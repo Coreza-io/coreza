@@ -192,6 +192,11 @@ export type RecoveryBlock = Readonly<{
 export type PersistedRecoveryBlock = RecoveryBlock & Readonly<{
   blockId: string;
   recordedAtMs: number;
+  quarantine?: Readonly<{
+    version: 1;
+    reason: InvalidDelivery;
+    raw: Readonly<{ byteLength: number; sha256: string }> | null;
+  }>;
 }>;
 
 export type ActivationState = Readonly<{

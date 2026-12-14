@@ -1,0 +1,170 @@
+import { CONTROL_BYTES, MAX_BYTES, controlProof, coverageProof, orderedSourceKeys,
+  type OrderedEnrollment, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { compareRedisEntryIds, hasExactFields, parseRedisEntryId } from "../eventIdentity";
+import type { ActivationState, RedisEntryId, SourceRetention } from "../eventLedger";
+import type { RegisteredScope } from "./isolatedOwnershipJournal";
+
+export type OrderedScope = RegisteredScope & { admission: OrderedEnrollment };
+export type OrderedProof = Readonly<{ control: string; bytes: string; live?: () => boolean }>;
+export type SourceGap = NonNullable<SourceControl["gap"]>["reason"];
+
+export function orderedScope(scope: RegisteredScope): scope is OrderedScope {
+  return scope.admission?.kind === "ordered_synthetic_v1";
+}
+
+export function controlRecord(scope: OrderedScope, manifest: string, reservation: string): SourceControl {
+  const { provenance, authority } = scope.evidence.source;
+  const enrollment = scope.admission;
+  return { version: 1, manifest, reservation, registration: enrollment.registrationRef,
+    stream: provenance.streamKey, group: provenance.consumerGroup, generation: provenance.generation,
+    epoch: authority.epoch, database: authority.database, maxEntries: enrollment.maxEntries, maxAgeMs: enrollment.maxAgeMs,
+    consumers: enrollment.consumers, producerSession: enrollment.producerSession,
+    revision: "1", lifecycle: "reserved", producerFence: "0", expiresAtMs: 0, gap: null };
+}
+
+export function decodeControl(raw: string, base: SourceControl): SourceControl | null {
+  if (!raw.length || Buffer.byteLength(raw) > CONTROL_BYTES) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!hasExactFields(value, Object.keys(base))) return null;
+    const { lifecycle, revision, producerFence, expiresAtMs, gap } = value;
+    if ((lifecycle !== "reserved" && lifecycle !== "ready" && lifecycle !== "publishing" &&
+        lifecycle !== "paused" && lifecycle !== "retired") ||
+        (revision !== "1" && revision !== "2" && revision !== "3" && revision !== "4" && revision !== "5") ||
+        (producerFence !== "0" && producerFence !== "1") ||
+        typeof expiresAtMs !== "number" || !Number.isSafeInteger(expiresAtMs) || expiresAtMs < 0) return null;
+    let evidence: SourceControl["gap"] = null;
+    if (gap !== null) {
+      if (!hasExactFields(gap, ["reason", "recordedAtMs", "entryId"]) ||
+          (gap.reason !== "capacity" && gap.reason !== "age" && gap.reason !== "gap" && gap.reason !== "uncertain") ||
+          typeof gap.recordedAtMs !== "number" || !Number.isSafeInteger(gap.recordedAtMs) || gap.recordedAtMs <= 0 ||
+          (gap.entryId !== null && !parseRedisEntryId(gap.entryId))) return null;
+      evidence = { reason: gap.reason, recordedAtMs: gap.recordedAtMs, entryId: parseRedisEntryId(gap.entryId) };
+    }
+    const record: SourceControl = { ...base, lifecycle, revision, producerFence, expiresAtMs, gap: evidence };
+    const initial = (lifecycle === "reserved" && revision === "1") || (lifecycle === "ready" && revision === "2");
+    const granted = lifecycle === "publishing" && revision === "3" && producerFence === "1" && expiresAtMs > 0 && gap === null;
+    const stopped = (lifecycle === "paused" && revision === "4" && producerFence === "1" && gap !== null) ||
+      (lifecycle === "retired" && ((revision === "5" && producerFence === "1" && gap !== null) ||
+       (revision === "3" && producerFence === "0" && gap === null)));
+    if (!(initial && producerFence === "0" && expiresAtMs === 0 && gap === null) && !granted &&
+        !(stopped && expiresAtMs === 0)) return null;
+    return JSON.stringify(record) === raw ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+export function sourceKeys(scope: OrderedScope) {
+  return orderedSourceKeys(scope.root, scope.evidence.source.provenance.generation);
+}
+
+export type Coverage = Readonly<{
+  oldestPending: RedisEntryId | null;
+  oldestUnread: RedisEntryId | null;
+  pendingConsumer: string | null;
+  count: number;
+  oldest: RedisEntryId | null;
+}>;
+
+export function decodeCoverage(reply: unknown): Coverage | null {
+  if (!Array.isArray(reply) || reply.length !== 5 || !Number.isSafeInteger(reply[4]) || reply[4] < 0) return null;
+  const [pending, unread, consumer, first, count] = reply;
+  const oldestPending = parseRedisEntryId(pending);
+  const oldestUnread = parseRedisEntryId(unread);
+  const oldest = parseRedisEntryId(first);
+  if ((!oldestPending && pending !== "") || (!oldestUnread && unread !== "") ||
+      (!oldest && first !== "") || typeof consumer !== "string" || !!consumer !== !!oldestPending ||
+      (oldestPending && oldestPending !== oldest) || (!oldestPending && oldest !== oldestUnread) ||
+      (oldestPending && oldestUnread && compareRedisEntryIds(oldestPending, oldestUnread) >= 0)) return null;
+  return { oldestPending, oldestUnread, pendingConsumer: consumer || null, oldest, count };
+}
+
+export function retention(state: ActivationState, coverage: Coverage, capacity: number, possibleGap: RedisEntryId | null) {
+  const references = [state.oldestUnresolved?.entryId, state.recoveryBlock?.blockingDelivery?.entryId, possibleGap]
+    .filter((id): id is RedisEntryId => id != null).sort(compareRedisEntryIds);
+  const oldestRecoveryReference = references[0] ?? null;
+  const assessment: SourceRetention = { source: state.source, oldestPending: coverage.oldestPending,
+    oldestUnread: coverage.oldestUnread, oldestRecoveryReference, trimBefore: null };
+  const candidate = [coverage.oldestPending, coverage.oldestUnread, oldestRecoveryReference]
+    .filter((id): id is RedisEntryId => id !== null).sort(compareRedisEntryIds)[0] ?? null;
+  return { assessment, candidate, count: coverage.count, payloadByteCeiling: coverage.count * MAX_BYTES,
+    atCapacity: coverage.count >= capacity };
+}
+
+const readControl = `
+local kind = redis.call('TYPE', KEYS[3]).ok
+if kind == 'none' then return '' end
+if kind ~= 'string' or redis.call('PTTL', KEYS[3]) ~= -1
+  or redis.call('STRLEN', KEYS[3]) > ${CONTROL_BYTES} then return false end
+return redis.call('GET', KEYS[3])
+`;
+
+const sourceRoot = `
+local function bootstrapMatches()
+  return redis.call('TYPE', KEYS[1]).ok == 'hash' and redis.call('PTTL', KEYS[1]) == -1
+    and redis.call('HSTRLEN', KEYS[1], 'bootstrap') == #ARGV[3]
+    and redis.call('HMGET', KEYS[1], 'bootstrap')[1] == ARGV[3]
+    and redis.call('HSTRLEN', KEYS[1], 'state') == #ARGV[4]
+    and redis.call('HMGET', KEYS[1], 'state')[1] == ARGV[4]
+end
+`;
+
+export const sourceScripts = {
+  absent: "return redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3])",
+  control: readControl,
+  reserve: sourceRoot + `
+    if not bootstrapMatches() or redis.call('EXISTS', KEYS[2], KEYS[3]) ~= 0 then return 'conflict' end
+    return redis.call('SET', KEYS[3], ARGV[2], 'NX').ok
+  `,
+  initialize: controlProof + sourceRoot + `
+    if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1])
+      or redis.call('EXISTS', KEYS[2]) ~= 0 then return 'conflict' end
+    local record = cjson.decode(ARGV[1])
+    if record.lifecycle ~= 'reserved' or record.stream ~= KEYS[2] then return 'conflict' end
+    return redis.call('XGROUP', 'CREATE', KEYS[2], record.group, '0-0', 'MKSTREAM').ok
+  `,
+  ready: controlProof + coverageProof + sourceRoot + `
+    if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
+    local prior = cjson.decode(ARGV[1])
+    if prior.lifecycle ~= 'reserved' or prior.stream ~= KEYS[2] then return 'conflict' end
+    local rows = sourceCoverage(KEYS[2], prior)
+    if not rows or #rows ~= 0 then return 'conflict' end
+    return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
+  `,
+  grant: controlProof + coverageProof + sourceRoot + `
+    if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
+    local prior = cjson.decode(ARGV[1])
+    if prior.lifecycle ~= 'ready' or prior.producerFence ~= '0' or prior.stream ~= KEYS[2] then return 'conflict' end
+    local rows = sourceCoverage(KEYS[2], prior)
+    local next = cjson.decode(ARGV[2])
+    local now = sourceTime()
+    if not rows or #rows ~= 0 or next.expiresAtMs <= now or next.expiresAtMs - now > 30000 then return 'conflict' end
+    return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
+  `,
+  pause: controlProof + `
+    if not controlMatches(KEYS[3], ARGV[1]) or cjson.decode(ARGV[1]).lifecycle ~= 'publishing' then return 'conflict' end
+    return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
+  `,
+  retire: controlProof + sourceRoot + `
+    if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
+    local state = cjson.decode(ARGV[1]).lifecycle
+    if state ~= 'paused' and state ~= 'ready' then return 'conflict' end
+    return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
+  `,
+  inspect: controlProof + coverageProof + `
+    if not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
+    local rows, pending = sourceCoverage(KEYS[2], cjson.decode(ARGV[1]))
+    if not rows then return 'gap' end
+    return {pending[1] and pending[1][1] or '', rows[#pending+1] and rows[#pending+1][1] or '',
+      pending[1] and pending[1][2] or '', rows[1] and rows[1][1] or '', #rows}
+  `,
+  eligible: controlProof + "return publishing(KEYS[3], KEYS[2], ARGV[1]) and 1 or 0",
+  blockedRaw: controlProof + coverageProof + `
+    if not controlMatches(KEYS[3], ARGV[1]) then return false end
+    local rows, pending = sourceCoverage(KEYS[2], cjson.decode(ARGV[1]))
+    if not rows or #pending == 0 or pending[1][1] ~= ARGV[2] then return false end
+    return {orderedRaw(rows[1][2]) or ''}
+  `,
+  time: controlProof + "return sourceTime()",
+} as const;

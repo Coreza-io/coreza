@@ -1,3 +1,4 @@
+import { controlProof, coverageProof } from "../../../market-stream-service/ordered-source.cjs";
 import {
   ADMISSION_FIELD, claimIndex, MAX_ADMISSION_BYTES, MAX_CLAIM_BYTES, MAX_CLAIM_REF_BYTES, MIN_CLAIM_REF_BYTES,
 } from "./admissionClaim";
@@ -86,7 +87,7 @@ local function loadRoot()
   end
   if used > quota then return false end
   local row = redis.call('HMGET', key, unpack(names))
-  if row[1] ~= (count == 6 and '1' or '2') or (count == 9 and row[9] ~= names[8])
+  if (count == 6 and row[1] ~= '1' and row[1] ~= '3') or (count == 9 and row[1] ~= '2') or (count == 9 and row[9] ~= names[8])
     or not positive(row[5], 16, '9007199254740991') or row[6] ~= tostring(used) then return false end
   return row
 end
@@ -131,6 +132,105 @@ local function firstPending(stream, group, consumer, entry)
 end
 `;
 
+const orderedProof = controlProof + coverageProof + `
+local function orderedPending(stream, control, expected, group, consumer, entry)
+  if not controlMatches(control, expected) then return nil, 'source_changed' end
+  local source = publishing(control, stream, expected)
+  if not source then return nil, 'ineligible' end
+  if source.group ~= group or not enrolledConsumer(source, consumer) then return nil end
+  local rows, pending = sourceCoverage(stream, source)
+  if not rows then return nil end
+  if #pending == 0 or pending[1][1] ~= entry or pending[1][2] ~= consumer then return nil, 'ineligible' end
+  local now = sourceTime()
+  if now >= source.expiresAtMs or aged(entry, now, source.maxAgeMs) then return nil, 'ineligible' end
+  return orderedRaw(rows[1][2])
+end
+`;
+
+export const readOrderedAdmissionScript = common + orderedProof + `
+local raw, result = orderedPending(KEYS[2], KEYS[3], ARGV[5], ARGV[2], ARGV[3], ARGV[4])
+if raw then return {raw} end
+return result or false
+`;
+
+const orderedReader = common + orderedProof + `
+local function readerEligibility(recovery)
+  local row = loadRoot()
+  if not row or row[3] ~= ARGV[2] then return nil, 'conflict' end
+  local record = cjson.decode(row[3])
+  local state = record.state
+  local now = sourceTime()
+  if state.ownership == cjson.null or state.ownership.kind ~= 'held'
+    or state.ownership.lease.expiresAtMs <= now or state.oldestUnresolved ~= cjson.null then return nil, 'inactive' end
+  local source
+  if recovery then
+    if state.lifecycle ~= 'recovery_required' or state.ownership.lease.status ~= 'draining'
+      or state.recoveryBlock == cjson.null or not controlMatches(KEYS[3], ARGV[3]) then return nil, 'inactive' end
+    source = cjson.decode(ARGV[3])
+    if source.stream ~= KEYS[2] or source.lifecycle == 'reserved' then return nil, 'inactive' end
+  else
+    if state.lifecycle ~= 'running' or state.ownership.lease.status ~= 'active'
+      or state.recoveryBlock ~= cjson.null then return nil, 'inactive' end
+    source = publishing(KEYS[3], KEYS[2], ARGV[3])
+  end
+  if not source or state.source.provenance.streamKey ~= KEYS[2]
+    or state.source.provenance.consumerGroup ~= source.group or not enrolledConsumer(source, ARGV[4])
+    then return nil, 'inactive' end
+  local rows, pending = sourceCoverage(KEYS[2], source)
+  if not rows then return nil, 'gap' end
+  now = sourceTime()
+  if state.ownership.lease.expiresAtMs <= now or (not recovery and source.expiresAtMs <= now) then return nil, 'inactive' end
+  if not recovery and #rows > 0 and aged(rows[1][1], now, source.maxAgeMs) then return nil, 'age' end
+  return source, rows, pending
+end
+`;
+
+function reclaimPending(recovery: boolean): string {
+  return `
+    local source, rows, pending = readerEligibility(${recovery})
+    if not source then return rows end
+    if #pending == 0 or pending[1][2] == ARGV[4] then return 'waiting' end
+    return {'reclaimed', redis.call('XAUTOCLAIM', KEYS[2], source.group, ARGV[4], 1000, ARGV[5], 'COUNT', 10)}
+  `;
+}
+
+function confirmPending(recovery: boolean): string {
+  return `
+    local source, rows, pending = readerEligibility(${recovery})
+    if not source then return false end
+    local consumers = {}
+    for _, item in ipairs(pending) do consumers[item[1]] = item[2] end
+    local count = tonumber(ARGV[5])
+    for i = 1, count do
+      local id, raw = ARGV[4 + i * 2], ARGV[5 + i * 2]
+      if consumers[id] ~= ARGV[4] then return false end
+      local row = redis.call('XRANGE', KEYS[2], id, id, 'COUNT', 1)
+      if #row ~= 1 or (orderedRaw(row[1][2]) or '') ~= raw then return false end
+    end
+    return 1
+  `;
+}
+
+export const orderedReaderScripts = {
+  oldest: orderedReader + `
+    local source, rows, pending = readerEligibility()
+    if not source then return rows end
+    if #pending == 0 or pending[1][2] ~= ARGV[4] then return 'waiting' end
+    return {'oldest', rows[1][1], orderedRaw(rows[1][2]) or false}
+  `,
+  fresh: orderedReader + `
+    local source, rows, pending = readerEligibility()
+    if not source then return rows end
+    if #pending ~= 0 or #rows == 0 then return 'waiting' end
+    return {'read', redis.call('XREADGROUP', 'GROUP', source.group, ARGV[4], 'COUNT', 1, 'STREAMS', KEYS[2], '>'), rows[1][1]}
+  `,
+  reclaim: orderedReader + reclaimPending(false),
+  recoverPending: orderedReader + reclaimPending(true),
+  confirm: orderedReader + confirmPending(false),
+  confirmRecovery: orderedReader + confirmPending(true),
+
+} as const;
+
 export const readAdmissionStreamScript = common + streamProof + `
 local raw, result = firstPending(KEYS[2], ARGV[2], ARGV[3], ARGV[4])
 if raw then return {raw} end
@@ -149,6 +249,11 @@ return {time, unpack(row)}
 export const readOwnershipScript = common + readRoot;
 export const readConfirmedAdmissionScript = common + streamProof + `
 local raw = firstPending(KEYS[2], ARGV[2], ARGV[3], ARGV[4])
+if not raw or raw ~= ARGV[5] then return false end
+` + readRoot;
+
+export const readConfirmedOrderedAdmissionScript = common + orderedProof + `
+local raw = orderedPending(KEYS[2], KEYS[3], ARGV[6], ARGV[2], ARGV[3], ARGV[4])
 if not raw or raw ~= ARGV[5] then return false end
 ` + readRoot;
 
@@ -187,17 +292,23 @@ local next = nextRecord.state
 local null = cjson.null
 local recovery = false
 local clockMs = string.format('%.0f', now)
-local nextVersion = op == 'admit' and 2 or (row and tonumber(row[1]) or 1)
+local nextVersion = op == 'admit' and 2 or (op == 'quarantine' and 3 or (row and tonumber(row[1]) or 1))
 if nextRecord.version ~= nextVersion or not positive(next.revision, 32)
   or next.progress.appliedThrough ~= null or next.checkpoint.appliedThrough ~= null then return 'uncertain' end
-if nextVersion == 1 and (next.progress.admittedOrDisposedThrough ~= null or next.oldestUnresolved ~= null) then
+if nextVersion ~= 2 and (next.progress.admittedOrDisposedThrough ~= null or next.oldestUnresolved ~= null) then
   return 'uncertain'
 end
 local claimField, eventField
 if op == 'admit' or op == 'admissionBlock' then
   local source = next.source.provenance
   if source.streamKey ~= KEYS[2] or source.consumerGroup ~= ARGV[18] then return 'uncertain' end
-  local raw = firstPending(KEYS[2], ARGV[18], ARGV[19], ARGV[20])
+  local raw, disposition
+  if #KEYS == 3 then
+    raw, disposition = orderedPending(KEYS[2], KEYS[3], ARGV[22], ARGV[18], ARGV[19], ARGV[20])
+    if disposition == 'ineligible' or disposition == 'source_changed' then return 'rejected' end
+  else
+    raw = firstPending(KEYS[2], ARGV[18], ARGV[19], ARGV[20])
+  end
   if not raw or raw ~= ARGV[21] then return 'uncertain' end
 end
 
@@ -218,7 +329,7 @@ else
     or nextRecord.claimDigest ~= previous.claimDigest) then return 'uncertain' end
   local blocked = old.recoveryBlock ~= null
   local firstRecoveryBlock = (op == 'recoverAcquire' or (op == 'acquire' and hasClaim)) and not blocked
-  if op ~= 'mark' and op ~= 'admissionBlock' and not firstRecoveryBlock and not same(old.recoveryBlock, next.recoveryBlock) then return 'uncertain' end
+  if op ~= 'mark' and op ~= 'admissionBlock' and op ~= 'quarantine' and not firstRecoveryBlock and not same(old.recoveryBlock, next.recoveryBlock) then return 'uncertain' end
   local prior = old.ownership
   local lease = prior ~= null and prior.kind == 'held' and prior.lease or nil
   local held = next.ownership ~= null and next.ownership.kind == 'held' and next.ownership.lease or nil
@@ -303,27 +414,38 @@ else
           or claim.ownerId ~= ownerId or claim.fence ~= lease.fence or claim.revision ~= next.revision
           or claim.admittedAtMs ~= sample or next.progress.admittedOrDisposedThrough ~= id
           or not same(next.oldestUnresolved, delivery) then return 'uncertain' end
-      elseif op == 'mark' or op == 'admissionBlock' then
+      elseif op == 'mark' or op == 'admissionBlock' or op == 'quarantine' then
         if blocked then return 'rejected' end
         if next.recoveryBlock == null or next.recoveryBlock.recordedAtMs ~= sample
           or next.lifecycle ~= 'recovery_required' or not same(next.ownership, prior) then return 'uncertain' end
         local delivery = next.recoveryBlock.blockingDelivery
         if delivery ~= null and not same(delivery.source, old.source) then return 'uncertain' end
+        if op == 'quarantine' then
+          local source = publishing(KEYS[3], KEYS[2], ARGV[22])
+          if hasClaim or row[1] ~= '1' or not source or source.group ~= ARGV[18] or not enrolledConsumer(source, ARGV[19])
+            or old.source.provenance.streamKey ~= KEYS[2] or old.source.provenance.consumerGroup ~= source.group
+            or next.recoveryBlock.reason ~= 'source_gap' or next.recoveryBlock.quarantine == nil
+            or delivery == null or delivery.entryId ~= ARGV[20] then return 'rejected' end
+          local rows, pending = sourceCoverage(KEYS[2], source)
+          if not rows or #pending == 0 or pending[1][1] ~= ARGV[20] or pending[1][2] ~= ARGV[19]
+            or (orderedRaw(rows[1][2]) or '') ~= ARGV[21] then return 'rejected' end
+        end
         if op == 'admissionBlock' and (not hasClaim or not same(delivery, old.oldestUnresolved)
           or delivery.entryId ~= ARGV[20] or (next.recoveryBlock.reason ~= 'identity_conflict'
           and next.recoveryBlock.reason ~= 'interrupted_execution')) then return 'uncertain' end
       end
-      recovery = blocked or op == 'mark' or op == 'admissionBlock'
+      recovery = blocked or op == 'mark' or op == 'admissionBlock' or op == 'quarantine'
     end
   end
 end
-if op == 'admit' or op == 'admissionBlock' then
+if op == 'admit' or op == 'admissionBlock' or op == 'quarantine' then
   -- Recheck expiry and sample freshness after stream proof and record validation.
   local beforeWrite = clock()
   if beforeWrite < now or beforeWrite > 9007199254740991 - ${LEASE_MS} then return 'uncertain' end
   if beforeWrite - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
   local remaining = next.ownership.lease.expiresAtMs - beforeWrite
   if remaining <= 0 then return 'stale' end
+  if #KEYS == 3 and not publishing(KEYS[3], KEYS[2], ARGV[22]) then return 'rejected' end
   if op == 'admit' and remaining < ${ADMISSION_LEASE_BUDGET_MS} then return 'rejected' end
   clockMs = string.format('%.0f', beforeWrite)
 end
@@ -348,6 +470,7 @@ if used > quota then
   return 'rejected'
 end
 if not recovery and used > quota - ${RECOVERY_RESERVE} then return 'rejected' end
+if op == 'acquire' and #KEYS == 3 and not publishing(KEYS[3], KEYS[2], ARGV[18]) then return 'rejected' end
 local result = {'changed', clockMs}
 if op == 'bootstrap' then
   redis.call('HSET', key, 'schema', '1', 'bootstrap', bootstrap, 'state', nextBytes,
@@ -355,6 +478,8 @@ if op == 'bootstrap' then
 elseif op == 'admit' then
   redis.call('HSET', key, 'schema', '2', 'state', nextBytes, 'clockMs', clockMs, 'usedBytes', tostring(used),
     'claimRef', ARGV[16], claimField, ARGV[17], eventField, claimField)
+elseif op == 'quarantine' then
+  redis.call('HSET', key, 'schema', '3', 'state', nextBytes, 'clockMs', clockMs, 'usedBytes', tostring(used))
 elseif op == 'reaffirm' then
   redis.call('HSET', key, 'reaffirm', marker, 'clockMs', clockMs, 'usedBytes', tostring(used))
 else
@@ -363,20 +488,28 @@ end
 return result
 `;
 
-export type OwnershipOperation = "bootstrap" | "acquire" | "recoverAcquire" | "renew" | "renewAdmission" | "drain" | "release" | "mark" | "reaffirm" | "admit" | "admissionBlock";
+export type OwnershipOperation = "bootstrap" | "acquire" | "recoverAcquire" | "renew" | "renewAdmission" | "drain" | "release" | "mark" | "reaffirm" | "admit" | "admissionBlock" | "quarantine" | "acquireOrdered" | "recoverAcquireOrdered";
 
 export const ownershipScripts: Readonly<Record<OwnershipOperation, string>> = {
   bootstrap: "local op = 'bootstrap'\n" + common + transition,
+  acquireOrdered: "local op = 'acquire'\n" + common + orderedProof + `
+    local source = publishing(KEYS[3], KEYS[2], ARGV[18])
+    if not source or not sourceCoverage(KEYS[2], source) then return 'rejected' end
+  ` + transition,
+  recoverAcquireOrdered: "local op = 'recoverAcquire'\n" + common + controlProof + `
+    if not controlMatches(KEYS[3], ARGV[18]) then return 'rejected' end
+  ` + transition,
   acquire: "local op = 'acquire'\n" + common + transition,
   recoverAcquire: "local op = 'recoverAcquire'\n" + common + transition,
   renew: "local op = 'renew'\n" + common + transition,
   renewAdmission: "local op = 'renewAdmission'\n" + common + transition,
   drain: "local op = 'drain'\n" + common + transition,
   release: "local op = 'release'\n" + common + transition,
+  quarantine: "local op = 'quarantine'\n" + common + orderedProof + transition,
   mark: "local op = 'mark'\n" + common + transition,
   reaffirm: "local op = 'reaffirm'\n" + common + transition,
-  admit: "local op = 'admit'\n" + common + streamProof + transition,
-  admissionBlock: "local op = 'admissionBlock'\n" + common + streamProof + transition,
+  admit: "local op = 'admit'\n" + common + streamProof + orderedProof + transition,
+  admissionBlock: "local op = 'admissionBlock'\n" + common + streamProof + orderedProof + transition,
 };
 
 export function readAuthorityTime(bytes: Buffer): number {
@@ -395,7 +528,7 @@ export function decodeOwnershipSnapshot(reply: unknown): OwnershipSnapshot {
   const now = readAuthorityTime(reply[0]);
   const row = reply.slice(1) as Buffer[];
   if (!row.length) return { now, fields: null };
-  const version = row.length === 9 ? "2" : "1";
+  const version = row.length === 9 ? "2" : row[0].equals(Buffer.from("3")) ? "3" : "1";
   const names = row.length === 9 ? claimIndex(row[6]) : null;
   if (row.slice(0, 6).some((field, i) => !field.length || field.length > limits[i]) ||
       !row[0].equals(Buffer.from(version)) || readAuthorityTime(row[4]) > now

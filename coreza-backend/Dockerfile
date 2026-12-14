@@ -13,6 +13,7 @@ RUN npm ci
 # Copy the rest of the source code and build the project
 COPY coreza-backend/tsconfig.json ./
 COPY coreza-backend/src ./src
+COPY coreza-backend/market-stream-service/ordered-source.* ./market-stream-service/
 RUN npm run build
 
 # ---- Production image ----
@@ -30,7 +31,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy the compiled output from the build stage
 COPY --from=build /app/dist ./dist
-COPY coreza-backend/market-stream-service/redis-market.cjs ./market-stream-service/
+COPY coreza-backend/market-stream-service/redis-market.cjs coreza-backend/market-stream-service/ordered-source.cjs ./market-stream-service/
 
 # tsc does not copy CSV assets consumed by the broker data reader.
 COPY coreza-backend/src/data ./dist/data

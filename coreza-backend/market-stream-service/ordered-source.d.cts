@@ -1,0 +1,55 @@
+export const MAX_ROWS: number;
+export const MAX_BYTES: number;
+export const MAX_CONSUMERS: number;
+export const CONTROL_BYTES: number;
+export const FIELD: string;
+export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
+export const controlProof: string;
+export const coverageProof: string;
+export const appendScript: string;
+export const confirmAppendScript: string;
+
+export type OrderedEnrollment = Readonly<{
+  kind: "ordered_synthetic_v1";
+  registrationRef: string;
+  groupStart: "0-0";
+  producerSession: string;
+  consumers: readonly string[];
+  maxEntries: number;
+  maxAgeMs: number;
+  sourceBudgetBytes: number;
+}>;
+
+export type SourceControl = Readonly<{
+  version: 1;
+  manifest: string;
+  reservation: string;
+  registration: string;
+  stream: string;
+  group: string;
+  generation: string;
+  epoch: string;
+  database: number;
+  maxEntries: number;
+  maxAgeMs: number;
+  consumers: readonly string[];
+  producerSession: string;
+  revision: "1" | "2" | "3" | "4" | "5";
+  lifecycle: "reserved" | "ready" | "publishing" | "paused" | "retired";
+  producerFence: "0" | "1";
+  expiresAtMs: number;
+  gap: Readonly<{ reason: "capacity" | "age" | "gap" | "uncertain"; recordedAtMs: number; entryId: string | null }> | null;
+}>;
+
+export type PublisherIdentity = Readonly<{
+  connectionId: string;
+  manifest: string;
+  journalIdentity: string;
+  journalId: string;
+  control: string;
+  runId: string;
+  processId: number;
+  database: number;
+  port: number;
+  principal: string;
+}>;

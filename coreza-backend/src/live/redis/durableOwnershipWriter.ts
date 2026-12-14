@@ -8,12 +8,15 @@ import { compareRedisEntryIds, parseRedisEntryId } from "../eventIdentity";
 import type { RedisEntryId } from "../eventLedger";
 import { sourceScripts, type OrderedProof } from "./orderedSourceRecovery";
 import { MAX_ADMISSION_BYTES, type AdmissionClaim } from "./admissionClaim";
+import { FINANCIAL_ROOT, isFinancialCounter, type FinancialState } from "./orderIntentState";
 import {
-  ADMISSION_LEASE_BUDGET_MS, CLOCK_TOLERANCE_MS, decodeOwnershipSnapshot, FSYNC_MS, OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
+  ADMISSION_LEASE_BUDGET_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS, decodeOwnershipSnapshot, FSYNC_MS,
+  OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
-  readOwnershipScript, type OwnershipOperation, type OwnershipSnapshot,
+  readOwnershipScript, readFinancialScript, financialOrderScript, type OwnershipOperation, type OwnershipSnapshot,
 } from "./ownershipTransitions";
+import { encodeRecord } from "./recordBytes";
 
 type TargetReport = {
   version: string | null;
@@ -75,6 +78,27 @@ type Arg = string | Buffer | number;
 export type Uncertainty = "session" | "snapshot" | "mutation" | "fsync" | "revalidation" | "journal";
 export type TimedSnapshot = OwnershipSnapshot & { started: number; ended: number };
 type ClockSample = Pick<TimedSnapshot, "now" | "started" | "ended">;
+type FinancialFields = readonly [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer];
+export type FinancialSnapshot = ClockSample & { fields: FinancialFields | null };
+export type FinancialRoot = Readonly<{ quota: number; anchor: string }>;
+export type FinancialProof = StreamProof & Readonly<{
+  ordered: OrderedProof & Readonly<{ expiresAtMs: number; live: () => boolean }>;
+  root: string;
+  quota: number;
+  prior: TimedSnapshot;
+  ownerId: string;
+  fence: string;
+  revision: string;
+  eventId: string;
+  leaseExpiry: number;
+}>;
+export type FinancialChange = Readonly<{
+  operation: "prepare" | "authorize" | "conflict" | "unknown";
+  state: FinancialState;
+  actionId: string;
+  accountKey: string;
+}>;
+type FinancialReply = FinancialSnapshot | "conflict" | "rejected";
 type MutationReply = "stale" | "conflict" | "rejected" | TimedSnapshot;
 type Job = { run: () => Promise<void>; cancel: () => void; timer: ReturnType<typeof setTimeout> };
 const MAX_QUEUED = 16;
@@ -354,12 +378,27 @@ class DurableOwnershipWriter {
     if (role !== "runner") denied.push(["XREADGROUP", "GROUP", group, "fixture", "STREAMS", stream, ">"],
       ["XAUTOCLAIM", stream, group, "fixture", 1000, "0-0"]);
     await this.permissions([["EVAL", "return 1", 3, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]]);
+    await this.deniedPermissions(denied);
+  }
+
+  private async deniedPermissions(denied: Arg[][]): Promise<void> {
     const checks = this.writer.pipeline();
     for (const args of denied) checks.call("ACL", "DRYRUN", this.target.principal, ...args);
     const replies = await checks.exec();
     if (!replies || replies.length !== denied.length ||
         replies.some(([error]) => !error || !/^ERR (?:This user|User)/.test(error.message))) throw new OwnershipUncertain("session");
     this.checkSockets();
+  }
+
+  async checkFinancialRole(financial: FinancialRoot, sourceKeys?: SourceKeys, writing = false): Promise<void> {
+    const keys = [...(sourceKeys ?? []), FINANCIAL_ROOT];
+    const operations: Arg[][] = [["EVAL", "return 1", keys.length, ...keys], ["TYPE", FINANCIAL_ROOT], ["PTTL", FINANCIAL_ROOT],
+      ["HLEN", FINANCIAL_ROOT], ["HSTRLEN", FINANCIAL_ROOT, "state"], ["HMGET", FINANCIAL_ROOT, "state"],
+      ["HPTTL", FINANCIAL_ROOT, "FIELDS", 1, "state"], ["TIME"]];
+    if (writing) operations.push(["HSET", FINANCIAL_ROOT, "anchor", financial.anchor], ["WAITAOF", 1, 0, FSYNC_MS]);
+    await this.permissions(operations);
+    await this.deniedPermissions([["DEL", FINANCIAL_ROOT], ["PEXPIRE", FINANCIAL_ROOT, 1],
+      ["HDEL", FINANCIAL_ROOT, "state"], ["HPEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"]]);
   }
 
   private checkClock(sample: ClockSample, previous = this.lastClock): void {
@@ -420,6 +459,114 @@ class DurableOwnershipWriter {
     if (!sameSnapshotFields(expected, current)) {
       throw new OwnershipUncertain("revalidation");
     }
+  }
+
+  private decodeFinancialReply(reply: unknown, root: FinancialRoot, started: number, ended: number): FinancialSnapshot {
+    if (!Array.isArray(reply) || (reply.length !== 1 && reply.length !== 7) || !reply.every(Buffer.isBuffer)) {
+      throw new OwnershipUncertain("snapshot");
+    }
+    const [time, schema, anchor, state, revision, writtenAt, usedBytes] = reply as Buffer[];
+    const now = readAuthorityTime(time);
+    const sample = { now, started, ended };
+    this.checkClock(sample);
+    if (reply.length === 1) return { ...sample, fields: null };
+    if (!schema.equals(Buffer.from("1")) || !anchor.equals(Buffer.from(root.anchor)) || state.length > root.quota ||
+        !isFinancialCounter(revision.toString("ascii")) || !revision.equals(Buffer.from(revision.toString("ascii"))) ||
+        readAuthorityTime(writtenAt) > now || usedBytes.length > 6 ||
+        !usedBytes.equals(Buffer.from(String(Buffer.byteLength(FINANCIAL_ROOT) + 47 +
+          schema.length + anchor.length + state.length + revision.length + writtenAt.length)))) {
+      throw new OwnershipUncertain("snapshot");
+    }
+    return { ...sample, fields: [schema, anchor, state, revision, writtenAt, usedBytes] };
+  }
+
+  async readFinancial(root: FinancialRoot, writingConnection = false): Promise<FinancialSnapshot> {
+    this.checkSockets();
+    const started = performance.now();
+    const client = writingConnection ? this.writer : this.reader;
+    const reply: unknown = await client.callBuffer("EVAL", readFinancialScript, 1, FINANCIAL_ROOT, 0, root.quota, root.anchor);
+    const ended = performance.now();
+    this.checkSockets();
+    return this.decodeFinancialReply(reply, root, started, ended);
+  }
+
+  private financialArguments(root: FinancialRoot, prior: FinancialSnapshot, proof?: FinancialProof) {
+    const keys: string[] = proof ? [proof.root, proof.stream, proof.ordered.control, FINANCIAL_ROOT] : [FINANCIAL_ROOT];
+    const sample = proof?.prior ?? prior;
+    const args: Arg[] = [proof?.quota ?? 0, root.quota, root.anchor, sample.now,
+      ...Array.from({ length: 9 }, (_, index) => proof?.prior.fields?.[index] ?? ""),
+      proof?.group ?? "", proof?.consumer ?? "", proof?.entry ?? "", proof?.raw ?? "", proof?.ordered.bytes ?? "",
+      proof?.ownerId ?? "", proof?.fence ?? "", proof?.revision ?? "", proof?.eventId ?? "",
+      ...Array.from({ length: 4 }, (_, index) => prior.fields?.[index + 2] ?? "")];
+    return { keys, args, sample };
+  }
+
+  private financialLive(proof: FinancialProof, now: ClockSample, margin = 0): boolean {
+    return proof.ordered.live() &&
+      conservativeAuthorityTime(proof.prior, now) + margin < Math.min(proof.leaseExpiry, proof.ordered.expiresAtMs);
+  }
+
+  async checkFinancial(root: FinancialRoot, expected: FinancialSnapshot, proof: FinancialProof, margin = 0): Promise<FinancialReply> {
+    const { keys, args } = this.financialArguments(root, expected, proof);
+    args.push("check", "", "", "", "", "", "", margin);
+    if (!argumentsFit(keys, args) || !this.financialLive(proof, proof.prior, margin)) return "rejected";
+    this.checkSockets();
+    const started = performance.now();
+    const reply: unknown = await this.writer.callBuffer("EVAL", financialOrderScript, keys.length, ...keys, ...args);
+    const ended = performance.now();
+    this.checkSockets();
+    if (Buffer.isBuffer(reply) && reply.equals(Buffer.from("conflict"))) return "conflict";
+    if (Buffer.isBuffer(reply) && reply.equals(Buffer.from("rejected"))) return "rejected";
+    const current = this.decodeFinancialReply(reply, root, started, ended);
+    if (!expected.fields || !current.fields?.every((field, i) => field.equals(expected.fields![i]))) {
+      throw new OwnershipUncertain("revalidation");
+    }
+    return this.financialLive(proof, current, margin) ? current : "rejected";
+  }
+
+  async initializeFinancial(root: FinancialRoot, prior: FinancialSnapshot, initial: FinancialState, deadline: number): Promise<FinancialReply> {
+    return this.writeFinancial(root, prior, initial, deadline);
+  }
+
+  async changeFinancial(root: FinancialRoot, prior: FinancialSnapshot, proof: FinancialProof,
+    change: FinancialChange, deadline: number): Promise<FinancialReply> {
+    return this.writeFinancial(root, prior, change.state, deadline, { proof, change });
+  }
+
+  private async writeFinancial(root: FinancialRoot, prior: FinancialSnapshot, next: FinancialState, deadline: number,
+    effect?: { proof: FinancialProof; change: FinancialChange }): Promise<FinancialReply> {
+    const { proof, change } = effect ?? {};
+    if (effect ? !prior.fields || !proof?.prior.fields : !!prior.fields) throw new OwnershipUncertain("snapshot");
+    const { keys, args, sample } = this.financialArguments(root, prior, proof);
+    const state = encodeRecord(next);
+    const reserve = change?.operation === "authorize" ? CONSUMPTION_MARGIN_MS : 0;
+    args.push(change?.operation ?? "initialize", state, next.revision, change?.actionId ?? "", change?.accountKey ?? "",
+      proof?.root ?? "", proof ? sample.now : "", proof ? ADMISSION_WORK_MS + reserve : 0);
+    if (!argumentsFit(keys, args) || (proof && !argumentsFit(keys, args.slice(0, 22), state.length + 160))) return "rejected";
+    await this.verify();
+    await this.checkFinancialRole(root, proof && [proof.root, proof.stream, proof.ordered.control], true);
+    this.checkSockets();
+    if (performance.now() >= deadline || performance.now() - sample.started >= OWNERSHIP_SAMPLE_MS ||
+        (proof && !this.financialLive(proof, sample, ADMISSION_WORK_MS + reserve))) return "rejected";
+    const started = performance.now();
+    const reply: unknown = await this.writer.call("EVAL", financialOrderScript, keys.length, ...keys, ...args);
+    const ended = performance.now();
+    this.checkSockets();
+    if (reply === "conflict" || reply === "rejected") return reply;
+    if (!Array.isArray(reply) || reply.length !== 3 || reply[0] !== "changed" ||
+        typeof reply[1] !== "string" || reply[1].length > 16 || typeof reply[2] !== "string" || !/^[1-9][0-9]{0,5}$/.test(reply[2])) {
+      throw new OwnershipUncertain("mutation");
+    }
+    const changed = { now: readAuthorityTime(Buffer.from(reply[1])), started, ended };
+    this.checkClock(changed, sample);
+    const expected: FinancialSnapshot = { ...changed, fields: [Buffer.from("1"), Buffer.from(root.anchor),
+      state, Buffer.from(next.revision), Buffer.from(reply[1]), Buffer.from(reply[2])] };
+    await this.confirmWrite();
+    await this.verify();
+    const current = proof ? await this.checkFinancial(root, expected, proof, reserve) : await this.readFinancial(root, true);
+    if (typeof current === "string" || performance.now() >= deadline ||
+        !current.fields?.every((field, i) => field.equals(expected.fields![i]))) throw new OwnershipUncertain("revalidation");
+    return current;
   }
 
   async mutate(op: OwnershipOperation, root: string, quota: number, prior: TimedSnapshot,

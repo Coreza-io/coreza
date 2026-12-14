@@ -76,7 +76,7 @@ export type FinancialState = Readonly<{
 }>;
 export type OrderEvidence = RetainedOrder & Readonly<{
   status: "prepared" | "dispatch_authorized" | "unknown" | "conflict";
-  accountBlock: FinancialBlock["reason"] | null;
+  accountBlock: FinancialBlock["reason"] | "blocked" | null;
   block: FinancialBlock | null;
   target: Extract<RecoveryDurabilityTarget, { kind: "order_intent" }>;
 }>;
@@ -345,7 +345,7 @@ export function scopedOrderEvidence(state: FinancialState, scope: FinancialScope
   let status: OrderEvidence["status"] = order.attempt ? "dispatch_authorized" : "prepared";
   if (order.unknown) status = "unknown";
   else if (block?.reason === "identity_conflict") status = "conflict";
-  return { ...order, status, accountBlock: accountBlock?.reason ?? null, block,
+  return { ...order, status, accountBlock: block?.reason ?? (accountBlock ? "blocked" : null), block,
     target: { kind: "order_intent", actionId: action.actionId, fingerprint,
       request: { version: request.version, digest: request.digest }, attemptId: order.attempt?.attemptId ?? null } };
 }

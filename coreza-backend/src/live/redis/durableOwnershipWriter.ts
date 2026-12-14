@@ -90,7 +90,7 @@ export type FinancialProof = StreamProof & Readonly<{
   fence: string;
   revision: string;
   eventId: string;
-  leaseExpiry: number;
+  expiresAtMs: number;
 }>;
 export type FinancialChange = Readonly<{
   operation: "prepare" | "authorize" | "conflict" | "unknown";
@@ -503,7 +503,7 @@ class DurableOwnershipWriter {
 
   private financialLive(proof: FinancialProof, now: ClockSample, margin = 0): boolean {
     return proof.ordered.live() &&
-      conservativeAuthorityTime(proof.prior, now) + margin < Math.min(proof.leaseExpiry, proof.ordered.expiresAtMs);
+      conservativeAuthorityTime(proof.prior, now) + margin < proof.expiresAtMs;
   }
 
   async checkFinancial(root: FinancialRoot, expected: FinancialSnapshot, proof: FinancialProof, margin = 0): Promise<FinancialReply> {

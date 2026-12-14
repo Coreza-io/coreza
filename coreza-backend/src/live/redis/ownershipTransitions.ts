@@ -719,7 +719,8 @@ end
 
 local final = clock()
 if final < now or final > 9007199254740991 then return false end
-if lease and (final >= math.min(lease.expiresAtMs, source.expiresAtMs) - margin or aged(ARGV[16], final, source.maxAgeMs)) then
+if lease and (final >= math.min(lease.expiresAtMs, source.expiresAtMs) - margin or
+    aged(ARGV[16], final, source.maxAgeMs - margin)) then
   return 'rejected'
 end
 local time = string.format('%.0f', final)

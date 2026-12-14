@@ -87,6 +87,7 @@ type Effect = {
   revision: ActivationRevision;
   prior: TimedSnapshot;
   expiresAtMs: number;
+  prepareRetries: Map<ActionId, ResolvedOrder>;
 };
 type FinancialApproval = Readonly<{
   domainId: string;
@@ -721,9 +722,17 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     const enrollment = this.journal.financial;
     return this.consumeClaim<OrderEffectsStart>(permit, (binding, claim, revision, prior, expiresAtMs) => {
       if (this.effect || !financialAllocation(enrollment, binding.scope) ||
-          binding.ordered?.kind !== "reader" || binding.producerExpiresAtMs === undefined) return rejected();
+          !orderedScope(binding.scope) || binding.ordered?.kind !== "reader" ||
+          binding.producerExpiresAtMs === undefined) return rejected();
+      // The Redis entry ID uses the enrolled producer's authority time. Its age
+      // can expire before the producer grant or execution lease does.
+      const entryMs = Number(claim.claim.delivery.entryId.split("-", 1)[0]);
+      const ageExpiry = entryMs + binding.scope.admission.maxAgeMs;
+      const deadline = Math.min(expiresAtMs, ageExpiry);
+      if (!Number.isSafeInteger(ageExpiry) || entryMs > prior.now ||
+          conservativeAuthorityTime(prior, prior) >= deadline) return rejected("stale_owner");
       const context: SyntheticOrderEffects = Object.freeze({ eventId: claim.claim.identity.eventId, [effectSession]: true });
-      this.effect = { handle: context, binding, claim, revision, prior, expiresAtMs };
+      this.effect = { handle: context, binding, claim, revision, prior, expiresAtMs: deadline, prepareRetries: new Map() };
       return { kind: "effects", context };
     });
   }
@@ -892,7 +901,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     return { ...delivery, ordered: { ...ordered, live: ordered.live, expiresAtMs: ordered.expiresAtMs },
       raw: Buffer.from(claim.claim.input.base64, "base64"), root: scope.root, quota: scope.quotaBytes,
       prior: snap.prior, ownerId: lease.ownerId, fence: lease.fence, revision,
-      eventId: claim.claim.identity.eventId, leaseExpiry: lease.expiresAtMs };
+      eventId: claim.claim.identity.eventId, expiresAtMs: effect.expiresAtMs };
   }
 
   private orderRequest(context: SyntheticOrderEffects, slot: OrderSlot, request: unknown) {
@@ -927,15 +936,14 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     await this.financialJournal();
     const confirmed = this.observeFinancial(current);
     if (conservativeAuthorityTime(proof.prior, current) + (operation === "authorize" ? CONSUMPTION_MARGIN_MS : 0) >=
-        Math.min(proof.leaseExpiry, proof.ordered.expiresAtMs) || !proof.ordered.live()) throw new OwnershipUncertain("revalidation");
+        proof.expiresAtMs || !proof.ordered.live()) throw new OwnershipUncertain("revalidation");
     return confirmed;
   }
 
-  private async finishFinancialBlock(effect: Effect, block: PendingFinancialBlock,
-    reason = block.reason): Promise<FinancialBlockResult> {
+  private async finishFinancialBlock(effect: Effect, block: PendingFinancialBlock): Promise<FinancialBlockResult> {
     this.clearOrderEffects(effect.binding.scope.root);
     const event = await this.markRecoveryRequired(effect.claim.claim.admittedBy, effect.revision,
-      { reason, blockingDelivery: effect.claim.claim.delivery });
+      { reason: block.reason, blockingDelivery: effect.claim.claim.delivery });
     if (event.kind !== "recovery_required") this.writer.latch("revalidation");
     return { ...block, eventBlock: event.kind === "recovery_required" ? "confirmed" : "uncertain" };
   }
@@ -954,8 +962,8 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       const retained = state.actions[action.actionId];
       if (retained) {
         if (retained.activationRoot !== scope.root) throw new OwnershipUncertain("snapshot");
-        const firstBlock = state.blocks[retained.accountKey];
-        if (!this.sameOrder(retained, resolved) && !firstBlock) {
+        if (!this.sameOrder(retained, resolved)) {
+          if (state.blocks[retained.accountKey]) return { kind: "ineligible", reason: "account_blocked" };
           const changed = await this.changeOrder(verified, proof, "conflict", retained, deadline,
             { actionId: action.actionId, reason: "identity_conflict", evidence: resolved.fingerprint, recordedAtMs: proof.prior.now });
           if ("kind" in changed) return changed;
@@ -965,12 +973,11 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
         const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
         if (typeof current === "string") return rejected(current === "conflict" ? "revision_conflict" : "stale_owner");
         const order = freezeClaim(scopedOrderEvidence(state, scope, retained)!);
-        if (firstBlock) {
-          this.clearOrderEffects(scope.root);
-          return { kind: "blocked", reason: firstBlock.reason, ...receipt };
-        }
         return { kind: retained.attempt ? "reconcile" : "existing", order, ...receipt };
       }
+      const retry = effect.prepareRetries.get(action.actionId);
+      if (retry && (retry.fingerprint !== resolved.fingerprint ||
+          !isDeepStrictEqual(retry.artifact, resolved.artifact))) return rejected();
       const intent = orderIntent(allocation, action, resolved);
       if (!intent) return { kind: "ineligible", reason: "unsupported_order" };
       if (state.blocks[allocation.accountKey] || accountHasAttempt(state, allocation.accountKey)) {
@@ -981,7 +988,11 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       const order: RetainedOrder = { activationRoot: scope.root, accountKey: allocation.accountKey, entryId: proof.entry,
         preparedAtMs: proof.prior.now, intent, attempt: null, unknown: null };
       const changed = await this.changeOrder(verified, proof, "prepare", order, deadline);
-      if ("kind" in changed) return changed;
+      if ("kind" in changed) {
+        if (changed.reason === "revision_conflict") effect.prepareRetries.set(action.actionId, resolved);
+        return changed;
+      }
+      effect.prepareRetries.delete(action.actionId);
       return { kind: "prepared", order: freezeClaim(scopedOrderEvidence(changed.state, scope, order)!), ...changed.receipt };
     }, rejected(), uncertain, ADMISSION_WORK_MS);
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
@@ -1058,9 +1069,9 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
         { actionId, reason: "unknown_effect", ...unknown });
       if ("kind" in changed) return changed;
       this.clearOrderEffects(proof.root);
-      return { kind: "blocked", reason: changed.state.blocks[order.accountKey].reason, ...changed.receipt };
+      return { kind: "blocked", reason: "unknown_effect", ...changed.receipt };
     }, rejected(), uncertain, ADMISSION_WORK_MS);
-    return result.kind === "blocked" ? this.finishFinancialBlock(effect, result, "unknown_effect") : result;
+    return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
   async bootstrap(source: SourceBinding, checkpoint: Checkpoint): Promise<TransitionResult<ActivationState>> {

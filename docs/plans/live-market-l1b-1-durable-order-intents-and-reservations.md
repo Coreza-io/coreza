@@ -175,6 +175,8 @@ New intents accept explicit GTC spot limit buys and sells in the enrolled synthe
 
 An operator can use a scoped read to recover the durable reservation, attempt and block evidence. Matching retries can return existing intent or attempt evidence. An expired or lost local handle leaves the attempt potentially sent and requires reconciliation. The first account block is authoritative for financial operations even when the separate event recovery block cannot be confirmed.
 
+After a known compare-and-set conflict on a fresh prepare, an explicit retry in the same effect context must use the original canonical request. Matching replays return existing evidence or reconciliation evidence for an authorized attempt, including when the account is blocked. Scoped reads expose the reason and details only for the action that recorded the block. The earliest of ordered-entry age, producer grant expiry and execution lease expiry bounds financial operations and permit consumption.
+
 ### Broker and execution route inventory
 
 Adapter behavior below is based on current source. Provider-side identity scope, lookup completeness, duplicate and ambiguity semantics, fills and native protection require B2 verification for every order route.

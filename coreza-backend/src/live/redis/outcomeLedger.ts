@@ -308,11 +308,11 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     const outcome: EventOutcome = publication === null ? complete.outcome : { ...complete.outcome,
       fullHistory: { kind: "published", receipt: { history: complete.history, evidenceRef: complete.history.digest } } };
     const full = completion.full;
-    const reconstructed = "full" in complete ? complete.full : complete.payload;
+    const expectedFull = "full" in complete ? complete.full : complete.payload;
     if (digest(full)) {
       if (publication !== full) return null;
     } else {
-      if (!readVerifiedInlineArtifact(full, OUTCOME_FULL_VERSION, OUTCOME_FULL_LIMIT) || !isDeepStrictEqual(full, reconstructed)) return null;
+      if (!readVerifiedInlineArtifact(full, OUTCOME_FULL_VERSION, OUTCOME_FULL_LIMIT) || !isDeepStrictEqual(full, expectedFull)) return null;
     }
     const intent = value.ackIntent;
     if (intent !== null && (!hasExactFields(intent, ["owner", "at"]) || !isCanonicalUuid(intent.owner) ||
@@ -326,7 +326,7 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     } else if (index !== decoded.length - 1) return null;
     predecessor = complete.checkpoint;
     records.push({ ...record, status: "committed", completion: { at: completion.at, checkpoint: complete.checkpoint.state,
-      full: reconstructed, ...(typeof failed === "boolean" && { failed }) }, ...(intent && { ackIntent: { owner: intent.owner, at: intent.at } }),
+      full: digest(full) ? full : expectedFull, ...(typeof failed === "boolean" && { failed }) }, ...(intent && { ackIntent: { owner: intent.owner, at: intent.at } }),
       ...(receipt && { ack: { owner: receipt.owner.ownerId, at: receipt.recordedAtMs } }),
       ...(digest(publication) && { publication }) });
     deliveries.push({ kind: "committed", claim, outcome, receipt });
@@ -345,8 +345,9 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
 }
 
 export function encodeOutcomeLedger(records: readonly OutcomeRecord[], prefix?: OutcomePrefix): Buffer {
-  const rows = records.map(({ completion, ackIntent, ack, publication, ...record }) =>
-    ({ ...record, completion: completion ?? null, ackIntent: ackIntent ?? null, ack: ack ?? null, publication: publication ?? null }));
+  const rows = records.map(({ entry, raw, owner, fence, admittedAt, status, graph, completion, ackIntent, ack, publication }) =>
+    ({ entry, raw, owner, fence, admittedAt, status, ...(graph && { graph }), completion: completion ?? null,
+      ackIntent: ackIntent ?? null, ack: ack ?? null, publication: publication ?? null }));
   return encodeRecord(prefix ? { version: 2, entries: prefix.entries, checkpoint: prefix.checkpoint, records: rows } : rows);
 }
 

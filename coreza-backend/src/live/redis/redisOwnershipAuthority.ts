@@ -1946,7 +1946,31 @@ class RedisOwnershipAuthority {
       const last = ledger.records[ledger.records.length - 1];
       const delivery = ledger.deliveries[ledger.deliveries.length - 1];
       const ordinal = (ledger.prefix?.entries.length ?? 0) + ledger.records.length;
-      if (snap.state.recoveryBlock) return { kind: "recovery_required", block: snap.state.recoveryBlock, revision: ledger.state.revision };
+      const recoveryBlock = snap.state.recoveryBlock;
+      if (recoveryBlock) {
+        let revision = ledger.state.revision;
+        if (ledger.state.block?.reason === "ack_unverified" && last && delivery?.kind === "committed") {
+          const witness = await this.journal.status(scope, `outcome_${ordinal}`);
+          if (witness.kind === "known") {
+            if (witness.attempt.bootstrapSha256 !== sha256(this.outcomeWitness(delivery))) throw new OwnershipUncertain("journal");
+          } else {
+            const nextRevision = incrementOwnershipCounter(revision) as ActivationRevision | null;
+            if (!nextRevision) return rejected();
+            const confirmed = await this.writer.changeOutcome(control.keys, scope.quotaBytes, {
+              operation: "confirmBlockedOutcome", prior: snap.prior, control: control.raw,
+              consumer: binding.consumerId, group: control.record.group,
+              row: { id: last.entry, raw: Buffer.from(last.raw, "base64") }, owner: this.ownerId,
+              state: encodeOutcomeState({ ...ledger.state, revision: nextRevision }),
+              ledger: encodeOutcomeLedger(ledger.records, ledger.prefix),
+              disposed: outcomeDisposed(ledger).map(item => Buffer.from(item.raw, "base64")),
+            }, deadline);
+            if (typeof confirmed === "string") return rejected(confirmed === "conflict" ? "revision_conflict" : "precondition_failed");
+            await this.confirmOutcomeWitness(scope, ordinal, delivery);
+            revision = nextRevision;
+          }
+        }
+        return { kind: "recovery_required", block: recoveryBlock, revision };
+      }
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       if (!observed) return rejected();
       if (!last || (delivery?.kind === "committed" && delivery.receipt)) {
@@ -2135,29 +2159,28 @@ class RedisOwnershipAuthority {
       const prefix = ledger.prefix?.entries;
       const survivor = ledger.records[0];
       if (!prefix?.length || !survivor || ledger.state.block) return "deferred";
-      const coverage = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
-      if (!coverage || coverage.pending || coverage.row) return "deferred";
-      if (ledger.state.trim?.phase === "confirmed") return "retained";
-      let state = ledger.state;
-      let prior = snap.prior;
       const proof = { control: control.raw, consumer: binding.consumerId, group: control.record.group,
         row: { id: survivor.entry, raw: Buffer.from(survivor.raw, "base64") }, owner: this.ownerId,
         ledger: encodeOutcomeLedger(ledger.records, ledger.prefix), disposed: outcomeDisposed(ledger).map(item => Buffer.from(item.raw, "base64")) };
-      const trim = state.trim ?? { phase: "intent" as const, count: prefix.length,
+      const trim = ledger.state.trim ?? { phase: "intent" as const, count: prefix.length,
         before: prefix.length + ledger.records.length, boundary: survivor.entry, lastRemoved: prefix[prefix.length - 1].entry };
-      if (!state.trim) {
-        const revision = incrementOwnershipCounter(state.revision) as ActivationRevision | null;
-        if (!revision) return "deferred";
-        state = { ...state, revision, trim };
-        const intent = await this.writer.changeOutcome(control.keys, scope.quotaBytes, {
-          ...proof, operation: "trimIntent", prior, state: encodeOutcomeState(state),
-        }, deadline, FSYNC_MS);
-        if (typeof intent === "string") return "deferred";
-        prior = intent;
+      const nextRevision = incrementOwnershipCounter(ledger.state.revision) as ActivationRevision | null;
+      if (!nextRevision) return "deferred";
+      const state = { ...ledger.state, revision: nextRevision, trim };
+      if (trim.phase === "confirmed") {
+        const retained = await this.writer.changeOutcome(control.keys, scope.quotaBytes, {
+          ...proof, operation: "trim", prior: snap.prior, state: encodeOutcomeState(state),
+        }, deadline);
+        return typeof retained === "string" ? "deferred" : "retained";
       }
-      const revision = incrementOwnershipCounter(state.revision) as ActivationRevision | null;
+      const revision = incrementOwnershipCounter(nextRevision) as ActivationRevision | null;
       if (!revision) return "deferred";
-      const result = await this.writer.changeOutcome(control.keys, scope.quotaBytes, { ...proof, operation: "trim", prior,
+      // A retained intent can follow a lost barrier reply. Confirm it on this writer before deleting rows.
+      const intent = await this.writer.changeOutcome(control.keys, scope.quotaBytes, {
+        ...proof, operation: "trimIntent", prior: snap.prior, state: encodeOutcomeState(state),
+      }, deadline, FSYNC_MS);
+      if (typeof intent === "string") return "deferred";
+      const result = await this.writer.changeOutcome(control.keys, scope.quotaBytes, { ...proof, operation: "trim", prior: intent,
         state: encodeOutcomeState({ ...state, revision, trim: { ...trim, phase: "confirmed" } }) }, deadline);
       return typeof result === "string" ? "deferred" : "trimmed";
     }, "deferred", "uncertain", OUTCOME_FOLLOWUP_MS);
@@ -2174,11 +2197,14 @@ class RedisOwnershipAuthority {
       if (!current) return { kind: "uninitialized" };
       const snap = await this.snapshot(scope);
       if (!snap) return { kind: "uninitialized" };
-      const disposed = snap.outcome && outcomeDisposed(snap.outcome).flatMap(record => [record.entry, Buffer.from(record.raw, "base64")]);
-      const trimmed = snap.outcome?.state.trim && await this.writer.readOutcomeSource(current.keys, scope.quotaBytes, current.raw);
-      const coverage = snap.outcome?.state.trim ? (trimmed && !trimmed.row && !trimmed.pending
+      const disposed = snap.outcome && outcomeDisposed(snap.outcome);
+      const trim = snap.outcome?.state.trim;
+      const trimmed = trim && await this.writer.readOutcomeSource(current.keys, scope.quotaBytes, current.raw,
+        false, disposed?.map(record => Buffer.from(record.raw, "base64")));
+      const coverage = trim ? (trimmed && !trimmed.row && !trimmed.pending
         ? { oldestPending: null, oldestUnread: null, pendingConsumer: null, count: trimmed.count, oldest: null } : null) :
-        decodeCoverage(await this.writer.readSource("inspect", current.keys, current.raw, disposed));
+        decodeCoverage(await this.writer.readSource("inspect", current.keys, current.raw,
+          disposed?.flatMap(record => [record.entry, Buffer.from(record.raw, "base64")])));
       if (!coverage) return { kind: "gap" };
       await this.writer.checkCurrent(scope.root, scope.quotaBytes, snap.prior);
       if ((await this.sourceControl(scope, approval.reservationId))?.raw !== current.raw) return uncertain;

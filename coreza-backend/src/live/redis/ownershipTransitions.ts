@@ -406,14 +406,25 @@ if now < 1 or now > 9007199254740991 then return false end
 local root = loadOutcome(now)
 if not root then return false end
 local state = cjson.decode(root[3])
-local source, rows, pending, disposed = outcomeSource(ARGV[2], state.trim)
+local source, rows, pending, disposed, removed = outcomeSource(ARGV[2], state.trim)
 if not source then return false end
+if #ARGV > 2 then
+  if not state.trim or #ARGV ~= 2 + removed + #rows then return false end
+  local ledger = cjson.decode(root[7])
+  local prefix, records = ledger.entries, ledger.records
+  if not prefix or not records or #prefix + #records ~= removed + #rows then return false end
+  for i, row in ipairs(rows) do
+    local position = removed + i
+    local record = prefix[position] or records[position - #prefix]
+    if not record or row[1] ~= record.entry or orderedRaw(row[2]) ~= ARGV[2+position] then return false end
+  end
+end
 local first = rows[disposed+1]
 return {string.format('%.0f', now), first and first[1] or '', first and orderedRaw(first[2]) or '', tostring(#pending), tostring(#rows)}
 `;
 
 export type OutcomeOperation = "admit" | "commit" | "reaffirm" | "ack" | "confirmReceipt" | "orphan" | "block" |
-  "confirmHistory" | "publish" | "clean" | "compact" | "trimIntent" | "trim";
+  "confirmBlockedOutcome" | "confirmHistory" | "publish" | "clean" | "compact" | "trimIntent" | "trim";
 
 /** The exact prior root binds the scope, predecessor and revision validated by the authority. */
 export const changeOutcomeScript = outcomeSource + `
@@ -426,7 +437,7 @@ for i = 1, #names do if prior[i] ~= ARGV[i+1] then return 'conflict' end end
 local op, control, entry, raw, consumer, expectedOwner = ARGV[9], ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14]
 local state, wire = cjson.decode(prior[3]), cjson.decode(prior[7])
 local nextState, nextWire = cjson.decode(ARGV[15]), cjson.decode(ARGV[16])
-if state.trim and (op ~= 'trim' or state.trim.phase ~= 'intent') then return 'conflict' end
+if state.trim and op ~= 'trim' and (op ~= 'trimIntent' or state.trim.phase ~= 'intent') then return 'conflict' end
 local source, rows, pending, disposed, removed = outcomeSource(control, state.trim)
 if not source then return 'conflict' end
 disposed = disposed + removed
@@ -498,6 +509,12 @@ elseif op == 'orphan' then
 elseif op == 'confirmReceipt' then
   if not current or current.entry ~= entry or current.ack == cjson.null or disposed ~= #prefix + #records or disposed ~= disposedCount or
     #pending ~= 0 or ARGV[16] ~= prior[7] then return 'conflict' end
+elseif op == 'confirmBlockedOutcome' then
+  local block, nextBlock = state.block, nextState.block
+  if type(block) ~= 'table' or type(nextBlock) ~= 'table' or block.reason ~= 'ack_unverified' or block.entry ~= entry or
+    nextBlock.reason ~= block.reason or nextBlock.entry ~= block.entry or nextBlock.at ~= block.at or
+    not current or current.status ~= 'committed' or current.entry ~= entry or current.ack ~= cjson.null or
+    not firstMatches or #pending ~= 0 or disposed ~= disposedCount + 1 or ARGV[16] ~= prior[7] then return 'conflict' end
 elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
   if not current or current.entry ~= entry or current.ack ~= cjson.null or state.block ~= cjson.null or not firstMatches then return 'conflict' end
   if op == 'reaffirm' or op == 'ack' then
@@ -529,10 +546,11 @@ elseif op == 'trimIntent' or op == 'trim' then
      #pending ~= 0 or disposed ~= #rows + removed or disposed ~= #prefix + #records or
      trim.count ~= #prefix or trim.before ~= disposed or trim.boundary ~= records[1].entry or
      trim.lastRemoved ~= prefix[#prefix].entry or not entryId(trim.boundary) then return 'conflict' end
-  if op == 'trimIntent' then
-    if trim.phase ~= 'intent' then return 'conflict' end
-  elseif not state.trim or trim.phase ~= 'confirmed' or state.trim.count ~= trim.count or state.trim.before ~= trim.before or
-    state.trim.boundary ~= trim.boundary or state.trim.lastRemoved ~= trim.lastRemoved then return 'conflict' end
+  if state.trim and (state.trim.count ~= trim.count or state.trim.before ~= trim.before or
+    state.trim.boundary ~= trim.boundary or state.trim.lastRemoved ~= trim.lastRemoved) then return 'conflict' end
+  if (op == 'trimIntent' and trim.phase ~= 'intent') or
+     (op == 'trim' and (not state.trim or trim.phase ~= 'confirmed' or
+       (state.trim.phase == 'confirmed' and removed ~= trim.count))) then return 'conflict' end
 elseif reporting then
   if not action or action.entry ~= entry or disposed ~= disposedCount or #pending ~= 0 then return 'conflict' end
   local nextAction = nextRecords[publishedIndex]

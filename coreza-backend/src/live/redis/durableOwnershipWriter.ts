@@ -577,11 +577,14 @@ class DurableOwnershipWriter {
     return current;
   }
 
-  async readOutcomeSource(keys: SourceKeys, quota: number, control: string, writingConnection = false) {
+  async readOutcomeSource(keys: SourceKeys, quota: number, control: string, writingConnection = false,
+    trimRows?: readonly Buffer[]) {
+    const args = [quota, control, ...(trimRows ?? [])];
+    if (!argumentsFit(keys, args)) return null;
     this.checkSockets();
     const started = performance.now();
     const client = writingConnection ? this.writer : this.reader;
-    const reply: unknown = await client.callBuffer("EVAL", readOutcomeSourceScript, 3, ...keys, quota, control);
+    const reply: unknown = await client.callBuffer("EVAL", readOutcomeSourceScript, 3, ...keys, ...args);
     this.checkSockets();
     if (reply === null) return null;
     if (!Array.isArray(reply) || reply.length !== 5 || !reply.every(Buffer.isBuffer)) throw new OwnershipUncertain("snapshot");
@@ -639,7 +642,8 @@ class DurableOwnershipWriter {
     await this.confirmWrite();
     await this.verify();
     const current = await this.read(root, quota, true, undefined, true);
-    const coverage = await this.readOutcomeSource(keys, quota, change.control, true);
+    const coverage = await this.readOutcomeSource(keys, quota, change.control, true,
+      operation === "trimIntent" || operation === "trim" ? change.disposed : undefined);
     if (!current.fields || !current.fields[1].equals(change.prior.fields[1]) || !current.fields[2].equals(change.state) ||
         !current.fields[6].equals(change.ledger) || readAuthorityTime(current.fields[4]) !== changedAt || !coverage ||
         ((operation === "admit" || operation === "commit" || operation === "reaffirm") && (!coverage.pending ||

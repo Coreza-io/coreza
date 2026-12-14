@@ -11,13 +11,13 @@ export type OrderedProof = Readonly<{ control: string; bytes: string } & (
 export type SourceGap = NonNullable<SourceControl["gap"]>["reason"];
 
 export function orderedScope(scope: RegisteredScope): scope is OrderedScope {
-  return scope.admission?.kind === "ordered_synthetic_v1";
+  return scope.admission?.kind === "ordered_synthetic_v1" || scope.admission?.kind === "ordered_synthetic_v2";
 }
 
 export function controlRecord(scope: OrderedScope, manifest: string, reservation: string): SourceControl {
   const { provenance, authority } = scope.evidence.source;
   const enrollment = scope.admission;
-  return { version: 1, manifest, reservation, registration: enrollment.registrationRef,
+  return { version: enrollment.kind === "ordered_synthetic_v2" ? 2 : 1, manifest, reservation, registration: enrollment.registrationRef,
     stream: provenance.streamKey, group: provenance.consumerGroup, generation: provenance.generation,
     epoch: authority.epoch, database: authority.database, maxEntries: enrollment.maxEntries, maxAgeMs: enrollment.maxAgeMs,
     consumers: enrollment.consumers, producerSession: enrollment.producerSession,
@@ -104,11 +104,23 @@ return redis.call('GET', KEYS[3])
 
 const sourceRoot = `
 local function bootstrapMatches()
-  return redis.call('TYPE', KEYS[1]).ok == 'hash' and redis.call('PTTL', KEYS[1]) == -1
+  if not (redis.call('TYPE', KEYS[1]).ok == 'hash' and redis.call('PTTL', KEYS[1]) == -1
     and redis.call('HSTRLEN', KEYS[1], 'bootstrap') == #ARGV[3]
     and redis.call('HMGET', KEYS[1], 'bootstrap')[1] == ARGV[3]
     and redis.call('HSTRLEN', KEYS[1], 'state') == #ARGV[4]
-    and redis.call('HMGET', KEYS[1], 'state')[1] == ARGV[4]
+    and redis.call('HMGET', KEYS[1], 'state')[1] == ARGV[4]) then return false end
+  local schema = redis.call('HMGET', KEYS[1], 'schema')[1]
+  if schema ~= '4' then return #ARGV == 4 and (schema == '1' or schema == '2' or schema == '3') end
+  local fields = {'schema', 'bootstrap', 'state', 'reaffirm', 'clockMs', 'usedBytes', 'ledger'}
+  if #ARGV ~= 11 or ARGV[11] ~= '[]' or redis.call('HLEN', KEYS[1]) ~= #fields then return false end
+  local ttl = redis.call('HPTTL', KEYS[1], 'FIELDS', #fields, unpack(fields))
+  if #ttl ~= #fields then return false end
+  for i, value in ipairs(ttl) do
+    if value ~= -1 or redis.call('HSTRLEN', KEYS[1], fields[i]) ~= #ARGV[4+i] then return false end
+  end
+  local row = redis.call('HMGET', KEYS[1], unpack(fields))
+  for i, value in ipairs(row) do if value ~= ARGV[4+i] then return false end end
+  return true
 end
 `;
 
@@ -137,7 +149,7 @@ export const sourceScripts = {
   grant: controlProof + coverageProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local prior = cjson.decode(ARGV[1])
-    if prior.lifecycle ~= 'ready' or prior.producerFence ~= '0' or prior.stream ~= KEYS[2] then return 'conflict' end
+    if prior.version ~= 1 or prior.lifecycle ~= 'ready' or prior.producerFence ~= '0' or prior.stream ~= KEYS[2] then return 'conflict' end
     local rows = sourceCoverage(KEYS[2], prior)
     local next = cjson.decode(ARGV[2])
     local now = sourceTime()

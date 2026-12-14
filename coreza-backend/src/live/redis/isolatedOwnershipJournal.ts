@@ -8,7 +8,7 @@ import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protec
 import { activationRootKey, type BootstrapRegistrationEvidence } from "./activationBootstrap";
 import { readInitialCheckpointBinding } from "./inlineRecords";
 import { MAX_BYTES, MAX_CONSUMERS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
-import { ROOT_LIMIT, RECOVERY_RESERVE } from "./ownershipTransitions";
+import { ROOT_LIMIT, RECOVERY_RESERVE, OUTCOME_ROOT_LIMIT, OUTCOME_CHECKPOINT_LIMIT } from "./ownershipTransitions";
 import { FINANCIAL_ROOT, snapshotFinancialEnrollment, type FinancialEnrollment } from "./orderIntentState";
 
 type AdmissionRegistration = OrderedEnrollment | Readonly<{
@@ -44,8 +44,6 @@ export type JournalState =
 const digestPattern = /^[0-9a-f]{64}$/;
 const MAX_SCOPES = 32;
 const MAX_MANIFEST_BYTES = 512 * 1024;
-const PROTECTED_ROOT_LIMIT = 2 * 1024 * 1024;
-const PROTECTED_CHECKPOINT_LIMIT = 64 * 1024;
 const sha256 = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
 
 function snapshotManifest(input: IsolatedOwnershipManifest) {
@@ -85,8 +83,8 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         throw new Error("Invalid ordered source allocation");
       }
       const { kind, registrationRef, groupStart, producerSession, consumers, maxEntries, maxAgeMs, sourceBudgetBytes } = admission;
-      if (kind === "ordered_synthetic_v2" && (quotaBytes > PROTECTED_ROOT_LIMIT ||
-          initialCheckpoint.state.byteLength > PROTECTED_CHECKPOINT_LIMIT ||
+      if (kind === "ordered_synthetic_v2" && (quotaBytes > OUTCOME_ROOT_LIMIT ||
+          initialCheckpoint.state.byteLength > OUTCOME_CHECKPOINT_LIMIT || initialCheckpoint.variableRevision !== "0" ||
           !/^(0|[1-9][0-9]{0,15})$/.test(source.provenance.activation.graphRevision) ||
           String(Number(source.provenance.activation.graphRevision)) !== source.provenance.activation.graphRevision ||
           !Number.isSafeInteger(Number(source.provenance.activation.graphRevision)))) {
@@ -319,8 +317,10 @@ export class IsolatedOwnershipJournal {
   }
 
   async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
-    if (this.scopes.get(scope.root) !== scope || (slot && scope.admission?.kind !==
-        (slot === "reporting" ? "ordered_synthetic_v2" : "ordered_synthetic_v1")) ||
+    const kind = scope.admission?.kind;
+    const enrolledSlot = !slot || (slot === "reporting" ? kind === "ordered_synthetic_v2" :
+      kind === "ordered_synthetic_v1" || (slot === "source" && kind === "ordered_synthetic_v2"));
+    if (this.scopes.get(scope.root) !== scope || !enrolledSlot ||
         (slot?.startsWith("financial") && scope !== this.financialJournalScope)) throw new Error("Unenrolled ownership scope");
     const dir = await this.openEnrollment();
     let attempt: Buffer | null;

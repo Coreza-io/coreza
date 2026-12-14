@@ -24,12 +24,24 @@ export const CONSUMPTION_WORK_MS = 2 * COMMAND_MS;
 export const CONSUMPTION_MARGIN_MS = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS + CLOCK_TOLERANCE_MS;
 export const ADMISSION_LEASE_BUDGET_MS = ADMISSION_WORK_MS + CONSUMPTION_MARGIN_MS;
 export const ADMISSION_RENEW_MS = Math.max(RENEW_MS, ADMISSION_LEASE_BUDGET_MS);
+export const OUTCOME_ROOT_LIMIT = 2 * 1024 * 1024;
+export const OUTCOME_CHECKPOINT_LIMIT = 64 * 1024;
+export const EMPTY_OUTCOME_STATE = '{"revision":"1","checkpoint":"bootstrap"}';
+export const EMPTY_OUTCOME_LEDGER = '[]';
+
+/** Conservative budget of the current helpers, before reducer, startup or new C-only work. */
+export function outcomeBudgetMs(financial: boolean): number {
+  const verifyStages = 4;
+  const completionStages = 2 * verifyStages + 4; // ACL, mutation, WAITAOF and exact readback.
+  const noEffect = ADMISSION_LEASE_BUDGET_MS + 2 * OWNERSHIP_QUEUE_MS + completionStages * COMMAND_MS;
+  return financial ? noEffect + 3 * OWNERSHIP_QUEUE_MS + 2 * ADMISSION_WORK_MS + CONSUMPTION_WORK_MS : noEffect;
+}
 
 const fields = ["schema", "bootstrap", "state", "reaffirm", "clockMs", "usedBytes"] as const;
 const bootstrapLimit = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
 const limits = [1, bootstrapLimit, bootstrapLimit + 64 * 1024, 167, 16, 7] as const;
 type BaseFields = [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer];
-type Fields = BaseFields | [...BaseFields, Buffer, Buffer, Buffer];
+type Fields = BaseFields | [...BaseFields, Buffer] | [...BaseFields, Buffer, Buffer, Buffer];
 
 export type OwnershipSnapshot = { now: number; fields: Fields | null };
 
@@ -281,6 +293,81 @@ return {time, unpack(row)}
 `;
 
 export const readOwnershipScript = common + readRoot;
+
+const outcomeFields = [...fields, "ledger"];
+const outcomeLimits = [1, inlineRecordByteLimit(OUTCOME_CHECKPOINT_LIMIT), EMPTY_OUTCOME_STATE.length, 1, 16, 7,
+  EMPTY_OUTCOME_LEDGER.length];
+export function fitsOutcomeBootstrapQuota(root: string, quota: number, bootstrap: Buffer): boolean {
+  const used = outcomeFields.reduce((total, name, i) => total + name.length + (i === 1 ? bootstrap.length : outcomeLimits[i]),
+    Buffer.byteLength(root));
+  return bootstrap.length > 0 && bootstrap.length <= outcomeLimits[1] && quota <= OUTCOME_ROOT_LIMIT && used <= quota - RECOVERY_RESERVE;
+}
+
+const initialOutcomeRoot = common + `
+local names = {'${outcomeFields.join("','")}'}
+local widths = {${outcomeLimits.join(",")}}
+local function outcomeSize(row)
+  local used = #key + widths[6]
+  for i, name in ipairs(names) do
+    if #row[i] < 1 or #row[i] > widths[i] then return nil end
+    used = used + #name + (i == 6 and 0 or #row[i])
+  end
+  if not quota or quota > ${OUTCOME_ROOT_LIMIT} or used > quota - ${RECOVERY_RESERVE} then return nil end
+  return tostring(used)
+end
+`;
+
+/** Schema 4 initialization is isolated from all legacy ownership mutations. */
+export const outcomeBootstrapScript = initialOutcomeRoot + `
+if #KEYS ~= 1 or #ARGV ~= 3 or not positive(ARGV[2], 16, '9007199254740991') then return false end
+local now = clock()
+if now < tonumber(ARGV[2]) or now > 9007199254740991 then return false end
+if now - tonumber(ARGV[2]) >= ${OWNERSHIP_SAMPLE_MS} or redis.call('EXISTS', key) ~= 0 then return 'rejected' end
+local clockMs = string.format('%.0f', now)
+local row = {'4', ARGV[3], '${EMPTY_OUTCOME_STATE}', '-', clockMs, '0', '${EMPTY_OUTCOME_LEDGER}'}
+local size = outcomeSize(row)
+if not size then return 'rejected' end
+redis.call('HSET', key, 'schema', row[1], 'bootstrap', row[2], 'state', row[3], 'reaffirm', row[4],
+  'clockMs', row[5], 'usedBytes', size, 'ledger', row[7])
+return clockMs
+`;
+
+// This slice recognizes only a fresh inactive ledger. Unknown dispositions cannot authorize a mutation.
+export const readOutcomeOwnershipScript = initialOutcomeRoot + `
+local now = clock()
+if now < 1 or now > 9007199254740991 then return false end
+local clockMs = string.format('%.0f', now)
+local kind = redis.call('TYPE', key).ok
+if kind == 'none' then return {clockMs} end
+if kind ~= 'hash' or redis.call('PTTL', key) ~= -1 or redis.call('HLEN', key) ~= #names then return false end
+for i, name in ipairs(names) do
+  local length = redis.call('HSTRLEN', key, name)
+  if length < 1 or length > widths[i] then return false end
+end
+local expiry = redis.call('HPTTL', key, 'FIELDS', #names, unpack(names))
+if #expiry ~= #names then return false end
+for _, ttl in ipairs(expiry) do if ttl ~= -1 then return false end end
+local row = redis.call('HMGET', key, unpack(names))
+if row[1] ~= '4' or row[3] ~= '${EMPTY_OUTCOME_STATE}' or row[4] ~= '-' or row[7] ~= '${EMPTY_OUTCOME_LEDGER}'
+  or not positive(row[5], 16, '9007199254740991') or tonumber(row[5]) > now or row[6] ~= outcomeSize(row) then return false end
+return {clockMs, unpack(row)}
+`;
+
+export function decodeOutcomeBootstrap(reply: unknown, root: string, quota: number): OwnershipSnapshot {
+  if (!Array.isArray(reply) || (reply.length !== 1 && reply.length !== 8) || !reply.every(Buffer.isBuffer) || reply[0].length > 16) {
+    throw new Error("Invalid outcome snapshot reply");
+  }
+  const [time, ...row] = reply as Buffer[];
+  const now = readAuthorityTime(time);
+  if (!row.length) return { now, fields: null };
+  const used = outcomeFields.reduce((total, name, i) => total + name.length + (i === 5 ? outcomeLimits[5] : row[i].length),
+    Buffer.byteLength(root));
+  if (row.some((field, i) => !field.length || field.length > outcomeLimits[i]) || quota > OUTCOME_ROOT_LIMIT ||
+      used > quota - RECOVERY_RESERVE || !row[0].equals(Buffer.from("4")) || !row[2].equals(Buffer.from(EMPTY_OUTCOME_STATE)) ||
+      !row[3].equals(Buffer.from("-")) || readAuthorityTime(row[4]) > now || !row[5].equals(Buffer.from(String(used))) ||
+      !row[6].equals(Buffer.from(EMPTY_OUTCOME_LEDGER))) throw new Error("Invalid outcome snapshot fields");
+  return { now, fields: row as [...BaseFields, Buffer] };
+}
 export const readConfirmedAdmissionScript = common + streamProof + `
 local raw = firstPending(KEYS[2], ARGV[2], ARGV[3], ARGV[4])
 if not raw or raw ~= ARGV[5] then return false end

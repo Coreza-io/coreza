@@ -13,7 +13,7 @@ import { FINANCIAL_ROOT, isFinancialCounter, type FinancialState } from "./order
 import type { RecoveryGrant } from "./orderRecovery";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS, decodeOwnershipSnapshot, FSYNC_MS,
-  OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
+  decodeOutcomeBootstrap, outcomeBootstrapScript, readOutcomeOwnershipScript, OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
   readOwnershipScript, readFinancialScript, financialOrderScript, financialRecoveryScript, type OwnershipOperation, type OwnershipSnapshot,
@@ -408,7 +408,7 @@ class DurableOwnershipWriter {
     this.checkSockets();
   }
 
-  async checkOrderedRole(role: "initialization" | "control" | "runner", keys: SourceKeys, group: string): Promise<void> {
+  async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection", keys: SourceKeys, group: string): Promise<void> {
     const [root, stream, control] = keys;
     const denied: Arg[][] = [
       ["XADD", stream, "*", "data", "fixture"], ["XTRIM", stream, "MINID", "1-0"],
@@ -418,8 +418,8 @@ class DurableOwnershipWriter {
       ["PEXPIRE", root, 1], ["PEXPIRE", stream, 1], ["PEXPIRE", control, 1],
     ];
     if (role !== "initialization") denied.push(["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"]);
-    if (role === "runner") denied.push(["SET", control, "fixture"]);
-    if (role === "control") denied.push(["HSET", root, "state", "fixture"]);
+    if (role === "runner" || role === "inspection") denied.push(["SET", control, "fixture"]);
+    if (role === "control" || role === "inspection") denied.push(["HSET", root, "state", "fixture"]);
     if (role !== "runner") denied.push(["XREADGROUP", "GROUP", group, "fixture", "STREAMS", stream, ">"],
       ["XAUTOCLAIM", stream, group, "fixture", 1000, "0-0"]);
     await this.permissions([["EVAL", "return 1", 3, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]]);
@@ -486,7 +486,7 @@ class DurableOwnershipWriter {
     return reply[0];
   }
 
-  async read(root: string, quota: number, writingConnection = false, proof?: StreamProof): Promise<TimedSnapshot> {
+  async read(root: string, quota: number, writingConnection = false, proof?: StreamProof, outcome = false): Promise<TimedSnapshot> {
     this.checkSockets();
     const started = performance.now();
     const client = writingConnection ? this.writer : this.reader;
@@ -495,10 +495,12 @@ class DurableOwnershipWriter {
     try {
       const ordered = proof?.ordered;
       const keys = proof ? [root, proof.stream, ...(ordered ? [ordered.control] : [])] : [root];
-      const script = proof ? (ordered ? readConfirmedOrderedAdmissionScript : readConfirmedAdmissionScript) : readOwnershipScript;
+      if (outcome && proof) throw new OwnershipUncertain("snapshot");
+      const script = outcome ? readOutcomeOwnershipScript :
+        proof ? (ordered ? readConfirmedOrderedAdmissionScript : readConfirmedAdmissionScript) : readOwnershipScript;
       const reply: unknown = await client.callBuffer("EVAL", script, keys.length, ...keys, quota,
         ...(proof ? [proof.group, proof.consumer, proof.entry, proof.raw] : []), ...(ordered ? [ordered.bytes] : []));
-      snapshot = decodeOwnershipSnapshot(reply);
+      snapshot = outcome ? decodeOutcomeBootstrap(reply, root, quota) : decodeOwnershipSnapshot(reply);
     } catch {
       throw new OwnershipUncertain("snapshot");
     }
@@ -511,10 +513,37 @@ class DurableOwnershipWriter {
 
   async checkCurrent(root: string, quota: number, expected: TimedSnapshot): Promise<void> {
     await this.verify();
-    const current = await this.read(root, quota, true);
+    const current = await this.read(root, quota, true, undefined, expected.fields?.length === 7);
     if (!sameSnapshotFields(expected, current)) {
       throw new OwnershipUncertain("revalidation");
     }
+  }
+
+  async bootstrapOutcome(root: string, quota: number, bootstrap: Buffer): Promise<MutationReply> {
+    await this.verify();
+    await this.checkPermissions(root);
+    await this.permissions([["HPTTL", root, "FIELDS", 1, "ledger"]]);
+    const prior = await this.read(root, quota, true, undefined, true);
+    if (prior.fields) return "conflict";
+    if (!argumentsFit([root], [quota, prior.now, bootstrap]) || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS) {
+      return "rejected";
+    }
+    this.checkSockets();
+    const started = performance.now();
+    const reply: unknown = await this.writer.call("EVAL", outcomeBootstrapScript, 1, root, quota, prior.now, bootstrap);
+    const ended = performance.now();
+    this.checkSockets();
+    if (reply === "rejected") return reply;
+    if (typeof reply !== "string" || reply.length > 16) throw new OwnershipUncertain("mutation");
+    const now = readAuthorityTime(Buffer.from(reply));
+    this.checkClock({ now, started, ended }, prior);
+    await this.confirmWrite();
+    await this.verify();
+    const current = await this.read(root, quota, true, undefined, true);
+    if (!current.fields?.[1].equals(bootstrap) || readAuthorityTime(current.fields[4]) !== now) {
+      throw new OwnershipUncertain("revalidation");
+    }
+    return current;
   }
 
   private decodeFinancialReply(reply: unknown, root: FinancialRoot, started: number, ended: number): FinancialSnapshot {
@@ -773,16 +802,19 @@ class DurableOwnershipWriter {
   }
 
   async changeSource(operation: SourceMutation, keys: SourceKeys, expected: string, next: string,
-    group: string, bootstrap: Buffer = Buffer.alloc(0), state: Buffer = Buffer.alloc(0)): Promise<boolean> {
+    group: string, bootstrap: Buffer = Buffer.alloc(0), state: Buffer = Buffer.alloc(0),
+    outcome?: Readonly<{ prior: TimedSnapshot; quota: number }>): Promise<boolean> {
     await this.verify();
     const [, stream, control] = keys;
     const mutation: Arg[] = operation === "initialize"
       ? ["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"]
       : ["SET", control, next, operation === "reserve" ? "NX" : "XX"];
-    await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS]]);
+    const args = [expected, next, bootstrap, state, ...(outcome?.prior.fields ?? [])];
+    if (outcome && (outcome.prior.fields?.length !== 7 || !argumentsFit(keys, args))) return false;
+    await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
+      ...(outcome ? [["HPTTL", keys[0], "FIELDS", 1, "ledger"]] : [])]);
     this.checkSockets();
-    const result: unknown = await this.writer.call("EVAL", sourceScripts[operation], keys.length, ...keys,
-      expected, next, bootstrap, state);
+    const result: unknown = await this.writer.call("EVAL", sourceScripts[operation], keys.length, ...keys, ...args);
     this.checkSockets();
     if (result === "conflict") return false;
     if (result !== "OK") throw new OwnershipUncertain("mutation");
@@ -798,6 +830,9 @@ class DurableOwnershipWriter {
           inspection[4] !== 0 || inspection.slice(0, 4).some((value) => value !== "")) {
         throw new OwnershipUncertain("revalidation");
       }
+    }
+    if (outcome && !sameSnapshotFields(outcome.prior, await this.read(keys[0], outcome.quota, true, undefined, true))) {
+      throw new OwnershipUncertain("revalidation");
     }
     this.checkSockets();
     return true;

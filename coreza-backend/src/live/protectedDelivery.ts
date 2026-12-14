@@ -160,6 +160,13 @@ export function protectedHistorySourceDigest({ provenance, authority }: SourceBi
   return sha256(binding);
 }
 
+/** Canonical SQL claim arguments and the corresponding independent journal evidence. */
+export function protectedHistoryClaimArguments(source: SourceBinding) {
+  const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = source.provenance.activation;
+  return { p_user_id: tenantId, p_workflow_id: workflowId, p_activation_id: reportingActivationId,
+    p_version_id: workflowVersionId, p_source_digest: protectedHistorySourceDigest(source), p_expected_revision: Number(graphRevision) };
+}
+
 export function copySourceBinding({ provenance, authority }: SourceBinding): SourceBinding {
   const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = provenance.activation;
   return {

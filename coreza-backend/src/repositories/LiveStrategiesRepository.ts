@@ -6,7 +6,7 @@ import { finiteMetrics, reportingPages } from "../reporting/persistence";
 
 import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { SourceBinding } from "../live/eventLedger";
-import { isSourceBinding, protectedHistorySourceDigest } from "../live/protectedDelivery";
+import { isSourceBinding, protectedHistoryClaimArguments } from "../live/protectedDelivery";
 import type { IsolatedOwnershipJournal } from "../live/redis/isolatedOwnershipJournal";
 
 const db = supabase as any;
@@ -36,10 +36,7 @@ export class LiveStrategiesRepository {
     Promise<"confirmed" | "ineligible" | "conflict" | "unconfirmed"> {
     const scope = isSourceBinding(source) ? journal.lookup(source) : undefined;
     if (!scope || scope.admission?.kind !== "ordered_synthetic_v2") return "ineligible";
-    const enrolled = scope.evidence.source;
-    const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = enrolled.provenance.activation;
-    const args = { p_user_id: tenantId, p_workflow_id: workflowId, p_activation_id: reportingActivationId,
-      p_version_id: workflowVersionId, p_source_digest: protectedHistorySourceDigest(enrolled), p_expected_revision: Number(graphRevision) };
+    const args = protectedHistoryClaimArguments(scope.evidence.source);
     const evidence = Buffer.from(JSON.stringify(args));
     try {
       const readiness = await supabase.rpc("protected_live_history_ready").abortSignal(AbortSignal.timeout(5_000));

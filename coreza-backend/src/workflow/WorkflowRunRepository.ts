@@ -9,11 +9,12 @@ import { createError } from "../middleware/errorHandler";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { WorkflowExecutionResult } from "../engine/types";
 import { deriveEventIdentity, hasExactFields, parseRedisEntryId } from "../live/eventIdentity";
-import type { DeliveryLocator, FullHistoryObligation } from "../live/eventLedger";
+import type { DeliveryLocator } from "../live/eventLedger";
 import { isSourceBinding, protectedHistorySourceDigest } from "../live/protectedDelivery";
 import { readProtectedJson } from "../live/protectedJson";
 import { readVerifiedInlineArtifact } from "../live/redis/inlineRecords";
 import { encodeRecord } from "../live/redis/recordBytes";
+import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 import type { Database } from "../types/supabase";
 
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
@@ -30,15 +31,23 @@ const PROTECTED_FULL_FIELDS = ["version", "tenantId", "workflowId", "activationI
 type ProtectedPublication = "verified" | "absent" | "conflict" | "ineligible" | "unconfirmed";
 
 export class WorkflowRunRepository {
-  /** Internal reporting boundary. The caller must supply an enrolled delivery and a durable FULL obligation. */
-  async publishProtectedLiveHistory(delivery: DeliveryLocator,
-    obligation: Extract<FullHistoryObligation, { kind: "pending" }>): Promise<ProtectedPublication> {
+  /** Reads committed evidence before SQL. Publication does not mutate the Redis ledger. */
+  async publishProtectedLiveHistory(authority: IsolatedRedisOwnershipAuthority, delivery: DeliveryLocator): Promise<ProtectedPublication> {
     const entryId = parseRedisEntryId(delivery.entryId);
     if (!entryId || !isSourceBinding(delivery.source)) return "ineligible";
+    const sourceDigest = protectedHistorySourceDigest(delivery.source);
     const { provenance } = delivery.source;
     const { tenantId, workflowId, reportingActivationId, workflowVersionId } = provenance.activation;
     const { eventId, runId } = deriveEventIdentity(provenance, entryId);
-    const sourceDigest = protectedHistorySourceDigest(delivery.source);
+    let record;
+    try {
+      const { readIsolatedCommittedDelivery } = await import("../live/redis/redisOwnershipAuthority");
+      record = await readIsolatedCommittedDelivery(authority, delivery);
+    } catch { return "unconfirmed"; }
+    const obligation = record?.outcome.fullHistory;
+    if (!record || obligation?.kind !== "pending") return "ineligible";
+    if (record.claim.delivery.entryId !== entryId || protectedHistorySourceDigest(record.claim.delivery.source) !== sourceDigest ||
+        record.claim.identity.eventId !== eventId || record.claim.identity.runId !== runId) return "conflict";
     const artifact = readVerifiedInlineArtifact(obligation.payload, PROTECTED_FULL_VERSION, MAX_PROTECTED_FULL_BYTES);
     const history = obligation.history;
     if (!artifact || history.version !== PROTECTED_FULL_VERSION || history.digest !== artifact.artifact.digest ||

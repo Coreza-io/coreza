@@ -402,6 +402,8 @@ class DurableOwnershipWriter {
       ["PEXPIRE", FINANCIAL_ROOT, 1], ["EXPIREAT", FINANCIAL_ROOT, 1], ["PEXPIREAT", FINANCIAL_ROOT, 1],
       ["SET", FINANCIAL_ROOT, "probe"], ["MSET", FINANCIAL_ROOT, "probe"], ["HDEL", FINANCIAL_ROOT, "state"],
       ["RESTORE", FINANCIAL_ROOT, 0, "probe", "REPLACE"], ["RENAME", FINANCIAL_ROOT, FINANCIAL_ROOT],
+      ["RENAMENX", FINANCIAL_ROOT, FINANCIAL_ROOT], ["COPY", FINANCIAL_ROOT, FINANCIAL_ROOT, "REPLACE"],
+      ["MOVE", FINANCIAL_ROOT, 0], ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1],
       ["PERSIST", FINANCIAL_ROOT], ["HPERSIST", FINANCIAL_ROOT, "FIELDS", 1, "state"],
       ["HEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"], ["HPEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"],
       ["HEXPIREAT", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"], ["HPEXPIREAT", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"]];
@@ -570,7 +572,8 @@ class DurableOwnershipWriter {
   }
 
   async recoverFinancial(root: FinancialRoot, prior: FinancialSnapshot, next: FinancialState,
-    operation: "grant" | "observe" | "project" | "complete", grant: RecoveryGrant, deadline: number): Promise<FinancialReply> {
+    operation: "grant" | "observe" | "capacity" | "project" | "complete",
+    grant: RecoveryGrant, deadline: number): Promise<FinancialReply> {
     if (!prior.fields || root.schema !== 2) throw new OwnershipUncertain("snapshot");
     const keys = [FINANCIAL_ROOT];
     const state = encodeRecord(next);

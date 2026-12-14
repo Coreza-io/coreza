@@ -15,6 +15,7 @@ export const MAX_SETTLED_ORDERS = 2;
 const MAX_FILLS = 2;
 const MAX_EVIDENCE_BYTES = 640;
 const MAX_ORDER_RECOVERY_BYTES = 5 * 1024;
+const CAPACITY_BLOCK_BYTES = 384;
 
 const TERMINAL = ["filled", "cancelled", "rejected", "not_submitted"] as const;
 type Terminal = typeof TERMINAL[number];
@@ -44,6 +45,7 @@ export type RecoveryGrant = Readonly<{
 type RecoveryEvent =
   | Readonly<{ kind: "grant"; grant: RecoveryGrant }>
   | Readonly<{ kind: "observe"; actionId: string; at: number; observation: Observation }>
+  | Readonly<{ kind: "capacity"; actionId: string; at: number; evidence: Sha256Digest }>
   | Readonly<{ kind: "project"; actionId: string; at: number; digest: Sha256Digest; head: Sha256Digest }>
   | Readonly<{ kind: "complete"; actionId: string; at: number }>;
 type RecoveryBlock = Readonly<{ reason: "conflicting_fill" | "conflicting_order" | "unsupported_economics" | "fill_capacity";
@@ -65,6 +67,8 @@ export type RecoveryTerms = Readonly<{
 }>;
 type LookupTerms = (id: string) => RecoveryTerms | undefined;
 export const EMPTY_RECOVERY_BOOK: RecoveryBook = { events: [], grant: null, orders: {} };
+
+export class RecoveryCapacity extends Error {}
 
 function demand(condition: unknown): asserts condition {
   if (!condition) throw new TypeError("Invalid isolated order recovery evidence");
@@ -166,9 +170,11 @@ function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observ
     const retained = Object.values(book.orders).flatMap((record) => record.fills).find((fill) => fill.id === id);
     if (retained) return retained.fingerprint === fingerprint ? prior : block("conflicting_fill");
     if (prior.block) return prior;
+    const firstScope = prior.fills[0]?.fill.identity.scope;
     if (!order.attempt || observation.executedAtMs < order.attempt.authorizedAtMs || prior.released ||
         clientOrderId !== order.intent.clientOrderId ||
         (prior.nativeOrderId && prior.nativeOrderId !== nativeOrderId) ||
+        (firstScope && !encodeRecord(firstScope).equals(encodeRecord(observation.identity.scope))) ||
         observation.instrument !== request.instrument || observation.side !== request.side ||
         fillScopeParts(observation.identity.scope).some(([kind, value]) =>
           value !== (kind === "instrument" ? request.instrument : kind === "order" ? nativeOrderId : request.segment))) {
@@ -239,6 +245,9 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
       demand(time <= event.at && time >= terms.order.preparedAtMs);
       result = settle(terms, prior, event.observation, book);
       if (prior === result) return book;
+    } else if (event.kind === "capacity") {
+      demand(!prior.block);
+      result = { ...prior, block: { reason: "fill_capacity", evidence: event.evidence } };
     } else if (event.kind === "project") {
       demand(prior.fills.length > 0 && !prior.block && event.head === recoveryProjectionHead(prior));
       if (prior.projection?.digest === event.digest && prior.projection.head === event.head) return book;
@@ -252,9 +261,14 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
   }
   const next = { events: [...book.events, event], grant, orders: { ...book.orders, [id]: result } };
   const orderEvents = next.events.filter((item) => item.kind !== "grant" && item.actionId === id);
-  demand(next.events.length <= MAX_RECOVERY_EVENTS && Object.keys(next.orders).length <= MAX_SETTLED_ORDERS &&
-    encodeRecord([orderEvents, result]).length <= MAX_ORDER_RECOVERY_BYTES &&
-    encodeRecord(next).length <= MAX_RECOVERY_BYTES);
+  // Reserve one digest-only block for each slot without a first block, including
+  // slots whose grant has yet to be opened.
+  const reserved = MAX_SETTLED_ORDERS - Object.values(next.orders).filter((order) => order.block !== null).length;
+  if (next.events.length + reserved > MAX_RECOVERY_EVENTS || Object.keys(next.orders).length > MAX_SETTLED_ORDERS ||
+      encodeRecord([orderEvents, result]).length + (result.block ? 0 : CAPACITY_BLOCK_BYTES) > MAX_ORDER_RECOVERY_BYTES ||
+      encodeRecord(next).length + reserved * CAPACITY_BLOCK_BYTES > MAX_RECOVERY_BYTES) {
+    throw new RecoveryCapacity("Isolated recovery evidence capacity reached");
+  }
   return next;
 }
 
@@ -274,6 +288,9 @@ function readRecoveryEvent(value: unknown, maxTime: number): RecoveryEvent {
   if (hasExactFields(value, [...common, "observation"]) && value.kind === "observe" &&
       isOrderDigest(value.actionId) && timestamp(value.at, maxTime)) return { kind: "observe", actionId: value.actionId, at: value.at,
     observation: readRecoveryObservation(value.observation) };
+  if (hasExactFields(value, [...common, "evidence"]) && value.kind === "capacity" && isOrderDigest(value.actionId) &&
+      timestamp(value.at, maxTime) && isOrderDigest(value.evidence))
+    return { kind: "capacity", actionId: value.actionId, at: value.at, evidence: value.evidence };
   if (hasExactFields(value, [...common, "digest", "head"]) && value.kind === "project" && isOrderDigest(value.actionId) &&
       timestamp(value.at, maxTime) && isOrderDigest(value.digest) && isOrderDigest(value.head))
     return { kind: "project", actionId: value.actionId, at: value.at, digest: value.digest, head: value.head };

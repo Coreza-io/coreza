@@ -788,9 +788,35 @@ if op == 'grant' then
       (old.orders[id] and not same(old.orders[id], view)) then return false end
 else
   if not same(grant, old.grant) or event.actionId ~= id or event.at ~= sample or not old.orders[id] or
-      (op ~= 'observe' and op ~= 'project' and op ~= 'complete') then return false end
-  if op == 'project' and (view.projection.digest ~= event.digest or view.projection.head ~= event.head) then return false end
-  if op == 'complete' and (not view.released or #view.remaining ~= 0 or view.terminal == cjson.null) then return false end
+      (op ~= 'observe' and op ~= 'capacity' and op ~= 'project' and op ~= 'complete') then return false end
+  local beforeView = old.orders[id]
+  if beforeView.block ~= cjson.null then return false end
+  -- Restore each allowed field only on the decoded candidate for comparison.
+  -- The final HSET uses the original, untouched nextBytes.
+  if op == 'capacity' then
+    if view.block.reason ~= 'fill_capacity' or not digest(event.evidence) or
+        view.block.evidence ~= event.evidence then return false end
+    view.block = cjson.null
+    if not same(beforeView, view) then return false end
+  elseif op == 'project' then
+    if beforeView.projection ~= cjson.null or #beforeView.fills < 1 or
+        view.projection.digest ~= event.digest or view.projection.head ~= event.head then return false end
+    view.projection = beforeView.projection
+    if not same(beforeView, view) then return false end
+  elseif op == 'complete' then
+    if beforeView.released or not view.released or #view.remaining ~= 0 or beforeView.terminal == cjson.null or
+        (#beforeView.fills > 0 and beforeView.projection == cjson.null) then return false end
+    view.released, view.remaining = beforeView.released, beforeView.remaining
+    if not same(beforeView, view) then return false end
+  else
+    if view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
+        (beforeView.nativeOrderId ~= cjson.null and beforeView.nativeOrderId ~= view.nativeOrderId) then return false end
+    for i, fill in ipairs(beforeView.fills) do if not same(fill, view.fills[i]) then return false end end
+    if view.block ~= cjson.null then
+      view.block = cjson.null
+      if not same(beforeView, view) then return false end
+    elseif beforeView.released then return false end
+  end
 end
 local final = clock()
 if final < now or final > 9007199254740991 then return false end

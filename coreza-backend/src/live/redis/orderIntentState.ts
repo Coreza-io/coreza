@@ -12,6 +12,8 @@ import {
 import { sameSourceBinding } from "../protectedDelivery";
 import { incrementOwnershipCounter } from "./activationState";
 import { decodeRecord, encodeRecord } from "./recordBytes";
+import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, type RecoveredOrder, type RecoveryBook,
+  type RecoveryTerms } from "./orderRecovery";
 
 // One domain per independently approved standalone target/DB, even across journals and epochs.
 export const FINANCIAL_ROOT = "coreza:live:v1:isolated-financial-domain";
@@ -42,7 +44,7 @@ type Allocation = Readonly<{
   slots: readonly OrderSlot[];
 }>;
 export type FinancialEnrollment = Readonly<{
-  version: 1;
+  version: 1 | 2;
   domainId: string;
   quotaBytes: number;
   initialEvidence: Sha256Digest;
@@ -73,14 +75,17 @@ export type FinancialState = Readonly<{
   revision: string;
   actions: Readonly<Record<string, RetainedOrder>>;
   blocks: Readonly<Record<string, FinancialBlock>>;
+  recovery?: RecoveryBook;
 }>;
 export type OrderEvidence = RetainedOrder & Readonly<{
   status: "prepared" | "dispatch_authorized" | "unknown" | "conflict";
   accountBlock: FinancialBlock["reason"] | "blocked" | null;
   block: FinancialBlock | null;
   target: Extract<RecoveryDurabilityTarget, { kind: "order_intent" }>;
+  recovery?: RecoveredOrder;
 }>;
 export const INITIAL_FINANCIAL_STATE: FinancialState = { revision: "1", actions: {}, blocks: {} };
+export const INITIAL_RECOVERY_STATE: FinancialState = { ...INITIAL_FINANCIAL_STATE, recovery: EMPTY_RECOVERY_BOOK };
 
 function requireFinancial(condition: unknown): asserts condition {
   if (!condition) throw new TypeError("Invalid isolated financial evidence");
@@ -105,7 +110,7 @@ export function snapshotFinancialEnrollment(value: unknown, scopes: ReadonlyMap<
     "version", "domainId", "quotaBytes", "initialEvidence", "reconciliationGeneration", "isolation", "accounts", "allocations",
   ]));
   const { domainId, quotaBytes, initialEvidence, reconciliationGeneration } = value;
-  requireFinancial(value.version === 1 && isCanonicalUuid(domainId) && typeof quotaBytes === "number" &&
+  requireFinancial((value.version === 1 || value.version === 2) && isCanonicalUuid(domainId) && typeof quotaBytes === "number" &&
     Number.isSafeInteger(quotaBytes) && quotaBytes >= MIN_QUOTA && quotaBytes <= FINANCIAL_LIMIT &&
     isOrderDigest(initialEvidence) && isCanonicalUuid(reconciliationGeneration) && value.isolation === "exclusive_synthetic");
   const accounts = list(value.accounts, 2).map((entry) => {
@@ -169,7 +174,7 @@ export function snapshotFinancialEnrollment(value: unknown, scopes: ReadonlyMap<
       requireFinancial(allocated.compare(total) <= 0);
     }
   }
-  return { version: 1, domainId, quotaBytes, initialEvidence, reconciliationGeneration, isolation: "exclusive_synthetic",
+  return { version: value.version, domainId, quotaBytes, initialEvidence, reconciliationGeneration, isolation: "exclusive_synthetic",
     accounts, allocations };
 }
 
@@ -212,7 +217,33 @@ export function orderIntent(allocation: RegisteredAllocation, action: ActionIden
 }
 
 export function accountHasAttempt(state: FinancialState, accountKey: string): boolean {
-  return Object.values(state.actions).some((order) => order.accountKey === accountKey && order.attempt !== null);
+  return Object.values(state.actions).some((order) => order.accountKey === accountKey && order.attempt !== null) ||
+    !!state.recovery && Object.values(state.recovery.orders).some((order) => order.accountKey === accountKey);
+}
+
+export function hasRecoveryCapacity(state: FinancialState, actionId: string): boolean {
+  if (!state.recovery) return true;
+  const obligations = new Set([...Object.keys(state.recovery.orders), actionId]);
+  for (const order of Object.values(state.actions)) if (order.attempt) obligations.add(order.intent.action.actionId);
+  return obligations.size <= MAX_SETTLED_ORDERS;
+}
+
+export function recoveryTerms(enrollment: FinancialEnrollment, scope: FinancialScope, order: RetainedOrder): RecoveryTerms | undefined {
+  const allocation = financialAllocation(enrollment, scope);
+  if (!allocation || order.activationRoot !== scope.root || allocation.accountKey !== order.accountKey ||
+      order.intent.request.kind !== "inline") return undefined;
+  const payload = decodeRecord(Buffer.from(order.intent.request.base64, "base64"), MAX_ORDER_REQUEST_BYTES);
+  if (!payload) return undefined;
+  const { request } = resolveOrderRequest(payload.value);
+  const instrument = allocation.account.instruments.find((item) => item.instrument === request.instrument && item.venue === request.venue);
+  if (!instrument) return undefined;
+  const { base, quote, quantityScale, priceScale } = instrument;
+  const accountBase = allocation.account.balances.find(({ asset }) => asset === base)?.spendable;
+  const accountQuote = allocation.account.balances.find(({ asset }) => asset === quote)?.spendable;
+  if (accountBase === undefined || accountQuote === undefined) return undefined;
+  return { order, request, base, quote, quantityScale, priceScale, ownedBase: quantity(allocation.owned, base),
+    ownedQuote: quantity(allocation.owned, quote), accountBase, accountQuote, generation: enrollment.reconciliationGeneration,
+    emptyOpening: allocation.owned.every((position) => position.asset === quote || position.quantity === "0") };
 }
 
 export function fitsReservation(state: FinancialState, allocation: RegisteredAllocation, intent: OrderIntent): boolean {
@@ -283,8 +314,9 @@ function readOrder(value: unknown, key: string, allocation: RegisteredAllocation
 export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: number, enrollment: FinancialEnrollment,
   scopeFor: (root: string) => FinancialScope | undefined): FinancialState {
   const decoded = decodeRecord(bytes, enrollment.quotaBytes);
-  requireFinancial(decoded && hasExactFields(decoded.value, ["revision", "actions", "blocks"]) && decoded.value.revision === revision &&
-    isFinancialCounter(revision));
+  const common = ["revision", "actions", "blocks"] as const;
+  requireFinancial(decoded && hasExactFields(decoded.value, [...common, ...(enrollment.version === 2 ? ["recovery"] : [])]) &&
+    decoded.value.revision === revision && isFinancialCounter(revision));
   const { actions, blocks } = decoded.value;
   requireFinancial(actions && typeof actions === "object" && blocks && typeof blocks === "object");
   const actionsKeys = Object.keys(actions), blockKeys = Object.keys(blocks);
@@ -323,17 +355,25 @@ export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: n
   }
   const orders = Object.values(state.actions);
   requireFinancial(orders.every((order) => !order.unknown || state.blocks[order.accountKey]));
+  const book = enrollment.version === 2 ? decodeRecoveryBook(decoded.value.recovery, maxTime, (id) => {
+    const order = state.actions[id];
+    const scope = order && scopeFor(order.activationRoot);
+    return scope && recoveryTerms(enrollment, scope, order);
+  }) : undefined;
   const changes = orders.reduce((count, order) => count + 1n + (order.attempt ? 1n : 0n) + (order.unknown ? 1n : 0n), 1n)
+    + BigInt(book?.events.length ?? 0)
     + BigInt(Object.values(state.blocks).filter(({ reason }) => reason === "identity_conflict").length);
-  requireFinancial(revision === String(changes) && encodeRecord(state).equals(bytes));
-  return state;
+  const complete = book ? { ...state, recovery: book } : state;
+  requireFinancial(revision === String(changes) && encodeRecord(complete).equals(bytes));
+  return complete;
 }
 
 export function nextFinancialState(state: FinancialState, order: RetainedOrder, block?: FinancialBlock): FinancialState {
   const revision = incrementOwnershipCounter(state.revision);
   requireFinancial(revision && encodeRecord(order).length <= MAX_ACTION_BYTES);
   return { revision, actions: { ...state.actions, [order.intent.action.actionId]: order },
-    blocks: block && !state.blocks[order.accountKey] ? { ...state.blocks, [order.accountKey]: block } : state.blocks };
+    blocks: block && !state.blocks[order.accountKey] ? { ...state.blocks, [order.accountKey]: block } : state.blocks,
+    ...(state.recovery && { recovery: state.recovery }) };
 }
 
 export function scopedOrderEvidence(state: FinancialState, scope: FinancialScope, order: RetainedOrder): OrderEvidence | null {
@@ -342,10 +382,13 @@ export function scopedOrderEvidence(state: FinancialState, scope: FinancialScope
   const accountBlock = state.blocks[order.accountKey];
   const { action, fingerprint, request } = order.intent;
   const block = accountBlock?.actionId === action.actionId ? accountBlock : null;
+  const recovery = state.recovery?.orders[action.actionId];
+  const recoveryBlocked = state.recovery && Object.values(state.recovery.orders).some((item) => item.accountKey === order.accountKey);
   let status: OrderEvidence["status"] = order.attempt ? "dispatch_authorized" : "prepared";
   if (order.unknown) status = "unknown";
   else if (block?.reason === "identity_conflict") status = "conflict";
-  return { ...order, status, accountBlock: block?.reason ?? (accountBlock ? "blocked" : null), block,
+  return { ...order, status, accountBlock: block?.reason ?? (accountBlock || recoveryBlocked ? "blocked" : null), block,
+    ...(recovery && { recovery }),
     target: { kind: "order_intent", actionId: action.actionId, fingerprint,
       request: { version: request.version, digest: request.digest }, attemptId: order.attempt?.attemptId ?? null } };
 }

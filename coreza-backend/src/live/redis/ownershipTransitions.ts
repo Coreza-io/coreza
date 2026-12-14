@@ -4,7 +4,9 @@ import {
 } from "./admissionClaim";
 import { MAX_CHECKPOINT_BYTES } from "./inlineRecords";
 import { inlineRecordByteLimit } from "./recordBytes";
-import { FINANCIAL_LIMIT, FINANCIAL_RECOVERY_RESERVE, INITIAL_FINANCIAL_STATE, MAX_FINANCIAL_ACTIONS } from "./orderIntentState";
+import { FINANCIAL_LIMIT, FINANCIAL_RECOVERY_RESERVE, INITIAL_FINANCIAL_STATE, INITIAL_RECOVERY_STATE,
+  MAX_FINANCIAL_ACTIONS } from "./orderIntentState";
+import { MAX_RECOVERY_EVENTS, MAX_RECOVERY_GRANTS, MAX_SETTLED_ORDERS, RECOVERY_LEASE_MS } from "./orderRecovery";
 
 export const ROOT_LIMIT = 3 * 1024 * 1024;
 export const RECOVERY_RESERVE = 64 * 1024;
@@ -581,6 +583,7 @@ export function decodeOwnershipSnapshot(reply: unknown): OwnershipSnapshot {
 const financialRoot = `
 local financial = KEYS[#KEYS]
 local financialQuota, anchor = tonumber(ARGV[2]), ARGV[3]
+local financialSchema = ARGV[#ARGV]
 local financialFields = {'schema', 'anchor', 'state', 'revision', 'clockMs', 'usedBytes'}
 local function digest(value)
   return type(value) == 'string' and #value == 64 and not value:find('[^a-f0-9]')
@@ -591,8 +594,17 @@ local function usedBytes(stateLength, revisionLength, timeLength)
   for _, field in ipairs(financialFields) do used = used + #field end
   return used
 end
+local function hasRecoveryCapacity(state, action)
+  local slots = {[action] = true}
+  for id in pairs(state.recovery.orders) do slots[id] = true end
+  for id, item in pairs(state.actions) do if item.attempt ~= cjson.null then slots[id] = true end end
+  local count = 0
+  for _ in pairs(slots) do count = count + 1 end
+  return count <= ${MAX_SETTLED_ORDERS}
+end
 local function loadFinancial()
-  if not financialQuota or financialQuota > ${FINANCIAL_LIMIT} or not digest(anchor) then return false end
+  if not financialQuota or financialQuota < 1 or financialQuota > ${FINANCIAL_LIMIT} or not digest(anchor)
+      or (financialSchema ~= '1' and financialSchema ~= '2') then return false end
   local kind = redis.call('TYPE', financial).ok
   if kind == 'none' then return nil end
   if kind ~= 'hash' or redis.call('PTTL', financial) ~= -1 or redis.call('HLEN', financial) ~= 6 then return false end
@@ -608,7 +620,7 @@ local function loadFinancial()
   if #expiry ~= #financialFields then return false end
   for _, value in ipairs(expiry) do if value ~= -1 then return false end end
   local row = redis.call('HMGET', financial, unpack(financialFields))
-  if row[1] ~= '1' or row[2] ~= anchor or not positive(row[4], 32) or
+  if row[1] ~= financialSchema or row[2] ~= anchor or not positive(row[4], 32) or
       not positive(row[5], 16, '9007199254740991') or row[6] ~= tostring(used) then return false end
   return row
 end
@@ -619,7 +631,7 @@ if financialRow == false or now < 1 or now > 9007199254740991 or
 `;
 
 export const readFinancialScript = common + financialRoot + `
-if #KEYS ~= 1 or #ARGV ~= 3 then return false end
+if #KEYS ~= 1 or #ARGV ~= 4 then return false end
 local time = string.format('%.0f', now)
 if not financialRow then return {time} end
 return {time, unpack(financialRow)}
@@ -630,8 +642,8 @@ export const financialOrderScript = common + orderedProof + structuralComparison
 -- 4..13: authority sample and nine exact activation hash slots
 -- 14..22: ordered group, consumer, entry, raw, source control, owner, fence, revision, event ID
 -- 23..26: prior financial state, revision, clock, size
--- 27..34: operation, candidate bytes/revision, action ID, account, activation root, evidence time, remaining margin
-if #ARGV ~= 34 then return false end
+-- 27..35: operation, candidate bytes/revision, action ID, account, activation root, evidence time, remaining margin, schema
+if #ARGV ~= 35 then return false end
 local op, nextBytes, revision, id, account = ARGV[27], ARGV[28], ARGV[29], ARGV[30], ARGV[31]
 local initializing = op == 'initialize'
 local sample, margin = tonumber(ARGV[4]), tonumber(ARGV[34])
@@ -641,7 +653,9 @@ if op ~= 'check' and now - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected
 local lease, source
 if initializing then
   if #KEYS ~= 1 or financialRow then return 'conflict' end
-  if nextBytes ~= '${JSON.stringify(INITIAL_FINANCIAL_STATE)}' or revision ~= '1' then return false end
+  local initial = financialSchema == '1' and '${JSON.stringify(INITIAL_FINANCIAL_STATE)}'
+    or '${JSON.stringify(INITIAL_RECOVERY_STATE)}'
+  if nextBytes ~= initial or revision ~= '1' then return false end
 else
   if #KEYS ~= 4 or not financialRow or key == financial or KEYS[2] == financial or KEYS[3] == financial then return false end
   for i = 3, 6 do if financialRow[i] ~= ARGV[20+i] then return 'conflict' end end
@@ -676,7 +690,8 @@ if op ~= 'check' and not initializing then
     for k in pairs(b) do if k ~= except and a[k] == nil then return false end end
     return true
   end
-  if count(next) ~= 3 or next.revision ~= revision or before.revision ~= financialRow[4] or
+  if count(next) ~= (financialSchema == '1' and 3 or 4) or not same(before.recovery, next.recovery) or
+      next.revision ~= revision or before.revision ~= financialRow[4] or
       count(next.actions) > ${MAX_FINANCIAL_ACTIONS} or count(next.blocks) > 2 or
       not others(before.actions, next.actions, id) or not others(before.blocks, next.blocks, account) then return false end
   local old, order, block = before.actions[id], next.actions[id], next.blocks[account]
@@ -685,6 +700,12 @@ if op ~= 'check' and not initializing then
       order.entryId ~= ARGV[16] or order.intent.action.eventId ~= ARGV[22] or order.intent.action.actionId ~= id then return false end
   if op == 'prepare' or op == 'authorize' then
     if block or previousBlock then return false end
+    if before.recovery then
+      for _, item in pairs(before.recovery.orders) do
+        if item.accountKey == account then return 'rejected' end
+      end
+      if op == 'authorize' and not hasRecoveryCapacity(before, id) then return 'rejected' end
+    end
     for _, retained in pairs(before.actions) do
       if retained.accountKey == account and (retained.attempt ~= cjson.null or
           (op == 'prepare' and retained.intent.clientOrderId == order.intent.clientOrderId)) then return false end
@@ -728,7 +749,56 @@ if op == 'check' then return {time, unpack(financialRow)} end
 if final - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
 local used = usedBytes(#nextBytes, #revision, #time)
 if used > financialQuota - (op == 'prepare' and ${FINANCIAL_RECOVERY_RESERVE} or 0) then return 'rejected' end
-redis.call('HSET', financial, 'schema', '1', 'anchor', anchor, 'state', nextBytes, 'revision', revision,
+redis.call('HSET', financial, 'schema', financialSchema, 'anchor', anchor, 'state', nextBytes, 'revision', revision,
+  'clockMs', time, 'usedBytes', tostring(used))
+return {'changed', time, tostring(used)}
+`;
+
+export const financialRecoveryScript = common + structuralComparison + financialRoot + `
+-- KEYS: financial root only. ARGV: root parameters and clock, four prior hash
+-- slots, operation and candidate, owner/fence, action, approval, journal, schema.
+if #KEYS ~= 1 or #ARGV ~= 17 or financialSchema ~= '2' or not financialRow then return false end
+local sample = tonumber(ARGV[4])
+if not positive(ARGV[4], 16, '9007199254740991') or now < sample then return false end
+if now - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
+for i = 3, 6 do if financialRow[i] ~= ARGV[2+i] then return 'conflict' end end
+local op, nextBytes, revision, owner, fence, id, approval, journal = unpack(ARGV, 9, 16)
+if not digest(id) or not digest(approval) or #owner ~= 36 or #journal ~= 36 or #nextBytes < 1 or
+    #nextBytes > financialQuota or revision ~= increment(financialRow[4]) then return false end
+local before, next = cjson.decode(financialRow[3]), cjson.decode(nextBytes)
+if next.revision ~= revision or not same(before.actions, next.actions) or not same(before.blocks, next.blocks) then return false end
+local old, book, order = before.recovery, next.recovery, before.actions[id]
+if not order or not book or #book.events ~= #old.events + 1 or #book.events > ${MAX_RECOVERY_EVENTS} then return false end
+for i, event in ipairs(old.events) do if not same(event, book.events[i]) then return false end end
+for action, view in pairs(old.orders) do
+  if action ~= id and not same(view, book.orders[action]) then return false end
+end
+for action in pairs(book.orders) do if action ~= id and not old.orders[action] then return false end end
+local grant, event, view = book.grant, book.events[#book.events], book.orders[id]
+if not grant or not view or view.accountKey ~= order.accountKey or grant.actionId ~= id or grant.ownerId ~= owner or
+    grant.accountKey ~= order.accountKey or grant.activationRoot ~= order.activationRoot or
+    grant.attemptId ~= (order.attempt ~= cjson.null and order.attempt.attemptId or cjson.null) or
+    tostring(grant.fence) ~= fence or grant.approval ~= approval or grant.journalId ~= journal or event.kind ~= op then return false end
+if op == 'grant' then
+  local previousFence = old.grant ~= cjson.null and old.grant.fence or 0
+  if not hasRecoveryCapacity(before, id) then return 'rejected' end
+  if not same(event.grant, grant) or grant.fence ~= previousFence + 1 or grant.fence > ${MAX_RECOVERY_GRANTS} or
+      grant.openedAtMs ~= sample or grant.expiresAtMs ~= sample + ${RECOVERY_LEASE_MS} or
+      (old.grant ~= cjson.null and sample < old.grant.expiresAtMs) or
+      (old.orders[id] and not same(old.orders[id], view)) then return false end
+else
+  if not same(grant, old.grant) or event.actionId ~= id or event.at ~= sample or not old.orders[id] or
+      (op ~= 'observe' and op ~= 'project' and op ~= 'complete') then return false end
+  if op == 'project' and (view.projection.digest ~= event.digest or view.projection.head ~= event.head) then return false end
+  if op == 'complete' and (not view.released or #view.remaining ~= 0 or view.terminal == cjson.null) then return false end
+end
+local final = clock()
+if final < now or final > 9007199254740991 then return false end
+if final - sample > ${OWNERSHIP_SAMPLE_MS} or final >= grant.expiresAtMs then return 'rejected' end
+local time = string.format('%.0f', final)
+local used = usedBytes(#nextBytes, #revision, #time)
+if used > financialQuota then return 'rejected' end
+redis.call('HSET', financial, 'schema', financialSchema, 'anchor', anchor, 'state', nextBytes, 'revision', revision,
   'clockMs', time, 'usedBytes', tostring(used))
 return {'changed', time, tostring(used)}
 `;

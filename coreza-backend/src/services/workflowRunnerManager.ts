@@ -41,8 +41,9 @@ export class WorkflowRunnerManager {
     userId: string,
     nodes: WorkflowNode[],
     edges: WorkflowEdge[],
-    executionId?: string,
+    requestedId?: string,
   ): Promise<void> {
+    const { executionId, snapshot } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(userId, workflowId, requestedId);
     const existing = this.runners.get(workflowId);
     if (existing) {
       if (existing.requiresRecovery) throw new Error("Strategy stop incomplete; finish stopping before restarting");
@@ -59,7 +60,6 @@ export class WorkflowRunnerManager {
       }
     }
 
-    const snapshot = executionId ? await LiveStrategiesRepository.getSnapshot(userId, workflowId, executionId) : null;
     if (snapshot) ({ nodes, edges } = snapshot);
 
     const usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);

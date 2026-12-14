@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-import { orderedProvenanceDigest } from "../../market-stream-service/ordered-source.cjs";
 import { journalHistoryStatus, invalidateJournalReadCache } from "../backtest/session/history/HistoryReadService";
 import type { ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
@@ -10,9 +8,9 @@ import logger from "../utils/logger";
 import { createError } from "../middleware/errorHandler";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { WorkflowExecutionResult } from "../engine/types";
-import { deriveEventIdentity, encodeIdentity, hasExactFields, parseRedisEntryId } from "../live/eventIdentity";
-import type { DeliveryLocator, FullHistoryObligation, SourceBinding } from "../live/eventLedger";
-import { isSourceBinding } from "../live/protectedDelivery";
+import { deriveEventIdentity, hasExactFields, parseRedisEntryId } from "../live/eventIdentity";
+import type { DeliveryLocator, FullHistoryObligation } from "../live/eventLedger";
+import { isSourceBinding, protectedHistorySourceDigest } from "../live/protectedDelivery";
 import { readProtectedJson } from "../live/protectedJson";
 import { readVerifiedInlineArtifact } from "../live/redis/inlineRecords";
 import { encodeRecord } from "../live/redis/recordBytes";
@@ -30,12 +28,6 @@ const PROTECTED_FULL_FIELDS = ["version", "tenantId", "workflowId", "activationI
   "variableRevision", "nodes", "edges", "nodeClusters"] as const;
 
 type ProtectedPublication = "verified" | "absent" | "conflict" | "ineligible" | "unconfirmed";
-
-/** The enrollment marker and FULL artifact use the same independently registered source binding. */
-export function protectedHistorySourceDigest({ provenance, authority }: SourceBinding): string {
-  const binding = encodeIdentity("coreza.live.history-source", [orderedProvenanceDigest(provenance), authority.epoch, authority.database]);
-  return createHash("sha256").update(binding).digest("hex");
-}
 
 export class WorkflowRunRepository {
   /** Internal reporting boundary. The caller must supply an enrolled delivery and a durable FULL obligation. */

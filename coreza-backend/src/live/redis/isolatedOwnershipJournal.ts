@@ -34,7 +34,7 @@ export type RegisteredScope = Readonly<{
   admission?: AdmissionRegistration;
 }>;
 
-type JournalSlot = "source" | "producer" | "publisher" | "reader" | "financial" | `financial_recovery_${1 | 2 | 3 | 4}`;
+type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "financial" | `financial_recovery_${1 | 2 | 3 | 4}`;
 type Attempt = { id: string; bootstrapSha256: string };
 export type JournalState =
   | { kind: "fresh" }
@@ -44,6 +44,8 @@ export type JournalState =
 const digestPattern = /^[0-9a-f]{64}$/;
 const MAX_SCOPES = 32;
 const MAX_MANIFEST_BYTES = 512 * 1024;
+const PROTECTED_ROOT_LIMIT = 2 * 1024 * 1024;
+const PROTECTED_CHECKPOINT_LIMIT = 64 * 1024;
 const sha256 = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
 
 function snapshotManifest(input: IsolatedOwnershipManifest) {
@@ -69,7 +71,7 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         source.authority.database !== input.database || !Number.isSafeInteger(quotaBytes) ||
         quotaBytes <= RECOVERY_RESERVE || quotaBytes > ROOT_LIMIT) throw new Error("Invalid isolated allocation");
     let registration: AdmissionRegistration | undefined;
-    if (admission?.kind === "ordered_synthetic_v1") {
+    if (admission?.kind === "ordered_synthetic_v1" || admission?.kind === "ordered_synthetic_v2") {
       if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart", "producerSession", "consumers",
           "maxEntries", "maxAgeMs", "sourceBudgetBytes"]) ||
           !isCanonicalUuid(admission.producerSession) || !Array.isArray(admission.consumers) ||
@@ -83,6 +85,13 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         throw new Error("Invalid ordered source allocation");
       }
       const { kind, registrationRef, groupStart, producerSession, consumers, maxEntries, maxAgeMs, sourceBudgetBytes } = admission;
+      if (kind === "ordered_synthetic_v2" && (quotaBytes > PROTECTED_ROOT_LIMIT ||
+          initialCheckpoint.state.byteLength > PROTECTED_CHECKPOINT_LIMIT ||
+          !/^(0|[1-9][0-9]{0,15})$/.test(source.provenance.activation.graphRevision) ||
+          String(Number(source.provenance.activation.graphRevision)) !== source.provenance.activation.graphRevision ||
+          !Number.isSafeInteger(Number(source.provenance.activation.graphRevision)))) {
+        throw new Error("Invalid protected outcome allocation");
+      }
       registration = { kind, registrationRef, groupStart, producerSession, consumers: [...consumers], maxEntries, maxAgeMs, sourceBudgetBytes };
     } else if (admission !== undefined) {
       if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart"]) ||
@@ -93,19 +102,32 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
       throw new Error("Invalid isolated stream registration");
     }
     const tenant = source.provenance.activation.tenantId;
-    const allocation = quotaBytes + (registration?.kind === "ordered_synthetic_v1" ? registration.sourceBudgetBytes : 0);
+    const allocation = quotaBytes + (registration && "sourceBudgetBytes" in registration ? registration.sourceBudgetBytes : 0);
     const tenantBytes = (tenants.get(tenant) ?? 0) + allocation;
     allocated += allocation;
     if (allocated > input.authorityBudgetBytes || tenantBytes > input.tenantBudgetBytes) {
       throw new Error("Isolated ownership allocation exceeds manifest");
     }
     tenants.set(tenant, tenantBytes);
-    scopes.set(root, { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint },
-      ...(registration && { admission: registration }) });
+    const scope = { root, quotaBytes, evidence: { source, evidenceRef: evidence.evidenceRef, initialCheckpoint },
+      ...(registration && { admission: registration }) };
+    if (registration?.kind === "ordered_synthetic_v2") {
+      Object.freeze(source.provenance.activation);
+      Object.freeze(source.provenance);
+      Object.freeze(source.authority);
+      Object.freeze(source);
+      Object.freeze(initialCheckpoint.state);
+      Object.freeze(initialCheckpoint);
+      Object.freeze(registration.consumers);
+      Object.freeze(registration);
+      Object.freeze(scope.evidence);
+      Object.freeze(scope);
+    }
+    scopes.set(root, scope);
   }
   const reservedKeys = new Set(scopes.keys());
   for (const { root, admission, evidence: { source } } of scopes.values()) {
-    if (admission?.kind === "ordered_synthetic_v1") {
+    if (admission && "sourceBudgetBytes" in admission) {
       reservedKeys.add(orderedSourceKeys(root, source.provenance.generation).control);
     }
   }
@@ -297,7 +319,8 @@ export class IsolatedOwnershipJournal {
   }
 
   async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
-    if (this.scopes.get(scope.root) !== scope || (slot && scope.admission?.kind !== "ordered_synthetic_v1") ||
+    if (this.scopes.get(scope.root) !== scope || (slot && scope.admission?.kind !==
+        (slot === "reporting" ? "ordered_synthetic_v2" : "ordered_synthetic_v1")) ||
         (slot?.startsWith("financial") && scope !== this.financialJournalScope)) throw new Error("Unenrolled ownership scope");
     const dir = await this.openEnrollment();
     let attempt: Buffer | null;

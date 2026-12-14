@@ -16,7 +16,7 @@ export const appendScript: string;
 export const confirmAppendScript: string;
 
 export type OrderedEnrollment = Readonly<{
-  kind: "ordered_synthetic_v1";
+  kind: "ordered_synthetic_v1" | "ordered_synthetic_v2";
   registrationRef: string;
   groupStart: "0-0";
   producerSession: string;

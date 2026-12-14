@@ -1,11 +1,26 @@
 BEGIN;
 
+ALTER TABLE public.workflow_runs ADD COLUMN IF NOT EXISTS variable_revision text;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.workflow_runs'::regclass
+      AND attname = 'variable_revision' AND NOT attisdropped AND atttypid = 'text'::regtype
+      AND NOT attnotnull AND attgenerated = '' AND NOT atthasdef
+  ) THEN RAISE EXCEPTION 'workflow_runs.variable_revision must be nullable text without a default'; END IF;
+END $$;
+
 ALTER TABLE public.live_strategies ADD COLUMN protected_live_source text
-  CHECK (protected_live_source IS NULL OR (
+  CONSTRAINT live_strategies_protected_source_valid CHECK (protected_live_source IS NULL OR (
     mode = 'live' AND history_cleared_at IS NULL AND workflow_version_id IS NOT NULL
     AND protected_live_source ~ '^[0-9a-f]{64}$'
+    AND metrics_context ->> 'executionMode' IS NOT DISTINCT FROM 'protected'
   ));
 ALTER TABLE public.workflow_runs ADD COLUMN protected_live_publication jsonb;
+ALTER TABLE public.workflow_runs ADD CONSTRAINT workflow_runs_protected_revision_valid CHECK (
+  (variable_revision IS NULL OR variable_revision ~ '^[0-9]+$') AND
+  (protected_live_publication IS NULL OR (variable_revision IS NOT NULL AND variable_revision ~ '^(0|[1-9][0-9]{0,31})$'))
+);
 CREATE UNIQUE INDEX workflow_runs_protected_event_idx
   ON public.workflow_runs (execution_id, (protected_live_publication ->> 'eventId'))
   WHERE protected_live_publication IS NOT NULL;
@@ -13,37 +28,75 @@ CREATE UNIQUE INDEX workflow_runs_protected_entry_idx
   ON public.workflow_runs (execution_id, (protected_live_publication ->> 'entryId'))
   WHERE protected_live_publication IS NOT NULL;
 
--- The marker is installed only on an independently approved, fresh reporting activation.
-CREATE FUNCTION public.enroll_protected_live_history(
-  p_user_id uuid, p_workflow_id uuid, p_activation_id uuid, p_version_id uuid, p_source_digest text
-) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+-- Both service entry points use the same activation transaction. Only the protected
+-- entry point supplies the independently approved version and source marker.
+CREATE FUNCTION public.claim_reporting_activation_internal(
+  p_user_id uuid, p_workflow_id uuid, p_activation_id uuid, p_expected_revision bigint,
+  p_version_id uuid, p_source_digest text, p_verify_only boolean
+) RETURNS text LANGUAGE plpgsql SET search_path = '' AS $$
 DECLARE
+  w public.workflows;
   activation public.live_strategies;
-  can_enroll boolean;
-  version_revision bigint;
+  graph public.workflow_versions;
+  version_id uuid;
 BEGIN
-  IF p_activation_id IS NULL OR p_source_digest IS NULL OR p_source_digest !~ '^[0-9a-f]{64}$' THEN RETURN false; END IF;
-  -- Serialize enrollment with inserts even if an insert starts before the activation is visible.
+  -- Order: activation advisory key, workflow, version, reporting activation.
   PERFORM pg_advisory_xact_lock(hashtextextended('protected-live-history:' || p_activation_id::text, 0));
-  SELECT is_active IS FALSE AND active_execution_id IS NULL INTO can_enroll
-    FROM public.workflows WHERE id = p_workflow_id AND user_id = p_user_id FOR NO KEY UPDATE;
-  IF NOT FOUND THEN RETURN false; END IF;
-  SELECT source_workflow_revision INTO version_revision FROM public.workflow_versions
-    WHERE id = p_version_id AND workflow_id = p_workflow_id FOR NO KEY UPDATE;
-  IF NOT FOUND THEN RETURN false; END IF;
-  SELECT * INTO activation FROM public.live_strategies
-    WHERE id = p_activation_id AND execution_id = p_activation_id AND mode = 'live'
-      AND user_id = p_user_id AND workflow_id = p_workflow_id AND workflow_version_id = p_version_id
-      AND history_cleared_at IS NULL
-    FOR UPDATE;
-  IF NOT FOUND OR activation.source_workflow_revision IS DISTINCT FROM version_revision THEN RETURN false; END IF;
-  IF activation.protected_live_source IS NOT NULL THEN
-    RETURN activation.protected_live_source = p_source_digest;
+  SELECT * INTO STRICT w FROM public.workflows WHERE id = p_workflow_id AND user_id = p_user_id FOR UPDATE;
+  IF p_source_digest IS NOT NULL THEN
+    SELECT * INTO graph FROM public.workflow_versions
+      WHERE id = p_version_id AND workflow_id = w.id AND source_workflow_revision = p_expected_revision FOR SHARE;
+    IF NOT FOUND THEN RETURN 'conflict'; END IF;
+    SELECT * INTO activation FROM public.live_strategies WHERE id = p_activation_id FOR SHARE;
+    IF FOUND THEN
+      IF activation.mode = 'live' AND activation.user_id = p_user_id AND activation.workflow_id = w.id
+          AND activation.execution_id = p_activation_id AND activation.workflow_version_id = graph.id
+          AND activation.source_workflow_revision = p_expected_revision AND activation.protected_live_source = p_source_digest
+          AND activation.history_cleared_at IS NULL AND activation.status = 'pending'
+          AND w.is_active AND w.active_execution_id = p_activation_id THEN RETURN 'verified'; END IF;
+      RETURN 'conflict';
+    END IF;
+    IF p_verify_only THEN RETURN 'absent'; END IF;
+    IF w.is_active IS DISTINCT FROM false OR w.active_execution_id IS NOT NULL
+        OR w.revision IS DISTINCT FROM p_expected_revision
+        OR (graph.nodes, graph.edges, graph.node_clusters) IS DISTINCT FROM (w.nodes, w.edges, w.node_clusters)
+        OR EXISTS (SELECT 1 FROM public.workflow_runs WHERE execution_id = p_activation_id) THEN RETURN 'conflict'; END IF;
   END IF;
-  IF NOT can_enroll OR activation.status <> 'pending'
-      OR EXISTS (SELECT 1 FROM public.workflow_runs WHERE execution_id = p_activation_id) THEN RETURN false; END IF;
-  UPDATE public.live_strategies SET protected_live_source = p_source_digest WHERE id = p_activation_id;
-  RETURN true;
+
+  IF w.is_active THEN RAISE EXCEPTION 'Workflow is already active' USING ERRCODE = '40001'; END IF;
+  IF p_expected_revision IS NOT NULL AND w.revision IS DISTINCT FROM p_expected_revision THEN
+    RAISE EXCEPTION 'Workflow changed during activation. Retry with the latest revision.' USING ERRCODE = '40001';
+  END IF;
+  version_id := public.capture_workflow_version(p_user_id, w.id, w.revision, w.name, w.nodes, w.edges, w.node_clusters);
+  IF p_source_digest IS NOT NULL AND version_id IS DISTINCT FROM p_version_id THEN RETURN 'conflict'; END IF;
+  INSERT INTO public.live_strategies (id, mode, user_id, workflow_id, execution_id, name, status, started_at,
+    source_workflow_revision, workflow_version_id, metrics_context, protected_live_source)
+  VALUES (p_activation_id, 'live', p_user_id, w.id, p_activation_id, w.name, 'pending', now(), w.revision, version_id,
+    '{"source":"live","granularity":"intraday","initial_capital":"unavailable","average_trade_return_unit":"percent","avg_holding_period_unit":"milliseconds"}'::jsonb
+      || CASE WHEN p_source_digest IS NULL THEN '{}'::jsonb ELSE '{"executionMode":"protected"}'::jsonb END,
+    p_source_digest);
+  UPDATE public.workflows SET is_active = true, active_execution_id = p_activation_id, updated_at = now() WHERE id = w.id;
+  RETURN 'claimed';
+END $$;
+
+CREATE OR REPLACE FUNCTION public.claim_reporting_activation(
+  p_user_id uuid, p_workflow_id uuid, p_execution_id uuid, p_expected_revision bigint DEFAULT NULL
+) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+BEGIN
+  PERFORM public.claim_reporting_activation_internal(p_user_id, p_workflow_id, p_execution_id, p_expected_revision, NULL, NULL, false);
+END $$;
+
+CREATE FUNCTION public.claim_protected_reporting_activation(
+  p_user_id uuid, p_workflow_id uuid, p_activation_id uuid, p_expected_revision bigint,
+  p_version_id uuid, p_source_digest text, p_verify_only boolean
+) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+BEGIN
+  IF p_user_id IS NULL OR p_workflow_id IS NULL OR p_activation_id IS NULL OR p_version_id IS NULL
+      OR p_expected_revision IS NULL OR p_expected_revision < 0 OR p_verify_only IS NULL
+      OR p_source_digest IS NULL OR p_source_digest !~ '^[0-9a-f]{64}$' THEN RETURN 'conflict'; END IF;
+  IF NOT public.protected_live_history_ready() THEN RETURN 'ineligible'; END IF;
+  RETURN public.claim_reporting_activation_internal(p_user_id, p_workflow_id, p_activation_id, p_expected_revision,
+    p_version_id, p_source_digest, p_verify_only);
 END $$;
 
 -- The SQL representation preserves explicit JSON nulls and all nested result fields.
@@ -67,6 +120,7 @@ BEGIN
   IF p_activation_id IS NULL OR p_verify_only IS NULL OR p_full IS NULL OR octet_length(p_full) NOT BETWEEN 1 AND 131072
       OR p_event_id IS NULL OR p_event_id !~ '^[0-9a-f]{64}$' OR p_run_id IS NULL
       OR p_digest IS DISTINCT FROM encode(sha256(convert_to(p_full, 'UTF8')), 'hex') THEN RETURN 'conflict'; END IF;
+  IF NOT public.protected_live_history_ready() THEN RETURN 'ineligible'; END IF;
   PERFORM pg_advisory_xact_lock_shared(hashtextextended('protected-live-history:' || p_activation_id::text, 0));
   SELECT * INTO activation FROM public.live_strategies
     WHERE id = p_activation_id AND execution_id = p_activation_id AND mode = 'live'
@@ -200,9 +254,9 @@ BEGIN
        IS DISTINCT FROM (OLD.id, OLD.execution_id, OLD.mode, OLD.workflow_id, OLD.user_id, OLD.workflow_version_id,
         OLD.source_workflow_revision, OLD.history_cleared_at, OLD.protected_live_source)
     THEN RAISE EXCEPTION 'Protected live activation identity is immutable' USING ERRCODE = '40001'; END IF;
-  ELSIF NEW.protected_live_source IS NOT NULL AND (TG_OP <> 'UPDATE'
+  ELSIF NEW.protected_live_source IS NOT NULL AND (TG_OP <> 'INSERT'
       OR current_user IS DISTINCT FROM pg_get_userbyid((SELECT proowner FROM pg_proc WHERE oid =
-        'public.enroll_protected_live_history(uuid,uuid,uuid,uuid,text)'::regprocedure)))
+        'public.claim_protected_reporting_activation(uuid,uuid,uuid,bigint,uuid,text,boolean)'::regprocedure)))
   THEN RAISE EXCEPTION 'Protected history enrollment authorization required' USING ERRCODE = '40001'; END IF;
   RETURN NEW;
 END $$;
@@ -236,14 +290,50 @@ END $$;
 CREATE TRIGGER guard_protected_live_workflow_owner BEFORE UPDATE OF user_id ON public.workflows
   FOR EACH ROW EXECUTE FUNCTION public.guard_protected_live_workflow_owner();
 
+CREATE FUNCTION public.protected_live_history_ready() RETURNS boolean
+LANGUAGE sql STABLE SET search_path = '' AS $$
+  SELECT NOT EXISTS (
+    SELECT 1 FROM (VALUES
+      ('public.live_strategies'::regclass, 'live_strategies_protected_source_valid', 'guard_protected_live_activation'),
+      ('public.workflow_runs'::regclass, 'workflow_runs_protected_revision_valid', 'guard_protected_live_run'),
+      ('public.workflow_versions'::regclass, NULL, 'guard_protected_live_version'),
+      ('public.workflows'::regclass, NULL, 'guard_protected_live_workflow_owner')
+    ) r(relation, constraint_name, trigger_name)
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
+      WHERE t.tgrelid = r.relation AND t.tgname = r.trigger_name AND t.tgenabled = 'O')
+      OR (r.constraint_name IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+        WHERE c.conrelid = r.relation AND c.conname = r.constraint_name AND c.convalidated))
+  ) AND (
+    SELECT count(*) = 2 FROM pg_catalog.pg_index WHERE indrelid = 'public.workflow_runs'::regclass
+      AND indexrelid IN (to_regclass('public.workflow_runs_protected_event_idx'), to_regclass('public.workflow_runs_protected_entry_idx'))
+      AND indisvalid AND indisunique AND indpred IS NOT NULL
+  ) AND NOT EXISTS (
+    SELECT 1 FROM (VALUES
+      ('public.claim_protected_reporting_activation(uuid,uuid,uuid,bigint,uuid,text,boolean)', true),
+      ('public.publish_protected_live_history(uuid,uuid,uuid,uuid,text,uuid,text,text,text,boolean)', true),
+      ('public.protected_live_history_ready()', true),
+      ('public.claim_reporting_activation_internal(uuid,uuid,uuid,bigint,uuid,text,boolean)', false)
+    ) r(signature, service_access)
+    LEFT JOIN pg_catalog.pg_proc p ON p.oid = to_regprocedure(r.signature)
+    WHERE p.oid IS NULL OR has_function_privilege('service_role',p.oid,'EXECUTE') IS DISTINCT FROM r.service_access
+      OR has_function_privilege('anon',p.oid,'EXECUTE') OR has_function_privilege('authenticated',p.oid,'EXECUTE')
+  );
+$$;
+
 -- Row triggers do not cover TRUNCATE. The application roles do not own these tables.
 REVOKE TRUNCATE ON public.workflow_runs, public.live_strategies, public.workflow_versions FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.guard_protected_live_run(), public.guard_protected_live_activation(),
   public.guard_protected_live_version(), public.guard_protected_live_workflow_owner()
   FROM PUBLIC, anon, authenticated, service_role;
-REVOKE ALL ON FUNCTION public.enroll_protected_live_history(uuid,uuid,uuid,uuid,text),
+REVOKE ALL ON FUNCTION public.claim_reporting_activation_internal(uuid,uuid,uuid,bigint,uuid,text,boolean)
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.claim_reporting_activation(uuid,uuid,uuid,bigint),
+  public.protected_live_history_ready(),
+  public.claim_protected_reporting_activation(uuid,uuid,uuid,bigint,uuid,text,boolean),
   public.publish_protected_live_history(uuid,uuid,uuid,uuid,text,uuid,text,text,text,boolean) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.enroll_protected_live_history(uuid,uuid,uuid,uuid,text),
+GRANT EXECUTE ON FUNCTION public.claim_reporting_activation(uuid,uuid,uuid,bigint),
+  public.protected_live_history_ready(),
+  public.claim_protected_reporting_activation(uuid,uuid,uuid,bigint,uuid,text,boolean),
   public.publish_protected_live_history(uuid,uuid,uuid,uuid,text,uuid,text,text,text,boolean) TO service_role;
 
 NOTIFY pgrst, 'reload schema';

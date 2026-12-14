@@ -45,6 +45,15 @@ export class WorkflowCache {
     return WorkflowCache.instance;
   }
 
+  async hasProtectedActivation(workflowId: string, userId: string, executionIds: readonly string[]): Promise<boolean> {
+    if (!executionIds.length) return false;
+    const { data, error } = await this.getSupabase().from("live_strategies").select("id")
+      .eq("workflow_id", workflowId).eq("user_id", userId).eq("mode", "live")
+      .in("id", executionIds).eq("metrics_context->>executionMode", "protected").limit(1);
+    if (error) throw error;
+    return data.length !== 0;
+  }
+
   /**
    * Get workflow definition with caching
    * @param workflowId - Workflow UUID

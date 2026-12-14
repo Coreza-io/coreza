@@ -5,6 +5,7 @@ const { createHash } = require("node:crypto");
 const migrations = [
   ["00000000000000_coreza_initial_schema.sql", "setup/database-schema.sql"],
   ["20261209090000_backtest_history_archive.sql", "supabase/migrations/20261209090000_backtest_history_archive.sql"],
+  ["20261214152000_protected_live_history.sql", "supabase/migrations/20261214152000_protected_live_history.sql"],
 ];
 const versions = migrations.map(([file]) => file.split("_", 1)[0]);
 
@@ -15,4 +16,4 @@ function bootstrapManifest(root) {
   return { files, identity: { versions, digest } };
 }
 
-module.exports = { bootstrapManifest, versions };
+module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2] };

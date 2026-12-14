@@ -346,6 +346,9 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
       throw new Error("Invalid isolated runner binding");
     }
     const scope = journal.lookup(entry.source);
+    if (scope?.admission?.kind === "ordered_synthetic_v2") {
+      throw new Error("Protected outcome execution requires a qualified completion writer");
+    }
     if (!scope || allowed.has(scope.root) || consumers.has(entry.consumerId)) {
       throw new Error("Invalid scope for isolated runner");
     }

@@ -294,7 +294,8 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       const state = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
       const names = value => Array.isArray(value) && value.every(name => typeof name === "string" && name.length > 0);
       if (!state || !Number.isSafeInteger(state.public_objects) || state.public_objects < 0 ||
-          typeof state.history_present !== "boolean" || !names(state.missing) || !names(state.archive_missing)) {
+          typeof state.history_present !== "boolean" || !names(state.missing) || !names(state.archive_missing) ||
+          !names(state.protected_history_missing)) {
         throw invalidPreflightResponse();
       }
       return state;

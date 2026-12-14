@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -1004,12 +1004,17 @@ VITE_INACTIVITY_TIMEOUT=600000
     });
   }
 
-  verifyDatabaseContract(state, requiresArchiveContract) {
+  verifyDatabaseContract(state, requiresArchiveContract, requiresProtectedHistory = state.versions?.includes(protectedHistoryVersion)) {
     if (state.missing.length) {
       throw new Error(`Database schema is not current: ${state.missing.join(", ")}. Follow docs/SETUP.md for an existing-project upgrade. Migration history was not repaired or rewritten.`);
     }
     if (requiresArchiveContract && state.archive_missing.length) {
       throw new Error(`Database history archive contract is missing: ${state.archive_missing.join(", ")}. See docs/SETUP.md for the explicit archive upgrade.`);
+    }
+    if (state.protected_history_missing.length) {
+      const message = `Protected live history schema is incomplete: ${state.protected_history_missing.join(", ")}. See docs/SETUP.md for migration ${protectedHistoryVersion}_protected_live_history.sql.`;
+      if (requiresProtectedHistory) throw new Error(message);
+      console.warn(message);
     }
     this.status.schemaVerified = true;
     console.log("✅ Current database contract verified");
@@ -1103,11 +1108,14 @@ VITE_INACTIVITY_TIMEOUT=600000
     const linkedRef = await this.verifySupabaseConnection();
 
     const verifyFresh = (state, exact) => {
-      const missing = bootstrapVersions.filter(version => !state.versions.includes(version));
+      const requiresProtectedHistory = exact || previous?.manifest?.versions.includes(protectedHistoryVersion) ||
+        state.versions.includes(protectedHistoryVersion);
+      const required = requiresProtectedHistory ? bootstrapVersions : bootstrapVersions.filter(version => version !== protectedHistoryVersion);
+      const missing = required.filter(version => !state.versions.includes(version));
       try {
         if (missing.length) throw new Error(`Missing bootstrap migrations: ${missing.join(", ")}.`);
         if (exact && state.versions.length !== bootstrapVersions.length) throw new Error("Unexpected entries in the bootstrap migration ledger.");
-        this.verifyDatabaseContract(state, true);
+        this.verifyDatabaseContract(state, true, requiresProtectedHistory);
       } catch (error) {
         if (!pendingPublication && previous?.phase !== "complete") this.recordPhase("recovery-required");
         throw new Error(`${error.message} Review forward recovery in docs/SETUP.md before rerunning setup.`);

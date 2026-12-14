@@ -377,12 +377,12 @@ checks for Auth users, Storage buckets and custom schemas before treating the
 database as unused.
 
 For an empty project, setup records its migration intent and stages
-`00000000000000_coreza_initial_schema.sql` and
-`20261209090000_backtest_history_archive.sql` in a temporary workspace. It
-rechecks that the project is empty immediately before pushing. It requires both
-versions in the remote ledger and verifies the base and archive contracts, even
-if detailed history and cleanup are disabled. Existing projects on a separate
-migration lineage use the read-only contract check.
+`00000000000000_coreza_initial_schema.sql`,
+`20261209090000_backtest_history_archive.sql` and
+`20261214152000_protected_live_history.sql` in that order in a temporary workspace.
+It rechecks that the project is empty immediately before pushing. It verifies all
+three versions in the remote ledger and checks the base, archive and protected
+history contracts. Existing projects use the read-only contract check.
 
 `node_executions` is no longer created or required by setup; existing copies are
 left in place. Per-node SQL history endpoints retain their empty response shape.
@@ -405,6 +405,10 @@ no schema or migration-history changes. Compatible projects can proceed to
 service startup. Missing tables, columns, functions, constraints, enabled triggers,
 RLS, grants, the partial schedule-key index or Realtime membership stop setup with a list of missing requirements.
 This catalog check does not exercise application behavior or prove owner isolation.
+Existing projects can still start legacy workflows when they lack the protected
+live-history schema. Setup reports the missing capability separately. A project
+whose migration ledger includes the protected history migration must satisfy its
+contract. Protected execution requires separate qualification.
 
 Keep the original Base64 `COREZA_ENCRYPTION_KEY` when adopting or
 maintaining a populated Coreza project. Existing keys must decode to at least
@@ -448,6 +452,10 @@ Upgrade existing projects explicitly before rerunning setup:
    and selected-market updates. Apply the [workflow execution settings migration](../supabase/migrations/20261129112529_workflow_execution_settings.sql)
    if the project is missing those settings columns. Never apply the full fresh
    bootstrap over an existing project or replay the repository's entire historical directory.
+   For protected live history, review and stage the [additive history migration](../supabase/migrations/20261214152000_protected_live_history.sql)
+   after the existing reporting and pinned-version schema. It supplies nullable
+   `workflow_runs.variable_revision` metadata on installer projects and checks that
+   historical-lineage projects use the compatible text column.
 3. Stage the reviewed migration set and project configuration in a separate
    workspace. With CLI 3.0.0, use an explicit `--remote` target and preview with
    `db push --remote --dry-run` before applying selected migrations. Reconcile
@@ -489,7 +497,7 @@ an entire node_modules directory automatically.
   removing the exact stale file. Never force-delete a live lock. Then rerun explicit setup for the same
   project. Remove a stale `.coreza-setup-state.json.setup.tmp` only after checking
   that the committed state record is intact.
-- If both bootstrap versions are applied, setup verifies the schema and resumes
+- If the recorded bootstrap versions are applied, setup verifies the schema and resumes
   without replaying SQL. For a partly applied bootstrap, inspect the actual
   ledger and schema and apply only the missing forward migration after review.
   Follow the existing-project procedure above. Keep the bootstrap files from the

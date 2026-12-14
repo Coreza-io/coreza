@@ -1,9 +1,13 @@
+import { createHash } from "node:crypto";
 import { createError } from "../middleware/errorHandler";
 import { supabase } from "../config/supabase";
 import { buildLiveMetrics, liveTradeMetricInput, normalizeLiveEquitySnapshots, LiveTradeAggregate } from "../reporting/liveMetrics";
 import { finiteMetrics, reportingPages } from "../reporting/persistence";
 
 import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
+import type { SourceBinding } from "../live/eventLedger";
+import { isSourceBinding, protectedHistorySourceDigest } from "../live/protectedDelivery";
+import type { IsolatedOwnershipJournal } from "../live/redis/isolatedOwnershipJournal";
 
 const db = supabase as any;
 
@@ -27,12 +31,65 @@ export class LiveStrategiesRepository {
     if (error) throw createError(error.message, error.code === "40001" ? 409 : 500);
   }
 
+  /** Inactive startup. An exact registered C source and its independent journal precede SQL. */
+  static async claimProtected(journal: IsolatedOwnershipJournal, source: SourceBinding):
+    Promise<"confirmed" | "ineligible" | "conflict" | "unconfirmed"> {
+    const scope = isSourceBinding(source) ? journal.lookup(source) : undefined;
+    if (!scope || scope.admission?.kind !== "ordered_synthetic_v2") return "ineligible";
+    const enrolled = scope.evidence.source;
+    const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = enrolled.provenance.activation;
+    const args = { p_user_id: tenantId, p_workflow_id: workflowId, p_activation_id: reportingActivationId,
+      p_version_id: workflowVersionId, p_source_digest: protectedHistorySourceDigest(enrolled), p_expected_revision: Number(graphRevision) };
+    const evidence = Buffer.from(JSON.stringify(args));
+    try {
+      const readiness = await supabase.rpc("protected_live_history_ready").abortSignal(AbortSignal.timeout(5_000));
+      if (readiness.error || readiness.data !== true) return "ineligible";
+      const current = await journal.status(scope, "reporting");
+      const attempt = current.kind === "fresh" ? await journal.reserve(scope, evidence, "reporting") : current.attempt;
+      if (!attempt || attempt.bootstrapSha256 !== createHash("sha256").update(evidence).digest("hex")) return "unconfirmed";
+      const claim = async (verifyOnly: boolean) => {
+        try {
+          const result = await supabase.rpc("claim_protected_reporting_activation", { ...args, p_verify_only: verifyOnly })
+            .abortSignal(AbortSignal.timeout(5_000));
+          return result.error ? null : result.data;
+        } catch { return null; }
+      };
+      const reply = current.kind === "fresh" ? await claim(false) ?? await claim(true) : await claim(true);
+      if (reply === "conflict") return "conflict";
+      if (reply === "ineligible") return "ineligible";
+      if (reply !== "claimed" && reply !== "verified") return "unconfirmed";
+      if (current.kind !== "known") await journal.confirm(scope, attempt, "reporting");
+      return "confirmed";
+    } catch { return "unconfirmed"; }
+  }
+
   static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
+    return this.readSnapshot(userId, workflowId, executionId, false);
+  }
+
+  static async getLegacyExecutionSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
+    return this.readSnapshot(userId, workflowId, executionId, true);
+  }
+
+  static async resolveLegacyRunnerActivation(userId: string, workflowId: string, requestedId?: string) {
+    const { data, error } = await supabase.from("workflows").select("active_execution_id")
+      .eq("id", workflowId).eq("user_id", userId).single();
+    if (error) throw error;
+    if (data.active_execution_id && requestedId && data.active_execution_id !== requestedId) {
+      throw createError("Live activation changed before runner startup", 409);
+    }
+    const executionId = data.active_execution_id ?? requestedId;
+    const snapshot = executionId ? await this.getLegacyExecutionSnapshot(userId, workflowId, executionId) : null;
+    return { executionId, snapshot };
+  }
+
+  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean): Promise<LiveWorkflowSnapshot | null> {
     const { data, error } = await db.from("live_strategies")
-      .select("workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .select("execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
       .eq("id", executionId).eq("mode", "live").eq("user_id", userId).eq("workflow_id", workflowId)
       .eq("workflow_versions.workflow_id", workflowId).maybeSingle();
     if (error) throw error;
+    if (legacy && data?.execution_mode === "protected") throw createError("Protected activation requires isolated execution", 409);
     return data?.workflow_versions ?? null;
   }
 
@@ -40,7 +97,7 @@ export class LiveStrategiesRepository {
     userId: string, workflowId: string, current: T,
   ) {
     const activationId = current.active_execution_id ?? undefined;
-    const snapshot = activationId ? await this.getSnapshot(userId, workflowId, activationId) : null;
+    const snapshot = activationId ? await this.getLegacyExecutionSnapshot(userId, workflowId, activationId) : null;
     const workflow = snapshot ? {
       ...current, nodes: snapshot.nodes, edges: snapshot.edges, node_clusters: snapshot.node_clusters,
       revision: snapshot.source_workflow_revision,

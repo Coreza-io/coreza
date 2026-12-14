@@ -476,3 +476,34 @@ Reviewed the original PR head `13c84fcb` against dev `de7c10ed` and the supplied
 | A verify-only read after an ambiguous insert could report absence while the original request was still in flight. | Keep that result unconfirmed and retain the obligation. |
 
 The schema 4 ledger, checkpoint restore, durable completion and ACK, reporting worker and Redis receipts, retention, inactive integration and later qualification are open. The changes were checked against the source and diff. Runtime concurrency, Redis durability, migration replay and SQL permissions remain unverified. No tests, compiler, build, Redis, SQL or broker operations were run.
+
+## 18. Corrective implementation after the PR review
+
+The supplied plan matches dev `e863b2d5`. The follow-up starts from PR head `35ff597b` and retains §§16–17. The subsequent [R1–R4 refinements](live-market-l1c-pr1093-plan-review-refinements.md) on dev `88c6932d` informed the installer, routing and qualification review.
+
+| Finding | Static result |
+|---|---|
+| H1 / R1 | The additive migration supplies nullable text `variable_revision` on fresh installs, checks compatibility on the historical lineage and validates canonical revision metadata for protected rows. The installer stages it after the consolidated schema and archive migration. Catalog checks cover protected RPCs and grants, columns, indexes, constraints and trigger state. Fresh installs and projects recording that migration require the protected schema. Older projects can use the legacy contract and receive the exact forward migration identifier. The installer retains its original manifest check for interrupted installs. |
+| H2 / R2 | An inactive repository entry point verifies the schema and independently registered version 2 scope, reserves a reporting journal slot, and calls a service-only SQL claim. The shared transaction locks activation identity, workflow and pinned version, inserts the reporting row with its immutable source marker and sets the workflow activation. The former retroactive enrollment operation is gone. An ambiguous reply goes through exact readback with the same evidence and retains the journal attempt if unconfirmed. Legacy start resolves the owned workflow's current activation even when the caller omitted the ID. Runner reuse, streaming setup, webhook and scheduler execution, and market registration check the durable marker before legacy effects. |
+| M1 | A flush reports pending when its captured work has no current failure and newer dirty generations remain. It reports error for failures that still need attention and for malformed or failed Redis replies. The workflow observes pending separately and keeps existing execution results. |
+| M2 | Immediate SET reports confirmed, pending or superseded based on the exact generation before send and after the Redis reply. Serialization and Redis failures still reject. Initialization, warmup and updates still return calculated indicator state. |
+
+### Deadline and storage review
+
+The existing isolated writer uses a 3 s Redis command timeout. Each target verification takes two inspection/ACL pipelines, then a directory request and a principal request per connection. The two connections run in parallel. Local directory/disk verification and journal filesystem operations are additional. These are command timeout allowances and queue/watchdog ceilings. Actual elapsed time requires qualification.
+
+| Phase | Current serial Redis request or pipeline stages | Static constraint |
+|---|---|---|
+| Admission | Snapshot verification and root read, raw-read ACL and read, mutation verification and ACL, EVAL, WAITAOF, postwrite verification and readback | 19 stages using current helpers, plus the journal and local work. The existing admission job watchdog is 10 s. |
+| Consume | Snapshot verification and root read, exact delivery ACL and writer-connection readback | Seven stages plus journal and local work. The watchdog is 6 s. The existing admission/consume reserve is 17.25 s. |
+| Proposed completion with previously consumed bytes | Prewrite verification and ACL, exact CAS EVAL, WAITAOF, postwrite verification and exact readback | Twelve stages before a fresh pre-read or reducer. At the current per-command timeout, these stages alone allow 36 s. The 1.5 s fsync timeout sits inside the WAITAOF request. |
+
+A distinct bounded completion command and a demonstrated deadline remain prerequisites for C execution. Reusing the consumed bytes could remove a pre-read, but still leaves verification, ACL, durability and readback. Existing watchdogs can reject late work. They provide no completion-latency evidence. Version 2 enrollment checks the 2 MiB maximum root and 64 KiB initial checkpoint and rejects version 2 sessions at the existing execution authority. No permit can use an A2/A3 transition as a fallback.
+
+For R3-B, even one new synthetic order adds the intent and reservation job, the dispatch authorization job and the dispatch consumption job. The existing watchdogs allow 10 s, 10 s and 6 s respectively, each with a 1 s queue allowance. Combined with the 17.25 s admission/consume reserve, these allowances total 46.25 s before reducer work, outcome confirmation or retries. The mutation jobs include exact financial/activation proof, separate allow and deny ACL pipelines, EVAL, WAITAOF, target verification and financial readback. The current financial Lua also requires nine activation slots and caps its margin at 17.25 s. Version 2 scopes are ineligible for financial enrollment. A future financial path needs its own bounded timing and exact proof compatibility.
+
+Four maximum claims, four base64 checkpoint artifacts and four base64 FULL artifacts account for 1,179,664 bytes before metadata. One base64 bootstrap checkpoint and the 64 KiB recovery reserve bring that subtotal to 1,332,584 bytes. Exact ledger metadata and prior/candidate/proof argument accounting are still required before an admission quota can be approved. The proposed totals are arithmetic bounds on those named fields.
+
+### Remaining work and verification
+
+The schema 4 ledger and atomic proof, checkpoint restore and reducer, durable outcome and ACK, retained receipts, RunSync work, safe retention, inactive end-to-end composition and subsequent provider and qualification gates remain open. R4's durable ACK predicate belongs in the Redis receipt, cleanup and trim mutations once the ledger and ACK state exist. Static review covered the supported SQL lineages, the journal and SQL claim boundaries, legacy execution entry points, and captured/current indicator persistence. No tests, compiler, builds, Redis, SQL or broker operations were run. Migration replay, SQL privilege and concurrency behavior, Redis durability and application lifecycle remain unverified. The existing interrupted-bootstrap test fixture still stages the old two-file manifest and requires updating in a later verification cycle.

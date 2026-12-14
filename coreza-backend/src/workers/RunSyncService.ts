@@ -14,7 +14,7 @@ import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
-import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
 /**
  * RunSyncService - Periodically syncs workflow runs from Redis to Supabase
@@ -36,6 +36,9 @@ export class RunSyncService {
   private readonly runRepository = new WorkflowRunRepository();
   private nextHistoryCleanupAt = 0;
   private isRunning = false;
+  private protectedOptions: IsolatedOwnershipOptions | undefined;
+  private protectedPass: Promise<void> | undefined;
+  private protectedCursor = 0;
 
   private constructor() {}
 
@@ -49,9 +52,11 @@ export class RunSyncService {
   /**
    * Start the periodic sync service
    */
-  start(): void {
+  start(protectedOptions?: IsolatedOwnershipOptions): void {
+    if (protectedOptions && !this.protectedOptions) this.protectedOptions = protectedOptions;
     if (this.syncInterval) {
-      logger.warn("RunSyncService already running");
+      if (protectedOptions) this.runProtectedPass();
+      else logger.warn("RunSyncService already running");
       return;
     }
 
@@ -62,29 +67,77 @@ export class RunSyncService {
 
     // Run immediately on start
     this.syncPendingRuns();
+    this.runProtectedPass();
 
     // Then run periodically
     this.syncInterval = setInterval(() => {
       this.syncPendingRuns();
+      this.runProtectedPass();
     }, this.SYNC_INTERVAL_MS);
   }
 
   /**
    * Stop the periodic sync service
    */
-  stop(): void {
+  async stop(): Promise<void> {
     if (this.syncInterval) {
       clearInterval(this.syncInterval);
       this.syncInterval = null;
       logger.info("RunSyncService stopped");
     }
+    this.protectedOptions = undefined;
+    await this.protectedPass;
+  }
+
+  private runProtectedPass(): void {
+    const options = this.protectedOptions;
+    if (!options || this.protectedPass) return;
+    this.protectedPass = this.syncNextProtectedScope(options).catch(() => {
+      logger.warn("Protected run sync deferred");
+    }).finally(() => { this.protectedPass = undefined; });
+  }
+
+  private async syncNextProtectedScope(options: IsolatedOwnershipOptions): Promise<void> {
+    const { IsolatedOwnershipJournal } = await import("../live/redis/isolatedOwnershipJournal");
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const { sameSourceBinding } = await import("../live/protectedDelivery");
+    const controller = new AbortController();
+    let authority: IsolatedRedisOwnershipAuthority | undefined;
+    const work = async () => {
+      const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
+      const roots = journal.roots;
+      if (!roots.length || controller.signal.aborted) return;
+      const scope = journal.scopeByRoot(roots[this.protectedCursor % roots.length]);
+      this.protectedCursor = (this.protectedCursor + 1) % roots.length;
+      if (scope?.admission?.kind !== "ordered_synthetic_v2" || (await journal.status(scope, "source")).kind !== "known" ||
+          controller.signal.aborted) return;
+      authority = await openIsolatedRedisOwnershipAuthority({ ...options, authorize: async identity => {
+        const approval = await options.authorize(identity);
+        if (controller.signal.aborted || approval?.session !== "outcomeReporting") return null;
+        const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, scope.evidence.source));
+        return binding ? { ...approval, scopes: [binding] } : null;
+      } });
+      if (!controller.signal.aborted) await this.syncProtectedRuns(authority, controller.signal);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cutoff = new Promise<void>(resolve => { timer = setTimeout(() => {
+      controller.abort();
+      authority?.close();
+      resolve();
+    }, 30_000); });
+    try {
+      await Promise.race([work().finally(() => authority?.close()), cutoff]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** An independently opened reporting authority supplies its bounded durable inventory on each pass. */
-  async syncProtectedRuns(authority: IsolatedRedisOwnershipAuthority) {
+  async syncProtectedRuns(authority: IsolatedRedisOwnershipAuthority, signal?: AbortSignal) {
     const results = [];
     for (const work of await authority.pendingOutcomeHistory()) {
-      const status = await (work.kind === "publish" ? authority.syncOutcomeHistory(work.delivery) :
+      if (signal?.aborted) break;
+      const status = await (work.kind === "publish" ? authority.syncOutcomeHistory(work.delivery, signal) :
         authority.cleanOutcomeHistory(work.delivery)).catch(() => "uncertain" as const);
       results.push({ entryId: work.delivery.entryId, status });
       if (authority.status !== "ready") break;

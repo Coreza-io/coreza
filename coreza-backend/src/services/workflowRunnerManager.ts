@@ -6,7 +6,7 @@ import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
 import type { Checkpoint, SourceBinding } from "../live/eventLedger";
-import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
 export class WorkflowRunnerManager {
   private static instance: WorkflowRunnerManager;
@@ -47,6 +47,11 @@ export class WorkflowRunnerManager {
   async stepIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
     const { executeIsolatedOutcomeEvent } = await import("../live/redis/redisOwnershipAuthority");
     return executeIsolatedOutcomeEvent(authority, source);
+  }
+
+  async startIsolatedReporting(options: IsolatedOwnershipOptions): Promise<void> {
+    const { default: runSync } = await import("../workers/RunSyncService");
+    runSync.start(options);
   }
 
   private async startRunner(

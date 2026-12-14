@@ -217,7 +217,7 @@ async function startServer() {
       if (!remainingMs()) forceShutdown();
       logger.info({ remainingMs: Math.round(remainingMs()) }, "Flushing sync workers and closing transports");
       closeActivationConnections();
-      RunSyncService.stop();
+      await RunSyncService.stop();
       await RunSyncService.flushAll();
       FillSyncWorker.stop();
       await FillSyncWorker.flushAll();

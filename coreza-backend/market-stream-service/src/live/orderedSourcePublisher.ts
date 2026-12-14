@@ -98,6 +98,7 @@ export async function openOrderedSourcePublisher(options: Options) {
     throw new Error("Unapproved ordered publisher control");
   }
   const grantExpiry = record.expiresAtMs;
+  const sourceVersion = record.version;
   const endpoint = new URL(marketUrl);
   if (target.host !== "127.0.0.1" || endpoint.hostname !== target.host || !endpoint.password ||
       !Number.isSafeInteger(target.port) || Number(endpoint.port) !== target.port || target.port < 1024 || target.port === 6379 ||
@@ -277,9 +278,9 @@ export async function openOrderedSourcePublisher(options: Options) {
         return { kind: "paused", reason: "invalid" };
       }
       const { payload } = decoded.envelope;
-      if (!(hasExactFields(payload, ["data"]) || hasExactFields(payload, ["data", "_timing"])) ||
+      if (sourceVersion === 1 && (!(hasExactFields(payload, ["data"]) || hasExactFields(payload, ["data", "_timing"])) ||
           !hasExactFields(payload.data, ["kind", "id"]) || payload.data.kind !== "synthetic_admission" ||
-          !isBoundedIdentityString(payload.data.id) || payload.data.id.length > 64) {
+          !isBoundedIdentityString(payload.data.id) || payload.data.id.length > 64)) {
         pause("invalid");
         return { kind: "paused", reason: "invalid" };
       }

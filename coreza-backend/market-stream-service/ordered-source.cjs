@@ -49,14 +49,17 @@ local function enrolledConsumer(record, name)
   for _, consumer in ipairs(record.consumers) do if consumer == name then return true end end
   return false
 end
-local function sourceCoverage(stream, record)
+local function sourceCoverage(stream, record, removed, lastRemoved)
+  removed = removed or 0
   if record.version ~= 1 and record.version ~= 2 then return nil end
+  if removed > 0 and (record.version ~= 2 or record.lifecycle ~= 'retired' or
+    removed % 1 ~= 0 or removed >= ${MAX_ROWS} or not lastRemoved) then return nil end
   if type(record.maxEntries) ~= 'number' or record.maxEntries % 1 ~= 0
     or record.maxEntries < 1 or record.maxEntries > ${MAX_ROWS} then return nil end
   if redis.call('TYPE', stream).ok ~= 'stream' or redis.call('PTTL', stream) ~= -1 then return nil end
   local info = orderedMetadata(redis.call('XINFO', 'STREAM', stream))
-  if info.groups ~= 1 or info.length > record.maxEntries or info['entries-added'] ~= info.length
-    or info['max-deleted-entry-id'] ~= '0-0' then return nil end
+  if info.groups ~= 1 or info.length + removed > record.maxEntries or info['entries-added'] ~= info.length + removed
+    or (info['max-deleted-entry-id'] ~= '0-0' and (removed == 0 or info['max-deleted-entry-id'] ~= lastRemoved)) then return nil end
   local groups = redis.call('XINFO', 'GROUPS', stream)
   if #groups ~= 1 then return nil end
   local group = orderedMetadata(groups[1])
@@ -72,6 +75,10 @@ local function sourceCoverage(stream, record)
   if #rows ~= info.length or group.pending ~= #pending or summary[1] ~= #pending then return nil end
   local delivered = #pending
   local entriesRead, lastDelivered = group['entries-read'], group['last-delivered-id']
+  if removed > 0 then
+    if type(entriesRead) ~= 'number' or entriesRead < removed then return nil end
+    entriesRead = entriesRead - removed
+  end
   if record.version == 1 then
     -- Version 1 retains every delivered row in the PEL.
     if (entriesRead or 0) ~= delivered then return nil end

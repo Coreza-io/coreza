@@ -1,4 +1,4 @@
-import { controlProof, coverageProof } from "../../../market-stream-service/ordered-source.cjs";
+import { controlProof, coverageProof, MAX_ROWS } from "../../../market-stream-service/ordered-source.cjs";
 import {
   ADMISSION_FIELD, claimIndex, MAX_ADMISSION_BYTES, MAX_CLAIM_BYTES, MAX_CLAIM_REF_BYTES, MIN_CLAIM_REF_BYTES,
 } from "./admissionClaim";
@@ -379,72 +379,107 @@ export function decodeOutcomeSnapshot(reply: unknown, root: string, quota: numbe
 }
 
 const outcomeSource = loadOutcome + controlProof + coverageProof + `
-local function outcomeSource(control)
+local function outcomeSource(control, trim)
   if not controlMatches(KEYS[3], control) then return nil end
   local source = cjson.decode(control)
   if source.version ~= 2 or source.stream ~= KEYS[2] then return nil end
-  local rows, pending, disposed, delivered = sourceCoverage(KEYS[2], source)
+  if trim and source.lifecycle ~= 'retired' then return nil end
+  local rows, pending, disposed = sourceCoverage(KEYS[2], source)
+  if trim then
+    if rows then
+      if trim.phase ~= 'intent' or #rows ~= trim.before or #pending ~= 0 or disposed ~= #rows then return nil end
+    else
+      rows, pending, disposed = sourceCoverage(KEYS[2], source, trim.count, trim.lastRemoved)
+      if not rows or #rows ~= trim.before - trim.count or #pending ~= 0 or disposed ~= #rows or
+        not rows[1] or rows[1][1] ~= trim.boundary then return nil end
+      return source, rows, pending, disposed, trim.count
+    end
+  end
   if not rows then return nil end
-  return source, rows, pending, disposed, delivered
+  return source, rows, pending, disposed, 0
 end
 `;
 
 export const readOutcomeSourceScript = outcomeSource + `
 local now = clock()
 if now < 1 or now > 9007199254740991 then return false end
-local source, rows, pending, disposed = outcomeSource(ARGV[2])
+local root = loadOutcome(now)
+if not root then return false end
+local state = cjson.decode(root[3])
+local source, rows, pending, disposed = outcomeSource(ARGV[2], state.trim)
 if not source then return false end
 local first = rows[disposed+1]
-return {string.format('%.0f', now), first and first[1] or '', first and orderedRaw(first[2]) or '', tostring(#pending)}
+return {string.format('%.0f', now), first and first[1] or '', first and orderedRaw(first[2]) or '', tostring(#pending), tostring(#rows)}
 `;
 
-export type OutcomeOperation = "admit" | "commit" | "reaffirm" | "ack" | "block" | "confirmHistory" | "publish" | "clean";
+export type OutcomeOperation = "admit" | "commit" | "reaffirm" | "ack" | "confirmReceipt" | "orphan" | "block" |
+  "confirmHistory" | "publish" | "clean" | "compact" | "trimIntent" | "trim";
 
 /** The exact prior root binds the scope, predecessor and revision validated by the authority. */
 export const changeOutcomeScript = outcomeSource + `
-if #ARGV < 20 or #ARGV > 20 + ${OUTCOME_RECORD_LIMIT} or #KEYS ~= 3 then return false end
+if #ARGV < 20 or #ARGV > 20 + ${MAX_ROWS} or #KEYS ~= 3 then return false end
 local started = clock()
 local prior = loadOutcome(started)
 if prior == false then return false end
 if not prior then return 'conflict' end
 for i = 1, #names do if prior[i] ~= ARGV[i+1] then return 'conflict' end end
 local op, control, entry, raw, consumer, expectedOwner = ARGV[9], ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14]
-local source, rows, pending, disposed = outcomeSource(control)
+local state, wire = cjson.decode(prior[3]), cjson.decode(prior[7])
+local nextState, nextWire = cjson.decode(ARGV[15]), cjson.decode(ARGV[16])
+if state.trim and (op ~= 'trim' or state.trim.phase ~= 'intent') then return 'conflict' end
+local source, rows, pending, disposed, removed = outcomeSource(control, state.trim)
 if not source then return 'conflict' end
-local state, records = cjson.decode(prior[3]), cjson.decode(prior[7])
-local nextState, nextRecords = cjson.decode(ARGV[15]), cjson.decode(ARGV[16])
+disposed = disposed + removed
+local prefix, records = wire.entries or {}, wire.records or wire
+local nextPrefix, nextRecords = nextWire.entries or {}, nextWire.records or nextWire
 local current = records[#records]
 local next = nextRecords[#nextRecords]
-if #records > ${OUTCOME_RECORD_LIMIT} or #nextRecords > ${OUTCOME_RECORD_LIMIT} or not next then return false end
+if #records > ${OUTCOME_RECORD_LIMIT} or #nextRecords > ${OUTCOME_RECORD_LIMIT} or (not next and op ~= 'orphan') or
+   #prefix + #records > ${MAX_ROWS} or #nextPrefix + #nextRecords > ${MAX_ROWS} then return false end
 local publishedIndex = tonumber(ARGV[20])
 local action = publishedIndex and records[publishedIndex]
-local reporting = op == 'confirmHistory' or op == 'publish' or op == 'clean'
-local disposedCount = 0
+local retention = op == 'compact' or op == 'trimIntent' or op == 'trim'
+local reporting = op == 'confirmHistory' or op == 'publish' or op == 'clean' or retention
+for i, compacted in ipairs(prefix) do
+  local candidate = nextPrefix[i]
+  local physical = rows[i-removed]
+  if (i > removed and (not physical or physical[1] ~= compacted.entry or orderedRaw(physical[2]) ~= ARGV[20+i])) or not candidate or
+    candidate.entry ~= compacted.entry or candidate.raw ~= compacted.raw or candidate.fence ~= compacted.fence or
+    candidate.at ~= compacted.at or candidate.owner ~= compacted.owner or candidate.publication ~= compacted.publication then return 'conflict' end
+end
+if op ~= 'compact' and (#prefix ~= #nextPrefix or (#prefix > 0 and
+   (nextWire.checkpoint.appliedThrough ~= wire.checkpoint.appliedThrough or
+    nextWire.checkpoint.state.base64 ~= wire.checkpoint.state.base64 or
+    nextWire.checkpoint.state.digest ~= wire.checkpoint.state.digest))) then return 'conflict' end
+local disposedCount = #prefix
 for i, record in ipairs(records) do
+  local position = #prefix + i
+  local physical = rows[position-removed]
   if record.ack ~= cjson.null then
-    if i ~= disposedCount + 1 or not rows[i] or rows[i][1] ~= record.entry or orderedRaw(rows[i][2]) ~= ARGV[20+i] then
+    if position ~= disposedCount + 1 or not physical or physical[1] ~= record.entry or orderedRaw(physical[2]) ~= ARGV[20+position] then
       return 'conflict'
     end
-    disposedCount = i
+    disposedCount = position
   end
   if reporting then
     if record.status ~= 'committed' or record.ack == cjson.null or state.block ~= cjson.null or
+       (retention and (type(record.completion.full) ~= 'string' or record.completion.full ~= record.publication)) or
        (publishedIndex and i < publishedIndex and record.publication == cjson.null) then return 'conflict' end
   end
 end
-local first = rows[disposedCount+1]
+local first = rows[disposedCount+1-removed]
 local firstMatches = first and first[1] == entry and orderedRaw(first[2]) == raw
 local owner = state.owner
 local deadline, observed, margin = tonumber(ARGV[17]), tonumber(ARGV[18]), tonumber(ARGV[19])
 if not deadline or not observed or not margin or margin < 0 then return false end
 if not positive(nextState.revision, 32) or not positive(state.revision, 32) or #nextState.revision < #state.revision or
    (#nextState.revision == #state.revision and nextState.revision <= state.revision) then return false end
-if op ~= 'admit' and (not owner or not nextState.owner or nextState.owner.id ~= owner.id or
+if op ~= 'admit' and op ~= 'orphan' and (not owner or not nextState.owner or nextState.owner.id ~= owner.id or
     nextState.owner.fence ~= owner.fence or nextState.owner.expiresAtMs ~= owner.expiresAtMs or
-    #records ~= #nextRecords or (op ~= 'commit' and nextState.checkpoint ~= state.checkpoint)) then return false end
+    (op ~= 'compact' and #records ~= #nextRecords) or (op ~= 'commit' and nextState.checkpoint ~= state.checkpoint)) then return false end
 if op == 'admit' then
   if source.lifecycle ~= 'publishing' or not enrolledConsumer(source, consumer) or not firstMatches or #pending ~= 0 or
-     disposed ~= disposedCount or (current and (state.block ~= cjson.null or current.ack == cjson.null)) or
+     disposed ~= disposedCount or (state.block and state.block ~= cjson.null) or (current and current.ack == cjson.null) or
      (owner and owner.id ~= expectedOwner and owner.expiresAtMs > started) or
      #nextRecords ~= #records + 1 or next.entry ~= entry or next.status ~= 'executing' or next.owner ~= expectedOwner or
      nextState.owner.id ~= expectedOwner or nextState.owner.fence ~= nextState.revision or
@@ -454,8 +489,15 @@ elseif op == 'commit' then
      #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or disposed ~= disposedCount or
      state.block ~= cjson.null or not current or current.status ~= 'executing' or current.entry ~= entry or
      current.owner ~= expectedOwner or current.fence ~= owner.fence or next.fence ~= current.fence or
-     next.owner ~= current.owner or next.admittedAt ~= current.admittedAt or next.raw ~= current.raw or
+     next.owner ~= current.owner or next.admittedAt ~= current.admittedAt or next.raw ~= current.raw or next.graph ~= current.graph or
      nextState.checkpoint ~= entry or next.entry ~= entry or next.status ~= 'committed' or next.ack ~= cjson.null then return 'conflict' end
+elseif op == 'orphan' then
+  if (state.block and state.block ~= cjson.null) or not firstMatches or disposed ~= disposedCount or disposed ~= #prefix + #records or
+    #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or ARGV[16] ~= prior[7] or
+    nextState.checkpoint ~= state.checkpoint or nextState.block.reason ~= 'source_gap' or nextState.block.entry ~= entry then return 'conflict' end
+elseif op == 'confirmReceipt' then
+  if not current or current.entry ~= entry or current.ack == cjson.null or disposed ~= #prefix + #records or disposed ~= disposedCount or
+    #pending ~= 0 or ARGV[16] ~= prior[7] then return 'conflict' end
 elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
   if not current or current.entry ~= entry or current.ack ~= cjson.null or state.block ~= cjson.null or not firstMatches then return 'conflict' end
   if op == 'reaffirm' or op == 'ack' then
@@ -467,6 +509,30 @@ elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
       #pending == 1 and pending[1][1] == entry) or (current.status == 'committed' and #pending == 0 and disposed == disposedCount + 1)) then
     return 'conflict'
   end
+elseif op == 'compact' then
+  if disposed ~= disposedCount or #pending ~= 0 or #records < 2 or #nextRecords ~= 1 or next.entry ~= current.entry or
+     #nextPrefix ~= #prefix + #records - 1 then return 'conflict' end
+  for i = 1, #records - 1 do
+    local record, tombstone = records[i], nextPrefix[#prefix+i]
+    if type(record.completion.full) ~= 'string' or record.publication ~= record.completion.full or
+       tombstone.entry ~= record.entry or tombstone.raw ~= record.raw or tombstone.fence ~= record.fence or
+       tombstone.owner ~= record.ack.owner or tombstone.at ~= record.ack.at or tombstone.publication ~= record.publication then return 'conflict' end
+  end
+  local anchor = records[#records-1]
+  if not nextWire.checkpoint or nextWire.checkpoint.appliedThrough ~= anchor.entry or
+     nextWire.checkpoint.state.digest ~= anchor.completion.checkpoint.digest or
+     nextWire.checkpoint.state.base64 ~= anchor.completion.checkpoint.base64 then return 'conflict' end
+elseif op == 'trimIntent' or op == 'trim' then
+  local trim = nextState.trim
+  if source.lifecycle ~= 'retired' or source.producerFence ~= '1' or source.expiresAtMs ~= 0 or
+     not owner or owner.expiresAtMs > started or #prefix == 0 or not trim or ARGV[16] ~= prior[7] or
+     #pending ~= 0 or disposed ~= #rows + removed or disposed ~= #prefix + #records or
+     trim.count ~= #prefix or trim.before ~= disposed or trim.boundary ~= records[1].entry or
+     trim.lastRemoved ~= prefix[#prefix].entry or not entryId(trim.boundary) then return 'conflict' end
+  if op == 'trimIntent' then
+    if trim.phase ~= 'intent' then return 'conflict' end
+  elseif not state.trim or trim.phase ~= 'confirmed' or state.trim.count ~= trim.count or state.trim.before ~= trim.before or
+    state.trim.boundary ~= trim.boundary or state.trim.lastRemoved ~= trim.lastRemoved then return 'conflict' end
 elseif reporting then
   if not action or action.entry ~= entry or disposed ~= disposedCount or #pending ~= 0 then return 'conflict' end
   local nextAction = nextRecords[publishedIndex]
@@ -484,7 +550,7 @@ if op == 'admit' or op == 'commit' then
   if now + margin >= source.expiresAtMs or aged(entry, now + margin, source.maxAgeMs) or
      now + margin >= nextState.owner.expiresAtMs then return 'rejected' end
 end
-if op == 'block' then
+if op == 'block' or op == 'orphan' then
   if source.lifecycle == 'publishing' and source.expiresAtMs > now then return 'rejected' end
 end
 local row = {prior[1], prior[2], ARGV[15], prior[4], string.format('%.0f', now), '0', ARGV[16]}
@@ -507,6 +573,18 @@ if op == 'admit' then
   if not delivery or #delivery ~= 1 or #delivery[1][2] ~= 1 or delivery[1][2][1][1] ~= entry or
      orderedRaw(delivery[1][2][1][2]) ~= raw then return false end
 elseif op == 'ack' and redis.call('XACK', KEYS[2], source.group, entry) ~= 1 then return false end
+if op == 'trim' and removed == 0 then
+  local trim = nextState.trim
+  if not redis.acl_check_cmd('XTRIM', KEYS[2], 'MINID', '=', trim.boundary) then return false end
+  if redis.call('XTRIM', KEYS[2], 'MINID', '=', trim.boundary) ~= trim.count then return false end
+  local survivors, waiting, count = sourceCoverage(KEYS[2], source, trim.count, trim.lastRemoved)
+  if not survivors or #survivors ~= #records or #waiting ~= 0 or count ~= #records then return false end
+  for i, survivor in ipairs(survivors) do
+    if survivor[1] ~= records[i].entry or orderedRaw(survivor[2]) ~= ARGV[20+#prefix+i] then return false end
+  end
+  local afterTrim = clock()
+  if afterTrim < final or afterTrim + margin >= deadline then return false end
+end
 redis.call(unpack(write))
 return row[5]
 `;

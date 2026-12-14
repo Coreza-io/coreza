@@ -34,7 +34,8 @@ export type RegisteredScope = Readonly<{
   admission?: AdmissionRegistration;
 }>;
 
-type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "financial" | `financial_recovery_${1 | 2 | 3 | 4}`;
+type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "financial" |
+  `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}`;
 type Attempt = { id: string; bootstrapSha256: string };
 export type JournalState =
   | { kind: "fresh" }
@@ -318,8 +319,13 @@ export class IsolatedOwnershipJournal {
   }
 
   async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
-    const kind = scope.admission?.kind;
-    const enrolledSlot = !slot || (slot === "reporting" ? kind === "ordered_synthetic_v2" :
+    const admission = scope.admission;
+    const kind = admission?.kind;
+    const outcomeSlot = slot?.startsWith("outcome_");
+    const outcomeOrdinal = slot && /^outcome_([1-9][0-9]{0,2})$/.exec(slot);
+    const enrolledSlot = !slot || (outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
+      Number(outcomeOrdinal[1]) <= admission.maxEntries :
+      slot === "reporting" ? kind === "ordered_synthetic_v2" :
       kind === "ordered_synthetic_v1" || (kind === "ordered_synthetic_v2" &&
         (slot === "source" || slot === "producer" || slot === "publisher" || slot === "reader")));
     if (this.scopes.get(scope.root) !== scope || !enrolledSlot ||

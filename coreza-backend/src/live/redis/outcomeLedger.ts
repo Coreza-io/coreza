@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { compareRedisEntryIds, hasExactFields, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
-import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest } from "../eventLedger";
+import { compareRedisEntryIds, deriveEventIdentity, hasExactFields, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
+import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest, SourceBinding } from "../eventLedger";
 import { protectedHistorySourceDigest } from "../protectedDelivery";
-import { readProtectedEnvelope } from "../protectedJson";
+import { isJsonObject, readProtectedEnvelope, readProtectedJson } from "../protectedJson";
 import type { DecodedActivationBootstrap } from "./activationBootstrap";
 import { actualEventInput, MAX_ADMISSION_BYTES } from "./admissionClaim";
-import { CHECKPOINT_ARTIFACT_VERSION, readVerifiedInlineArtifact } from "./inlineRecords";
+import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readVerifiedInlineArtifact } from "./inlineRecords";
 import { decodeRecord, encodeRecord } from "./recordBytes";
+import { MAX_ROWS } from "../../../market-stream-service/ordered-source.cjs";
 
 export const OUTCOME_RECORD_LIMIT = 4;
 export const OUTCOME_CHECKPOINT_LIMIT = 64 * 1024;
@@ -27,7 +28,9 @@ export type OutcomeState = Readonly<{
   revision: ActivationRevision;
   checkpoint: "bootstrap" | RedisEntryId;
   owner?: OutcomeOwner;
-  block?: Readonly<{ entry: RedisEntryId; reason: "ack_unverified" | "interrupted_execution"; at: number }>;
+  block?: Readonly<{ entry: RedisEntryId; reason: "ack_unverified" | "interrupted_execution"; at: number }> |
+    Readonly<{ entry: RedisEntryId; reason: "source_gap"; at: number; rawDigest: Sha256Digest; byteLength: number }>;
+  trim?: Readonly<{ phase: "intent" | "confirmed"; count: number; before: number; boundary: RedisEntryId; lastRemoved: RedisEntryId }>;
 }>;
 export type OutcomeRecord = Readonly<{
   entry: RedisEntryId;
@@ -36,13 +39,16 @@ export type OutcomeRecord = Readonly<{
   fence: Fence;
   admittedAt: number;
   status: "executing" | "committed";
-  completion?: Readonly<{ at: number; checkpoint: InlineArtifact; full: InlineArtifact | Sha256Digest }>;
+  graph?: Sha256Digest;
+  completion?: Readonly<{ at: number; checkpoint: InlineArtifact; full: InlineArtifact | Sha256Digest; failed?: boolean }>;
   ackIntent?: Readonly<{ owner: string; at: number }>;
   ack?: Readonly<{ owner: string; at: number }>;
   publication?: Sha256Digest;
 }>;
+type CompactedOutcome = Readonly<{ entry: RedisEntryId; raw: string; fence: Fence; owner: string; at: number; publication: Sha256Digest }>;
+type OutcomePrefix = Readonly<{ entries: readonly CompactedOutcome[]; checkpoint: Checkpoint }>;
 export type OutcomeLedger = Readonly<{ state: OutcomeState; records: readonly OutcomeRecord[];
-  deliveries: readonly (Extract<DeliveryRecord, { kind: "executing" }> | Committed)[] }>;
+  deliveries: readonly (Extract<DeliveryRecord, { kind: "executing" }> | Committed)[]; prefix?: OutcomePrefix }>;
 
 function counter(value: unknown): value is string {
   return typeof value === "string" && /^[1-9][0-9]{0,31}$/.test(value) && !/[^0-9]/.test(value);
@@ -63,6 +69,18 @@ function artifact(version: string, content: object): InlineArtifact {
     digest: createHash("sha256").update(bytes).digest("hex") as Sha256Digest, base64: bytes.toString("base64") };
 }
 
+export function outcomeGraphDigest({ nodes, edges, nodeClusters }: { nodes: unknown; edges: unknown; nodeClusters: unknown }): Sha256Digest {
+  return createHash("sha256").update(encodeRecord({ nodes, edges, nodeClusters })).digest("hex") as Sha256Digest;
+}
+
+export function outcomeInput(source: SourceBinding, entryId: RedisEntryId, raw: Buffer, workflow: boolean) {
+  if (!workflow) return actualEventInput(source, entryId, raw);
+  if (!raw.length || raw.length > MAX_ADMISSION_BYTES) return null;
+  const { streamKey, consumerGroup } = source.provenance;
+  const prepared = prepareEventInput(source, { entryId, streamKey, consumerGroup, authority: source.authority }, raw);
+  return prepared.kind === "valid" ? prepared.input : null;
+}
+
 function syntheticCheckpoint(count: number, eventId: string | null, entry: RedisEntryId | null): Checkpoint & { state: InlineArtifact } {
   return { stateRevision: String(count + 1), variableRevision: "0", appliedThrough: entry,
     state: artifact(CHECKPOINT_ARTIFACT_VERSION, { version: 1, count, eventId }) };
@@ -72,43 +90,156 @@ export function supportsOutcomeBootstrap(bootstrap: DecodedActivationBootstrap):
   return isDeepStrictEqual(bootstrap.state.checkpoint, syntheticCheckpoint(0, null, null));
 }
 
-/** The only reducer in this slice is for an independently verified empty pinned graph. */
+function readPrefix(input: unknown, checkpoint: unknown, source: SourceBinding, writtenAt: number): OutcomePrefix | null {
+  if (!Array.isArray(input) || !input.length || input.length >= MAX_ROWS) return null;
+  const entries: CompactedOutcome[] = [];
+  for (const value of input as unknown[]) {
+    if (!hasExactFields(value, ["entry", "raw", "fence", "owner", "at", "publication"]) || typeof value.raw !== "string" ||
+        value.raw.length > 4 * Math.ceil(MAX_ADMISSION_BYTES / 3) || !counter(value.fence) || !isCanonicalUuid(value.owner) ||
+        !time(value.at, writtenAt) || !digest(value.publication)) return null;
+    const entry = parseRedisEntryId(value.entry);
+    const previous = entries[entries.length - 1];
+    if (!entry || (previous && (compareRedisEntryIds(previous.entry, entry) >= 0 ||
+      BigInt(value.fence) <= BigInt(previous.fence) || value.at < previous.at))) return null;
+    const raw = Buffer.from(value.raw, "base64");
+    if (raw.toString("base64") !== value.raw || !outcomeInput(source, entry, raw, true)) return null;
+    entries.push({ entry, raw: value.raw, fence: value.fence as Fence, owner: value.owner, at: value.at, publication: value.publication });
+  }
+  const last = entries[entries.length - 1];
+  const expected = syntheticCheckpoint(entries.length, deriveEventIdentity(source.provenance, last.entry).eventId, last.entry);
+  return isDeepStrictEqual(checkpoint, expected) ? { entries, checkpoint: expected } : null;
+}
+
+export function outcomeDisposed(ledger: OutcomeLedger) {
+  return [...(ledger.prefix?.entries ?? []), ...ledger.records.filter(record => record.ack)];
+}
+
+export function compactOutcomePrefix(ledger: OutcomeLedger) {
+  if (ledger.state.block || ledger.records.length < 2 || ledger.records.some(record => !record.ack ||
+      !record.publication || typeof record.completion?.full !== "string")) return null;
+  const count = ledger.records.length - 1;
+  const anchor = ledger.deliveries[count - 1];
+  if (anchor.kind !== "committed") return null;
+  const entries = [...(ledger.prefix?.entries ?? [])];
+  for (const record of ledger.records.slice(0, count)) {
+    if (!record.ack || !record.publication) return null;
+    entries.push({ entry: record.entry, raw: record.raw, fence: record.fence, owner: record.ack.owner,
+      at: record.ack.at, publication: record.publication });
+  }
+  if (entries.length >= MAX_ROWS) return null;
+  return { entries, checkpoint: anchor.outcome.checkpoint };
+}
+
+/** Keeps the empty pinned graph diagnostic distinct from a shared-engine result. */
 export function completeSyntheticEvent(claim: EventClaim, count: number, completedAt: number) {
   if (claim.input.kind !== "inline" || !time(completedAt) || completedAt < claim.admittedAtMs) return null;
   const original = readProtectedEnvelope(Buffer.from(claim.input.base64, "base64"));
   if (original.kind !== "valid" || !hasExactFields(original.envelope.payload.data, ["kind", "id"])) return null;
+  return completeOutcome(claim, count, completedAt, { success: true,
+    data: { inputId: original.envelope.payload.data.id, processed: count }, nodeResults: {} },
+    { nodes: [], edges: [], nodeClusters: [] });
+}
+
+export function completeOutcome(claim: EventClaim, count: number, completedAt: number,
+  result: { success: boolean; error?: { message: string }; data?: unknown; nodeResults?: unknown },
+  graph: { nodes: unknown; edges: unknown; nodeClusters: unknown }) {
+  if (!time(completedAt) || completedAt < claim.admittedAtMs) return null;
   const { tenantId, workflowId, reportingActivationId, workflowVersionId } = claim.delivery.source.provenance.activation;
   const { eventId, runId } = claim.identity;
   const entryId = claim.delivery.entryId;
   const checkpoint = syntheticCheckpoint(count, eventId, entryId);
   const payload = artifact(OUTCOME_FULL_VERSION, {
     version: OUTCOME_FULL_VERSION, tenantId, workflowId, activationId: reportingActivationId, workflowVersionId,
-    sourceDigest: protectedHistorySourceDigest(claim.delivery.source), entryId, eventId, runId, status: "success",
+    sourceDigest: protectedHistorySourceDigest(claim.delivery.source), entryId, eventId, runId, status: result.success ? "success" : "failed",
     startedAt: new Date(claim.admittedAtMs).toISOString(), completedAt: new Date(completedAt).toISOString(),
-    result: { success: true, data: { inputId: original.envelope.payload.data.id, processed: count }, nodeResults: {} },
-    errorMessage: null, variableRevision: "0", nodes: [], edges: [], nodeClusters: [],
+    result, errorMessage: result.success ? null : result.error?.message ?? "Workflow execution failed", variableRevision: "0",
+    nodes: graph.nodes, edges: graph.edges, nodeClusters: graph.nodeClusters,
   });
+  if (!readProtectedJson(Buffer.from(payload.base64, "base64"), { maxBytes: OUTCOME_FULL_LIMIT })) return null;
   const history = { tenantId, runId, version: payload.version, digest: payload.digest };
-  const outcome: EventOutcome = { version: "live-outcome/v1", status: "succeeded", checkpoint, actionIds: [],
+  const outcome: EventOutcome = { version: "live-outcome/v1", status: result.success ? "succeeded" : "failed", checkpoint, actionIds: [],
     progress: { admittedOrDisposedThrough: entryId, appliedThrough: entryId },
     fullHistory: { kind: "pending", history, payload } };
   return { outcome, history, checkpoint, payload };
 }
 
+function readWorkflowCompletion(claim: EventClaim, count: number, at: number, graph: Sha256Digest, failed: boolean,
+  full: unknown, publication: unknown) {
+  const checkpoint = syntheticCheckpoint(count, claim.identity.eventId, claim.delivery.entryId);
+  const history = { tenantId: claim.delivery.source.provenance.activation.tenantId,
+    runId: claim.identity.runId, version: OUTCOME_FULL_VERSION };
+  const base = { version: "live-outcome/v1", status: failed ? "failed" as const : "succeeded" as const, checkpoint, actionIds: [],
+    progress: { admittedOrDisposedThrough: claim.delivery.entryId, appliedThrough: claim.delivery.entryId } };
+  if (digest(full)) {
+    if (publication !== full) return null;
+    const published = { ...history, digest: full };
+    const outcome: EventOutcome = { ...base, fullHistory: { kind: "published", receipt: { history: published, evidenceRef: full } } };
+    return { outcome, history: published, checkpoint, full };
+  }
+  const verified = readVerifiedInlineArtifact(full, OUTCOME_FULL_VERSION, OUTCOME_FULL_LIMIT);
+  const content = verified && readProtectedJson(verified.bytes, { maxBytes: OUTCOME_FULL_LIMIT })?.value;
+  const { workflowId, reportingActivationId, workflowVersionId } = claim.delivery.source.provenance.activation;
+  if (!verified || !content || !isJsonObject(content)) return null;
+  const result = content.result;
+  if (!hasExactFields(content, ["version", "tenantId", "workflowId", "activationId", "workflowVersionId", "sourceDigest",
+    "entryId", "eventId", "runId", "status", "startedAt", "completedAt", "result", "errorMessage", "variableRevision", "nodes", "edges", "nodeClusters"]) ||
+      !encodeRecord(content).equals(verified.bytes) || content.version !== OUTCOME_FULL_VERSION || content.tenantId !== history.tenantId ||
+      content.runId !== history.runId || content.eventId !== claim.identity.eventId || content.entryId !== claim.delivery.entryId ||
+      content.workflowId !== workflowId || content.activationId !== reportingActivationId || content.workflowVersionId !== workflowVersionId ||
+      content.sourceDigest !== protectedHistorySourceDigest(claim.delivery.source) || content.variableRevision !== "0" ||
+      content.startedAt !== new Date(claim.admittedAtMs).toISOString() || content.completedAt !== new Date(at).toISOString() ||
+      at < claim.admittedAtMs || content.status !== (failed ? "failed" : "success") ||
+      !isJsonObject(result) || result.success !== !failed ||
+      (failed ? typeof content.errorMessage !== "string" : content.errorMessage !== null) ||
+      outcomeGraphDigest({ nodes: content.nodes, edges: content.edges, nodeClusters: content.nodeClusters }) !== graph) return null;
+  const payload = { ...verified.artifact, kind: "inline" as const };
+  const retained = { ...history, digest: payload.digest };
+  const outcome: EventOutcome = { ...base, fullHistory: { kind: "pending", history: retained, payload } };
+  return { outcome, history: retained, checkpoint, full: payload };
+}
+
 function readState(bytes: Buffer, writtenAt: number): OutcomeState | null {
   const value = decodeRecord(bytes, OUTCOME_STATE_LIMIT)?.value;
-  if (!hasExactFields(value, ["revision", "checkpoint", "owner", "block"]) ||
-      !counter(value.revision) || !hasExactFields(value.owner, ["id", "fence", "expiresAtMs"]) ||
-      !isCanonicalUuid(value.owner.id) || !counter(value.owner.fence) || BigInt(value.owner.fence) > BigInt(value.revision) ||
-      !time(value.owner.expiresAtMs) || value.owner.expiresAtMs - writtenAt > 30_000) return null;
+  const hasTrim = hasExactFields(value, ["revision", "checkpoint", "owner", "block", "trim"]);
+  if ((!hasTrim && !hasExactFields(value, ["revision", "checkpoint", "owner", "block"])) || !counter(value.revision)) return null;
+  const owner = value.owner;
+  if (owner !== null && (!hasExactFields(owner, ["id", "fence", "expiresAtMs"]) ||
+      !isCanonicalUuid(owner.id) || !counter(owner.fence) || BigInt(owner.fence) > BigInt(value.revision) ||
+      !time(owner.expiresAtMs) || owner.expiresAtMs - writtenAt > 30_000)) return null;
   const checkpoint = value.checkpoint === "bootstrap" ? value.checkpoint : parseRedisEntryId(value.checkpoint);
   if (!checkpoint) return null;
-  const block = value.block;
-  if (block !== null && (!hasExactFields(block, ["entry", "reason", "at"]) || !parseRedisEntryId(block.entry) ||
-      (block.reason !== "ack_unverified" && block.reason !== "interrupted_execution") || !time(block.at, writtenAt))) return null;
-  const state: OutcomeState = { revision: value.revision as ActivationRevision, checkpoint, owner: { id: value.owner.id,
-    fence: value.owner.fence as Fence, expiresAtMs: value.owner.expiresAtMs },
-    ...(block && { block: { entry: parseRedisEntryId(block.entry)!, reason: block.reason, at: block.at } }) };
+  let block: OutcomeState["block"];
+  const storedBlock = value.block;
+  if (storedBlock !== null) {
+    const orphan = hasExactFields(storedBlock, ["entry", "reason", "at", "rawDigest", "byteLength"]);
+    if (!orphan && !hasExactFields(storedBlock, ["entry", "reason", "at"])) return null;
+    const { reason, at } = storedBlock;
+    const entry = parseRedisEntryId(storedBlock.entry);
+    if (!entry || !time(at, writtenAt)) return null;
+    if (orphan) {
+      const { rawDigest, byteLength } = storedBlock;
+      if (reason !== "source_gap" || !digest(rawDigest) || typeof byteLength !== "number" ||
+          !Number.isSafeInteger(byteLength) || byteLength < 1 || byteLength > MAX_ADMISSION_BYTES) return null;
+      block = { entry, reason, at, rawDigest, byteLength };
+    } else {
+      if (reason !== "ack_unverified" && reason !== "interrupted_execution") return null;
+      block = { entry, reason, at };
+    }
+  }
+  let trim: OutcomeState["trim"];
+  if (hasTrim) {
+    const raw = value.trim;
+    if (!hasExactFields(raw, ["phase", "count", "before", "boundary", "lastRemoved"]) ||
+        (raw.phase !== "intent" && raw.phase !== "confirmed") || typeof raw.count !== "number" || typeof raw.before !== "number" ||
+        !Number.isSafeInteger(raw.count) || !Number.isSafeInteger(raw.before) || raw.count < 1 || raw.before <= raw.count || raw.before > MAX_ROWS) return null;
+    const boundary = parseRedisEntryId(raw.boundary);
+    const lastRemoved = parseRedisEntryId(raw.lastRemoved);
+    if (!boundary || !lastRemoved || compareRedisEntryIds(lastRemoved, boundary) >= 0) return null;
+    trim = { phase: raw.phase, count: raw.count, before: raw.before, boundary, lastRemoved };
+  }
+  const state: OutcomeState = { revision: value.revision as ActivationRevision, checkpoint,
+    ...(owner && { owner: { id: owner.id, fence: owner.fence as Fence, expiresAtMs: owner.expiresAtMs } }),
+    ...(block && { block }), ...(trim && { trim }) };
   return encodeOutcomeState(state).equals(bytes) ? state : null;
 }
 
@@ -120,30 +251,42 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
   }
   if (!supportsOutcomeBootstrap(bootstrap)) return null;
   const state = readState(stateBytes, writtenAt);
-  const decoded = decodeRecord(ledgerBytes, OUTCOME_ROOT_LIMIT)?.value;
-  if (!state?.owner || !Array.isArray(decoded) || decoded.length === 0 || decoded.length > OUTCOME_RECORD_LIMIT ||
-      !encodeRecord(decoded).equals(ledgerBytes)) return null;
+  const wire = decodeRecord(ledgerBytes, OUTCOME_ROOT_LIMIT)?.value;
+  const source = bootstrap.state.source;
+  const versioned = hasExactFields(wire, ["version", "entries", "checkpoint", "records"]);
+  const prefix = versioned && wire.version === 2 ? readPrefix(wire.entries, wire.checkpoint, source, writtenAt) : null;
+  if (versioned && !prefix) return null;
+  const decoded = versioned ? wire.records : wire;
+  if (!state || !Array.isArray(decoded) || decoded.length > OUTCOME_RECORD_LIMIT ||
+      (prefix?.entries.length ?? 0) + decoded.length > MAX_ROWS) return null;
+  if (!decoded.length) return !prefix && ledgerBytes.equals(Buffer.from(EMPTY_OUTCOME_LEDGER)) && state.block?.reason === "source_gap" && !state.owner && state.checkpoint === "bootstrap"
+    ? { state, records: [], deliveries: [] } : null;
+  if (!state.owner) return null;
   const records: OutcomeRecord[] = [];
   const deliveries: OutcomeLedger["deliveries"][number][] = [];
-  const source = bootstrap.state.source;
-  let predecessor: Checkpoint = bootstrap.state.checkpoint;
-  let previousEntry: RedisEntryId | null = null;
+  let predecessor: Checkpoint = prefix?.checkpoint ?? bootstrap.state.checkpoint;
+  let previousEntry = predecessor.appliedThrough;
+  const lastCompacted = prefix?.entries[prefix.entries.length - 1];
   for (const [index, candidate] of decoded.entries()) {
     const value: unknown = candidate;
-    if (!hasExactFields(value, ["entry", "raw", "owner", "fence", "admittedAt", "status", "completion", "ackIntent", "ack", "publication"]) ||
+    const baseFields = ["entry", "raw", "owner", "fence", "admittedAt", "status", "completion", "ackIntent", "ack", "publication"] as const;
+    const workflow = hasExactFields(value, [...baseFields, "graph"]) ? value.graph : undefined;
+    if ((!hasExactFields(value, baseFields) && !hasExactFields(value, [...baseFields, "graph"])) ||
+        (workflow !== undefined && !digest(workflow)) ||
         typeof value.raw !== "string" || value.raw.length > 4 * Math.ceil(MAX_ADMISSION_BYTES / 3) ||
         !isCanonicalUuid(value.owner) || !counter(value.fence) || !time(value.admittedAt, writtenAt)) return null;
     const entry = parseRedisEntryId(value.entry);
     if (!entry || (previousEntry && compareRedisEntryIds(previousEntry, entry) >= 0)) return null;
     const raw = Buffer.from(value.raw, "base64");
-    const input = raw.toString("base64") === value.raw && actualEventInput(source, entry, raw);
+    const input = raw.toString("base64") === value.raw && outcomeInput(source, entry, raw, workflow !== undefined);
     if (!input) return null;
     const owner = value.owner;
     const fence = value.fence as Fence;
     const previous = records[index - 1];
     if (previous && (BigInt(fence) <= BigInt(previous.fence) || value.admittedAt < (previous.ack?.at ?? Infinity))) return null;
+    if (!previous && lastCompacted && (BigInt(fence) <= BigInt(lastCompacted.fence) || value.admittedAt < lastCompacted.at)) return null;
     const claim: EventClaim = { ...input, predecessor, admittedBy: { source, ownerId: owner, fence }, admittedAtMs: value.admittedAt };
-    const record = { entry, raw: value.raw, owner, fence, admittedAt: value.admittedAt };
+    const record = { entry, raw: value.raw, owner, fence, admittedAt: value.admittedAt, ...(digest(workflow) && { graph: workflow }) };
     previousEntry = entry;
     if (value.status === "executing") {
       if (index !== decoded.length - 1 || value.completion !== null || value.ackIntent !== null || value.ack !== null || value.publication !== null) return null;
@@ -152,19 +295,24 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
       continue;
     }
     const completion = value.completion;
-    if (value.status !== "committed" || !hasExactFields(completion, ["at", "checkpoint", "full"]) ||
+    const failed = hasExactFields(completion, ["at", "checkpoint", "full", "failed"]) ? completion.failed : undefined;
+    if (value.status !== "committed" || (workflow ? typeof failed !== "boolean" || !hasExactFields(completion, ["at", "checkpoint", "full", "failed"]) :
+      !hasExactFields(completion, ["at", "checkpoint", "full"])) ||
         !time(completion.at, writtenAt) || completion.at >= (index === decoded.length - 1 ? state.owner.expiresAtMs : Infinity)) return null;
-    const complete = completeSyntheticEvent(claim, index + 1, completion.at);
+    const ordinal = (prefix?.entries.length ?? 0) + index + 1;
+    const complete = digest(workflow) ? readWorkflowCompletion(claim, ordinal, completion.at, workflow, failed === true, completion.full, value.publication) :
+      completeSyntheticEvent(claim, ordinal, completion.at);
     if (!complete || !isDeepStrictEqual(completion.checkpoint, complete.checkpoint.state)) return null;
     const publication = value.publication;
-    if (publication !== null && (!digest(publication) || publication !== complete.payload.digest || value.ack === null)) return null;
+    if (publication !== null && (!digest(publication) || publication !== complete.history.digest || value.ack === null)) return null;
     const outcome: EventOutcome = publication === null ? complete.outcome : { ...complete.outcome,
-      fullHistory: { kind: "published", receipt: { history: complete.history, evidenceRef: complete.payload.digest } } };
+      fullHistory: { kind: "published", receipt: { history: complete.history, evidenceRef: complete.history.digest } } };
     const full = completion.full;
+    const reconstructed = "full" in complete ? complete.full : complete.payload;
     if (digest(full)) {
       if (publication !== full) return null;
     } else {
-      if (!readVerifiedInlineArtifact(full, OUTCOME_FULL_VERSION, OUTCOME_FULL_LIMIT) || !isDeepStrictEqual(full, complete.payload)) return null;
+      if (!readVerifiedInlineArtifact(full, OUTCOME_FULL_VERSION, OUTCOME_FULL_LIMIT) || !isDeepStrictEqual(full, reconstructed)) return null;
     }
     const intent = value.ackIntent;
     if (intent !== null && (!hasExactFields(intent, ["owner", "at"]) || !isCanonicalUuid(intent.owner) ||
@@ -178,24 +326,31 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     } else if (index !== decoded.length - 1) return null;
     predecessor = complete.checkpoint;
     records.push({ ...record, status: "committed", completion: { at: completion.at, checkpoint: complete.checkpoint.state,
-      full: digest(full) ? full : complete.payload }, ...(intent && { ackIntent: { owner: intent.owner, at: intent.at } }),
+      full: reconstructed, ...(typeof failed === "boolean" && { failed }) }, ...(intent && { ackIntent: { owner: intent.owner, at: intent.at } }),
       ...(receipt && { ack: { owner: receipt.owner.ownerId, at: receipt.recordedAtMs } }),
       ...(digest(publication) && { publication }) });
     deliveries.push({ kind: "committed", claim, outcome, receipt });
   }
   const last = records[records.length - 1];
+  const trim = state.trim;
+  if (trim && (!prefix || state.block || trim.count !== prefix.entries.length || trim.before !== prefix.entries.length + records.length ||
+      trim.lastRemoved !== prefix.entries[prefix.entries.length - 1].entry || trim.boundary !== records[0].entry ||
+      records.some(record => !record.ack || !record.publication || typeof record.completion?.full !== "string"))) return null;
   if (last.owner !== state.owner.id || last.fence !== state.owner.fence ||
       state.checkpoint !== (predecessor.appliedThrough ?? "bootstrap") ||
-      (state.block && (state.block.entry !== last.entry || last.ack || state.block.at < last.admittedAt)) ||
-      !encodeOutcomeLedger(records).equals(ledgerBytes)) return null;
-  return { state, records, deliveries };
+      (state.block && (state.block.at < last.admittedAt || (state.block.reason === "source_gap" ?
+        !last.ack || compareRedisEntryIds(last.entry, state.block.entry) >= 0 : state.block.entry !== last.entry || !!last.ack))) ||
+      !encodeOutcomeLedger(records, prefix ?? undefined).equals(ledgerBytes)) return null;
+  return { state, records, deliveries, ...(prefix && { prefix }) };
 }
 
-export function encodeOutcomeLedger(records: readonly OutcomeRecord[]): Buffer {
-  return encodeRecord(records.map(({ completion, ackIntent, ack, publication, ...record }) =>
-    ({ ...record, completion: completion ?? null, ackIntent: ackIntent ?? null, ack: ack ?? null, publication: publication ?? null })));
+export function encodeOutcomeLedger(records: readonly OutcomeRecord[], prefix?: OutcomePrefix): Buffer {
+  const rows = records.map(({ completion, ackIntent, ack, publication, ...record }) =>
+    ({ ...record, completion: completion ?? null, ackIntent: ackIntent ?? null, ack: ack ?? null, publication: publication ?? null }));
+  return encodeRecord(prefix ? { version: 2, entries: prefix.entries, checkpoint: prefix.checkpoint, records: rows } : rows);
 }
 
 export function encodeOutcomeState(state: OutcomeState): Buffer {
-  return encodeRecord({ revision: state.revision, checkpoint: state.checkpoint, owner: state.owner ?? null, block: state.block ?? null });
+  return encodeRecord({ revision: state.revision, checkpoint: state.checkpoint, owner: state.owner ?? null, block: state.block ?? null,
+    ...(state.trim && { trim: state.trim }) });
 }

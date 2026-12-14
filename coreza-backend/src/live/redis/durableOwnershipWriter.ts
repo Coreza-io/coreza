@@ -420,13 +420,14 @@ class DurableOwnershipWriter {
     this.checkSockets();
   }
 
-  async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection" | "outcomeRunner" | "outcomeAck" | "outcomeReporting", keys: SourceKeys, group: string,
+  async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection" | "outcomeRunner" | "outcomeAck" | "outcomeReporting" | "outcomeRetention", keys: SourceKeys, group: string,
     consumer = "fixture"): Promise<void> {
     const [root, stream, control] = keys;
     const required: Arg[][] = [["EVAL", "return 1", 3, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]];
-    if (role === "inspection" || role === "outcomeAck" || role === "outcomeReporting" || role === "outcomeRunner") {
+    if (role === "inspection" || role === "outcomeAck" || role === "outcomeReporting" || role === "outcomeRunner" || role === "outcomeRetention") {
       if (role !== "inspection") required.push(["HSET", root, "state", "probe"], ["WAITAOF", 1, 0, FSYNC_MS]);
       if (role === "outcomeAck") required.push(["XACK", stream, group, "1-0"]);
+      if (role === "outcomeRetention") required.push(["XTRIM", stream, "MINID", "=", "1-0"]);
       if (role === "outcomeRunner") required.push(["XREADGROUP", "GROUP", group, consumer, "COUNT", 1, "STREAMS", stream, ">"]);
       await this.permissions([...required, ...keys.flatMap(key => [["TYPE", key], ["PTTL", key]]), ["STRLEN", control],
         ["HPTTL", root, "FIELDS", 1, "ledger"], ["HMGET", root, "ledger"],
@@ -434,7 +435,7 @@ class DurableOwnershipWriter {
         ["XINFO", "CONSUMERS", stream, group], ["XPENDING", stream, group], ["XRANGE", stream, "-", "+", "COUNT", 1]]);
       const denied = sourceWriteDenials({ keys, group, consumer }).filter(([command]) =>
         (command !== "HSET" || role === "inspection") && (command !== "XACK" || role !== "outcomeAck") &&
-        (command !== "XREADGROUP" || role !== "outcomeRunner"));
+        (command !== "XREADGROUP" || role !== "outcomeRunner") && (command !== "XTRIM" || role !== "outcomeRetention"));
       await this.deniedPermissions([...denied, ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]]);
       return;
     }
@@ -583,12 +584,13 @@ class DurableOwnershipWriter {
     const reply: unknown = await client.callBuffer("EVAL", readOutcomeSourceScript, 3, ...keys, quota, control);
     this.checkSockets();
     if (reply === null) return null;
-    if (!Array.isArray(reply) || reply.length !== 4 || !reply.every(Buffer.isBuffer)) throw new OwnershipUncertain("snapshot");
-    const [clock, id, raw, count] = reply as Buffer[];
-    if (count.length !== 1 || !/^[01]$/.test(count.toString("ascii"))) return null;
+    if (!Array.isArray(reply) || reply.length !== 5 || !reply.every(Buffer.isBuffer)) throw new OwnershipUncertain("snapshot");
+    const [clock, id, raw, count, rows] = reply as Buffer[];
+    if (count.length !== 1 || !/^[01]$/.test(count.toString("ascii")) || rows.length > 3 ||
+        !/^\d{1,3}$/.test(rows.toString("ascii"))) return null;
     const sample = { now: orderedAuthorityTime(clock), started, ended: performance.now() };
     this.checkClock(sample);
-    return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw]) : null };
+    return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw]) : null, count: Number(rows.toString("ascii")) };
   }
 
   async changeOutcome(keys: SourceKeys, quota: number, change: OutcomeMutation, deadline: number,
@@ -605,6 +607,7 @@ class DurableOwnershipWriter {
       ["XPENDING", stream, group], ["XPENDING", stream, group, "-", "+", 1]];
     if (operation === "admit") commands.push(["XREADGROUP", "GROUP", group, consumer, "COUNT", 1, "STREAMS", stream, ">"]);
     if (operation === "ack") commands.push(["XACK", stream, group, change.row.id]);
+    if (operation === "trim") commands.push(["XTRIM", stream, "MINID", "=", change.row.id]);
     await this.permissions(commands);
     if (performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS + downstreamMs >= deadline) return "rejected";
     // Read TIME on the qualified writer after preverification; the earlier root is CAS evidence only.
@@ -872,11 +875,11 @@ class DurableOwnershipWriter {
     this.checkSockets();
   }
 
-  async readProducerClock(keys: readonly string[], expected: string, writingConnection = false): Promise<ClockSample | null> {
+  async readProducerClock(keys: readonly string[], expected: string, writingConnection = false, outcome = false): Promise<ClockSample | null> {
     this.checkSockets();
     const client = writingConnection ? this.writer : this.reader;
     const started = performance.now();
-    const reply: unknown = await client.callBuffer("EVAL", sourceScripts.eligibleTime, keys.length, ...keys, expected);
+    const reply: unknown = await client.callBuffer("EVAL", sourceScripts.eligibleTime, keys.length, ...keys, expected, outcome ? "4" : "");
     const ended = performance.now();
     this.checkSockets();
     if (reply === null) return null;

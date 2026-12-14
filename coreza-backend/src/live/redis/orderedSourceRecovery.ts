@@ -157,15 +157,18 @@ export const sourceScripts = {
   grant: controlProof + coverageProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local prior = cjson.decode(ARGV[1])
-    if prior.version ~= 1 or prior.lifecycle ~= 'ready' or prior.producerFence ~= '0' or prior.stream ~= KEYS[2] then return 'conflict' end
+    if (prior.version ~= 1 and not (prior.version == 2 and #ARGV == 13 and ARGV[5] == '4'))
+      or prior.lifecycle ~= 'ready' or prior.producerFence ~= '0' or prior.stream ~= KEYS[2] then return 'conflict' end
     local rows = sourceCoverage(KEYS[2], prior)
     local next = cjson.decode(ARGV[2])
     local now = sourceTime()
-    if not rows or #rows ~= 0 or next.expiresAtMs <= now or next.expiresAtMs - now > 30000 then return 'conflict' end
+    if not rows or #rows ~= 0 or next.expiresAtMs <= now or next.expiresAtMs - now > 30000
+      or next.version ~= prior.version or next.lifecycle ~= 'publishing' or next.revision ~= '3'
+      or next.producerFence ~= '1' or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   pause: controlProof + sourceRoot + `
-    if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1])
+    if not bootstrapMatches(true) or not controlMatches(KEYS[3], ARGV[1])
       or cjson.decode(ARGV[1]).lifecycle ~= 'publishing' or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
@@ -216,7 +219,7 @@ export const sourceScripts = {
   eligible: controlProof + "return publishing(KEYS[3], KEYS[2], ARGV[1]) and 1 or 0",
   eligibleTime: controlProof + `
     local now = sourceTime()
-    if now <= 0 or now > 9007199254740991 or not publishing(KEYS[3], KEYS[2], ARGV[1], now) then return false end
+    if now <= 0 or now > 9007199254740991 or not publishing(KEYS[3], KEYS[2], ARGV[1], now, ARGV[2] == '4') then return false end
     return string.format('%.0f', now)
   `,
   blockedRaw: controlProof + coverageProof + `

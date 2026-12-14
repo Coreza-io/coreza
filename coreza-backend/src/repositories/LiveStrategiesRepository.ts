@@ -8,6 +8,7 @@ import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { SourceBinding } from "../live/eventLedger";
 import { isSourceBinding, protectedHistoryClaimArguments } from "../live/protectedDelivery";
 import type { IsolatedOwnershipJournal } from "../live/redis/isolatedOwnershipJournal";
+import type { OutcomeGraph } from "../live/protectedOutcomeWorkflow";
 
 const db = supabase as any;
 
@@ -60,8 +61,8 @@ export class LiveStrategiesRepository {
     } catch { return "unconfirmed"; }
   }
 
-  /** Current isolated reducer only supports a pinned empty workflow with no executable nodes. */
-  static async supportsSyntheticOutcome(source: SourceBinding, requireClaim = true): Promise<boolean> {
+  /** Read the immutable pinned snapshot once for independent capability validation. */
+  static async readOutcomeGraph(source: SourceBinding, requireClaim = true): Promise<OutcomeGraph | null> {
     const args = protectedHistoryClaimArguments(source);
     const claimed = () => db.from("live_strategies")
       .select("workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
@@ -75,8 +76,9 @@ export class LiveStrategiesRepository {
     const { data, error } = await (requireClaim ? claimed() : pinned()).abortSignal(AbortSignal.timeout(5_000)).maybeSingle();
     if (error) throw error;
     const graph = (requireClaim ? data?.workflow_versions : data) as LiveWorkflowSnapshot | null | undefined;
-    return !!graph && graph.source_workflow_revision === args.p_expected_revision &&
-      [graph.nodes, graph.edges, graph.node_clusters].every(value => Array.isArray(value) && value.length === 0);
+    if (!graph || graph.source_workflow_revision !== args.p_expected_revision || !Array.isArray(graph.nodes) ||
+        !Array.isArray(graph.edges) || !Array.isArray(graph.node_clusters)) return null;
+    return { nodes: graph.nodes, edges: graph.edges, nodeClusters: graph.node_clusters };
   }
 
   static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {

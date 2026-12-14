@@ -7,6 +7,9 @@ import { inlineRecordByteLimit } from "./recordBytes";
 import { FINANCIAL_LIMIT, FINANCIAL_RECOVERY_RESERVE, INITIAL_FINANCIAL_STATE, INITIAL_RECOVERY_STATE,
   MAX_FINANCIAL_ACTIONS } from "./orderIntentState";
 import { MAX_RECOVERY_EVENTS, MAX_RECOVERY_GRANTS, MAX_SETTLED_ORDERS, RECOVERY_LEASE_MS } from "./orderRecovery";
+import { EMPTY_OUTCOME_LEDGER, EMPTY_OUTCOME_STATE, OUTCOME_CHECKPOINT_LIMIT, OUTCOME_COMPLETION_RESERVE,
+  OUTCOME_RECORD_LIMIT, OUTCOME_ROOT_LIMIT, OUTCOME_STATE_LIMIT } from "./outcomeLedger";
+export { EMPTY_OUTCOME_LEDGER, EMPTY_OUTCOME_STATE, OUTCOME_CHECKPOINT_LIMIT, OUTCOME_ROOT_LIMIT } from "./outcomeLedger";
 
 export const ROOT_LIMIT = 3 * 1024 * 1024;
 export const RECOVERY_RESERVE = 64 * 1024;
@@ -24,10 +27,6 @@ export const CONSUMPTION_WORK_MS = 2 * COMMAND_MS;
 export const CONSUMPTION_MARGIN_MS = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS + CLOCK_TOLERANCE_MS;
 export const ADMISSION_LEASE_BUDGET_MS = ADMISSION_WORK_MS + CONSUMPTION_MARGIN_MS;
 export const ADMISSION_RENEW_MS = Math.max(RENEW_MS, ADMISSION_LEASE_BUDGET_MS);
-export const OUTCOME_ROOT_LIMIT = 2 * 1024 * 1024;
-export const OUTCOME_CHECKPOINT_LIMIT = 64 * 1024;
-export const EMPTY_OUTCOME_STATE = '{"revision":"1","checkpoint":"bootstrap"}';
-export const EMPTY_OUTCOME_LEDGER = '[]';
 
 /** Conservative budget of the current helpers, before reducer, startup or new C-only work. */
 export function outcomeBudgetMs(financial: boolean): number {
@@ -295,10 +294,10 @@ return {time, unpack(row)}
 export const readOwnershipScript = common + readRoot;
 
 const outcomeFields = [...fields, "ledger"];
-const outcomeLimits = [1, inlineRecordByteLimit(OUTCOME_CHECKPOINT_LIMIT), EMPTY_OUTCOME_STATE.length, 1, 16, 7,
-  EMPTY_OUTCOME_LEDGER.length];
+const outcomeLimits = [1, inlineRecordByteLimit(OUTCOME_CHECKPOINT_LIMIT), OUTCOME_STATE_LIMIT, 1, 16, 7, OUTCOME_ROOT_LIMIT];
+const outcomeBootstrapWidths = [1, outcomeLimits[1], EMPTY_OUTCOME_STATE.length, 1, 16, 7, EMPTY_OUTCOME_LEDGER.length];
 export function fitsOutcomeBootstrapQuota(root: string, quota: number, bootstrapBytes: number): boolean {
-  const used = outcomeFields.reduce((total, name, i) => total + name.length + (i === 1 ? bootstrapBytes : outcomeLimits[i]),
+  const used = outcomeFields.reduce((total, name, i) => total + name.length + (i === 1 ? bootstrapBytes : outcomeBootstrapWidths[i]),
     Buffer.byteLength(root));
   return bootstrapBytes > 0 && bootstrapBytes <= outcomeLimits[1] && quota <= OUTCOME_ROOT_LIMIT && used <= quota - RECOVERY_RESERVE;
 }
@@ -334,13 +333,10 @@ redis.call('HSET', key, 'schema', row[1], 'bootstrap', row[2], 'state', row[3], 
 return clockMs
 `;
 
-// This slice recognizes only a fresh inactive ledger. Unknown dispositions cannot authorize a mutation.
-export const readOutcomeOwnershipScript = initialOutcomeRoot + `
-local now = clock()
-if now < 1 or now > 9007199254740991 then return false end
-local clockMs = string.format('%.0f', now)
+const loadOutcome = initialOutcomeRoot + `
+local function loadOutcome(now)
 local kind = redis.call('TYPE', key).ok
-if kind == 'none' then return {clockMs} end
+if kind == 'none' then return nil end
 if kind ~= 'hash' or redis.call('PTTL', key) ~= -1 or redis.call('HLEN', key) ~= #names then return false end
 for i, name in ipairs(names) do
   local length = redis.call('HSTRLEN', key, name)
@@ -350,12 +346,23 @@ local expiry = redis.call('HPTTL', key, 'FIELDS', #names, unpack(names))
 if #expiry ~= #names then return false end
 for _, ttl in ipairs(expiry) do if ttl ~= -1 then return false end end
 local row = redis.call('HMGET', key, unpack(names))
-if row[1] ~= '4' or row[3] ~= '${EMPTY_OUTCOME_STATE}' or row[4] ~= '-' or row[7] ~= '${EMPTY_OUTCOME_LEDGER}'
+if row[1] ~= '4' or row[4] ~= '-'
   or not positive(row[5], 16, '9007199254740991') or tonumber(row[5]) > now or row[6] ~= outcomeSize(row) then return false end
+return row
+end
+`;
+
+export const readOutcomeOwnershipScript = loadOutcome + `
+local now = clock()
+if now < 1 or now > 9007199254740991 then return false end
+local clockMs = string.format('%.0f', now)
+local row = loadOutcome(now)
+if row == false then return false end
+if not row then return {clockMs} end
 return {clockMs, unpack(row)}
 `;
 
-export function decodeOutcomeBootstrap(reply: unknown, root: string, quota: number): OwnershipSnapshot {
+export function decodeOutcomeSnapshot(reply: unknown, root: string, quota: number): OwnershipSnapshot {
   if (!Array.isArray(reply) || (reply.length !== 1 && reply.length !== 8) || !reply.every(Buffer.isBuffer) || reply[0].length > 16) {
     throw new Error("Invalid outcome snapshot reply");
   }
@@ -365,11 +372,144 @@ export function decodeOutcomeBootstrap(reply: unknown, root: string, quota: numb
   const used = outcomeFields.reduce((total, name, i) => total + name.length + (i === 5 ? outcomeLimits[5] : row[i].length),
     Buffer.byteLength(root));
   if (row.some((field, i) => !field.length || field.length > outcomeLimits[i]) || quota > OUTCOME_ROOT_LIMIT ||
-      used > quota - RECOVERY_RESERVE || !row[0].equals(Buffer.from("4")) || !row[2].equals(Buffer.from(EMPTY_OUTCOME_STATE)) ||
-      !row[3].equals(Buffer.from("-")) || readAuthorityTime(row[4]) > now || !row[5].equals(Buffer.from(String(used))) ||
-      !row[6].equals(Buffer.from(EMPTY_OUTCOME_LEDGER))) throw new Error("Invalid outcome snapshot fields");
+      used > quota - RECOVERY_RESERVE || !row[0].equals(Buffer.from("4")) ||
+      !row[3].equals(Buffer.from("-")) || readAuthorityTime(row[4]) > now || !row[5].equals(Buffer.from(String(used))))
+    throw new Error("Invalid outcome snapshot fields");
   return { now, fields: row as [...BaseFields, Buffer] };
 }
+
+const outcomeSource = loadOutcome + controlProof + coverageProof + `
+local function outcomeSource(control)
+  if not controlMatches(KEYS[3], control) then return nil end
+  local source = cjson.decode(control)
+  if source.version ~= 2 or source.stream ~= KEYS[2] then return nil end
+  local rows, pending, disposed, delivered = sourceCoverage(KEYS[2], source)
+  if not rows then return nil end
+  return source, rows, pending, disposed, delivered
+end
+`;
+
+export const readOutcomeSourceScript = outcomeSource + `
+local now = clock()
+if now < 1 or now > 9007199254740991 then return false end
+local source, rows, pending, disposed = outcomeSource(ARGV[2])
+if not source then return false end
+local first = rows[disposed+1]
+return {string.format('%.0f', now), first and first[1] or '', first and orderedRaw(first[2]) or '', tostring(#pending)}
+`;
+
+export type OutcomeOperation = "admit" | "commit" | "reaffirm" | "ack" | "block" | "confirmHistory" | "publish" | "clean";
+
+/** The exact prior root binds the scope, predecessor and revision validated by the authority. */
+export const changeOutcomeScript = outcomeSource + `
+if #ARGV < 20 or #ARGV > 20 + ${OUTCOME_RECORD_LIMIT} or #KEYS ~= 3 then return false end
+local started = clock()
+local prior = loadOutcome(started)
+if prior == false then return false end
+if not prior then return 'conflict' end
+for i = 1, #names do if prior[i] ~= ARGV[i+1] then return 'conflict' end end
+local op, control, entry, raw, consumer, expectedOwner = ARGV[9], ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14]
+local source, rows, pending, disposed = outcomeSource(control)
+if not source then return 'conflict' end
+local state, records = cjson.decode(prior[3]), cjson.decode(prior[7])
+local nextState, nextRecords = cjson.decode(ARGV[15]), cjson.decode(ARGV[16])
+local current = records[#records]
+local next = nextRecords[#nextRecords]
+if #records > ${OUTCOME_RECORD_LIMIT} or #nextRecords > ${OUTCOME_RECORD_LIMIT} or not next then return false end
+local publishedIndex = tonumber(ARGV[20])
+local action = publishedIndex and records[publishedIndex]
+local reporting = op == 'confirmHistory' or op == 'publish' or op == 'clean'
+local disposedCount = 0
+for i, record in ipairs(records) do
+  if record.ack ~= cjson.null then
+    if i ~= disposedCount + 1 or not rows[i] or rows[i][1] ~= record.entry or orderedRaw(rows[i][2]) ~= ARGV[20+i] then
+      return 'conflict'
+    end
+    disposedCount = i
+  end
+  if reporting then
+    if record.status ~= 'committed' or record.ack == cjson.null or state.block ~= cjson.null or
+       (publishedIndex and i < publishedIndex and record.publication == cjson.null) then return 'conflict' end
+  end
+end
+local first = rows[disposedCount+1]
+local firstMatches = first and first[1] == entry and orderedRaw(first[2]) == raw
+local owner = state.owner
+local deadline, observed, margin = tonumber(ARGV[17]), tonumber(ARGV[18]), tonumber(ARGV[19])
+if not deadline or not observed or not margin or margin < 0 then return false end
+if not positive(nextState.revision, 32) or not positive(state.revision, 32) or #nextState.revision < #state.revision or
+   (#nextState.revision == #state.revision and nextState.revision <= state.revision) then return false end
+if op ~= 'admit' and (not owner or not nextState.owner or nextState.owner.id ~= owner.id or
+    nextState.owner.fence ~= owner.fence or nextState.owner.expiresAtMs ~= owner.expiresAtMs or
+    #records ~= #nextRecords or (op ~= 'commit' and nextState.checkpoint ~= state.checkpoint)) then return false end
+if op == 'admit' then
+  if source.lifecycle ~= 'publishing' or not enrolledConsumer(source, consumer) or not firstMatches or #pending ~= 0 or
+     disposed ~= disposedCount or (current and (state.block ~= cjson.null or current.ack == cjson.null)) or
+     (owner and owner.id ~= expectedOwner and owner.expiresAtMs > started) or
+     #nextRecords ~= #records + 1 or next.entry ~= entry or next.status ~= 'executing' or next.owner ~= expectedOwner or
+     nextState.owner.id ~= expectedOwner or nextState.owner.fence ~= nextState.revision or
+     next.fence ~= nextState.owner.fence or nextState.checkpoint ~= state.checkpoint then return 'conflict' end
+elseif op == 'commit' then
+  if source.lifecycle ~= 'publishing' or not owner or owner.id ~= expectedOwner or not firstMatches or
+     #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or disposed ~= disposedCount or
+     state.block ~= cjson.null or not current or current.status ~= 'executing' or current.entry ~= entry or
+     current.owner ~= expectedOwner or current.fence ~= owner.fence or next.fence ~= current.fence or
+     next.owner ~= current.owner or next.admittedAt ~= current.admittedAt or next.raw ~= current.raw or
+     nextState.checkpoint ~= entry or next.entry ~= entry or next.status ~= 'committed' or next.ack ~= cjson.null then return 'conflict' end
+elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
+  if not current or current.entry ~= entry or current.ack ~= cjson.null or state.block ~= cjson.null or not firstMatches then return 'conflict' end
+  if op == 'reaffirm' or op == 'ack' then
+    if disposed ~= disposedCount or #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or
+       current.status ~= 'committed' or next.ackIntent == cjson.null or next.ackIntent.owner ~= expectedOwner then return 'conflict' end
+    if op == 'ack' and (current.ackIntent == cjson.null or current.ackIntent.owner ~= expectedOwner or
+       next.ack == cjson.null or next.ack.owner ~= expectedOwner) then return 'conflict' end
+  elseif not ((current.status == 'executing' and owner and owner.expiresAtMs <= started and disposed == disposedCount and
+      #pending == 1 and pending[1][1] == entry) or (current.status == 'committed' and #pending == 0 and disposed == disposedCount + 1)) then
+    return 'conflict'
+  end
+elseif reporting then
+  if not action or action.entry ~= entry or disposed ~= disposedCount or #pending ~= 0 then return 'conflict' end
+  local nextAction = nextRecords[publishedIndex]
+  local full = action.completion.full
+  if type(full) ~= 'table' or nextAction.entry ~= entry then return 'conflict' end
+  if op == 'confirmHistory' and (ARGV[16] ~= prior[7] or
+     (action.publication ~= cjson.null and action.publication ~= full.digest)) then return 'conflict' end
+  if op ~= 'confirmHistory' and nextAction.publication ~= full.digest then return 'conflict' end
+  if op == 'publish' and action.publication ~= cjson.null then return 'conflict' end
+  if op == 'clean' and (action.publication ~= full.digest or nextAction.completion.full ~= full.digest) then return 'conflict' end
+else return false end
+local now = clock()
+if now < started or now < observed or now - observed >= ${OWNERSHIP_SAMPLE_MS} or now + margin >= deadline then return 'rejected' end
+if op == 'admit' or op == 'commit' then
+  if now + margin >= source.expiresAtMs or aged(entry, now + margin, source.maxAgeMs) or
+     now + margin >= nextState.owner.expiresAtMs then return 'rejected' end
+end
+if op == 'block' then
+  if source.lifecycle == 'publishing' and source.expiresAtMs > now then return 'rejected' end
+end
+local row = {prior[1], prior[2], ARGV[15], prior[4], string.format('%.0f', now), '0', ARGV[16]}
+local used = outcomeSize(row)
+if not used or (op == 'admit' and tonumber(used) + ${OUTCOME_COMPLETION_RESERVE} > quota - ${RECOVERY_RESERVE}) then
+  return 'rejected'
+end
+local write = {'HSET', key, 'state', row[3], 'clockMs', row[5], 'usedBytes', used}
+if row[7] ~= prior[7] then
+  table.insert(write, 'ledger')
+  table.insert(write, row[7])
+end
+if not redis.acl_check_cmd(unpack(write)) then return false end
+local final = clock()
+if final < now or final - observed >= ${OWNERSHIP_SAMPLE_MS} or final + margin >= deadline then return 'rejected' end
+if (op == 'admit' or op == 'commit') and (final + margin >= source.expiresAtMs or
+   final + margin >= nextState.owner.expiresAtMs or aged(entry, final + margin, source.maxAgeMs)) then return 'rejected' end
+if op == 'admit' then
+  local delivery = redis.call('XREADGROUP', 'GROUP', source.group, consumer, 'COUNT', 1, 'STREAMS', KEYS[2], '>')
+  if not delivery or #delivery ~= 1 or #delivery[1][2] ~= 1 or delivery[1][2][1][1] ~= entry or
+     orderedRaw(delivery[1][2][1][2]) ~= raw then return false end
+elseif op == 'ack' and redis.call('XACK', KEYS[2], source.group, entry) ~= 1 then return false end
+redis.call(unpack(write))
+return row[5]
+`;
 export const readConfirmedAdmissionScript = common + streamProof + `
 local raw = firstPending(KEYS[2], ARGV[2], ARGV[3], ARGV[4])
 if not raw or raw ~= ARGV[5] then return false end

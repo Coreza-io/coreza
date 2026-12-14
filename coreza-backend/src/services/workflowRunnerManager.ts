@@ -5,6 +5,8 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
+import type { Checkpoint, SourceBinding } from "../live/eventLedger";
+import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
 export class WorkflowRunnerManager {
   private static instance: WorkflowRunnerManager;
@@ -34,6 +36,17 @@ export class WorkflowRunnerManager {
     executionId?: string,
   ): Promise<void> {
     return this.transition(workflowId, () => this.startRunner(workflowId, userId, nodes, edges, executionId));
+  }
+
+  /** Explicit isolated entry point. Ordinary streaming starts still use their established lifecycle. */
+  async initializeIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding, checkpoint: Checkpoint) {
+    const { initializeIsolatedOutcome } = await import("../live/redis/redisOwnershipAuthority");
+    return initializeIsolatedOutcome(authority, source, checkpoint);
+  }
+
+  async stepIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
+    const { executeIsolatedOutcomeEvent } = await import("../live/redis/redisOwnershipAuthority");
+    return executeIsolatedOutcomeEvent(authority, source);
   }
 
   private async startRunner(

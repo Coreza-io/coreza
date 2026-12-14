@@ -30,6 +30,8 @@ import { controlRecord, decodeControl, decodeCoverage, orderedScope, retention, 
   type OrderedProof, type OrderedScope, type SourceGap } from "./orderedSourceRecovery";
 import { readInlineCheckpoint } from "./inlineRecords";
 import { encodeRecord } from "./recordBytes";
+import { completeSyntheticEvent, encodeOutcomeLedger, encodeOutcomeState, OUTCOME_RECORD_LIMIT, readOutcomeLedger,
+  supportsOutcomeBootstrap, type OutcomeLedger, type OutcomeRecord, type OutcomeState } from "./outcomeLedger";
 import { isOrderDigest, orderAccountKey, orderDigest, readOrderAccount, readOrderSlot, resolveOrderRequest,
   type OrderSlot, type ResolvedOrder } from "../orderIdentity";
 import {
@@ -44,7 +46,7 @@ import { PortfolioManager } from "../../simulation/PortfolioManager";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_RENEW_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS,
   CONSUMPTION_WORK_MS, fitsBootstrapQuota, LEASE_MS, readAuthorityTime, RENEW_MS, type OwnershipOperation,
-  EMPTY_OUTCOME_STATE, fitsOutcomeBootstrapQuota, outcomeBudgetMs,
+  EMPTY_OUTCOME_STATE, fitsOutcomeBootstrapQuota, FSYNC_MS, outcomeBudgetMs, OWNERSHIP_QUEUE_MS,
 } from "./ownershipTransitions";
 
 export type { IsolatedRedisTarget } from "./durableOwnershipWriter";
@@ -61,6 +63,7 @@ type Snapshot = {
   prior: TimedSnapshot;
   bootstrap: NonNullable<ReturnType<typeof decodeActivationBootstrap>>;
   claim?: AdmissionClaim;
+  outcome?: OutcomeLedger;
 };
 type Change<T> = { state: ActivationState; value: () => T; marker?: string; block?: PersistedRecoveryBlock };
 type OrderedApproval =
@@ -81,6 +84,10 @@ type PermitConsumption = Exclude<TransitionResult<never>, { kind: "applied" }>
 type Failure = Exclude<TransitionResult<never>, { kind: "applied" }>;
 const uncertain = Object.freeze({ kind: "uncertain" } as const);
 const INITIAL_FENCE = "1" as Fence;
+const OUTCOME_REDUCER_MS = 1_000;
+const OUTCOME_COMPLETION_MS = 8_000;
+const OUTCOME_JOB_MS = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS + OUTCOME_REDUCER_MS + OUTCOME_COMPLETION_MS;
+const OUTCOME_FOLLOWUP_MS = 15_000;
 const confirmationSession = Symbol("isolated ownership confirmation");
 const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
 
@@ -140,6 +147,10 @@ function recoverySlot(fence: number): RecoverySlot {
 }
 
 type SourceChangeResult = Readonly<{ kind: "confirmed"; control: string }>;
+type OutcomeHistoryWork = Readonly<{ kind: "publish" | "clean"; delivery: DeliveryLocator }>;
+type OutcomeHistorySync = "published" | "deferred" | "uncertain" | "conflict" | "ineligible";
+type OutcomeRecovery = TransitionResult<DeliveryRecord> |
+  Readonly<{ kind: "retained"; value: DeliveryRecord; revision: ActivationRevision }>;
 type OrderedStepResult = Readonly<{ kind: "candidate"; input: EventInput } |
   { kind: "waiting"; cursor: RedisEntryId | "0-0" } | { kind: "blocked"; block: PersistedRecoveryBlock } |
   { kind: "unresolved"; entryId: RedisEntryId } | { kind: "inactive" }> | typeof uncertain;
@@ -176,6 +187,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   readonly ownerId: string;
   readonly status: "ready" | Uncertainty;
   readonly uncertainPendingIds: readonly RedisEntryId[];
+  initializeOutcomeRuntime(source: SourceBinding, checkpoint: Checkpoint): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   initializeOrderedSource(source: SourceBinding, checkpoint: Checkpoint): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   authorizeOrderedPublisher(source: SourceBinding, identity: PublisherIdentity): Promise<Readonly<{ connectionId: string }> | null>;
   changeOrderedSource(source: SourceBinding, reason?: SourceGap, possibleEntryId?: string | null): Promise<SourceChangeResult | Rejection | typeof uncertain>;
@@ -187,6 +199,11 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
    */
   stepOrderedSource(owner: OwnerFence, revision: ActivationRevision): Promise<OrderedStepResult>;
   inspectOrderedSource(source: SourceBinding): Promise<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain>;
+  executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>>;
+  recoverOutcome(source: SourceBinding): Promise<OutcomeRecovery>;
+  pendingOutcomeHistory(): Promise<readonly OutcomeHistoryWork[]>;
+  syncOutcomeHistory(delivery: DeliveryLocator): Promise<OutcomeHistorySync>;
+  cleanOutcomeHistory(delivery: DeliveryLocator): Promise<"cleaned" | "deferred" | "uncertain">;
   bootstrap(source: SourceBinding, checkpoint: Checkpoint): Promise<TransitionResult<ActivationState>>;
   reaffirmDurability(owner: OwnerFence, expected: ActivationRevision, target: ActivationTarget):
     Promise<TransitionResult<DurabilityConfirmation<ActivationTarget>>>;
@@ -209,6 +226,16 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
 export function consumeIsolatedBrokerDispatch(authority: IsolatedRedisOwnershipAuthority, permit: DispatchPermit):
   Promise<DispatchConsumption> {
   return isolatedOrderAuthorities.has(authority) ? authority.consumeDispatchPermit(permit) : Promise.resolve(rejected());
+}
+
+export function executeIsolatedOutcomeEvent(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding):
+  Promise<TransitionResult<DeliveryRecord>> {
+  return isolatedOrderAuthorities.has(authority) ? authority.executeOutcomeEvent(source) : Promise.resolve(rejected());
+}
+
+export function initializeIsolatedOutcome(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding, checkpoint: Checkpoint):
+  Promise<SourceChangeResult | Rejection | typeof uncertain> {
+  return isolatedOrderAuthorities.has(authority) ? authority.initializeOutcomeRuntime(source, checkpoint) : Promise.resolve(rejected());
 }
 
 /** Only a retained committed record from this authority can feed protected SQL publication. */
@@ -234,7 +261,8 @@ type ContinuityIdentity = Readonly<{
 
 type RunnerApproval = Readonly<{
   identity: ContinuityIdentity;
-  session: "normal" | "recovery" | "initialization" | "control" | "financialRecovery";
+  session: "normal" | "recovery" | "initialization" | "control" | "financialRecovery" |
+    "outcomeExecution" | "outcomeAck" | "outcomeReporting";
   /** Independent attestation of exclusive synthetic enrollment and retained storage history. */
   financial?: FinancialApproval;
   reconciliation?: RecoveryApproval;
@@ -342,7 +370,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
   });
   const approval = await authorize(identity);
   if (!approval || !isDeepStrictEqual(approval.identity, identity) ||
-      !["normal", "recovery", "initialization", "control", "financialRecovery"].includes(approval.session) ||
+      !["normal", "recovery", "initialization", "control", "financialRecovery", "outcomeExecution", "outcomeAck", "outcomeReporting"].includes(approval.session) ||
       !Array.isArray(approval.scopes) || !approval.scopes.length || approval.scopes.length > journal.roots.length) {
     throw new Error("Independent isolated ownership approval required");
   }
@@ -363,13 +391,18 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
       || scope.admission?.kind !== "exclusive_synthetic_v1" || proof.registrationRef !== scope.admission.registrationRef
       || proof.continuity !== "fresh_0_0_exclusive_unchanged")) throw new Error("Unapproved isolated stream continuity");
     const approved = entry.ordered;
+    const outcomeSession = sessionMode === "outcomeExecution" || sessionMode === "outcomeAck" || sessionMode === "outcomeReporting";
+    if (outcomeSession && scope.admission?.kind !== "ordered_synthetic_v2") throw new Error("Protected outcome scope required");
     if (scope.admission?.kind === "ordered_synthetic_v2" &&
         (approval.financial || !((sessionMode === "initialization" && approved?.kind === "initialize") ||
           (sessionMode === "control" && approved?.kind === "retire") ||
-          (sessionMode === "recovery" && approved?.kind === "inspect" && !approved.recovery)))) {
-      const budget = outcomeBudgetMs(approval.financial !== undefined);
-      throw new Error(budget >= LEASE_MS ? `Protected outcome work allowance ${budget} ms exceeds the current grant` :
-        "Protected outcome execution requires a qualified completion writer");
+          (sessionMode === "recovery" && approved?.kind === "inspect" && !approved.recovery) ||
+          (sessionMode === "outcomeExecution" && approved?.kind === "reader") ||
+          (sessionMode === "outcomeAck" && approved?.kind === "inspect" && approved.recovery && !approved.recovery.reclaim) ||
+          (sessionMode === "outcomeReporting" && approved?.kind === "inspect" && !approved.recovery)))) {
+      throw new Error(approval.financial ?
+        `Schema 4 financial execution is unavailable (existing allowance ${outcomeBudgetMs(true)} ms)` :
+        "Protected outcome mode requires independent isolated approval");
     }
     const ordered = approved && (approved.kind === "openPublisher" || approved.kind === "reader"
       ? { ...approved, publisher: snapshotPublisher(approved.publisher) }
@@ -469,13 +502,20 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     const ordered = bindings[0];
     if (ordered && orderedScope(ordered.scope) && sessionMode !== "financialRecovery") {
       const { stream, control } = sourceKeys(ordered.scope);
-      const role = sessionMode === "initialization" || sessionMode === "control" ? sessionMode :
+      const role = sessionMode === "initialization" || sessionMode === "control" || sessionMode === "outcomeAck" ||
+        sessionMode === "outcomeReporting" ? sessionMode : sessionMode === "outcomeExecution" ? "outcomeRunner" :
         ordered.scope.admission.kind === "ordered_synthetic_v2" ? "inspection" : "runner";
       await writer.checkOrderedRole(role,
         [ordered.scope.root, stream, control], ordered.scope.evidence.source.provenance.consumerGroup, ordered.consumerId);
     }
     if (financial) await authority.approveFinancialSession(bindings[0].scope);
-    if (sessionMode === "normal" && bindings[0]?.ordered?.kind === "reader") {
+    if (sessionMode === "outcomeExecution") {
+      const { LiveStrategiesRepository } = await import("../../repositories/LiveStrategiesRepository");
+      if (!await LiveStrategiesRepository.supportsSyntheticOutcome(bindings[0].scope.evidence.source)) {
+        throw new Error("Unsupported synthetic outcome graph");
+      }
+    }
+    if ((sessionMode === "normal" || sessionMode === "outcomeExecution") && bindings[0]?.ordered?.kind === "reader") {
       await authority.approveOrderedReader(bindings[0]);
     }
   } catch {
@@ -503,11 +543,17 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     projectRecoveredOrder: authority.projectRecoveredOrder.bind(authority),
     completeFinancialRecovery: authority.completeFinancialRecovery.bind(authority),
     bootstrap: authority.bootstrap.bind(authority),
+    initializeOutcomeRuntime: authority.initializeOutcomeRuntime.bind(authority),
     initializeOrderedSource: authority.initializeOrderedSource.bind(authority),
     changeOrderedSource: authority.changeOrderedSource.bind(authority),
     authorizeOrderedPublisher: authority.authorizeOrderedPublisher.bind(authority),
     stepOrderedSource: authority.stepOrderedSource.bind(authority),
     inspectOrderedSource: authority.inspectOrderedSource.bind(authority),
+    executeOutcomeEvent: authority.executeOutcomeEvent.bind(authority),
+    recoverOutcome: authority.recoverOutcome.bind(authority),
+    pendingOutcomeHistory: authority.pendingOutcomeHistory.bind(authority),
+    syncOutcomeHistory: (delivery) => authority.syncOutcomeHistory(facade, delivery),
+    cleanOutcomeHistory: authority.cleanOutcomeHistory.bind(authority),
     acquire: authority.acquire.bind(authority),
     renew: authority.renew.bind(authority),
     beginDrain: authority.beginDrain.bind(authority),
@@ -520,7 +566,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
   return facade;
 }
 
-class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
+class RedisOwnershipAuthority {
   get uncertainPendingIds(): readonly RedisEntryId[] {
     return this.writer.uncertainPendingIds;
   }
@@ -598,7 +644,23 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
         throw new OwnershipUncertain("snapshot");
       }
       if (!await this.hasOutcomeReportingClaim(scope)) throw new OwnershipUncertain("journal");
-      return { prior, bootstrap, state: bootstrap.state };
+      const ledger = readOutcomeLedger(bootstrap, prior.fields[2], prior.fields[6], readAuthorityTime(prior.fields[4]));
+      if (!ledger) throw new OwnershipUncertain("snapshot");
+      const last = ledger.deliveries[ledger.deliveries.length - 1];
+      const owner = ledger.state.owner;
+      if (!last || !owner) return { prior, bootstrap, state: bootstrap.state, outcome: ledger };
+      const lease: OwnerLease = { source: scope.evidence.source, ownerId: owner.id, fence: owner.fence,
+        expiresAtMs: owner.expiresAtMs, status: ledger.state.block ? "draining" : "active" };
+      const block = ledger.state.block;
+      const current = { ...bootstrap.state, revision: ledger.state.revision, ownership: { kind: "held" as const, lease },
+        checkpoint: last.kind === "committed" ? last.outcome.checkpoint : last.claim.predecessor,
+        progress: { admittedOrDisposedThrough: last.claim.delivery.entryId,
+          appliedThrough: last.kind === "committed" ? last.outcome.checkpoint.appliedThrough : last.claim.predecessor.appliedThrough },
+        oldestUnresolved: last.kind === "committed" && last.receipt ? null : last.claim.delivery };
+      const state: ActivationState = block ? { ...current, lifecycle: "recovery_required", recoveryBlock: {
+        reason: block.reason, blockingDelivery: last.claim.delivery, blockId: sha256(encodeRecord(block)), recordedAtMs: block.at,
+      } } : { ...current, lifecycle: "running", recoveryBlock: null };
+      return { prior, bootstrap, state, outcome: ledger };
     }
     const writtenAt = readAuthorityTime(prior.fields[4]);
     const row = prior.fields;
@@ -628,7 +690,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     return this.writer.run<ActivationRead>(async () => {
       const snap = await this.snapshot(scope);
       return snap ? { kind: "present", state: snap.state } : { kind: "absent" };
-    }, uncertain, uncertain);
+    }, uncertain, uncertain, scope.admission?.kind === "ordered_synthetic_v2" ? OUTCOME_FOLLOWUP_MS : undefined);
   }
 
   async readDelivery(delivery: DeliveryLocator): Promise<DeliveryRecord | null> {
@@ -640,6 +702,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     const result = await this.writer.run<DeliveryRecord | null | typeof uncertain>(async () => {
       const snap = await this.snapshot(scope);
       if (!snap) throw new OwnershipUncertain("snapshot");
+      if (snap.outcome) return snap.outcome.deliveries.find(item => item.claim.delivery.entryId === entry) ?? null;
       const claim = snap.claim?.claim;
       if (claim?.delivery.entryId === entry) return { kind: "executing", claim };
       const block = snap.state.recoveryBlock;
@@ -655,7 +718,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       return { kind: "quarantined", receipt: null, disposition: { delivery: block.blockingDelivery,
         dispositionRef: block.blockId, dispositionVersion: "1", reason: block.quarantine.reason,
         gap: "recovery_required", recordedAtMs: block.recordedAtMs } };
-    }, uncertain, uncertain);
+    }, uncertain, uncertain, scope.admission?.kind === "ordered_synthetic_v2" ? OUTCOME_FOLLOWUP_MS : undefined);
     if (result?.kind === "uncertain") throw new OwnershipUncertain("snapshot");
     return result;
   }
@@ -1517,6 +1580,26 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     if (!result) throw new OwnershipUncertain("journal");
   }
 
+  async initializeOutcomeRuntime(source: SourceBinding, checkpoint: Checkpoint):
+    Promise<SourceChangeResult | Rejection | typeof uncertain> {
+    const scope = this.scope(source);
+    if (this.mode !== "initialization" || scope?.admission?.kind !== "ordered_synthetic_v2") return rejected();
+    const exact = readInlineCheckpoint(checkpoint);
+    const proposal = exact && prepareActivationBootstrap({ kind: "new_scope", ...scope.evidence }, exact);
+    const bootstrap = proposal && decodeActivationBootstrap(scope.evidence, proposal.record);
+    if (!exact || !bootstrap || !supportsOutcomeBootstrap(bootstrap)) return rejected();
+    try {
+      const { LiveStrategiesRepository } = await import("../../repositories/LiveStrategiesRepository");
+      const trustedSource = scope.evidence.source;
+      if (!await LiveStrategiesRepository.supportsSyntheticOutcome(trustedSource, false)) return rejected();
+      const reporting = await LiveStrategiesRepository.claimProtected(this.journal, trustedSource);
+      if (reporting !== "confirmed") return reporting === "unconfirmed" ? uncertain : rejected();
+      return this.initializeOrderedSource(trustedSource, exact);
+    } catch {
+      return uncertain;
+    }
+  }
+
   async initializeOrderedSource(source: SourceBinding, checkpoint: Checkpoint):
     Promise<SourceChangeResult | Rejection | typeof uncertain> {
     const scope = this.scope(source);
@@ -1623,8 +1706,13 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       }
       const { record, raw, keys } = current;
       const { lifecycle } = record;
+      const sealOutcome = op === "retire" && scope.admission.kind === "ordered_synthetic_v2" &&
+        (lifecycle === "publishing" || lifecycle === "paused");
       let next: SourceControl;
-      if (op === "grant" && lifecycle === "ready" && snap.state.lifecycle === "ready") {
+      if (sealOutcome) {
+        next = { ...record, revision: "5", lifecycle: "retired", expiresAtMs: 0,
+          gap: record.gap ?? { reason: "uncertain", recordedAtMs: snap.prior.now, entryId: snap.state.oldestUnresolved?.entryId ?? null } };
+      } else if (op === "grant" && lifecycle === "ready" && snap.state.lifecycle === "ready") {
         next = { ...record, revision: "3", lifecycle: "publishing", producerFence: "1", expiresAtMs: snap.prior.now + LEASE_MS };
       } else if (op === "pause" && lifecycle === "publishing") {
         const publisher = approval.evidence.publisher;
@@ -1647,7 +1735,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       const attempt = op === "grant" ? await this.journal.reserve(scope, Buffer.from(bytes), "producer") : null;
       if (op === "grant" && !attempt) return rejected("revision_conflict");
       const fields = snap.prior.fields!;
-      if (!await this.writer.changeSource(op, keys, raw, bytes, record.group, fields[1], fields[2],
+      if (!await this.writer.changeSource(sealOutcome ? "sealOutcome" : op, keys, raw, bytes, record.group, fields[1], fields[2],
         fields.length === 7 ? { prior: snap.prior, quota: scope.quotaBytes, deadline } : undefined)) {
         if (attempt) throw new OwnershipUncertain("journal");
         return rejected("revision_conflict");
@@ -1661,6 +1749,225 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     }, rejected(), uncertain, ADMISSION_WORK_MS);
   }
 
+  private async outcomeContext(scope: OrderedScope, reservationId: string) {
+    const snap = await this.snapshot(scope);
+    const source = await this.sourceControl(scope, reservationId);
+    if (!snap?.outcome || !snap.prior.fields || !source) return null;
+    const registered = await this.journal.status(scope, "source");
+    if (registered.kind !== "known" || registered.attempt.id !== reservationId ||
+        registered.attempt.bootstrapSha256 !== sha256(snap.prior.fields[1])) throw new OwnershipUncertain("journal");
+    return { snap, ledger: snap.outcome, source };
+  }
+
+  async executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>> {
+    const started = performance.now();
+    const scope = this.scope(source);
+    const binding = scope && this.scopes.get(scope.root);
+    const reader = binding?.ordered;
+    if (!scope || !binding || !orderedScope(scope) || this.mode !== "outcomeExecution" ||
+        reader?.kind !== "reader" || !this.publisherLive(reader)) return rejected();
+    return this.writer.run<TransitionResult<DeliveryRecord>>(async (outerDeadline) => {
+      const context = await this.outcomeContext(scope, reader.reservationId);
+      if (!context || !supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
+      const { snap, ledger, source: control } = context;
+      if (control.raw !== reader.control || control.record.lifecycle !== "publishing" || ledger.state.block ||
+          ledger.records.length >= OUTCOME_RECORD_LIMIT || ledger.deliveries.some(record => record.kind !== "committed" || !record.receipt)) {
+        return rejected();
+      }
+      const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
+      const row = observed?.row;
+      if (!observed || observed.pending || !row?.raw || !this.publisherLive(reader)) return rejected();
+      const input = actualEventInput(scope.evidence.source, row.id, row.raw);
+      const nextFence = incrementOwnershipCounter(ledger.state.revision);
+      const entryMs = Number(row.id.split("-", 1)[0]);
+      if (!input || !nextFence || !Number.isSafeInteger(entryMs) || entryMs > observed.sample.now) return rejected();
+      const revision = nextFence as ActivationRevision;
+      const ageDeadline = entryMs + control.record.maxAgeMs;
+      if (!Number.isSafeInteger(ageDeadline)) return rejected();
+      const expiry = Math.min(observed.sample.now + LEASE_MS, control.record.expiresAtMs, ageDeadline);
+      const remaining = expiry - conservativeAuthorityTime(snap.prior, observed.sample);
+      if (performance.now() + remaining < outerDeadline) return rejected();
+      // The queue is already held. Admission/readback must leave an entire completion phase.
+      const admissionDeadline = outerDeadline - OUTCOME_REDUCER_MS - OUTCOME_COMPLETION_MS;
+      if (performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS >= admissionDeadline) return rejected();
+      const owner = { id: this.ownerId, fence: nextFence as Fence, expiresAtMs: expiry };
+      const record: OutcomeRecord = { entry: row.id, raw: row.raw.toString("base64"), owner: owner.id,
+        fence: owner.fence, admittedAt: observed.sample.now, status: "executing" };
+      const state: OutcomeState = { ...ledger.state, revision, owner };
+      const records = [...ledger.records, record];
+      const disposed = ledger.records.map(item => Buffer.from(item.raw, "base64"));
+      const proof = { control: control.raw, row, consumer: binding.consumerId, group: control.record.group,
+        owner: this.ownerId, disposed, live: () => this.publisherLive(reader) };
+      const acquired = await this.writer.changeOutcome(control.keys, scope.quotaBytes, { ...proof, operation: "admit",
+        prior: snap.prior, state: encodeOutcomeState(state), ledger: encodeOutcomeLedger(records) }, admissionDeadline);
+      if (typeof acquired === "string") return rejected(acquired === "conflict" ? "revision_conflict" : "precondition_failed");
+
+      // Only this confirmed, single-use call path can consume and reduce the new claim.
+      const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now);
+      const claim = current ? current.deliveries[current.deliveries.length - 1] : null;
+      const reducerDeadline = Math.min(outerDeadline - OUTCOME_COMPLETION_MS, performance.now() + OUTCOME_REDUCER_MS);
+      if (claim?.kind !== "executing" || !this.publisherLive(reader) || performance.now() >= reducerDeadline) {
+        throw new OwnershipUncertain("revalidation");
+      }
+      const complete = completeSyntheticEvent(claim.claim, records.length, acquired.now);
+      const nextRevision = incrementOwnershipCounter(revision) as ActivationRevision | null;
+      if (!complete || !nextRevision) throw new OwnershipUncertain("snapshot");
+      const finalRecord: OutcomeRecord = { ...record, status: "committed",
+        completion: { at: acquired.now, checkpoint: complete.checkpoint.state, full: complete.payload } };
+      const candidate = { ...proof, operation: "commit" as const, prior: acquired,
+        state: encodeOutcomeState({ ...state, revision: nextRevision, checkpoint: row.id }),
+        ledger: encodeOutcomeLedger([...ledger.records, finalRecord]) };
+      const commitStarted = performance.now();
+      if (commitStarted >= reducerDeadline) throw new OwnershipUncertain("revalidation");
+      const committed = await this.writer.changeOutcome(control.keys, scope.quotaBytes, candidate,
+        Math.min(outerDeadline, commitStarted + OUTCOME_COMPLETION_MS));
+      if (typeof committed === "string" || !this.publisherLive(reader)) throw new OwnershipUncertain("revalidation");
+      const durable = committed.fields && readOutcomeLedger(snap.bootstrap, committed.fields[2], committed.fields[6], committed.now);
+      const value = durable?.deliveries[records.length - 1];
+      if (value?.kind !== "committed") throw new OwnershipUncertain("revalidation");
+      return { kind: "applied", value, revision: nextRevision };
+    }, rejected(), uncertain, OUTCOME_JOB_MS, started + OUTCOME_JOB_MS);
+  }
+
+  async recoverOutcome(source: SourceBinding): Promise<OutcomeRecovery> {
+    const scope = this.scope(source);
+    const binding = scope && this.scopes.get(scope.root);
+    const approval = binding?.ordered;
+    if (!scope || !binding || !orderedScope(scope) || this.mode !== "outcomeAck" ||
+        approval?.kind !== "inspect" || !approval.recovery) return rejected();
+    const recovery = approval.recovery;
+    return this.writer.run<OutcomeRecovery>(async deadline => {
+      const context = await this.outcomeContext(scope, approval.reservationId);
+      if (!context || context.source.raw !== recovery.control ||
+          sha256(context.snap.prior.fields![2]) !== recovery.activationStateSha256) return rejected("revision_conflict");
+      const { snap, ledger, source: control } = context;
+      const last = ledger.records[ledger.records.length - 1];
+      const delivery = ledger.deliveries[ledger.deliveries.length - 1];
+      if (!last || !delivery) return rejected();
+      if (delivery.kind === "committed" && delivery.receipt) return { kind: "retained", value: delivery, revision: ledger.state.revision };
+      if (snap.state.recoveryBlock) return { kind: "recovery_required", block: snap.state.recoveryBlock, revision: ledger.state.revision };
+      const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
+      if (!observed) return rejected();
+      const ack = delivery.kind === "committed" && observed.pending && observed.row?.id === last.entry;
+      const priorRecords = ledger.records.slice(0, -1);
+      const proof = { control: control.raw, consumer: binding.consumerId,
+        group: control.record.group, row: { id: last.entry, raw: Buffer.from(last.raw, "base64") }, owner: this.ownerId,
+        disposed: priorRecords.map(item => Buffer.from(item.raw, "base64")),
+      };
+      let prior = snap.prior;
+      let state = ledger.state;
+      let finalRecord = last;
+      if (ack) {
+        const revision = incrementOwnershipCounter(state.revision) as ActivationRevision | null;
+        if (!revision) return rejected();
+        state = { ...state, revision };
+        finalRecord = { ...last, ackIntent: { owner: this.ownerId, at: observed.sample.now } };
+        const reaffirmed = await this.writer.changeOutcome(control.keys, scope.quotaBytes, { ...proof, operation: "reaffirm",
+          prior, state: encodeOutcomeState(state), ledger: encodeOutcomeLedger([...priorRecords, finalRecord]) }, deadline, FSYNC_MS);
+        if (typeof reaffirmed === "string") return rejected(reaffirmed === "conflict" ? "revision_conflict" : "precondition_failed");
+        prior = reaffirmed;
+      }
+      const revision = incrementOwnershipCounter(state.revision) as ActivationRevision | null;
+      if (!revision) return rejected();
+      const block = ack ? null : {
+        entry: last.entry, reason: delivery.kind === "executing" ? "interrupted_execution" as const : "ack_unverified" as const,
+        at: observed.sample.now,
+      };
+      state = { ...state, revision, ...(block && { block }) };
+      if (ack) finalRecord = { ...finalRecord, ack: { owner: this.ownerId, at: prior.now } };
+      const result = await this.writer.changeOutcome(control.keys, scope.quotaBytes, { ...proof,
+        operation: ack ? "ack" : "block", prior, state: encodeOutcomeState(state),
+        ledger: encodeOutcomeLedger([...priorRecords, finalRecord]) }, deadline);
+      if (typeof result === "string") return rejected(result === "conflict" ? "revision_conflict" : "precondition_failed");
+      const durable = result.fields && readOutcomeLedger(snap.bootstrap, result.fields[2], result.fields[6], result.now);
+      if (!durable) throw new OwnershipUncertain("revalidation");
+      if (durable.state.block) return { kind: "recovery_required", revision, block: {
+        reason: durable.state.block.reason, blockingDelivery: delivery.claim.delivery,
+        blockId: sha256(encodeRecord(durable.state.block)), recordedAtMs: durable.state.block.at,
+      } };
+      const value = durable.deliveries[priorRecords.length];
+      if (value?.kind !== "committed" || !value.receipt) throw new OwnershipUncertain("revalidation");
+      return { kind: "applied", value, revision };
+    }, rejected(), uncertain, OUTCOME_FOLLOWUP_MS);
+  }
+
+  async pendingOutcomeHistory(): Promise<readonly OutcomeHistoryWork[]> {
+    if (this.mode !== "outcomeReporting") return [];
+    const [binding] = this.scopes.values();
+    if (!binding) return [];
+    const pending = await this.writer.run<OutcomeHistoryWork[] | null>(async () => {
+      const snap = await this.snapshot(binding.scope);
+      return snap?.outcome?.records.flatMap<OutcomeHistoryWork>(record => record.completion && typeof record.completion.full !== "string"
+        ? [{ kind: record.publication ? "clean" : "publish",
+          delivery: { source: binding.scope.evidence.source, entryId: record.entry } }] : []) ?? [];
+    }, null, null, OUTCOME_FOLLOWUP_MS);
+    if (!pending) throw new OwnershipUncertain("snapshot");
+    return pending;
+  }
+
+  async syncOutcomeHistory(facade: IsolatedRedisOwnershipAuthority, delivery: DeliveryLocator): Promise<OutcomeHistorySync> {
+    if (this.mode !== "outcomeReporting") return "deferred";
+    const entry = parseRedisEntryId(delivery.entryId);
+    const scope = this.scope(delivery.source);
+    if (!entry || !scope || !orderedScope(scope)) return "deferred";
+    const retained = await facade.readDelivery({ source: scope.evidence.source, entryId: entry });
+    if (retained?.kind !== "committed" || retained.outcome.fullHistory.kind !== "pending") return "deferred";
+    const digest = retained.outcome.fullHistory.history.digest;
+    const proof = await this.updateOutcomeHistory(scope, entry, digest, "confirmHistory");
+    if (proof !== "confirmed") return proof;
+    const { WorkflowRunRepository } = await import("../../workflow/WorkflowRunRepository");
+    // SQL runs outside the Redis writer queue. Repeated inserts use the immutable deterministic SQL identity.
+    const repository = new WorkflowRunRepository();
+    let status = await repository.publishProtectedLiveHistory(facade, retained.claim.delivery, "verify");
+    if (status === "unconfirmed") status = await repository.publishProtectedLiveHistory(facade, retained.claim.delivery);
+    if (status !== "verified") return status === "unconfirmed" ? "uncertain" : status;
+    const receipt = await this.updateOutcomeHistory(scope, entry, digest, "publish");
+    return receipt === "confirmed" ? "published" : receipt;
+  }
+
+  async cleanOutcomeHistory(delivery: DeliveryLocator): Promise<"cleaned" | "deferred" | "uncertain"> {
+    const entry = parseRedisEntryId(delivery.entryId);
+    const scope = this.scope(delivery.source);
+    if (!entry || !scope || !orderedScope(scope)) return "deferred";
+    const proof = await this.updateOutcomeHistory(scope, entry, null, "confirmHistory");
+    if (proof !== "confirmed") return proof;
+    const result = await this.updateOutcomeHistory(scope, entry, null, "clean");
+    return result === "confirmed" ? "cleaned" : result;
+  }
+
+  private async updateOutcomeHistory(scope: OrderedScope, entry: RedisEntryId, digest: Sha256Digest | null,
+    operation: "confirmHistory" | "publish" | "clean"):
+    Promise<"confirmed" | "deferred" | "uncertain"> {
+    const binding = this.scopes.get(scope.root);
+    const approval = binding?.ordered;
+    if (this.mode !== "outcomeReporting" || !binding || approval?.kind !== "inspect") return "deferred";
+    return this.writer.run<"confirmed" | "deferred" | "uncertain">(async deadline => {
+      const context = await this.outcomeContext(scope, approval.reservationId);
+      if (!context) return "deferred";
+      const { snap, ledger, source } = context;
+      const index = ledger.records.findIndex(item => item.entry === entry);
+      const record = ledger.records[index];
+      const complete = record?.completion;
+      const full = complete?.full;
+      const clean = operation === "clean";
+      if (!complete || !full || typeof full === "string" || ledger.state.block ||
+          (digest === null ? record.publication !== full.digest : record.publication || digest !== full.digest)) return "deferred";
+      const revision = incrementOwnershipCounter(ledger.state.revision) as ActivationRevision | null;
+      if (!revision) return "deferred";
+      const records = [...ledger.records];
+      if (operation !== "confirmHistory") {
+        records[index] = { ...record, publication: full.digest, ...(clean && { completion: { ...complete, full: full.digest } }) };
+      }
+      const result = await this.writer.changeOutcome(source.keys, scope.quotaBytes, {
+        operation, prior: snap.prior, control: source.raw,
+        consumer: binding.consumerId, group: source.record.group, row: { id: entry, raw: Buffer.from(record.raw, "base64") },
+        owner: this.ownerId, state: encodeOutcomeState({ ...ledger.state, revision }), ledger: encodeOutcomeLedger(records),
+        publicationIndex: index + 1, disposed: ledger.records.map(item => Buffer.from(item.raw, "base64")),
+      }, deadline);
+      return typeof result === "string" ? "deferred" : "confirmed";
+    }, "deferred", "uncertain", OUTCOME_FOLLOWUP_MS);
+  }
+
   async inspectOrderedSource(source: SourceBinding):
     Promise<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain> {
     if (this.mode === "financialRecovery") return uncertain;
@@ -1670,10 +1977,11 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     return this.writer.run<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain>(async () => {
       const current = await this.sourceControl(scope, approval.reservationId);
       if (!current) return { kind: "uninitialized" };
-      const coverage = decodeCoverage(await this.writer.readSource("inspect", current.keys, current.raw));
-      if (!coverage || (scope.admission.kind === "ordered_synthetic_v2" && coverage.count !== 0)) return { kind: "gap" };
       const snap = await this.snapshot(scope);
       if (!snap) return { kind: "uninitialized" };
+      const disposed = snap.outcome?.records.flatMap(record => record.ack ? [record.entry, Buffer.from(record.raw, "base64")] : []);
+      const coverage = decodeCoverage(await this.writer.readSource("inspect", current.keys, current.raw, disposed));
+      if (!coverage) return { kind: "gap" };
       await this.writer.checkCurrent(scope.root, scope.quotaBytes, snap.prior);
       if ((await this.sourceControl(scope, approval.reservationId))?.raw !== current.raw) return uncertain;
       const registration = await this.journal.status(scope, "source");

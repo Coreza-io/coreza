@@ -320,7 +320,8 @@ export class IsolatedOwnershipJournal {
   async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
     const kind = scope.admission?.kind;
     const enrolledSlot = !slot || (slot === "reporting" ? kind === "ordered_synthetic_v2" :
-      kind === "ordered_synthetic_v1" || (slot === "source" && kind === "ordered_synthetic_v2"));
+      kind === "ordered_synthetic_v1" || (kind === "ordered_synthetic_v2" &&
+        (slot === "source" || slot === "producer" || slot === "publisher" || slot === "reader")));
     if (this.scopes.get(scope.root) !== scope || !enrolledSlot ||
         (slot?.startsWith("financial") && scope !== this.financialJournalScope)) throw new Error("Unenrolled ownership scope");
     const dir = await this.openEnrollment();

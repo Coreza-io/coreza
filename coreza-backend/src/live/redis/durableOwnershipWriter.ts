@@ -13,7 +13,8 @@ import { FINANCIAL_ROOT, isFinancialCounter, type FinancialState } from "./order
 import type { RecoveryGrant } from "./orderRecovery";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS, decodeOwnershipSnapshot, FSYNC_MS,
-  decodeOutcomeBootstrap, outcomeBootstrapScript, readOutcomeOwnershipScript, OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
+  changeOutcomeScript, decodeOutcomeSnapshot, outcomeBootstrapScript, readOutcomeOwnershipScript, readOutcomeSourceScript,
+  OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS, type OutcomeOperation,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
   readOwnershipScript, readFinancialScript, financialOrderScript, financialRecoveryScript, type OwnershipOperation, type OwnershipSnapshot,
@@ -55,8 +56,13 @@ export type IsolatedRedisTarget = Readonly<{
 
 export type StreamDelivery = Readonly<{ stream: string; group: string; consumer: string; entry: RedisEntryId; ordered?: OrderedProof }>;
 type SourceKeys = readonly [root: string, stream: string, control: string];
+type OutcomeMutation = Readonly<{
+  operation: OutcomeOperation; prior: TimedSnapshot; control: string; row: OrderedRow; consumer: string;
+  group: string; owner: string; state: Buffer; ledger: Buffer; disposed: readonly Buffer[]; publicationIndex?: number;
+  live?: () => boolean;
+}>;
 export type FinancialRecoveryScope = Readonly<{ keys: SourceKeys; group: string; consumer: string }>;
-type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire";
+type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire" | "sealOutcome";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
 type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
   { kind: "oldest"; row: OrderedRow; sample: ClockSample } | { kind: "scanned"; cursor: RedisEntryId | "0-0"; sample: ClockSample } |
@@ -295,11 +301,12 @@ class DurableOwnershipWriter {
     this.reader.disconnect();
   }
 
-  run<T>(work: (deadline: number) => Promise<T>, rejected: T, uncertain: T, workMs?: number): Promise<T> {
+  run<T>(work: (deadline: number) => Promise<T>, rejected: T, uncertain: T, workMs?: number,
+    outerDeadline = Infinity): Promise<T> {
     if (this.failure) return Promise.resolve(uncertain);
     if (this.jobs.length >= MAX_QUEUED) return Promise.resolve(rejected);
     return new Promise((resolve) => {
-      const expiresAt = performance.now() + OWNERSHIP_QUEUE_MS;
+      const expiresAt = Math.min(outerDeadline, performance.now() + OWNERSHIP_QUEUE_MS);
       const job: Job = {
         timer: setTimeout(() => {
           const index = this.jobs.indexOf(job);
@@ -307,7 +314,7 @@ class DurableOwnershipWriter {
             this.jobs.splice(index, 1);
             resolve(rejected);
           }
-        }, OWNERSHIP_QUEUE_MS),
+        }, Math.max(0, expiresAt - performance.now())),
         cancel: () => { clearTimeout(job.timer); resolve(uncertain); },
         run: async () => {
           clearTimeout(job.timer);
@@ -315,11 +322,11 @@ class DurableOwnershipWriter {
             resolve(rejected);
             return;
           }
-          const deadline = workMs === undefined ? Infinity : performance.now() + workMs;
-          const timeout = workMs === undefined ? undefined : setTimeout(() => {
+          const deadline = Math.min(outerDeadline, workMs === undefined ? Infinity : performance.now() + workMs);
+          const timeout = deadline === Infinity ? undefined : setTimeout(() => {
             this.latch("session");
             resolve(uncertain);
-          }, workMs);
+          }, Math.max(0, deadline - performance.now()));
           try {
             const result = await work(deadline);
             if (performance.now() >= deadline) throw new OwnershipUncertain("session");
@@ -413,16 +420,22 @@ class DurableOwnershipWriter {
     this.checkSockets();
   }
 
-  async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection", keys: SourceKeys, group: string,
+  async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection" | "outcomeRunner" | "outcomeAck" | "outcomeReporting", keys: SourceKeys, group: string,
     consumer = "fixture"): Promise<void> {
     const [root, stream, control] = keys;
     const required: Arg[][] = [["EVAL", "return 1", 3, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]];
-    if (role === "inspection") {
+    if (role === "inspection" || role === "outcomeAck" || role === "outcomeReporting" || role === "outcomeRunner") {
+      if (role !== "inspection") required.push(["HSET", root, "state", "probe"], ["WAITAOF", 1, 0, FSYNC_MS]);
+      if (role === "outcomeAck") required.push(["XACK", stream, group, "1-0"]);
+      if (role === "outcomeRunner") required.push(["XREADGROUP", "GROUP", group, consumer, "COUNT", 1, "STREAMS", stream, ">"]);
       await this.permissions([...required, ...keys.flatMap(key => [["TYPE", key], ["PTTL", key]]), ["STRLEN", control],
         ["HPTTL", root, "FIELDS", 1, "ledger"], ["HMGET", root, "ledger"],
         ["HSTRLEN", root, "ledger"], ["HLEN", root], ["TIME"], ["XINFO", "STREAM", stream],
         ["XINFO", "CONSUMERS", stream, group], ["XPENDING", stream, group], ["XRANGE", stream, "-", "+", "COUNT", 1]]);
-      await this.deniedPermissions([...sourceWriteDenials({ keys, group, consumer }), ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]]);
+      const denied = sourceWriteDenials({ keys, group, consumer }).filter(([command]) =>
+        (command !== "HSET" || role === "inspection") && (command !== "XACK" || role !== "outcomeAck") &&
+        (command !== "XREADGROUP" || role !== "outcomeRunner"));
+      await this.deniedPermissions([...denied, ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]]);
       return;
     }
     const denied: Arg[][] = [
@@ -515,7 +528,7 @@ class DurableOwnershipWriter {
         proof ? (ordered ? readConfirmedOrderedAdmissionScript : readConfirmedAdmissionScript) : readOwnershipScript;
       const reply: unknown = await client.callBuffer("EVAL", script, keys.length, ...keys, quota,
         ...(proof ? [proof.group, proof.consumer, proof.entry, proof.raw] : []), ...(ordered ? [ordered.bytes] : []));
-      snapshot = outcome ? decodeOutcomeBootstrap(reply, root, quota) : decodeOwnershipSnapshot(reply);
+      snapshot = outcome ? decodeOutcomeSnapshot(reply, root, quota) : decodeOwnershipSnapshot(reply);
     } catch {
       throw new OwnershipUncertain("snapshot");
     }
@@ -560,6 +573,78 @@ class DurableOwnershipWriter {
     if (!current.fields?.[1].equals(bootstrap) || readAuthorityTime(current.fields[4]) !== now) {
       throw new OwnershipUncertain("revalidation");
     }
+    return current;
+  }
+
+  async readOutcomeSource(keys: SourceKeys, quota: number, control: string, writingConnection = false) {
+    this.checkSockets();
+    const started = performance.now();
+    const client = writingConnection ? this.writer : this.reader;
+    const reply: unknown = await client.callBuffer("EVAL", readOutcomeSourceScript, 3, ...keys, quota, control);
+    this.checkSockets();
+    if (reply === null) return null;
+    if (!Array.isArray(reply) || reply.length !== 4 || !reply.every(Buffer.isBuffer)) throw new OwnershipUncertain("snapshot");
+    const [clock, id, raw, count] = reply as Buffer[];
+    if (count.length !== 1 || !/^[01]$/.test(count.toString("ascii"))) return null;
+    const sample = { now: orderedAuthorityTime(clock), started, ended: performance.now() };
+    this.checkClock(sample);
+    return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw]) : null };
+  }
+
+  async changeOutcome(keys: SourceKeys, quota: number, change: OutcomeMutation, deadline: number,
+    downstreamMs = 0): Promise<MutationReply> {
+    if (change.prior.fields?.length !== 7 || !change.row.raw) return "rejected";
+    const [root, stream, control] = keys;
+    const { operation, consumer, group } = change;
+    await this.verify();
+    const commands: Arg[][] = [["EVAL", "return 1", 3, ...keys], ["HMGET", root, "state"], ["HLEN", root],
+      ["HSTRLEN", root, "ledger"], ["HPTTL", root, "FIELDS", 1, "ledger"], ["HSET", root, "state", "probe"],
+      ["WAITAOF", 1, 0, FSYNC_MS], ["TIME"], ["GET", control], ["STRLEN", control],
+      ...keys.flatMap(key => [["TYPE", key], ["PTTL", key]]), ["XRANGE", stream, "-", "+", "COUNT", 1],
+      ["XINFO", "STREAM", stream], ["XINFO", "GROUPS", stream], ["XINFO", "CONSUMERS", stream, group],
+      ["XPENDING", stream, group], ["XPENDING", stream, group, "-", "+", 1]];
+    if (operation === "admit") commands.push(["XREADGROUP", "GROUP", group, consumer, "COUNT", 1, "STREAMS", stream, ">"]);
+    if (operation === "ack") commands.push(["XACK", stream, group, change.row.id]);
+    await this.permissions(commands);
+    if (performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS + downstreamMs >= deadline) return "rejected";
+    // Read TIME on the qualified writer after preverification; the earlier root is CAS evidence only.
+    this.checkSockets();
+    const started = performance.now();
+    const time: unknown = await this.writer.callBuffer("TIME");
+    if (!Array.isArray(time) || time.length !== 2 || !time.every(Buffer.isBuffer)) throw new OwnershipUncertain("snapshot");
+    const [seconds, micros] = (time as Buffer[]).map(bytes => bytes.toString("ascii"));
+    if (!/^[1-9][0-9]{0,12}$/.test(seconds) || !/^[0-9]{1,6}$/.test(micros)) throw new OwnershipUncertain("snapshot");
+    const now = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+    const sample = { now, started, ended: performance.now() };
+    if (!Number.isSafeInteger(now) || now < 1) throw new OwnershipUncertain("snapshot");
+    this.checkClock(sample, change.prior);
+    const cutoff = outcomeWriteCutoff(sample, deadline);
+    const margin = FSYNC_MS + CLOCK_TOLERANCE_MS + downstreamMs;
+    const args: Arg[] = [quota, ...change.prior.fields, operation, change.control, change.row.id, change.row.raw,
+      consumer, change.owner, change.state, change.ledger, cutoff, now, margin,
+      change.publicationIndex ?? "", ...change.disposed];
+    if (!argumentsFit(keys, args) || (change.live && !change.live()) ||
+        performance.now() + margin >= deadline || cutoff <= now + margin) return "rejected";
+    this.checkSockets();
+    const sentAt = performance.now();
+    const changed: unknown = await this.writer.call("EVAL", changeOutcomeScript, 3, ...keys, ...args);
+    this.checkSockets();
+    if (changed === "conflict" || changed === "rejected") return changed;
+    if (typeof changed !== "string" || changed.length > 16) throw new OwnershipUncertain("mutation");
+    const changedAt = readAuthorityTime(Buffer.from(changed));
+    this.checkClock({ now: changedAt, started: sentAt, ended: performance.now() }, sample);
+    await this.confirmWrite();
+    await this.verify();
+    const current = await this.read(root, quota, true, undefined, true);
+    const coverage = await this.readOutcomeSource(keys, quota, change.control, true);
+    if (!current.fields || !current.fields[1].equals(change.prior.fields[1]) || !current.fields[2].equals(change.state) ||
+        !current.fields[6].equals(change.ledger) || readAuthorityTime(current.fields[4]) !== changedAt || !coverage ||
+        ((operation === "admit" || operation === "commit" || operation === "reaffirm") && (!coverage.pending ||
+          coverage.row?.id !== change.row.id || !coverage.row.raw?.equals(change.row.raw))) ||
+        (operation === "ack" && (coverage.pending || coverage.row?.id === change.row.id)) ||
+        (change.live && !change.live()) || performance.now() + downstreamMs >= deadline ||
+        conservativeAuthorityTime(change.prior, coverage.sample) >= cutoff - downstreamMs)
+      throw new OwnershipUncertain("revalidation");
     return current;
   }
 
@@ -811,9 +896,10 @@ class DurableOwnershipWriter {
     return reply[0];
   }
 
-  async readSource(operation: "absent" | "control" | "eligible" | "inspect" | "time", keys: SourceKeys, expected = ""): Promise<unknown> {
+  async readSource(operation: "absent" | "control" | "eligible" | "inspect" | "time", keys: SourceKeys, expected = "",
+    disposed: readonly (string | Buffer)[] = []): Promise<unknown> {
     this.checkSockets();
-    const reply: unknown = await this.reader.call("EVAL", sourceScripts[operation], keys.length, ...keys, expected);
+    const reply: unknown = await this.reader.call("EVAL", sourceScripts[operation], keys.length, ...keys, expected, ...disposed);
     this.checkSockets();
     return reply;
   }
@@ -855,6 +941,9 @@ class DurableOwnershipWriter {
       }
     }
     if (outcome && !sameSnapshotFields(outcome.prior, await this.read(keys[0], outcome.quota, true, undefined, true))) {
+      throw new OwnershipUncertain("revalidation");
+    }
+    if (operation === "sealOutcome" && (!outcome || !await this.readOutcomeSource(keys, outcome.quota, current, true))) {
       throw new OwnershipUncertain("revalidation");
     }
     this.checkSockets();

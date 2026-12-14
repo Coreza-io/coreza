@@ -14,6 +14,7 @@ import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
+import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
 /**
  * RunSyncService - Periodically syncs workflow runs from Redis to Supabase
@@ -77,6 +78,18 @@ export class RunSyncService {
       this.syncInterval = null;
       logger.info("RunSyncService stopped");
     }
+  }
+
+  /** An independently opened reporting authority supplies its bounded durable inventory on each pass. */
+  async syncProtectedRuns(authority: IsolatedRedisOwnershipAuthority) {
+    const results = [];
+    for (const work of await authority.pendingOutcomeHistory()) {
+      const status = await (work.kind === "publish" ? authority.syncOutcomeHistory(work.delivery) :
+        authority.cleanOutcomeHistory(work.delivery)).catch(() => "uncertain" as const);
+      results.push({ entryId: work.delivery.entryId, status });
+      if (authority.status !== "ready") break;
+    }
+    return results;
   }
 
   /**

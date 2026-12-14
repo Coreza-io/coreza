@@ -103,7 +103,7 @@ return redis.call('GET', KEYS[3])
 `;
 
 const sourceRoot = `
-local function bootstrapMatches()
+local function bootstrapMatches(allowLedger)
   if not (redis.call('TYPE', KEYS[1]).ok == 'hash' and redis.call('PTTL', KEYS[1]) == -1
     and redis.call('HSTRLEN', KEYS[1], 'bootstrap') == #ARGV[3]
     and redis.call('HMGET', KEYS[1], 'bootstrap')[1] == ARGV[3]
@@ -112,7 +112,7 @@ local function bootstrapMatches()
   local schema = redis.call('HMGET', KEYS[1], 'schema')[1]
   if schema ~= '4' then return #ARGV == 4 and (schema == '1' or schema == '2' or schema == '3') end
   local fields = {'schema', 'bootstrap', 'state', 'reaffirm', 'clockMs', 'usedBytes', 'ledger'}
-  if #ARGV ~= 13 or ARGV[11] ~= '[]' or redis.call('HLEN', KEYS[1]) ~= #fields then return false end
+  if #ARGV ~= 13 or (not allowLedger and ARGV[11] ~= '[]') or redis.call('HLEN', KEYS[1]) ~= #fields then return false end
   local ttl = redis.call('HPTTL', KEYS[1], 'FIELDS', #fields, unpack(fields))
   if #ttl ~= #fields then return false end
   for i, value in ipairs(ttl) do
@@ -184,6 +184,20 @@ export const sourceScripts = {
     if not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
+  sealOutcome: controlProof + coverageProof + sourceRoot + `
+    if #ARGV ~= 13 or not bootstrapMatches(true) or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
+    local prior, next = cjson.decode(ARGV[1]), cjson.decode(ARGV[2])
+    local state = cjson.decode(ARGV[4])
+    if prior.version ~= 2 or prior.stream ~= KEYS[2] or prior.producerFence ~= '1' or
+      (prior.lifecycle ~= 'publishing' and prior.lifecycle ~= 'paused') or
+      next.lifecycle ~= 'retired' or next.revision ~= '5' or next.expiresAtMs ~= 0 or not sourceCoverage(KEYS[2], prior) then
+      return 'conflict'
+    end
+    local now = sourceTime()
+    if prior.expiresAtMs > now or (state.owner and state.owner ~= cjson.null and state.owner.expiresAtMs > now) or
+      not withinSourceDeadline() then return 'conflict' end
+    return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
+  `,
   inspect: controlProof + coverageProof + `
     if not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local record = cjson.decode(ARGV[1])
@@ -192,8 +206,10 @@ export const sourceScripts = {
       return {'', '', '', '', 0}
     end
     local rows, pending, disposed, delivered = sourceCoverage(KEYS[2], record)
-    -- This reader has no activation ledger receipt proof for a disposed prefix.
-    if not rows or disposed ~= 0 then return 'gap' end
+    if not rows or #ARGV ~= 1 + 2 * disposed or (record.version == 1 and disposed ~= 0) then return 'gap' end
+    for i = 1, disposed do
+      if rows[i][1] ~= ARGV[2*i] or orderedRaw(rows[i][2]) ~= ARGV[2*i+1] then return 'gap' end
+    end
     return {pending[1] and pending[1][1] or '', rows[delivered+1] and rows[delivered+1][1] or '',
       pending[1] and pending[1][2] or '', rows[disposed+1] and rows[disposed+1][1] or '', #rows}
   `,

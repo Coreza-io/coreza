@@ -60,6 +60,25 @@ export class LiveStrategiesRepository {
     } catch { return "unconfirmed"; }
   }
 
+  /** Current isolated reducer only supports a pinned empty workflow with no executable nodes. */
+  static async supportsSyntheticOutcome(source: SourceBinding, requireClaim = true): Promise<boolean> {
+    const args = protectedHistoryClaimArguments(source);
+    const claimed = () => db.from("live_strategies")
+      .select("workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .eq("id", args.p_activation_id).eq("execution_id", args.p_activation_id).eq("mode", "live")
+      .eq("user_id", args.p_user_id).eq("workflow_id", args.p_workflow_id).eq("workflow_version_id", args.p_version_id)
+      .eq("protected_live_source", args.p_source_digest).is("history_cleared_at", null)
+      .in("status", ["pending", "running"]).eq("workflow_versions.workflow_id", args.p_workflow_id);
+    const pinned = () => db.from("workflow_versions")
+      .select("nodes,edges,node_clusters,source_workflow_revision,workflows!inner(user_id)")
+      .eq("id", args.p_version_id).eq("workflow_id", args.p_workflow_id).eq("workflows.user_id", args.p_user_id);
+    const { data, error } = await (requireClaim ? claimed() : pinned()).abortSignal(AbortSignal.timeout(5_000)).maybeSingle();
+    if (error) throw error;
+    const graph = (requireClaim ? data?.workflow_versions : data) as LiveWorkflowSnapshot | null | undefined;
+    return !!graph && graph.source_workflow_revision === args.p_expected_revision &&
+      [graph.nodes, graph.edges, graph.node_clusters].every(value => Array.isArray(value) && value.length === 0);
+  }
+
   static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
     return (await this.readSnapshot(userId, workflowId, executionId, false)).snapshot;
   }

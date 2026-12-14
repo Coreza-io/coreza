@@ -38,6 +38,7 @@ export class RunSyncService {
   private isRunning = false;
   private protectedOptions: IsolatedOwnershipOptions | undefined;
   private protectedPass: Promise<void> | undefined;
+  private protectedPassController: AbortController | undefined;
   private protectedCursor = 0;
 
   private constructor() {}
@@ -86,24 +87,35 @@ export class RunSyncService {
       logger.info("RunSyncService stopped");
     }
     this.protectedOptions = undefined;
+    this.protectedPassController?.abort();
+    // Drain the actual work, not just the deadline notification. The server's
+    // existing shutdown watchdog handles an independently stuck dependency.
     await this.protectedPass;
   }
 
   private runProtectedPass(): void {
     const options = this.protectedOptions;
     if (!options || this.protectedPass) return;
-    this.protectedPass = this.syncNextProtectedScope(options).catch(() => {
+    const controller = new AbortController();
+    this.protectedPassController = controller;
+    this.protectedPass = this.syncNextProtectedScope(options, controller).catch(() => {
       logger.warn("Protected run sync deferred");
-    }).finally(() => { this.protectedPass = undefined; });
+    }).finally(() => {
+      this.protectedPassController = undefined;
+      this.protectedPass = undefined;
+    });
   }
 
-  private async syncNextProtectedScope(options: IsolatedOwnershipOptions): Promise<void> {
-    const { IsolatedOwnershipJournal } = await import("../live/redis/isolatedOwnershipJournal");
-    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
-    const { sameSourceBinding } = await import("../live/protectedDelivery");
-    const controller = new AbortController();
+  private async syncNextProtectedScope(options: IsolatedOwnershipOptions, controller: AbortController): Promise<void> {
     let authority: IsolatedRedisOwnershipAuthority | undefined;
-    const work = async () => {
+    const closeAuthority = () => authority?.close();
+    controller.signal.addEventListener("abort", closeAuthority, { once: true });
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    try {
+      const { IsolatedOwnershipJournal } = await import("../live/redis/isolatedOwnershipJournal");
+      const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+      const { sameSourceBinding } = await import("../live/protectedDelivery");
+      if (controller.signal.aborted) return;
       const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
       const roots = journal.roots;
       if (!roots.length || controller.signal.aborted) return;
@@ -111,24 +123,18 @@ export class RunSyncService {
       this.protectedCursor = (this.protectedCursor + 1) % roots.length;
       if (scope?.admission?.kind !== "ordered_synthetic_v2" || (await journal.status(scope, "source")).kind !== "known" ||
           controller.signal.aborted) return;
-      authority = await openIsolatedRedisOwnershipAuthority({ ...options, authorize: async identity => {
+      authority = await openIsolatedRedisOwnershipAuthority({ ...options, signal: controller.signal, authorize: async identity => {
+        if (controller.signal.aborted) return null;
         const approval = await options.authorize(identity);
         if (controller.signal.aborted || approval?.session !== "outcomeReporting") return null;
         const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, scope.evidence.source));
         return binding ? { ...approval, scopes: [binding] } : null;
       } });
       if (!controller.signal.aborted) await this.syncProtectedRuns(authority, controller.signal);
-    };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const cutoff = new Promise<void>(resolve => { timer = setTimeout(() => {
-      controller.abort();
-      authority?.close();
-      resolve();
-    }, 30_000); });
-    try {
-      await Promise.race([work().finally(() => authority?.close()), cutoff]);
     } finally {
       clearTimeout(timer);
+      controller.signal.removeEventListener("abort", closeAuthority);
+      authority?.close();
     }
   }
 

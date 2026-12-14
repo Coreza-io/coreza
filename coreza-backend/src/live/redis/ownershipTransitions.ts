@@ -424,7 +424,7 @@ return {string.format('%.0f', now), first and first[1] or '', first and orderedR
 `;
 
 export type OutcomeOperation = "admit" | "commit" | "reaffirm" | "ack" | "confirmReceipt" | "orphan" | "block" |
-  "confirmBlockedOutcome" | "confirmHistory" | "publish" | "clean" | "compact" | "trimIntent" | "trim";
+  "confirmBlockedOutcome" | "confirmOrphanOutcome" | "confirmHistory" | "publish" | "clean" | "compact" | "trimIntent" | "trim";
 
 /** The exact prior root binds the scope, predecessor and revision validated by the authority. */
 export const changeOutcomeScript = outcomeSource + `
@@ -515,6 +515,14 @@ elseif op == 'confirmBlockedOutcome' then
     nextBlock.reason ~= block.reason or nextBlock.entry ~= block.entry or nextBlock.at ~= block.at or
     not current or current.status ~= 'committed' or current.entry ~= entry or current.ack ~= cjson.null or
     not firstMatches or #pending ~= 0 or disposed ~= disposedCount + 1 or ARGV[16] ~= prior[7] then return 'conflict' end
+elseif op == 'confirmOrphanOutcome' then
+  local block, nextBlock = state.block, nextState.block
+  if type(block) ~= 'table' or type(nextBlock) ~= 'table' or block.reason ~= 'source_gap' or block.entry ~= entry or
+    nextBlock.reason ~= block.reason or nextBlock.entry ~= block.entry or nextBlock.at ~= block.at or
+    nextBlock.rawDigest ~= block.rawDigest or nextBlock.byteLength ~= block.byteLength or #raw ~= block.byteLength or
+    not current or current.status ~= 'committed' or current.ack == cjson.null or
+    not firstMatches or #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or
+    disposed ~= disposedCount or disposed ~= #prefix + #records or ARGV[16] ~= prior[7] then return 'conflict' end
 elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
   if not current or current.entry ~= entry or current.ack ~= cjson.null or state.block ~= cjson.null or not firstMatches then return 'conflict' end
   if op == 'reaffirm' or op == 'ack' then

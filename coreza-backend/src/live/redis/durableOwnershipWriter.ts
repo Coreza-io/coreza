@@ -646,7 +646,8 @@ class DurableOwnershipWriter {
       operation === "trimIntent" || operation === "trim" ? change.disposed : undefined);
     if (!current.fields || !current.fields[1].equals(change.prior.fields[1]) || !current.fields[2].equals(change.state) ||
         !current.fields[6].equals(change.ledger) || readAuthorityTime(current.fields[4]) !== changedAt || !coverage ||
-        ((operation === "admit" || operation === "commit" || operation === "reaffirm") && (!coverage.pending ||
+        ((operation === "admit" || operation === "commit" || operation === "reaffirm" ||
+          operation === "orphan" || operation === "confirmOrphanOutcome") && (!coverage.pending ||
           coverage.row?.id !== change.row.id || !coverage.row.raw?.equals(change.row.raw))) ||
         (operation === "ack" && (coverage.pending || coverage.row?.id === change.row.id)) ||
         (change.live && !change.live()) || performance.now() + downstreamMs >= deadline ||

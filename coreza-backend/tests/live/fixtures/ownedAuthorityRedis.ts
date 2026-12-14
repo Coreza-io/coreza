@@ -197,7 +197,10 @@ export async function startOwnedAuthorityRedis(
       await assert.rejects(scoped.hmget("fixture:unenrolled", "state"), /NOPERM/);
     } finally { scoped.disconnect(); }
     await assertOwned();
-    return { oracle, target, marketUrl: "redis://" + principal + ":" + runnerPassword + "@127.0.0.1:" + port + "/0",
+    const configuration = { transport: "authenticated_ipv4_loopback", topology: "standalone", database: target.database,
+      appendOnly: true, appendFsync: "always", evictionPolicy: "noeviction", maxMemoryBytes: MAX_MEMORY,
+      memoryBudgetBytes: budget, diskReserveBytes: DISK_RESERVE };
+    return { oracle, target, configuration, marketUrl: "redis://" + principal + ":" + runnerPassword + "@127.0.0.1:" + port + "/0",
       assertOwned, stop };
   } catch (error) {
     await stop();

@@ -475,8 +475,7 @@ export class WorkflowRun {
 
     let outcome = this.indicatorStateManager.dirtyCount === 0 ? "empty" : "success";
     try {
-      await this.indicatorStateManager.flushToRedis();
-      outcome = this.indicatorStateManager.lastFlushOutcome;
+      outcome = await this.indicatorStateManager.flushToRedis();
     } catch (error) {
       outcome = "error";
       console.warn(

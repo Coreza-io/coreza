@@ -169,29 +169,52 @@ export function requiredWarmupBars(
   }
 }
 
+type FlushOutcome = "empty" | "success" | "error";
+
 export class IndicatorStateManager {
   get dirtyCount(): number { return this.dirtyKeys.size; }
-  lastFlushOutcome: "empty" | "success" | "error" = "empty";
+  lastFlushOutcome: FlushOutcome = "empty";
   private readonly l1Cache = new Map<string, IndicatorState>();
-  private readonly dirtyKeys = new Set<string>();
+  private readonly dirtyKeys = new Map<string, symbol>();
+  private redisTail: Promise<void> = Promise.resolve();
+  private cacheEpoch = Symbol();
   private readonly updaterCache = new Map<string, IncrementalUpdater>();
 
   constructor(private readonly ttlSeconds?: number, private readonly measureLive = false) {}
 
+  private sequenceRedis<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.redisTail.then(work);
+    this.redisTail = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private markDirty(key: string): symbol {
+    const generation = Symbol();
+    this.dirtyKeys.set(key, generation);
+    return generation;
+  }
+
+  private confirmWrite(key: string, generation: symbol): void {
+    if (this.dirtyKeys.get(key) === generation) this.dirtyKeys.delete(key);
+  }
+
   async getState(key: string): Promise<IndicatorState | null> {
     const fromL1 = this.l1Cache.get(key);
-    if (fromL1) {
-      return fromL1;
-    }
-
-    const redis = getRedisCache();
-    const raw = await redis.get(key);
-    if (!raw) return null;
-
-    const state = JSON.parse(raw) as IndicatorState;
-    if (state.version !== STATE_VERSION) return null;
-    this.l1Cache.set(key, state);
-    return state;
+    if (fromL1) return fromL1;
+    const epoch = this.cacheEpoch;
+    return this.sequenceRedis(async () => {
+      const current = this.l1Cache.get(key);
+      if (current) return current;
+      if (epoch !== this.cacheEpoch) return null;
+      const raw = await getRedisCache().get(key);
+      const newer = this.l1Cache.get(key);
+      if (newer) return newer;
+      if (!raw || epoch !== this.cacheEpoch) return null;
+      const state = JSON.parse(raw) as IndicatorState;
+      if (state.version !== STATE_VERSION) return null;
+      this.l1Cache.set(key, state);
+      return state;
+    });
   }
 
   getStateSync(key: string): IndicatorState | null {
@@ -201,16 +224,19 @@ export class IndicatorStateManager {
 
   async setState(key: string, state: IndicatorState): Promise<void> {
     this.l1Cache.set(key, state);
-
+    const generation = this.markDirty(key);
     const startedAt = this.measureLive ? timingNow() : 0;
     let outcome = "error";
     try {
-      const redis = getRedisCache();
-      if (this.ttlSeconds && this.ttlSeconds > 0) {
-        await redis.set(key, JSON.stringify(state), "EX", this.ttlSeconds);
-      } else {
-        await redis.set(key, JSON.stringify(state));
-      }
+      const json = JSON.stringify(state);
+      await this.sequenceRedis(async () => {
+        const redis = getRedisCache();
+        const reply = this.ttlSeconds && this.ttlSeconds > 0
+          ? await redis.set(key, json, "EX", this.ttlSeconds)
+          : await redis.set(key, json);
+        if (reply !== "OK") throw new Error("Indicator state write was not confirmed");
+        this.confirmWrite(key, generation);
+      });
       outcome = "success";
     } finally {
       if (this.measureLive) observeStage("indicator_immediate_write", startedAt, outcome);
@@ -219,49 +245,58 @@ export class IndicatorStateManager {
 
   setStateSync(key: string, state: IndicatorState): void {
     this.l1Cache.set(key, state);
-    this.dirtyKeys.add(key);
+    this.markDirty(key);
   }
 
-  async flushToRedis(): Promise<void> {
-    this.lastFlushOutcome = "empty";
-    if (this.measureLive) observeLive(liveIndicatorDirtyKeys, {}, this.dirtyKeys.size);
-    if (this.dirtyKeys.size === 0) return;
-    this.lastFlushOutcome = "error";
+  flushToRedis(): Promise<FlushOutcome> {
+    return this.sequenceRedis(async () => {
+      this.lastFlushOutcome = "empty";
+      if (this.measureLive) observeLive(liveIndicatorDirtyKeys, {}, this.dirtyKeys.size);
+      if (!this.dirtyKeys.size) return "empty";
+      this.lastFlushOutcome = "error";
 
-    const redis = getRedisCache();
-    const pipeline = redis.pipeline();
-    const serializationStartedAt = this.measureLive ? timingNow() : 0;
-
-    let serializationOutcome = "error";
-    try {
-      for (const key of this.dirtyKeys) {
-        const state = this.l1Cache.get(key);
-        if (!state) continue;
-
-        const json = JSON.stringify(state);
-        if (this.ttlSeconds && this.ttlSeconds > 0) {
-          pipeline.set(key, json, "EX", this.ttlSeconds);
-        } else {
-          pipeline.set(key, json);
+      const captured: { key: string; generation: symbol; json: string }[] = [];
+      const serializationStartedAt = this.measureLive ? timingNow() : 0;
+      let serializationOutcome = "error";
+      try {
+        for (const [key, generation] of this.dirtyKeys) {
+          const state = this.l1Cache.get(key);
+          if (state) captured.push({ key, generation, json: JSON.stringify(state) });
         }
+        serializationOutcome = "success";
+      } finally {
+        if (this.measureLive) observeStage("indicator_serialize", serializationStartedAt, serializationOutcome);
       }
-      serializationOutcome = "success";
-    } finally {
-      if (this.measureLive) observeStage("indicator_serialize", serializationStartedAt, serializationOutcome);
-    }
+      if (!captured.length) return "error";
+      const skipped = captured.length !== this.dirtyKeys.size;
+      const pipeline = getRedisCache().pipeline();
+      for (const { key, json } of captured) {
+        if (this.ttlSeconds && this.ttlSeconds > 0) pipeline.set(key, json, "EX", this.ttlSeconds);
+        else pipeline.set(key, json);
+      }
 
-    const flushStartedAt = this.measureLive ? timingNow() : 0;
-    try {
-      const results = await pipeline.exec();
-      this.lastFlushOutcome = !this.measureLive || (results && results.every(([error]) => !error)) ? "success" : "error";
-      if (this.measureLive && this.lastFlushOutcome === "error") countLive("indicator_pipeline", "command_error");
-    } finally {
-      if (this.measureLive) observeStage("indicator_redis_write", flushStartedAt, this.lastFlushOutcome);
-    }
-    this.dirtyKeys.clear();
+      const flushStartedAt = this.measureLive ? timingNow() : 0;
+      try {
+        const replyBatch = await pipeline.exec();
+        // Confirm only positions that can still correspond to the captured command batch.
+        const results = replyBatch && replyBatch.length <= captured.length ? replyBatch : null;
+        let complete = !skipped && results?.length === captured.length;
+        for (const [index, { key, generation }] of captured.entries()) {
+          const reply = results?.[index];
+          if (reply?.length === 2 && reply[0] === null && reply[1] === "OK") this.confirmWrite(key, generation);
+          else complete = false;
+        }
+        this.lastFlushOutcome = complete ? "success" : "error";
+        if (this.measureLive && !complete) countLive("indicator_pipeline", "command_error");
+        return this.lastFlushOutcome;
+      } finally {
+        if (this.measureLive) observeStage("indicator_redis_write", flushStartedAt, this.lastFlushOutcome);
+      }
+    });
   }
 
   clearL1Cache(): void {
+    this.cacheEpoch = Symbol();
     this.l1Cache.clear();
     this.dirtyKeys.clear();
     this.updaterCache.clear();
@@ -316,7 +351,7 @@ export class IndicatorStateManager {
     const state = this.l1Cache.get(key);
     if (!state) return null;
     state.warmupCompleted = true;
-    this.dirtyKeys.add(key);
+    this.markDirty(key);
     return state;
   }
 
@@ -387,7 +422,8 @@ export class IndicatorStateManager {
   }
 
   async update(key: string, bar: any, sync = false): Promise<IndicatorState> {
-    const existing = await this.getState(key);
+    await this.getState(key);
+    const existing = this.l1Cache.get(key);
     if (!existing) {
       throw new Error(`Indicator state not found for key ${key}`);
     }
@@ -411,7 +447,7 @@ export class IndicatorStateManager {
 
     const updated = this.applyUpdate(existing, bar);
     if (!updated) return existing;
-    this.dirtyKeys.add(key);
+    this.markDirty(key);
     return existing;
   }
 
@@ -450,64 +486,42 @@ export class IndicatorStateManager {
   }
 
   async invalidate(key: string): Promise<void> {
+    this.cacheEpoch = Symbol();
     this.l1Cache.delete(key);
     this.dirtyKeys.delete(key);
-    await getRedisCache().del(key);
+    await this.sequenceRedis(() => getRedisCache().del(key));
   }
 
   async clearWorkflow(userId: string, workflowId: string): Promise<number> {
-    const redis = getRedisCache();
-    const pattern = `indicator:userId:${userId}:workflowId:${workflowId}:executionId:*`;
-    let cursor = "0";
-    let removed = 0;
-
-    do {
-      const [next, keys] = await redis.scan(
-        cursor,
-        "MATCH",
-        pattern,
-        "COUNT",
-        200,
-      );
-      cursor = next;
-
-      if (keys.length) {
-        removed += keys.length;
-        for (const key of keys) {
-          this.l1Cache.delete(key);
-          this.dirtyKeys.delete(key);
-        }
-        await redis.del(...keys);
-      }
-    } while (cursor !== "0");
-
-    return removed;
+    return this.clearPrefix(`indicator:userId:${userId}:workflowId:${workflowId}:executionId:`);
   }
 
-  async clearExecutionScope(
-    userId: string,
-    workflowId: string,
-    executionId: string,
-  ): Promise<number> {
-    const redis = getRedisCache();
-    const pattern = `indicator:userId:${userId}:workflowId:${workflowId}:executionId:${executionId}:*`;
-    let cursor = "0";
-    let removed = 0;
-    do {
-      const [next, keys] = await redis.scan(
-        cursor,
-        "MATCH",
-        pattern,
-        "COUNT",
-        200,
-      );
-      cursor = next;
-      if (keys.length > 0) {
-        removed += keys.length;
-        await redis.del(...keys);
+  async clearExecutionScope(userId: string, workflowId: string, executionId: string): Promise<number> {
+    return this.clearPrefix(`indicator:userId:${userId}:workflowId:${workflowId}:executionId:${executionId}:`);
+  }
+
+  private clearPrefix(prefix: string): Promise<number> {
+    this.cacheEpoch = Symbol();
+    for (const key of this.l1Cache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.l1Cache.delete(key);
+        this.dirtyKeys.delete(key);
       }
-    } while (cursor !== "0");
-    this.clearL1Cache();
-    return removed;
+    }
+
+    return this.sequenceRedis(async () => {
+      const redis = getRedisCache();
+      let cursor = "0";
+      let removed = 0;
+      do {
+        const [next, keys] = await redis.scan(cursor, "MATCH", prefix + "*", "COUNT", 200);
+        cursor = next;
+        if (keys.length) {
+          removed += keys.length;
+          await redis.del(...keys);
+        }
+      } while (cursor !== "0");
+      return removed;
+    });
   }
 }

@@ -139,7 +139,7 @@ const orderedProof = controlProof + coverageProof + `
 local function orderedPending(stream, control, expected, group, consumer, entry)
   if not controlMatches(control, expected) then return nil, 'source_changed' end
   local source = publishing(control, stream, expected)
-  if not source then return nil, 'ineligible' end
+  if not source or source.version ~= 1 then return nil, 'ineligible' end
   if source.group ~= group or not enrolledConsumer(source, consumer) then return nil end
   local rows, pending = sourceCoverage(stream, source)
   if not rows then return nil end
@@ -197,7 +197,7 @@ local function readerEligibility(recovery, confirming)
     source = publishing(KEYS[3], KEYS[2], ARGV[12], now)
     if not source then return nil, 'source_inactive', nil, now end
   end
-  if state.source.provenance.streamKey ~= KEYS[2] or state.source.provenance.consumerGroup ~= source.group
+  if source.version ~= 1 or state.source.provenance.streamKey ~= KEYS[2] or state.source.provenance.consumerGroup ~= source.group
     or not enrolledConsumer(source, ARGV[13]) then return nil, 'inactive', nil, now end
   local rows, pending = sourceCoverage(KEYS[2], source)
   now = readerTime(now)
@@ -458,7 +458,8 @@ else
         if delivery ~= null and not same(delivery.source, old.source) then return 'uncertain' end
         if op == 'quarantine' then
           local source = publishing(KEYS[3], KEYS[2], ARGV[22])
-          if hasClaim or row[1] ~= '1' or not source or source.group ~= ARGV[18] or not enrolledConsumer(source, ARGV[19])
+          if hasClaim or row[1] ~= '1' or not source or source.version ~= 1
+            or source.group ~= ARGV[18] or not enrolledConsumer(source, ARGV[19])
             or old.source.provenance.streamKey ~= KEYS[2] or old.source.provenance.consumerGroup ~= source.group
             or next.recoveryBlock.reason ~= 'source_gap' or next.recoveryBlock.quarantine == nil
             or delivery == null or delivery.entryId ~= ARGV[20] then return 'rejected' end
@@ -535,7 +536,7 @@ export const ownershipScripts: Readonly<Record<OwnershipOperation, string>> = {
   bootstrap: "local op = 'bootstrap'\n" + common + transition,
   acquireOrdered: "local op = 'acquire'\n" + common + orderedProof + `
     local source = publishing(KEYS[3], KEYS[2], ARGV[18])
-    if not source or not sourceCoverage(KEYS[2], source) then return 'rejected' end
+    if not source or source.version ~= 1 or not sourceCoverage(KEYS[2], source) then return 'rejected' end
   ` + transition,
   recoverAcquireOrdered: "local op = 'recoverAcquire'\n" + common + controlProof + `
     if not controlMatches(KEYS[3], ARGV[18]) then return 'rejected' end

@@ -88,7 +88,8 @@ export async function openOrderedSourcePublisher(options: Options) {
   }
   if (!hasExactFields(record, ["version", "manifest", "reservation", "registration", "stream", "group", "generation",
       "epoch", "database", "maxEntries", "maxAgeMs", "consumers", "producerSession", "revision", "lifecycle",
-      "producerFence", "expiresAtMs", "gap"]) || record.version !== 1 || record.manifest !== manifest ||
+      "producerFence", "expiresAtMs", "gap"]) || (record.version !== 1 && record.version !== 2) ||
+      record.manifest !== manifest ||
       record.stream !== keys.stream || keys.stream !== provenance.streamKey || record.group !== provenance.consumerGroup ||
       record.generation !== provenance.generation || record.database !== target.database || record.lifecycle !== "publishing" ||
       record.revision !== "3" || record.producerFence !== "1" || record.gap !== null || !isCanonicalUuid(record.producerSession) ||

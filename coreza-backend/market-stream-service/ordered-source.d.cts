@@ -27,7 +27,7 @@ export type OrderedEnrollment = Readonly<{
 }>;
 
 export type SourceControl = Readonly<{
-  version: 1;
+  version: 1 | 2;
   manifest: string;
   reservation: string;
   registration: string;

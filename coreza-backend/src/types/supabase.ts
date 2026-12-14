@@ -79,6 +79,7 @@ export interface Database {
       }
       workflow_runs: {
         Row: {
+          protected_live_publication: { version: string; eventId: string; entryId: string; sourceDigest: string; digest: string } | null;
           workflow_version_id: string | null;
           id: string;
           workflow_id: string;
@@ -256,6 +257,16 @@ export interface Database {
 
     };
     Functions: {
+      enroll_protected_live_history: {
+        Args: { p_user_id: string; p_workflow_id: string; p_activation_id: string; p_version_id: string; p_source_digest: string };
+        Returns: boolean;
+      };
+      publish_protected_live_history: {
+        Args: Database["public"]["Functions"]["enroll_protected_live_history"]["Args"] & {
+          p_run_id: string; p_event_id: string; p_digest: string; p_full: string; p_verify_only: boolean;
+        };
+        Returns: string;
+      };
       open_direct_backtest: {
         Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_revision: number; p_name: string; p_nodes: unknown; p_edges: unknown; p_clusters: unknown; p_bar_history: boolean }
         Returns: { barHistory?: boolean } | null

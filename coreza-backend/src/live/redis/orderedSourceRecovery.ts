@@ -157,10 +157,11 @@ export const sourceScripts = {
   `,
   inspect: controlProof + coverageProof + `
     if not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
-    local rows, pending = sourceCoverage(KEYS[2], cjson.decode(ARGV[1]))
-    if not rows then return 'gap' end
-    return {pending[1] and pending[1][1] or '', rows[#pending+1] and rows[#pending+1][1] or '',
-      pending[1] and pending[1][2] or '', rows[1] and rows[1][1] or '', #rows}
+    local rows, pending, disposed, delivered = sourceCoverage(KEYS[2], cjson.decode(ARGV[1]))
+    -- This reader has no activation ledger receipt proof for a disposed prefix.
+    if not rows or disposed ~= 0 then return 'gap' end
+    return {pending[1] and pending[1][1] or '', rows[delivered+1] and rows[delivered+1][1] or '',
+      pending[1] and pending[1][2] or '', rows[disposed+1] and rows[disposed+1][1] or '', #rows}
   `,
   eligible: controlProof + "return publishing(KEYS[3], KEYS[2], ARGV[1]) and 1 or 0",
   eligibleTime: controlProof + `
@@ -170,7 +171,9 @@ export const sourceScripts = {
   `,
   blockedRaw: controlProof + coverageProof + `
     if not controlMatches(KEYS[3], ARGV[1]) then return false end
-    local rows, pending = sourceCoverage(KEYS[2], cjson.decode(ARGV[1]))
+    local record = cjson.decode(ARGV[1])
+    if record.version ~= 1 then return false end
+    local rows, pending = sourceCoverage(KEYS[2], record)
     if not rows or #pending == 0 or pending[1][1] ~= ARGV[2] then return false end
     return {orderedRaw(rows[1][2]) or ''}
   `,

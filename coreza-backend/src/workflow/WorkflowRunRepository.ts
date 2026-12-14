@@ -1,3 +1,4 @@
+import { orderedProvenanceDigest } from "../../market-stream-service/ordered-source.cjs";
 import { journalHistoryStatus, invalidateJournalReadCache } from "../backtest/session/history/HistoryReadService";
 import type { ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
@@ -8,6 +9,12 @@ import logger from "../utils/logger";
 import { createError } from "../middleware/errorHandler";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { WorkflowExecutionResult } from "../engine/types";
+import { deriveEventIdentity, hasExactFields, parseRedisEntryId } from "../live/eventIdentity";
+import type { DeliveryLocator, FullHistoryObligation } from "../live/eventLedger";
+import { isSourceBinding } from "../live/protectedDelivery";
+import { readProtectedJson } from "../live/protectedJson";
+import { readVerifiedInlineArtifact } from "../live/redis/inlineRecords";
+import { encodeRecord } from "../live/redis/recordBytes";
 import type { Database } from "../types/supabase";
 
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
@@ -15,8 +22,53 @@ const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
 const WITHOUT_STARTED_BAR_HISTORY = "scope_snapshot->>barHistory.is.null,scope_snapshot->>barHistory.neq.true,scope_snapshot->>backtestStarted.is.null,scope_snapshot->>backtestStarted.neq.true";
 const HISTORY_DELETE_BATCH_SIZE = 50;
 const HISTORY_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PROTECTED_FULL_VERSION = "live-full/v1";
+const MAX_PROTECTED_FULL_BYTES = 128 * 1024;
+const PROTECTED_FULL_FIELDS = ["version", "tenantId", "workflowId", "activationId", "workflowVersionId",
+  "sourceDigest", "entryId", "eventId", "runId", "status", "startedAt", "completedAt", "result", "errorMessage",
+  "variableRevision", "nodes", "edges", "nodeClusters"] as const;
+
+type ProtectedPublication = "verified" | "absent" | "conflict" | "ineligible" | "unconfirmed";
 
 export class WorkflowRunRepository {
+  /** Internal reporting boundary. The caller must supply an enrolled delivery and a durable FULL obligation. */
+  async publishProtectedLiveHistory(delivery: DeliveryLocator,
+    obligation: Extract<FullHistoryObligation, { kind: "pending" }>): Promise<ProtectedPublication> {
+    const entryId = parseRedisEntryId(delivery.entryId);
+    if (!entryId || !isSourceBinding(delivery.source)) return "ineligible";
+    const { provenance } = delivery.source;
+    const { tenantId, workflowId, reportingActivationId, workflowVersionId } = provenance.activation;
+    const { eventId, runId } = deriveEventIdentity(provenance, entryId);
+    const sourceDigest = orderedProvenanceDigest(provenance);
+    const artifact = readVerifiedInlineArtifact(obligation.payload, PROTECTED_FULL_VERSION, MAX_PROTECTED_FULL_BYTES);
+    const history = obligation.history;
+    if (!artifact || history.version !== PROTECTED_FULL_VERSION || history.digest !== artifact.artifact.digest ||
+        history.tenantId !== tenantId || history.runId !== runId) return "conflict";
+    const full = readProtectedJson(artifact.bytes, { maxBytes: MAX_PROTECTED_FULL_BYTES });
+    const content = full?.value;
+    if (!full || !hasExactFields(content, PROTECTED_FULL_FIELDS) || !encodeRecord(content).equals(full.bytes) ||
+        content.version !== PROTECTED_FULL_VERSION || content.tenantId !== tenantId || content.workflowId !== workflowId ||
+        content.activationId !== reportingActivationId || content.workflowVersionId !== workflowVersionId ||
+        content.sourceDigest !== sourceDigest || content.entryId !== entryId || content.eventId !== eventId ||
+        content.runId !== runId) return "conflict";
+    const args = {
+      p_user_id: tenantId, p_workflow_id: workflowId, p_activation_id: reportingActivationId,
+      p_version_id: workflowVersionId, p_source_digest: sourceDigest, p_run_id: runId, p_event_id: eventId,
+      p_digest: history.digest, p_full: full.bytes.toString("utf8"),
+    };
+    // If the insert reply is lost, ask SQL to compare the exact existing row without inserting again.
+    for (const verifyOnly of [false, true]) {
+      try {
+        const { data, error } = await supabase.rpc("publish_protected_live_history", { ...args, p_verify_only: verifyOnly })
+          .abortSignal(AbortSignal.timeout(5_000));
+        if (!error && (data === "verified" || data === "conflict" || data === "ineligible" || data === "absent")) return data;
+      } catch {
+        // Unavailable or ambiguous SQL responses leave the Redis obligation pending.
+      }
+    }
+    return "unconfirmed";
+  }
+
   async finishDirectBacktest(
     owner: Omit<Database["public"]["Functions"]["finish_direct_backtest"]["Args"], "p_status" | "p_message" | "p_result">,
     status: "success" | "failed",

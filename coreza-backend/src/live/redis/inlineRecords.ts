@@ -49,6 +49,13 @@ function readInlineArtifact(value: unknown, expectedVersion: string, maxBytes: n
   return bytes.length === byteLength ? { artifact: { kind, version, byteLength, digest, base64 }, bytes } : null;
 }
 
+export function readVerifiedInlineArtifact(value: unknown, version: string, maxBytes: number) {
+  const decoded = readInlineArtifact(value, version, maxBytes);
+  if (!decoded || decoded.bytes.toString("base64") !== decoded.artifact.base64
+    || createHash("sha256").update(decoded.bytes).digest("hex") !== decoded.artifact.digest) return null;
+  return decoded;
+}
+
 /** Snapshots independently supplied metadata for the initial inline checkpoint. */
 export function readInitialCheckpointBinding(value: unknown): InitialCheckpointBinding | null {
   if (!hasExactFields(value, CHECKPOINT_FIELDS)) return null;
@@ -68,11 +75,9 @@ export function readInlineCheckpoint(value: unknown): InlineCheckpoint | null {
   if (!isBoundedIdentityString(stateRevision) || !isBoundedIdentityString(variableRevision)) return null;
   const entryId = appliedThrough === null ? null : parseRedisEntryId(appliedThrough);
   if (entryId === null && appliedThrough !== null) return null;
-  const decoded = readInlineArtifact(state, CHECKPOINT_ARTIFACT_VERSION, MAX_CHECKPOINT_BYTES);
+  const decoded = readVerifiedInlineArtifact(state, CHECKPOINT_ARTIFACT_VERSION, MAX_CHECKPOINT_BYTES);
   if (!decoded) return null;
-  const { artifact, bytes } = decoded;
-  if (bytes.toString("base64") !== artifact.base64
-    || createHash("sha256").update(bytes).digest("hex") !== artifact.digest) return null;
+  const { artifact } = decoded;
   return {
     stateRevision,
     variableRevision,

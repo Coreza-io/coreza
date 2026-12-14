@@ -99,21 +99,19 @@ type FinancialApproval = Readonly<{
 }>;
 type FinancialSession = Readonly<{ approval: FinancialApproval; root: FinancialRoot }>;
 type FinancialReceipt = Readonly<{ financialRevision: string; rootDigest: Sha256Digest }>;
-type FinancialResult = Failure | (FinancialReceipt & Readonly<{
+type FinancialResult = Failure | Readonly<{
   kind: "prepared" | "existing" | "reconcile";
   order: OrderEvidence;
-}>) | Readonly<{ kind: "ineligible"; reason: "unsupported_order" | "insufficient_reservation" | "capacity" | "account_blocked" }>;
-type FinancialBlockResult = FinancialReceipt & Readonly<{
+}> | Readonly<{ kind: "ineligible"; reason: "unsupported_order" | "insufficient_reservation" | "capacity" | "account_blocked"; order?: OrderEvidence }>;
+type FinancialBlockResult = Readonly<{
   kind: "blocked";
   reason: "identity_conflict" | "unknown_effect";
   eventBlock: "confirmed" | "uncertain";
 }>;
 type PendingFinancialBlock = Omit<FinancialBlockResult, "eventBlock">;
-type DispatchAuthorization = (Extract<DispatchResult, { kind: "dispatch" | "reconcile" }> & FinancialReceipt) |
-  Failure | Extract<FinancialResult, { kind: "ineligible" }>;
+type DispatchAuthorization = DispatchResult | FinancialBlockResult | Extract<FinancialResult, { kind: "ineligible" }>;
 type FinancialInitialization = Failure | (FinancialReceipt & Readonly<{ kind: "initialized"; reservationId: string }>);
-type FinancialRead = Failure | Readonly<{ kind: "absent" }> |
-  (FinancialReceipt & Readonly<{ kind: "present"; order: OrderEvidence }>);
+type FinancialRead = Failure | Readonly<{ kind: "absent" }> | Readonly<{ kind: "present"; order: OrderEvidence }>;
 type DispatchConsumption = Failure | Readonly<{ kind: "synthetic_consumed"; attemptId: string }>;
 type DispatchHandle = { permit: DispatchPermit; effect: Effect; receipt: FinancialReceipt };
 type VerifiedFinancial = { root: FinancialSnapshot; state: FinancialState; receipt: FinancialReceipt };
@@ -417,10 +415,10 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
       await writer.checkOrderedRole(sessionMode === "initialization" || sessionMode === "control" ? sessionMode : "runner",
         [ordered.scope.root, stream, control], ordered.scope.evidence.source.provenance.consumerGroup);
     }
+    if (financial) await authority.approveFinancialSession(bindings[0].scope);
     if (sessionMode === "normal" && bindings[0]?.ordered?.kind === "reader") {
       await authority.approveOrderedReader(bindings[0]);
     }
-    if (financial) await authority.approveFinancialSession(bindings[0].scope);
   } catch {
     authority.close();
     throw new Error("Isolated authority role or continuity could not be established");
@@ -874,11 +872,11 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
 
     return this.writer.run<FinancialRead>(async () => {
       await this.writer.verify();
-      const { state, receipt } = await this.readFinancialState();
+      const { state } = await this.readFinancialState();
       const order = actionId ? state.actions[actionId] : Object.values(state.actions).find((item) =>
         item.accountKey === allocation.accountKey && item.intent.clientOrderId === clientId);
       const evidence = order && scopedOrderEvidence(state, scope, order);
-      return evidence ? { kind: "present", order: freezeClaim(evidence), ...receipt } : { kind: "absent" };
+      return evidence ? { kind: "present", order: freezeClaim(evidence) } : { kind: "absent" };
     }, rejected(), uncertain, CONSUMPTION_WORK_MS);
   }
 
@@ -948,6 +946,22 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     return { ...block, eventBlock: event.kind === "recovery_required" ? "confirmed" : "uncertain" };
   }
 
+  private async conflictOrder(verified: VerifiedFinancial, proof: FinancialProof, order: RetainedOrder,
+    resolved: ResolvedOrder, deadline: number): Promise<Rejection | PendingFinancialBlock |
+      Extract<FinancialResult, { kind: "ineligible" }>> {
+    if (verified.state.blocks[order.accountKey]) {
+      const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
+      if (typeof current === "string") return rejected(current === "conflict" ? "revision_conflict" : "stale_owner");
+      const scope = this.scopes.get(proof.root)!.scope;
+      return { kind: "ineligible", reason: "account_blocked", order: freezeClaim(scopedOrderEvidence(verified.state, scope, order)!) };
+    }
+    const changed = await this.changeOrder(verified, proof, "conflict", order, deadline,
+      { actionId: order.intent.action.actionId, reason: "identity_conflict", evidence: resolved.fingerprint, recordedAtMs: proof.prior.now });
+    if ("kind" in changed) return changed;
+    this.clearOrderEffects(proof.root);
+    return { kind: "blocked", reason: "identity_conflict" };
+  }
+
   async prepareOrderIntent(context: SyntheticOrderEffects, slot: OrderSlot, request: unknown):
     Promise<FinancialResult | FinancialBlockResult> {
     const proposal = this.orderRequest(context, slot, request);
@@ -956,24 +970,19 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     const scope = effect.binding.scope;
     const result = await this.writer.run<FinancialResult | PendingFinancialBlock>(async (deadline) => {
       const verified = await this.readFinancialState();
-      const { state, receipt } = verified;
+      const { state } = verified;
       const proof = await this.currentEffect(effect);
       if (!proof) return rejected("stale_owner");
       const retained = state.actions[action.actionId];
       if (retained) {
         if (retained.activationRoot !== scope.root) throw new OwnershipUncertain("snapshot");
         if (!this.sameOrder(retained, resolved)) {
-          if (state.blocks[retained.accountKey]) return { kind: "ineligible", reason: "account_blocked" };
-          const changed = await this.changeOrder(verified, proof, "conflict", retained, deadline,
-            { actionId: action.actionId, reason: "identity_conflict", evidence: resolved.fingerprint, recordedAtMs: proof.prior.now });
-          if ("kind" in changed) return changed;
-          this.clearOrderEffects(scope.root);
-          return { kind: "blocked", reason: "identity_conflict", ...changed.receipt };
+          return this.conflictOrder(verified, proof, retained, resolved, deadline);
         }
         const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
         if (typeof current === "string") return rejected(current === "conflict" ? "revision_conflict" : "stale_owner");
         const order = freezeClaim(scopedOrderEvidence(state, scope, retained)!);
-        return { kind: retained.attempt ? "reconcile" : "existing", order, ...receipt };
+        return { kind: retained.attempt ? "reconcile" : "existing", order };
       }
       const retry = effect.prepareRetries.get(action.actionId);
       if (retry && (retry.fingerprint !== resolved.fingerprint ||
@@ -993,7 +1002,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
         return changed;
       }
       effect.prepareRetries.delete(action.actionId);
-      return { kind: "prepared", order: freezeClaim(scopedOrderEvidence(changed.state, scope, order)!), ...changed.receipt };
+      return { kind: "prepared", order: freezeClaim(scopedOrderEvidence(changed.state, scope, order)!) };
     }, rejected(), uncertain, ADMISSION_WORK_MS);
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
@@ -1002,16 +1011,17 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
     const proposal = this.orderRequest(context, slot, request);
     if (!proposal) return rejected();
     const { effect, action, resolved } = proposal;
-    return this.writer.run<DispatchAuthorization>(async (deadline) => {
+    const result = await this.writer.run<Exclude<DispatchAuthorization, FinancialBlockResult> | PendingFinancialBlock>(async (deadline) => {
       const verified = await this.readFinancialState();
       const proof = await this.currentEffect(effect);
       if (!proof) return rejected("stale_owner");
       const retained = verified.state.actions[action.actionId];
-      if (!retained || retained.activationRoot !== proof.root || !this.sameOrder(retained, resolved)) return rejected();
+      if (!retained || retained.activationRoot !== proof.root) return rejected();
+      if (!this.sameOrder(retained, resolved)) return this.conflictOrder(verified, proof, retained, resolved, deadline);
       if (retained.attempt) {
         const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
         if (typeof current === "string") return rejected(current === "conflict" ? "revision_conflict" : "stale_owner");
-        return { kind: "reconcile", attempt: freezeClaim(retained.attempt), ...verified.receipt };
+        return { kind: "reconcile", attempt: freezeClaim(retained.attempt) };
       }
       if (verified.state.blocks[retained.accountKey] || accountHasAttempt(verified.state, retained.accountKey)) {
         return { kind: "ineligible", reason: "account_blocked" };
@@ -1024,8 +1034,9 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
       if ("kind" in changed) return changed;
       const permit: DispatchPermit = freezeClaim({ attempt, token: randomUUID() as DispatchPermit["token"] });
       this.dispatch = { permit, effect, receipt: changed.receipt };
-      return { kind: "dispatch", permit, ...changed.receipt };
+      return { kind: "dispatch", permit };
     }, rejected(), uncertain, ADMISSION_WORK_MS);
+    return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
   async consumeDispatchPermit(permit: DispatchPermit): Promise<DispatchConsumption> {
@@ -1069,7 +1080,7 @@ class RedisOwnershipAuthority implements IsolatedRedisOwnershipAuthority {
         { actionId, reason: "unknown_effect", ...unknown });
       if ("kind" in changed) return changed;
       this.clearOrderEffects(proof.root);
-      return { kind: "blocked", reason: "unknown_effect", ...changed.receipt };
+      return { kind: "blocked", reason: "unknown_effect" };
     }, rejected(), uncertain, ADMISSION_WORK_MS);
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }

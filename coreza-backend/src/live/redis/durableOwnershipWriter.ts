@@ -397,8 +397,15 @@ class DurableOwnershipWriter {
       ["HPTTL", FINANCIAL_ROOT, "FIELDS", 1, "state"], ["TIME"]];
     if (writing) operations.push(["HSET", FINANCIAL_ROOT, "anchor", financial.anchor], ["WAITAOF", 1, 0, FSYNC_MS]);
     await this.permissions(operations);
-    await this.deniedPermissions([["DEL", FINANCIAL_ROOT], ["PEXPIRE", FINANCIAL_ROOT, 1],
-      ["HDEL", FINANCIAL_ROOT, "state"], ["HPEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"]]);
+    const denied: Arg[][] = [["DEL", FINANCIAL_ROOT], ["UNLINK", FINANCIAL_ROOT], ["EXPIRE", FINANCIAL_ROOT, 1],
+      ["PEXPIRE", FINANCIAL_ROOT, 1], ["EXPIREAT", FINANCIAL_ROOT, 1], ["PEXPIREAT", FINANCIAL_ROOT, 1],
+      ["SET", FINANCIAL_ROOT, "probe"], ["HDEL", FINANCIAL_ROOT, "state"],
+      ["HEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"], ["HPEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"],
+      ["HEXPIREAT", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"], ["HPEXPIREAT", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"]];
+    if (!writing) denied.push(["HSET", FINANCIAL_ROOT, "state", "probe"], ["HMSET", FINANCIAL_ROOT, "state", "probe"],
+      ["HSETNX", FINANCIAL_ROOT, "state", "probe"], ["HINCRBY", FINANCIAL_ROOT, "revision", 1],
+      ["HINCRBYFLOAT", FINANCIAL_ROOT, "revision", 1], ["HPERSIST", FINANCIAL_ROOT, "FIELDS", 1, "state"]);
+    await this.deniedPermissions(denied);
   }
 
   private checkClock(sample: ClockSample, previous = this.lastClock): void {

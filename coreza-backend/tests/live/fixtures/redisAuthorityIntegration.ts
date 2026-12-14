@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { ActivationState, Checkpoint, EventInput, OwnerFence, OwnerLease, Sha256Digest, SourceBinding, TransitionResult } from "../../../src/live/eventLedger";
+import type { ActivationState, Checkpoint, EventInput, ExecutionPermit, OwnerFence, OwnerLease, Sha256Digest, SourceBinding, TransitionResult } from "../../../src/live/eventLedger";
 import { isCanonicalUuid } from "../../../src/live/eventIdentity";
 import { activationRootKey } from "../../../src/live/redis/activationBootstrap";
 import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readInitialCheckpointBinding } from "../../../src/live/redis/inlineRecords";
@@ -31,6 +31,24 @@ function sourceBinding(epoch: string): SourceBinding {
 function applied<T>(result: TransitionResult<T>) {
   if (result.kind !== "applied") throw new Error("Expected confirmed fixture mutation: " + result.kind);
   return result;
+}
+
+async function assertGroupPosition(oracle: RedisFixture["oracle"], stream: string, group: string, entryId: string) {
+  const groups: unknown = await oracle.call("XINFO", "GROUPS", stream);
+  assert.ok(Array.isArray(groups) && groups.length === 1 && Array.isArray(groups[0]));
+  const groupName = groups[0].indexOf("name");
+  const cursor = groups[0].indexOf("last-delivered-id");
+  assert.ok(groupName >= 0 && groups[0][groupName + 1] === group);
+  assert.ok(cursor >= 0 && groups[0][cursor + 1] === entryId);
+}
+
+async function assertPending(oracle: RedisFixture["oracle"], stream: string, group: string, consumer: string, entryId: string) {
+  await assertGroupPosition(oracle, stream, group, entryId);
+  const pending: unknown = await oracle.xpending(stream, group);
+  assert.ok(Array.isArray(pending) && pending[0] === 1 && pending[1] === entryId && pending[2] === entryId);
+  const row: unknown = await oracle.xpending(stream, group, entryId, entryId, 1);
+  assert.ok(Array.isArray(row) && row.length === 1 && Array.isArray(row[0]) &&
+    row[0][0] === entryId && row[0][1] === consumer);
 }
 
 async function message(child: ChildProcess, expected: string): Promise<Record<string, unknown>> {
@@ -74,7 +92,8 @@ async function race(
     const ready = message(child, "ready");
     send(child, { kind: "approval", value: approval });
     const { ownerId } = await ready;
-    assert.ok(isCanonicalUuid(ownerId) && ownerId !== authority.ownerId);
+    assert.equal(ownerId, approval.identity.ownerId);
+    assert.notEqual(ownerId, authority.ownerId);
     const outcome = message(child, "result");
     send(child, { kind: "acquire" });
     const [local, remote] = await Promise.all([authority.acquire(source, authority.ownerId, expected), outcome]);
@@ -82,6 +101,7 @@ async function race(
     assert.ok(other?.kind === "applied" || other?.kind === "rejected");
     assert.ok(local.kind === "applied" || local.kind === "rejected");
     assert.equal(Number(local.kind === "applied") + Number(other.kind === "applied"), 1);
+    assert.deepEqual(local.kind === "rejected" ? local : other, { kind: "rejected", reason: "revision_conflict" });
     const winner = applied(local.kind === "applied" ? local : other);
     assert.equal(winner.revision, "2");
     assert.equal(winner.value.fence, "1");
@@ -177,10 +197,7 @@ async function run() {
       streamKey, manifest.authorityBudgetBytes);
     const { oracle } = server;
     assert.equal(await oracle.xgroup("CREATE", streamKey, consumerGroup, "0-0", "MKSTREAM"), "OK");
-    const groups: unknown = await oracle.call("XINFO", "GROUPS", streamKey);
-    assert.ok(Array.isArray(groups) && groups.length === 1 && Array.isArray(groups[0]));
-    const cursor = groups[0].indexOf("last-delivered-id");
-    assert.ok(cursor >= 0 && groups[0][cursor + 1] === "0-0");
+    await assertGroupPosition(oracle, streamKey, consumerGroup, "0-0");
     assert.equal(await oracle.xlen(streamKey), 0);
     sourceRegistered = true;
 
@@ -193,8 +210,9 @@ async function run() {
     } finally { contender.authority.close(); }
 
     const { authority } = await open(server, admission, consumerId);
-    let retainedClaim: Buffer;
-    let retainedIndex: Buffer;
+    let rootFields: string[];
+    let beforeRestart: (Buffer | null)[];
+    let originalPermit: ExecutionPermit;
     let input: EventInput;
     let priorRun: string;
     try {
@@ -218,6 +236,13 @@ async function run() {
       const position = { stateRevision: checkpoint.stateRevision, variableRevision: checkpoint.variableRevision, appliedThrough: null };
       const admitted = await authority.admit(owner, acquired.revision, input, position);
       if (admitted.kind !== "execute") throw new Error("Expected a confirmed first admission: " + admitted.kind);
+      originalPermit = admitted.permit;
+      rootFields = ["schema", "bootstrap", "state", "reaffirm", "clockMs", "usedBytes", "claimRef",
+        prepared.claimField, prepared.eventIndexField];
+      const afterAdmission = await oracle.hmgetBuffer(root, ...rootFields);
+      assert.ok(afterAdmission.every(Buffer.isBuffer));
+      assert.ok(afterAdmission[0]?.equals(Buffer.from("2")));
+      assert.ok(afterAdmission[8]?.equals(Buffer.from(prepared.claimField)));
       const stored = await authority.readDelivery(input.delivery);
       assert.ok(stored && stored.kind === "executing");
       assert.deepEqual(stored.claim.predecessor, checkpoint);
@@ -241,6 +266,7 @@ async function run() {
       assert.deepEqual(await authority.consumeExecutionPermit({ ...admitted.permit }), { kind: "rejected", reason: "precondition_failed" });
       assert.deepEqual(await authority.consumeExecutionPermit(admitted.permit), { kind: "synthetic_consumed", revision: admitted.revision });
       assert.deepEqual(await authority.consumeExecutionPermit(admitted.permit), { kind: "rejected", reason: "precondition_failed" });
+      assert.deepEqual(await oracle.hmgetBuffer(root, ...rootFields), afterAdmission);
       const recovery = await authority.admit(owner, admitted.revision, input, position);
       if (recovery.kind !== "recovery_required") throw new Error("Expected a confirmed interruption: " + recovery.kind);
       assert.equal(recovery.block.reason, "interrupted_execution");
@@ -257,12 +283,11 @@ async function run() {
       assert.equal(snapshot.state.revision, released.revision);
       assert.deepEqual(snapshot.state.ownership, { kind: "released", fence: owner.fence });
       assert.equal(await oracle.hlen(root), 9);
-      const [claim, index] = await oracle.hmgetBuffer(root, prepared.claimField, prepared.eventIndexField);
-      assert.ok(claim && index?.equals(Buffer.from(prepared.claimField)));
-      retainedClaim = claim;
-      retainedIndex = index;
-      const pending: unknown = await oracle.xpending(streamKey, consumerGroup);
-      assert.ok(Array.isArray(pending) && pending[0] === 1 && pending[1] === entryId && pending[2] === entryId);
+      beforeRestart = await oracle.hmgetBuffer(root, ...rootFields);
+      assert.ok(beforeRestart.every(Buffer.isBuffer));
+      assert.deepEqual(beforeRestart.slice(6), afterAdmission.slice(6));
+      assert.deepEqual(beforeRestart[1], afterAdmission[1]);
+      await assertPending(oracle, streamKey, consumerGroup, consumerId, entryId);
       priorRun = server.target.runId;
     } finally { authority.close(); }
 
@@ -276,18 +301,18 @@ async function run() {
     assert.ok(scope);
     const known = await journal.status(scope);
     if (known.kind !== "known") throw new Error("Independent enrollment missing after restart");
-    const [bootstrap, claim, index] = await server.oracle.hmgetBuffer(root, "bootstrap",
-      "claim:" + input.delivery.entryId, "event:" + input.identity.eventId);
+    const afterRestart = await server.oracle.hmgetBuffer(root, ...rootFields);
+    const bootstrap = afterRestart[1];
     assert.ok(bootstrap && sha(bootstrap) === known.attempt.bootstrapSha256);
-    assert.deepEqual([claim, index], [retainedClaim, retainedIndex]);
-    const pending: unknown = await server.oracle.xpending(streamKey, consumerGroup);
-    assert.ok(Array.isArray(pending) && pending[0] === 1 && pending[1] === input.delivery.entryId);
+    assert.deepEqual(afterRestart, beforeRestart);
+    await assertPending(server.oracle, streamKey, consumerGroup, consumerId, input.delivery.entryId);
     sourceRegistered = true;
     const retry = await open(server, admission, consumerId, "recovery");
     try {
       const stored = await retry.authority.readDelivery(input.delivery);
       assert.ok(stored?.kind === "executing");
       assert.deepEqual(stored.claim.input, input.input);
+      assert.deepEqual(await retry.authority.consumeExecutionPermit(originalPermit), { kind: "rejected", reason: "precondition_failed" });
       const stopped = await retry.authority.readActivation(admission);
       if (stopped.kind !== "present" || !stopped.state.recoveryBlock) throw new Error("Recovery evidence missing after restart");
       const takeover = await retry.authority.acquire(admission, retry.authority.ownerId,
@@ -301,13 +326,19 @@ async function run() {
     } finally { retry.authority.close(); }
     complete = true;
   } finally {
-    await server?.stop();
-    const current = await stat(directory);
-    if (complete && current.dev === directoryIdentity.dev && current.ino === directoryIdentity.ino) {
-      await rm(directory, { recursive: true });
-    } else {
-      // Retain Redis files and the journal together in their private parent for diagnosis.
-      console.error("Fixture evidence retained in " + directory);
+    let removed = false;
+    try {
+      await server?.stop();
+      if (complete) {
+        const current = await stat(directory);
+        if (current.dev !== directoryIdentity.dev || current.ino !== directoryIdentity.ino) {
+          throw new Error("Fixture directory identity changed before cleanup");
+        }
+        await rm(directory, { recursive: true });
+        removed = true;
+      }
+    } finally {
+      if (!removed) console.error("Inspect private fixture evidence at " + directory);
     }
   }
   console.log("Owned Redis authority fixture completed for contender, admission, permit and restart cases.");

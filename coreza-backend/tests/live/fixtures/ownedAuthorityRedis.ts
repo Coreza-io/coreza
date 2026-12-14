@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { lstat, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { freemem } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Redis from "ioredis";
 import type { IsolatedRedisTarget } from "../../../src/live/redis/redisOwnershipAuthority";
@@ -29,6 +29,16 @@ const DISK_RESERVE = 32 * 1024 * 1024;
 const FIXTURE_MEMORY_HEADROOM = 3 * MAX_MEMORY;
 const commandOptions = { lazyConnect: true, connectTimeout: 1_000, commandTimeout: 3_000,
   enableOfflineQueue: false, retryStrategy: () => null, autoResendUnfulfilledCommands: false, maxRetriesPerRequest: 0 };
+
+async function connectFixtureClient(client: Redis) {
+  // The TCP timeout stops at connect. Bound ioredis's subsequent readiness polling too.
+  const timeout = setTimeout(() => client.disconnect(), 5_000);
+  try {
+    await client.connect();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 export function readAuthorityFixtureArgs(args: string[]) {
   const [flag, text, ...artifactArgs] = args;
@@ -67,13 +77,23 @@ async function checkMemoryHeadroom() {
   const membership = await readFile("/proc/self/cgroup", "utf8");
   const path = /^0::(\/[^\n]*)$/m.exec(membership)?.[1];
   if (!path) throw new Error("Fixture requires a readable cgroup v2 memory controller");
-  const directory = join("/sys/fs/cgroup", path);
-  const [limit, used] = await Promise.all(["memory.max", "memory.current"]
-    .map((name) => readFile(join(directory, name), "utf8")));
-  if (!/^\d+$/.test(used.trim()) ||
-      (limit.trim() !== "max" && (!/^\d+$/.test(limit.trim()) ||
-        BigInt(limit.trim()) - BigInt(used.trim()) < BigInt(FIXTURE_MEMORY_HEADROOM)))) {
-    throw new Error("Insufficient cgroup memory for fixture");
+  const root = "/sys/fs/cgroup";
+  const leaf = join(root, path);
+  if (leaf !== root && !leaf.startsWith(root + "/")) throw new Error("Invalid fixture cgroup path");
+  for (let directory = leaf; ; directory = dirname(directory)) {
+    const limit = await readFile(join(directory, "memory.max"), "utf8").catch((error: NodeJS.ErrnoException) => {
+      // A host hierarchy root may omit the controller files exposed by its children.
+      if (directory === root && directory !== leaf && error.code === "ENOENT") return "max";
+      throw error;
+    });
+    if (limit.trim() !== "max") {
+      const used = await readFile(join(directory, "memory.current"), "utf8");
+      if (!/^\d+$/.test(limit.trim()) || !/^\d+$/.test(used.trim()) ||
+          BigInt(limit.trim()) - BigInt(used.trim()) < BigInt(FIXTURE_MEMORY_HEADROOM)) {
+        throw new Error("Insufficient cgroup memory for fixture");
+      }
+    }
+    if (directory === root) break;
   }
 }
 
@@ -154,7 +174,7 @@ export async function startOwnedAuthorityRedis(
     await assertOwned();
     oracle = new Redis({ ...commandOptions, path: socket, password });
     oracle.on("error", () => {});
-    await oracle.connect();
+    await connectFixtureClient(oracle);
     const report = await inspectRedis(oracle);
     const dir = await oracle.config("GET", "dir");
     if (!report.durabilityCandidate || !report.runId || report.version !== approval.version ||
@@ -169,7 +189,7 @@ export async function startOwnedAuthorityRedis(
     const scoped = new Redis({ ...commandOptions, host: "127.0.0.1", port, username: principal, password: runnerPassword });
     scoped.on("error", () => {});
     try {
-      await scoped.connect();
+      await connectFixtureClient(scoped);
       const scopedReport = await inspectRedis(scoped);
       if (scopedReport.runId !== target.runId || scopedReport.processId !== String(target.processId) ||
           scopedReport.selectedDb !== target.database || !scopedReport.durabilityCandidate ||

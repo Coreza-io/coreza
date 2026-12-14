@@ -6,6 +6,7 @@ import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { compareRedisEntryIds, parseRedisEntryId } from "../eventIdentity";
 import type { RedisEntryId } from "../eventLedger";
+import { orderDigest } from "../orderIdentity";
 import { sourceScripts, type OrderedProof } from "./orderedSourceRecovery";
 import { MAX_ADMISSION_BYTES, type AdmissionClaim } from "./admissionClaim";
 import { FINANCIAL_ROOT, isFinancialCounter, type FinancialState } from "./orderIntentState";
@@ -54,6 +55,7 @@ export type IsolatedRedisTarget = Readonly<{
 
 export type StreamDelivery = Readonly<{ stream: string; group: string; consumer: string; entry: RedisEntryId; ordered?: OrderedProof }>;
 type SourceKeys = readonly [root: string, stream: string, control: string];
+export type FinancialRecoveryScope = Readonly<{ keys: SourceKeys; group: string; consumer: string }>;
 type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
 type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
@@ -108,6 +110,48 @@ const MAX_ARGUMENT_BYTES = 5 * 1024 * 1024;
 function argumentsFit(keys: readonly string[], args: readonly Arg[], extraBytes = 0): boolean {
   return [...keys, ...args].reduce<number>((sum, arg) =>
     sum + (Buffer.isBuffer(arg) ? arg.length : Buffer.byteLength(String(arg))), extraBytes) <= MAX_ARGUMENT_BYTES;
+}
+
+export function financialSnapshotDigest(snapshot: FinancialSnapshot) {
+  if (!snapshot.fields) throw new OwnershipUncertain("snapshot");
+  return orderDigest(encodeRecord(snapshot.fields.map((field) => field.toString("base64"))));
+}
+
+function destructiveKeyCommands(key: string): Arg[][] {
+  return [["DEL", key], ["UNLINK", key], ["EXPIRE", key, 1], ["PEXPIRE", key, 1], ["EXPIREAT", key, 1],
+    ["PEXPIREAT", key, 1], ["PERSIST", key], ["RESTORE", key, 0, "probe", "REPLACE"], ["RENAME", key, key],
+    ["RENAMENX", key, key], ["COPY", key, key, "REPLACE"], ["MOVE", key, 0]];
+}
+
+function hashExpiryCommands(key: string): Arg[][] {
+  return [["HPERSIST", key, "FIELDS", 1, "state"], ["HEXPIRE", key, 1, "FIELDS", 1, "state"],
+    ["HPEXPIRE", key, 1, "FIELDS", 1, "state"], ["HEXPIREAT", key, 1, "FIELDS", 1, "state"],
+    ["HPEXPIREAT", key, 1, "FIELDS", 1, "state"]];
+}
+
+function hashWriteCommands(key: string): Arg[][] {
+  return [["HSET", key, "state", "probe"], ["HMSET", key, "state", "probe"], ["HSETNX", key, "state", "probe"],
+    ["HINCRBY", key, "revision", 1], ["HINCRBYFLOAT", key, "revision", 1]];
+}
+
+function financialSourceDenials(scope: FinancialRecoveryScope): Arg[][] {
+  const { keys, group, consumer } = scope;
+  const [activation, stream, control] = keys;
+  return [...keys.flatMap(destructiveKeyCommands), ...hashExpiryCommands(activation), ...hashWriteCommands(activation),
+    ["HDEL", activation, "state"], ["HGET", activation, "state"], ["HMGET", activation, "state"], ["HGETALL", activation],
+    ["HSCAN", activation, "0"], ["HLEN", activation], ["HSTRLEN", activation, "state"],
+    ["SET", control, "probe"], ["MSET", control, "probe"], ["MSETNX", control, "probe"], ["SETNX", control, "probe"],
+    ["SETEX", control, 1, "probe"], ["PSETEX", control, 1, "probe"], ["GETSET", control, "probe"], ["GETDEL", control],
+    ["GETEX", control, "PERSIST"], ["APPEND", control, "probe"], ["SETRANGE", control, 0, "probe"],
+    ["GET", control], ["MGET", control], ["STRLEN", control],
+    ["XADD", stream, "*", "data", "probe"], ["XTRIM", stream, "MINID", "1-0"], ["XDEL", stream, "1-0"],
+    ["XACK", stream, group, "1-0"], ["XSETID", stream, "1-0"], ["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"],
+    ["XGROUP", "SETID", stream, group, "0-0"], ["XGROUP", "DESTROY", stream, group],
+    ["XGROUP", "DELCONSUMER", stream, group, consumer], ["XGROUP", "CREATECONSUMER", stream, group, consumer],
+    ["XREAD", "STREAMS", stream, "0-0"], ["XREADGROUP", "GROUP", group, consumer, "STREAMS", stream, ">"],
+    ["XAUTOCLAIM", stream, group, consumer, 1000, "0-0"], ["XCLAIM", stream, group, consumer, 1000, "1-0"],
+    ["XRANGE", stream, "-", "+", "COUNT", 1], ["XREVRANGE", stream, "+", "-", "COUNT", 1], ["XLEN", stream],
+    ["XPENDING", stream, group], ["XINFO", "STREAM", stream], ["XINFO", "GROUPS", stream], ["XINFO", "CONSUMERS", stream, group]];
 }
 
 export function conservativeAuthorityTime(prior: ClockSample, current: ClockSample): number {
@@ -386,36 +430,30 @@ class DurableOwnershipWriter {
     const checks = this.writer.pipeline();
     for (const args of denied) checks.call("ACL", "DRYRUN", this.target.principal, ...args);
     const replies = await checks.exec();
-    if (!replies || replies.length !== denied.length ||
-        replies.some(([error]) => !error || !/^ERR (?:This user|User)/.test(error.message))) throw new OwnershipUncertain("session");
+    // Redis ACL DRYRUN returns the verbose permission denial as a bulk string.
+    // Errors such as a missing principal or unknown command are failed probes.
+    const prefix = `User ${this.target.principal} has no permissions to `;
+    if (!replies || replies.length !== denied.length || replies.some(([error, reply]) =>
+      error || typeof reply !== "string" || !reply.startsWith(prefix) ||
+      !/^(?:run the '[^\r\n]+' command|access the '[^\r\n]+' key)$/.test(reply.slice(prefix.length)))) {
+      throw new OwnershipUncertain("session");
+    }
     this.checkSockets();
   }
 
-  async checkFinancialRole(financial: FinancialRoot, sourceKeys?: SourceKeys, writing = false, recovering = false): Promise<void> {
-    const keys = [...(recovering ? [] : sourceKeys ?? []), FINANCIAL_ROOT];
+  async checkFinancialRole(financial: FinancialRoot, sourceKeys?: SourceKeys, writing = false,
+    recoveryScope?: FinancialRecoveryScope): Promise<void> {
+    const keys = [...(recoveryScope ? [] : sourceKeys ?? []), FINANCIAL_ROOT];
     const operations: Arg[][] = [["EVAL", "return 1", keys.length, ...keys], ["TYPE", FINANCIAL_ROOT], ["PTTL", FINANCIAL_ROOT],
       ["HLEN", FINANCIAL_ROOT], ["HSTRLEN", FINANCIAL_ROOT, "state"], ["HMGET", FINANCIAL_ROOT, "state"],
       ["HPTTL", FINANCIAL_ROOT, "FIELDS", 1, "state"], ["TIME"]];
     if (writing) operations.push(["HSET", FINANCIAL_ROOT, "anchor", financial.anchor], ["WAITAOF", 1, 0, FSYNC_MS]);
     await this.permissions(operations);
-    const denied: Arg[][] = [["DEL", FINANCIAL_ROOT], ["UNLINK", FINANCIAL_ROOT], ["EXPIRE", FINANCIAL_ROOT, 1],
-      ["PEXPIRE", FINANCIAL_ROOT, 1], ["EXPIREAT", FINANCIAL_ROOT, 1], ["PEXPIREAT", FINANCIAL_ROOT, 1],
+    const denied: Arg[][] = [...destructiveKeyCommands(FINANCIAL_ROOT), ...hashExpiryCommands(FINANCIAL_ROOT),
       ["SET", FINANCIAL_ROOT, "probe"], ["MSET", FINANCIAL_ROOT, "probe"], ["HDEL", FINANCIAL_ROOT, "state"],
-      ["RESTORE", FINANCIAL_ROOT, 0, "probe", "REPLACE"], ["RENAME", FINANCIAL_ROOT, FINANCIAL_ROOT],
-      ["RENAMENX", FINANCIAL_ROOT, FINANCIAL_ROOT], ["COPY", FINANCIAL_ROOT, FINANCIAL_ROOT, "REPLACE"],
-      ["MOVE", FINANCIAL_ROOT, 0], ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1],
-      ["PERSIST", FINANCIAL_ROOT], ["HPERSIST", FINANCIAL_ROOT, "FIELDS", 1, "state"],
-      ["HEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"], ["HPEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"],
-      ["HEXPIREAT", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"], ["HPEXPIREAT", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"]];
-    if (!writing) denied.push(["HSET", FINANCIAL_ROOT, "state", "probe"], ["HMSET", FINANCIAL_ROOT, "state", "probe"],
-      ["HSETNX", FINANCIAL_ROOT, "state", "probe"], ["HINCRBY", FINANCIAL_ROOT, "revision", 1],
-      ["HINCRBYFLOAT", FINANCIAL_ROOT, "revision", 1]);
-    if (recovering && sourceKeys) {
-      const [activation, stream, control] = sourceKeys;
-      denied.push(["HSET", activation, "state", "probe"], ["SET", control, "probe"], ["XADD", stream, "*", "data", "probe"],
-        ["XREAD", "STREAMS", stream, "0-0"], ["XREADGROUP", "GROUP", "probe", "probe", "STREAMS", stream, ">"],
-        ["XAUTOCLAIM", stream, "probe", "probe", 1000, "0-0"], ["XACK", stream, "probe", "1-0"]);
-    }
+      ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]];
+    if (!writing) denied.push(...hashWriteCommands(FINANCIAL_ROOT));
+    if (recoveryScope) denied.push(...financialSourceDenials(recoveryScope));
     await this.deniedPermissions(denied);
   }
 
@@ -573,15 +611,18 @@ class DurableOwnershipWriter {
 
   async recoverFinancial(root: FinancialRoot, prior: FinancialSnapshot, next: FinancialState,
     operation: "grant" | "observe" | "capacity" | "project" | "complete",
-    grant: RecoveryGrant, deadline: number): Promise<FinancialReply> {
-    if (!prior.fields || root.schema !== 2) throw new OwnershipUncertain("snapshot");
+    grant: RecoveryGrant, scope: FinancialRecoveryScope, deadline: number): Promise<FinancialReply> {
+    if (!prior.fields || root.schema !== 2 || !grant.proof || scope.keys[0] !== grant.activationRoot)
+      throw new OwnershipUncertain("snapshot");
+    const priorDigest = financialSnapshotDigest(prior);
+    if (operation === "grant" && grant.proof.priorRootDigest !== priorDigest) throw new OwnershipUncertain("journal");
     const keys = [FINANCIAL_ROOT];
     const state = encodeRecord(next);
     const args: Arg[] = [0, root.quota, root.anchor, prior.now, ...prior.fields.slice(2), operation, state, next.revision,
-      grant.ownerId, grant.fence, grant.actionId, grant.approval, grant.journalId, root.schema];
+      grant.ownerId, grant.fence, grant.actionId, grant.approval, grant.journalId, priorDigest, root.schema];
     if (!argumentsFit(keys, args)) return "rejected";
     await this.verify();
-    await this.checkFinancialRole(root, undefined, true, true);
+    await this.checkFinancialRole(root, undefined, true, scope);
     this.checkSockets();
     if (performance.now() >= deadline || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS ||
         conservativeAuthorityTime(prior, prior) >= grant.expiresAtMs) return "rejected";

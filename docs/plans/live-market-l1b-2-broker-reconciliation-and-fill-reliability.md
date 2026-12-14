@@ -229,3 +229,18 @@ The public [Alpaca SDK source](https://github.com/alpacahq/alpaca-py/blob/c3e250
 | Hyperliquid and Alpaca News | [Hyperliquid](../../coreza-backend/src/brokers/hyperliquid/http/operations.ts) and [Alpaca News](../../coreza-backend/src/brokers/alpacaNews/ws/config.ts) provide data paths in the inspected source. They supply no eligible B2 trading route. |
 
 The source review traced manual, scheduled, live, paper, AI/tool, HTTP, owner-registry, fill-worker and backtest paths. Real-account coexistence, broker observation pagination, native protections, settlement on a pre-existing basis, re-enablement of new risk and C1/C2 reporting/ACK integration remain open. No tests, compiler, builds, Redis or broker operations were run.
+
+### PR #1092 targeted verdict follow-up
+
+The corrective implementation follows the [PR #1092 review findings](live-market-l1b-2-pr1092-review-fixes.md) on `dev` at `4d8ba882`.
+
+| Finding | Static result |
+|---|---|
+| H1 | Before reserving a new fence, the authority checks every retained grant against its confirmed independent journal record and checks every unused slot for orphan evidence. The current in-flight reservation is checked separately. Recovery mutations revalidate the journal chain and the exact financial root. |
+| H2 | Version 1 recovery proofs retain the approved root digest and canonical observation inventory within schema 2. The event history records approved observations that changed state and those that evaluated to a no-op. Projection revalidation records current-grant evidence. Completion derives a scoped receipt from the retained batch, terminal evidence, fill obligations and projection. Legacy schema 2 evidence remains inspectable and ineligible for corrected grants or release. |
+| M1 | A terminal observation with feasible missing executions returns a scoped waiting result without advancing revision or recording evaluation. Inconsistent identity, balances, quantity, notional or fees still block settlement. |
+| M2 | The writer qualifies the recovery role against the actual enrolled activation, stream, control key, group and consumer on open and before each recovery write. The Redis 7.4.12 implementation returns ACL denials as bulk strings, and the writer distinguishes those replies from errors and malformed replies. [Redis 7.4.12 ACL source](https://github.com/redis/redis/blob/7.4.12/src/acl.c#L3108) |
+
+The byte, event, grant and work limits are the existing B2 limits. Durable no-op and projection evidence can exhaust them sooner. Grant preflight reserves the evidence envelope and fixed receipt overhead, and incremental writes retain room for the first block. Event-publisher permission qualification remains a separate acceptance item. The existing A3 publisher still expects the denial in the pipeline error field.
+
+Verification was static. No tests, compiler checks, builds, Redis operations, broker calls, or benchmarks were run. Crash/restart behavior, ACL qualification, performance, and provider integration remain open.

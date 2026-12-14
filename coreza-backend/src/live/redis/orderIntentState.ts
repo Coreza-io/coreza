@@ -83,6 +83,7 @@ export type OrderEvidence = RetainedOrder & Readonly<{
   block: FinancialBlock | null;
   target: Extract<RecoveryDurabilityTarget, { kind: "order_intent" }>;
   recovery?: RecoveredOrder;
+  recoveryProof?: "legacy_unqualified" | "version_1";
 }>;
 export const INITIAL_FINANCIAL_STATE: FinancialState = { revision: "1", actions: {}, blocks: {} };
 export const INITIAL_RECOVERY_STATE: FinancialState = { ...INITIAL_FINANCIAL_STATE, recovery: EMPTY_RECOVERY_BOOK };
@@ -388,7 +389,7 @@ export function scopedOrderEvidence(state: FinancialState, scope: FinancialScope
   if (order.unknown) status = "unknown";
   else if (block?.reason === "identity_conflict") status = "conflict";
   return { ...order, status, accountBlock: block?.reason ?? (accountBlock || recoveryBlocked ? "blocked" : null), block,
-    ...(recovery && { recovery }),
+    ...(recovery && { recovery, recoveryProof: state.recovery?.grant?.proof ? "version_1" as const : "legacy_unqualified" as const }),
     target: { kind: "order_intent", actionId: action.actionId, fingerprint,
       request: { version: request.version, digest: request.digest }, attemptId: order.attempt?.attemptId ?? null } };
 }

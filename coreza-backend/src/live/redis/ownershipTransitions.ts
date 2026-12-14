@@ -756,20 +756,30 @@ return {'changed', time, tostring(used)}
 
 export const financialRecoveryScript = common + structuralComparison + financialRoot + `
 -- KEYS: financial root only. ARGV: root parameters and clock, four prior hash
--- slots, operation and candidate, owner/fence, action, approval, journal, schema.
-if #KEYS ~= 1 or #ARGV ~= 17 or financialSchema ~= '2' or not financialRow then return false end
+-- slots, operation and candidate, owner/fence, action, approval, journal, prior digest, schema.
+if #KEYS ~= 1 or #ARGV ~= 18 or financialSchema ~= '2' or not financialRow then return false end
 local sample = tonumber(ARGV[4])
 if not positive(ARGV[4], 16, '9007199254740991') or now < sample then return false end
 if now - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
 for i = 3, 6 do if financialRow[i] ~= ARGV[2+i] then return 'conflict' end end
 local op, nextBytes, revision, owner, fence, id, approval, journal = unpack(ARGV, 9, 16)
-if not digest(id) or not digest(approval) or #owner ~= 36 or #journal ~= 36 or #nextBytes < 1 or
+if not digest(id) or not digest(approval) or not digest(ARGV[17]) or #owner ~= 36 or #journal ~= 36 or #nextBytes < 1 or
     #nextBytes > financialQuota or revision ~= increment(financialRow[4]) then return false end
 local before, next = cjson.decode(financialRow[3]), cjson.decode(nextBytes)
 if next.revision ~= revision or not same(before.actions, next.actions) or not same(before.blocks, next.blocks) then return false end
 local old, book, order = before.recovery, next.recovery, before.actions[id]
 if not order or not book or #book.events ~= #old.events + 1 or #book.events > ${MAX_RECOVERY_EVENTS} then return false end
-for i, event in ipairs(old.events) do if not same(event, book.events[i]) then return false end end
+local evaluated, projections = {}, {}
+for i, event in ipairs(old.events) do
+  if not same(event, book.events[i]) then return false end
+  if event.kind == 'grant' then
+    evaluated, projections = {}, {}
+  elseif event.kind == 'observe' and event.digest then
+    evaluated[event.digest] = event.observation
+  elseif event.kind == 'project' then
+    projections[event.head .. event.digest] = true
+  end
+end
 for action, view in pairs(old.orders) do
   if action ~= id and not same(view, book.orders[action]) then return false end
 end
@@ -779,12 +789,33 @@ if not grant or not view or view.accountKey ~= order.accountKey or grant.actionI
     grant.accountKey ~= order.accountKey or grant.activationRoot ~= order.activationRoot or
     grant.attemptId ~= (order.attempt ~= cjson.null and order.attempt.attemptId or cjson.null) or
     tostring(grant.fence) ~= fence or grant.approval ~= approval or grant.journalId ~= journal or event.kind ~= op then return false end
+local function width(value)
+  if type(value) ~= 'table' then return -1 end
+  local n = 0
+  for _ in pairs(value) do n = n + 1 end
+  return n
+end
+if width(next) ~= 4 or width(book) ~= 3 or width(grant) ~= 12 or
+    width(book.orders) < 1 or width(book.orders) > ${MAX_SETTLED_ORDERS} then return false end
+local proof = grant.proof
+if width(proof) ~= 3 or proof.version ~= 1 or not digest(proof.priorRootDigest) then return false end
+local approved = proof.approval
+if width(approved) ~= 6 or approved.actionId ~= id or approved.attemptId ~= grant.attemptId or
+    approved.generation ~= grant.generation or not digest(approved.operatorEvidence) or not digest(approved.oldSenderIsolated) or
+    type(approved.observations) ~= 'table' or width(approved.observations) ~= #approved.observations or
+    #approved.observations > ${MAX_RECOVERY_EVENTS} then return false end
+local allowed = {}
+for _, evidence in ipairs(approved.observations) do
+  if not digest(evidence) or allowed[evidence] then return false end
+  allowed[evidence] = true
+end
 if op == 'grant' then
   local previousFence = old.grant ~= cjson.null and old.grant.fence or 0
   if not hasRecoveryCapacity(before, id) then return 'rejected' end
-  if not same(event.grant, grant) or grant.fence ~= previousFence + 1 or grant.fence > ${MAX_RECOVERY_GRANTS} or
+  if width(event) ~= 2 or not same(event.grant, grant) or proof.priorRootDigest ~= ARGV[17] or
+      grant.fence ~= previousFence + 1 or grant.fence > ${MAX_RECOVERY_GRANTS} or
       grant.openedAtMs ~= sample or grant.expiresAtMs ~= sample + ${RECOVERY_LEASE_MS} or
-      (old.grant ~= cjson.null and sample < old.grant.expiresAtMs) or
+      (old.grant ~= cjson.null and (not old.grant.proof or sample < old.grant.expiresAtMs)) or
       (old.orders[id] and not same(old.orders[id], view)) then return false end
 else
   if not same(grant, old.grant) or event.actionId ~= id or event.at ~= sample or not old.orders[id] or
@@ -794,28 +825,42 @@ else
   -- Restore each allowed field only on the decoded candidate for comparison.
   -- The final HSET uses the original, untouched nextBytes.
   if op == 'capacity' then
-    if view.block.reason ~= 'fill_capacity' or not digest(event.evidence) or
+    if width(event) ~= 4 or view.block.reason ~= 'fill_capacity' or not allowed[event.evidence] or
         view.block.evidence ~= event.evidence then return false end
     view.block = cjson.null
     if not same(beforeView, view) then return false end
   elseif op == 'project' then
-    if beforeView.projection ~= cjson.null or #beforeView.fills < 1 or
+    if width(event) ~= 5 or not digest(event.digest) or not digest(event.head) or
+        projections[event.head .. event.digest] or #beforeView.fills < 1 or
+        (beforeView.projection ~= cjson.null and not same(beforeView.projection, view.projection)) or
         view.projection.digest ~= event.digest or view.projection.head ~= event.head then return false end
     view.projection = beforeView.projection
     if not same(beforeView, view) then return false end
   elseif op == 'complete' then
+    local receipt, projection = event.receipt, beforeView.projection
+    if width(event) ~= 4 or width(receipt) ~= 5 or receipt.version ~= 1 or not digest(receipt.digest) or
+        not same(view.completion, receipt) or not allowed[receipt.terminal] then return false end
     if beforeView.released or not view.released or #view.remaining ~= 0 or beforeView.terminal == cjson.null or
-        (#beforeView.fills > 0 and beforeView.projection == cjson.null) then return false end
-    view.released, view.remaining = beforeView.released, beforeView.remaining
+        not same(evaluated[receipt.terminal], beforeView.terminal) then return false end
+    for evidence in pairs(allowed) do if not evaluated[evidence] then return false end end
+    for evidence in pairs(evaluated) do if not allowed[evidence] then return false end end
+    local lastFill = beforeView.fills[#beforeView.fills]
+    if lastFill then
+      if projection == cjson.null or not same(projection, receipt.projection) or
+          not projections[projection.head .. projection.digest] or receipt.fillHead ~= lastFill.obligation then return false end
+    elseif receipt.fillHead ~= cjson.null or receipt.projection ~= cjson.null or projection ~= cjson.null then return false end
+    view.released, view.remaining, view.completion = beforeView.released, beforeView.remaining, beforeView.completion
     if not same(beforeView, view) then return false end
   else
-    if view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
+    if width(event) ~= 5 or not allowed[event.digest] or evaluated[event.digest] or type(event.observation) ~= 'table' or
+        not same(view.completion, beforeView.completion) or
+        view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
         (beforeView.nativeOrderId ~= cjson.null and beforeView.nativeOrderId ~= view.nativeOrderId) then return false end
     for i, fill in ipairs(beforeView.fills) do if not same(fill, view.fills[i]) then return false end end
     if view.block ~= cjson.null then
       view.block = cjson.null
       if not same(beforeView, view) then return false end
-    elseif beforeView.released then return false end
+    elseif beforeView.released and not same(beforeView, view) then return false end
   end
 end
 local final = clock()

@@ -169,7 +169,8 @@ export function requiredWarmupBars(
   }
 }
 
-type FlushOutcome = "empty" | "success" | "error";
+type FlushOutcome = "empty" | "success" | "pending" | "error";
+type ImmediateWriteOutcome = "confirmed" | "pending" | "superseded";
 
 export class IndicatorStateManager {
   get dirtyCount(): number { return this.dirtyKeys.size; }
@@ -229,24 +230,30 @@ export class IndicatorStateManager {
     return state?.version === STATE_VERSION ? state : null;
   }
 
-  async setState(key: string, state: IndicatorState): Promise<void> {
+  /** Reports the captured generation at its Redis confirmation boundary. */
+  async setState(key: string, state: IndicatorState): Promise<ImmediateWriteOutcome> {
     this.l1Cache.set(key, state);
     const generation = this.markDirty(key);
     const startedAt = this.measureLive ? timingNow() : 0;
     let outcome = "error";
     try {
       const json = JSON.stringify(state);
-      const written = await this.sequenceRedis(async () => {
-        if (this.dirtyKeys.get(key) !== generation) return false;
+      if (typeof json !== "string") throw new Error("Indicator state is not serializable");
+      const written = await this.sequenceRedis<ImmediateWriteOutcome>(async () => {
+        const before = this.dirtyKeys.get(key);
+        if (before !== generation) return before ? "pending" : "superseded";
         const redis = getRedisCache();
         const reply = this.ttlSeconds && this.ttlSeconds > 0
           ? await redis.set(key, json, "EX", this.ttlSeconds)
           : await redis.set(key, json);
         if (reply !== "OK") throw new Error("Indicator state write was not confirmed");
-        this.confirmWrite(key, generation);
-        return true;
+        const after = this.dirtyKeys.get(key);
+        if (after !== generation) return after ? "pending" : "superseded";
+        this.dirtyKeys.delete(key);
+        return "confirmed";
       });
-      outcome = written ? "success" : "skipped";
+      outcome = written === "confirmed" ? "success" : written === "superseded" ? "skipped" : written;
+      return written;
     } finally {
       if (this.measureLive) observeStage("indicator_immediate_write", startedAt, outcome);
     }
@@ -261,34 +268,41 @@ export class IndicatorStateManager {
     const dirtyCount = this.dirtyKeys.size;
     if (this.measureLive) observeLive(liveIndicatorDirtyKeys, {}, dirtyCount);
     const captured: { key: string; generation: symbol; json: string }[] = [];
+    const unserialized: [string, symbol][] = [];
     const serializationStartedAt = this.measureLive ? timingNow() : 0;
     // Capture before queueing so this flush cannot move a newer value ahead of a deletion.
     for (const [key, generation] of this.dirtyKeys) {
       const state = this.l1Cache.get(key);
-      if (!state) continue;
       try {
-        const json = JSON.stringify(state);
-        if (typeof json === "string") captured.push({ key, generation, json });
+        const json = state && JSON.stringify(state);
+        if (typeof json === "string") {
+          captured.push({ key, generation, json });
+          continue;
+        }
       } catch {
         // Retain this generation and flush the other keys.
       }
+      unserialized.push([key, generation]);
     }
-    const serializationFailed = captured.length !== dirtyCount;
     if (this.measureLive && dirtyCount) {
-      observeStage("indicator_serialize", serializationStartedAt, serializationFailed ? "error" : "success");
+      observeStage("indicator_serialize", serializationStartedAt, unserialized.length ? "error" : "success");
     }
     return this.sequenceRedis(async () => {
       const batch = captured.filter(({ key, generation }) => this.dirtyKeys.get(key) === generation);
-      this.lastFlushOutcome = serializationFailed || batch.length > 0 ? "error" : "empty";
-      if (!batch.length) return this.lastFlushOutcome;
-      const pipeline = getRedisCache().pipeline();
-      for (const { key, json } of batch) {
-        if (this.ttlSeconds && this.ttlSeconds > 0) pipeline.set(key, json, "EX", this.ttlSeconds);
-        else pipeline.set(key, json);
+      const serializationFailed = unserialized.some(([key, generation]) => this.dirtyKeys.get(key) === generation);
+      if (!batch.length) {
+        this.lastFlushOutcome = serializationFailed ? "error" : this.dirtyKeys.size ? "pending" : "empty";
+        return this.lastFlushOutcome;
       }
 
+      this.lastFlushOutcome = "error";
       const flushStartedAt = this.measureLive ? timingNow() : 0;
       try {
+        const pipeline = getRedisCache().pipeline();
+        for (const { key, json } of batch) {
+          if (this.ttlSeconds && this.ttlSeconds > 0) pipeline.set(key, json, "EX", this.ttlSeconds);
+          else pipeline.set(key, json);
+        }
         const replies = await pipeline.exec();
         const results = replies?.length === batch.length ? replies : null;
         let complete = !serializationFailed && results !== null;
@@ -297,9 +311,12 @@ export class IndicatorStateManager {
           if (reply?.length === 2 && reply[0] === null && reply[1] === "OK") this.confirmWrite(key, generation);
           else complete = false;
         }
-        this.lastFlushOutcome = complete ? "success" : "error";
+        this.lastFlushOutcome = complete ? (this.dirtyKeys.size ? "pending" : "success") : "error";
         if (this.measureLive && !complete) countLive("indicator_pipeline", "command_error");
         return this.lastFlushOutcome;
+      } catch {
+        if (this.measureLive) countLive("indicator_pipeline", "transport_error");
+        return "error";
       } finally {
         if (this.measureLive) observeStage("indicator_redis_write", flushStartedAt, this.lastFlushOutcome);
       }

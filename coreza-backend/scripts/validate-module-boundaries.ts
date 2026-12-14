@@ -1,8 +1,11 @@
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, relative } from 'path';
+import { preProcessFile } from 'typescript';
 
 const repoRoot = process.cwd();
 const srcRoot = join(repoRoot, 'src');
+const ownershipAuthorityPath = join(srcRoot, 'live', 'redis', 'redisOwnershipAuthority.ts');
+const durableWriterImport = /(?:^|\/)durableOwnershipWriter(?:\.[cm]?[jt]s)?$/;
 
 const requiredPaths = [
   'src/nodes/logic/comparator.ts',
@@ -134,6 +137,12 @@ for (const filePath of walk(srcRoot)) {
       errors.push(
         `Forbidden legacy import reference in ${relative(repoRoot, filePath)} matching ${pattern}`,
       );
+    }
+  }
+  if (filePath !== ownershipAuthorityPath) {
+    const { importedFiles } = preProcessFile(content, true, true);
+    if (importedFiles.some(({ fileName }) => durableWriterImport.test(fileName))) {
+      errors.push(`Direct durable ownership writer import in ${relative(repoRoot, filePath)}. Use the approved ownership authority.`);
     }
   }
 }

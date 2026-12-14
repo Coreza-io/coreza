@@ -119,3 +119,16 @@ When verification authorized, use owned approved isolated authenticated Redis >=
 - **R3/R4.** D1/D2 and A2.5/A2.6 still require real isolated Redis acceptance for enrollment, stream lifecycle and ACLs, concurrency and recovery, corrupted evidence, and permit behavior. F3/F4 need matched measurements and F6 covers the missing fixtures. Q1 remains required before active integration. This follow-up used source and diff review only. No tests, compiler checks, builds, Redis operations, or benchmarks ran.
 
 [Final follow-up scope and acceptance](live-market-l1a-2-4-admission-final-followup.md)
+
+### A2.5/A2.6 fixture and verification status
+
+The first F6 fixture is staged for review at `coreza-backend/tests/live/fixtures/redisAuthorityIntegration.ts`. It uses the public authority with a disposable authenticated Linux Redis process, independent enrollment, and a separate ownership contender. It includes assertions for first admission, exact and timing-variant duplicates, conflicting and later candidates, stale revision, permit copy and reuse, blocked drain and release, retained evidence after an owned Redis crash and restart, and recovery-only takeover. The backend module-boundary validator now flags direct imports of the internal writer from other backend source modules.
+
+The fixture is an explicit `tsx` entry point outside ordinary Jest discovery. A future authorized run can invoke it from `coreza-backend` with an approved binary and its independently supplied SHA-256, or with an approved artifact manifest and its digest:
+
+```sh
+./node_modules/.bin/tsx tests/live/fixtures/redisAuthorityIntegration.ts --run <unused-loopback-port> <approved-redis-server> <sha256>
+./node_modules/.bin/tsx tests/live/fixtures/redisAuthorityIntegration.ts --run <unused-loopback-port> --manifest <approved-manifest> <sha256>
+```
+
+This pass reviewed source only. The new fixture and validator remain unrun. F6 is partial until the full matrix is implemented and accepted, including bootstrap races and reservation faults, lost replies and interrupted or failed fsync, corruption, concurrent admission, lease timing and queued permit races. F3/F4 remain open pending matched stage and physical-capacity measurements. D1/D2, combined A2.5/A2.6 acceptance, and intended-deployment Q1 remain open. [Integration and optimization plan](https://github.com/Coreza-io/coreza/blob/fdf08a08190e0b00a1553751255c0dbb14499db3/docs/plans/live-market-l1a-2-5-6-redis-integration-and-optimization.md)

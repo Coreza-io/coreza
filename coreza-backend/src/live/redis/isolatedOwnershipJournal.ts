@@ -9,6 +9,7 @@ import { activationRootKey, type BootstrapRegistrationEvidence } from "./activat
 import { readInitialCheckpointBinding } from "./inlineRecords";
 import { MAX_BYTES, MAX_CONSUMERS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
 import { ROOT_LIMIT, RECOVERY_RESERVE } from "./ownershipTransitions";
+import { FINANCIAL_ROOT, snapshotFinancialEnrollment, type FinancialEnrollment } from "./orderIntentState";
 
 type AdmissionRegistration = OrderedEnrollment | Readonly<{
   kind: "exclusive_synthetic_v1";
@@ -23,6 +24,7 @@ export type IsolatedOwnershipManifest = Readonly<{
   authorityBudgetBytes: number;
   tenantBudgetBytes: number;
   scopes: readonly Readonly<{ evidence: BootstrapRegistrationEvidence; quotaBytes: number; admission?: AdmissionRegistration }>[];
+  financial?: FinancialEnrollment;
 }>;
 
 export type RegisteredScope = Readonly<{
@@ -32,7 +34,7 @@ export type RegisteredScope = Readonly<{
   admission?: AdmissionRegistration;
 }>;
 
-type JournalSlot = "source" | "producer" | "publisher" | "reader";
+type JournalSlot = "source" | "producer" | "publisher" | "reader" | "financial";
 type Attempt = { id: string; bootstrapSha256: string };
 export type JournalState =
   | { kind: "fresh" }
@@ -114,13 +116,28 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
       throw new Error("Isolated admission requires an exclusive stream");
     }
   }
+  const financial = input.financial === undefined ? undefined : snapshotFinancialEnrollment(input.financial, scopes);
+  if (financial) {
+    const participants = new Set<string>();
+    for (const { activationRoot } of financial.allocations) {
+      const scope = scopes.get(activationRoot)!;
+      if (scope.admission?.kind !== "ordered_synthetic_v1") throw new Error("Financial enrollment requires ordered admission");
+      participants.add(scope.evidence.source.provenance.activation.tenantId);
+    }
+    if (allocated + financial.quotaBytes > input.authorityBudgetBytes ||
+        [...participants].some((tenant) => tenants.get(tenant)! + financial.quotaBytes > input.tenantBudgetBytes) ||
+        [...scopes.values()].some(({ evidence }) => evidence.source.provenance.streamKey === FINANCIAL_ROOT)) {
+      throw new Error("Isolated financial allocation exceeds manifest");
+    }
+  }
   const bytes = Buffer.from(JSON.stringify({
     journalId: input.journalId, authorityEpoch: input.authorityEpoch, database: input.database,
     authorityBudgetBytes: input.authorityBudgetBytes, tenantBudgetBytes: input.tenantBudgetBytes,
     scopes: [...scopes.values()].sort((a, b) => a.root < b.root ? -1 : a.root > b.root ? 1 : 0),
+    ...(financial && { financial }),
   }));
   if (bytes.length > MAX_MANIFEST_BYTES) throw new Error("Isolated ownership manifest too large");
-  return { bytes, scopes };
+  return { bytes, scopes, financial };
 }
 
 function isMissing(error: unknown): boolean {
@@ -205,16 +222,16 @@ export class IsolatedOwnershipJournal {
 
   private constructor(private readonly directory: string, private readonly bytes: Buffer,
     private readonly scopes: Map<string, RegisteredScope>, readonly identity: string,
-    readonly manifestSha256: string) {}
+    readonly manifestSha256: string, readonly financial: FinancialEnrollment | undefined) {}
 
   static async open(directory: string, manifest: IsolatedOwnershipManifest,
     expectedDigest: string): Promise<IsolatedOwnershipJournal> {
-    const { bytes, scopes } = snapshotManifest(manifest);
+    const { bytes, scopes, financial } = snapshotManifest(manifest);
     if (!digestPattern.test(expectedDigest) || sha256(bytes) !== expectedDigest) {
       throw new Error("Unapproved isolated journal manifest");
     }
     const identity = await IsolatedOwnershipJournal.directoryIdentity(directory);
-    const journal = new IsolatedOwnershipJournal(directory, bytes, scopes, identity, expectedDigest);
+    const journal = new IsolatedOwnershipJournal(directory, bytes, scopes, identity, expectedDigest, financial);
     const enrolled = await journal.openEnrollment();
     await enrolled.close();
     return journal;
@@ -255,6 +272,15 @@ export class IsolatedOwnershipJournal {
     return [...this.scopes.keys()];
   }
 
+  scopeByRoot(root: string): RegisteredScope | undefined {
+    return this.scopes.get(root);
+  }
+
+  get financialJournalScope(): RegisteredScope | undefined {
+    const first = this.financial?.allocations[0];
+    return first && this.scopes.get(first.activationRoot);
+  }
+
   private paths(scope: RegisteredScope, slot?: JournalSlot) {
     const name = sha256(scope.root) + (slot ? "." + slot : "");
     return {
@@ -271,7 +297,8 @@ export class IsolatedOwnershipJournal {
   }
 
   async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
-    if (this.scopes.get(scope.root) !== scope || (slot && scope.admission?.kind !== "ordered_synthetic_v1")) throw new Error("Unenrolled ownership scope");
+    if (this.scopes.get(scope.root) !== scope || (slot && scope.admission?.kind !== "ordered_synthetic_v1") ||
+        (slot === "financial" && scope !== this.financialJournalScope)) throw new Error("Unenrolled ownership scope");
     const dir = await this.openEnrollment();
     let attempt: Buffer | null;
     let confirmed: Buffer | null;

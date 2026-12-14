@@ -1,0 +1,351 @@
+import { isDeepStrictEqual } from "node:util";
+import { decimal } from "../../portfolio/decimal";
+import { deriveEventIdentity, hasExactFields, isCanonicalUuid, parseRedisEntryId, readIdentityList } from "../eventIdentity";
+import type {
+  ActionId, ActionIdentity, ActivationRevision, DispatchAttempt, Fence, OrderIntent, OrderReservation,
+  PhysicalBrokerAccount, RecoveryDurabilityTarget, RedisEntryId, Sha256Digest, SourceBinding,
+} from "../eventLedger";
+import {
+  deriveOrderAction, isOrderAlias, isOrderDigest, MAX_ORDER_REQUEST_BYTES, orderAccountKey, orderAmount,
+  orderDigest, readOrderAccount, readOrderSlot, resolveOrderRequest, type OrderSlot, type ResolvedOrder,
+} from "../orderIdentity";
+import { sameSourceBinding } from "../protectedDelivery";
+import { incrementOwnershipCounter } from "./activationState";
+import { decodeRecord, encodeRecord } from "./recordBytes";
+
+// One domain per independently approved standalone target/DB, even across journals and epochs.
+export const FINANCIAL_ROOT = "coreza:live:v1:isolated-financial-domain";
+export const FINANCIAL_LIMIT = 256 * 1024;
+export const FINANCIAL_RECOVERY_RESERVE = 16 * 1024;
+export const MAX_FINANCIAL_ACTIONS = 12;
+const MAX_ACTION_BYTES = 16 * 1024;
+const MIN_QUOTA = MAX_FINANCIAL_ACTIONS * MAX_ACTION_BYTES + FINANCIAL_RECOVERY_RESERVE + 2048;
+
+type AccountBalance = Readonly<{ asset: string; total: string; external: string; spendable: string }>;
+type AssetQuantity = Readonly<{ asset: string; quantity: string }>;
+type Instrument = Readonly<{
+  instrument: string; venue: string; base: string; quote: string;
+  quantityScale: number; priceScale: number; quoteFeeCap: string;
+}>;
+type Account = Readonly<{
+  account: PhysicalBrokerAccount;
+  readiness: "reconciled";
+  coexistence: "single_tenant" | "approved_shared_synthetic";
+  routes: readonly Readonly<{ route: string; version: string }>[];
+  balances: readonly AccountBalance[];
+  instruments: readonly Instrument[];
+}>;
+type Allocation = Readonly<{
+  activationRoot: string;
+  accountKey: string;
+  owned: readonly AssetQuantity[];
+  slots: readonly OrderSlot[];
+}>;
+export type FinancialEnrollment = Readonly<{
+  version: 1;
+  domainId: string;
+  quotaBytes: number;
+  initialEvidence: Sha256Digest;
+  reconciliationGeneration: string;
+  isolation: "exclusive_synthetic";
+  accounts: readonly Account[];
+  allocations: readonly Allocation[];
+}>;
+export type FinancialScope = Readonly<{ root: string; evidence: Readonly<{ source: SourceBinding }> }>;
+type RegisteredAllocation = Allocation & Readonly<{ scope: FinancialScope; account: Account }>;
+type RetainedAttempt = DispatchAttempt & Readonly<{ revision: ActivationRevision; authorizedAtMs: number }>;
+type FinancialBlock = Readonly<{
+  actionId: ActionId;
+  reason: "identity_conflict" | "unknown_effect";
+  evidence: Sha256Digest;
+  recordedAtMs: number;
+}>;
+export type RetainedOrder = Readonly<{
+  activationRoot: string;
+  accountKey: string;
+  entryId: RedisEntryId;
+  preparedAtMs: number;
+  intent: OrderIntent;
+  attempt: RetainedAttempt | null;
+  unknown: Readonly<{ evidence: Sha256Digest; recordedAtMs: number }> | null;
+}>;
+export type FinancialState = Readonly<{
+  revision: string;
+  actions: Readonly<Record<string, RetainedOrder>>;
+  blocks: Readonly<Record<string, FinancialBlock>>;
+}>;
+export type OrderEvidence = RetainedOrder & Readonly<{
+  status: "prepared" | "dispatch_authorized" | "unknown" | "conflict";
+  accountBlock: FinancialBlock["reason"] | "blocked" | null;
+  block: FinancialBlock | null;
+  target: Extract<RecoveryDurabilityTarget, { kind: "order_intent" }>;
+}>;
+export const INITIAL_FINANCIAL_STATE: FinancialState = { revision: "1", actions: {}, blocks: {} };
+
+function requireFinancial(condition: unknown): asserts condition {
+  if (!condition) throw new TypeError("Invalid isolated financial evidence");
+}
+
+function list(value: unknown, max: number, min = 1): unknown[] {
+  const items = readIdentityList(value);
+  requireFinancial(items.length >= min && items.length <= max);
+  return items;
+}
+
+function unique<T>(entries: readonly T[], key: (item: T) => string): void {
+  requireFinancial(new Set(entries.map(key)).size === entries.length);
+}
+
+function scale(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 18;
+}
+
+export function snapshotFinancialEnrollment(value: unknown, scopes: ReadonlyMap<string, FinancialScope>): FinancialEnrollment {
+  requireFinancial(hasExactFields(value, [
+    "version", "domainId", "quotaBytes", "initialEvidence", "reconciliationGeneration", "isolation", "accounts", "allocations",
+  ]));
+  const { domainId, quotaBytes, initialEvidence, reconciliationGeneration } = value;
+  requireFinancial(value.version === 1 && isCanonicalUuid(domainId) && typeof quotaBytes === "number" &&
+    Number.isSafeInteger(quotaBytes) && quotaBytes >= MIN_QUOTA && quotaBytes <= FINANCIAL_LIMIT &&
+    isOrderDigest(initialEvidence) && isCanonicalUuid(reconciliationGeneration) && value.isolation === "exclusive_synthetic");
+  const accounts = list(value.accounts, 2).map((entry) => {
+    requireFinancial(hasExactFields(entry, ["account", "readiness", "coexistence", "routes", "balances", "instruments"]) &&
+      entry.readiness === "reconciled" && (entry.coexistence === "single_tenant" || entry.coexistence === "approved_shared_synthetic"));
+    const account = readOrderAccount(entry.account);
+    requireFinancial(account.broker === "synthetic" && account.environment === "isolated");
+    const routes = list(entry.routes, 4).map((routeEntry) => {
+      requireFinancial(hasExactFields(routeEntry, ["route", "version"]) &&
+        isOrderAlias(routeEntry.route) && isOrderAlias(routeEntry.version));
+      return { route: routeEntry.route, version: routeEntry.version };
+    });
+    const balances = list(entry.balances, 16).map((raw) => {
+      requireFinancial(hasExactFields(raw, ["asset", "total", "external", "spendable"]) && isOrderAlias(raw.asset));
+      const total = orderAmount(raw.total, true), external = orderAmount(raw.external, true);
+      const spendable = orderAmount(raw.spendable, true);
+      requireFinancial(decimal(total).sub(external).compare(spendable) >= 0);
+      return { asset: raw.asset, total, external, spendable };
+    });
+    unique(balances, ({ asset }) => asset);
+    const instruments = list(entry.instruments, 4).map((raw) => {
+      requireFinancial(hasExactFields(raw, ["instrument", "venue", "base", "quote", "quantityScale", "priceScale", "quoteFeeCap"]) &&
+        isOrderAlias(raw.instrument) && isOrderAlias(raw.venue) && isOrderAlias(raw.base) && isOrderAlias(raw.quote) &&
+        raw.base !== raw.quote && scale(raw.quantityScale) && scale(raw.priceScale) &&
+        balances.some(({ asset }) => asset === raw.base) && balances.some(({ asset }) => asset === raw.quote));
+      return { instrument: raw.instrument, venue: raw.venue, base: raw.base, quote: raw.quote,
+        quantityScale: raw.quantityScale, priceScale: raw.priceScale, quoteFeeCap: orderAmount(raw.quoteFeeCap, true) };
+    });
+    unique(instruments, ({ instrument }) => instrument);
+    return { account, readiness: entry.readiness, coexistence: entry.coexistence, routes, balances, instruments } satisfies Account;
+  });
+  unique(accounts, ({ account }) => orderAccountKey(account));
+  unique(accounts.flatMap(({ routes }) => routes), ({ route, version }) => JSON.stringify([route, version]));
+  const allocations = list(value.allocations, 4).map((entry) => {
+    requireFinancial(hasExactFields(entry, ["activationRoot", "accountKey", "owned", "slots"]) &&
+      typeof entry.activationRoot === "string" && isOrderDigest(entry.accountKey));
+    const account = accounts.find(({ account }) => orderAccountKey(account) === entry.accountKey);
+    requireFinancial(scopes.has(entry.activationRoot) && account);
+    const owned = list(entry.owned, 16).map((raw) => {
+      requireFinancial(hasExactFields(raw, ["asset", "quantity"]) && isOrderAlias(raw.asset) &&
+        account.balances.some(({ asset }) => asset === raw.asset));
+      return { asset: raw.asset, quantity: orderAmount(raw.quantity, true) };
+    });
+    const slots = list(entry.slots, 8).map(readOrderSlot);
+    unique(owned, ({ asset }) => asset);
+    unique(slots, (slot) => JSON.stringify(slot));
+    return { activationRoot: entry.activationRoot, accountKey: entry.accountKey, owned, slots };
+  });
+  unique(allocations, ({ activationRoot }) => activationRoot);
+  unique(allocations, ({ activationRoot, accountKey }) => {
+    const { tenantId, workflowId } = scopes.get(activationRoot)!.evidence.source.provenance.activation;
+    return JSON.stringify([accountKey, tenantId, workflowId]);
+  });
+  for (const { account, balances, coexistence } of accounts) {
+    const participants = allocations.filter(({ accountKey }) => accountKey === orderAccountKey(account));
+    const tenants = new Set(participants.map(({ activationRoot }) =>
+      scopes.get(activationRoot)!.evidence.source.provenance.activation.tenantId));
+    requireFinancial(participants.length > 0 && (tenants.size === 1 || coexistence === "approved_shared_synthetic"));
+    for (const { asset, total } of balances) {
+      const allocated = participants.reduce((sum, { owned }) => sum.add(quantity(owned, asset)), decimal("0"));
+      requireFinancial(allocated.compare(total) <= 0);
+    }
+  }
+  return { version: 1, domainId, quotaBytes, initialEvidence, reconciliationGeneration, isolation: "exclusive_synthetic",
+    accounts, allocations };
+}
+
+export function financialAllocation(enrollment: FinancialEnrollment, scope: FinancialScope): RegisteredAllocation | undefined {
+  const allocation = enrollment.allocations.find(({ activationRoot }) => activationRoot === scope.root);
+  const account = allocation && enrollment.accounts.find(({ account }) => orderAccountKey(account) === allocation.accountKey);
+  return allocation && account ? { ...allocation, scope, account } : undefined;
+}
+
+export function approvedOrderAction(allocation: RegisteredAllocation, eventId: ActionIdentity["eventId"], slot: OrderSlot): ActionIdentity | null {
+  return allocation.slots.some((approved) => isDeepStrictEqual(slot, approved)) ? deriveOrderAction(eventId, slot) : null;
+}
+
+function quantity(assets: readonly AssetQuantity[], asset: string): string {
+  return assets.find((item) => item.asset === asset)?.quantity ?? "0";
+}
+
+function onScale(amount: string, digits: number): boolean {
+  return (amount.split(".")[1]?.length ?? 0) <= digits;
+}
+
+export function orderIntent(allocation: RegisteredAllocation, action: ActionIdentity, resolved: ResolvedOrder): OrderIntent | null {
+  const { request, artifact, fingerprint } = resolved;
+  const { account, routes, instruments } = allocation.account;
+  const instrument = instruments.find(({ instrument, venue }) => instrument === request.instrument && venue === request.venue);
+  if (orderAccountKey(request.account) !== allocation.accountKey ||
+      !routes.some(({ route, version }) => route === request.route && version === request.routeVersion) ||
+      !instrument || request.operation !== "submit" || request.segment !== "spot" || request.orderType !== "limit" ||
+      request.quantityKind !== "absolute" || request.requestedQuantity !== request.quantity || request.timeInForce !== "gtc" ||
+      request.feeCap !== instrument.quoteFeeCap || !onScale(request.quantity, instrument.quantityScale) ||
+      !onScale(request.limitPrice, instrument.priceScale)) return null;
+  const { base, quote } = instrument;
+  const debit = (asset: string, amount: string) => ({ asset, quantity: amount as OrderReservation["debits"][number]["quantity"] });
+  const debits = request.side === "buy"
+    ? [debit(quote, decimal(request.quantity).mul(request.limitPrice).add(request.feeCap).toString())]
+    : [debit(base, request.quantity), ...(request.feeCap === "0" ? [] : [debit(quote, request.feeCap)])];
+  const { tenantId, workflowId } = allocation.scope.evidence.source.provenance.activation;
+  return { action, account, operation: "submit", fingerprint, request: artifact, clientOrderId: "synthetic-" + action.actionId,
+    reservation: { reservationId: action.actionId, allocation: { tenantId, workflowId }, debits } };
+}
+
+export function accountHasAttempt(state: FinancialState, accountKey: string): boolean {
+  return Object.values(state.actions).some((order) => order.accountKey === accountKey && order.attempt !== null);
+}
+
+export function fitsReservation(state: FinancialState, allocation: RegisteredAllocation, intent: OrderIntent): boolean {
+  const sameAccount = Object.values(state.actions).filter(({ accountKey }) => accountKey === allocation.accountKey);
+  return intent.reservation.debits.every(({ asset, quantity: debit }) => {
+    const balance = allocation.account.balances.find((balance) => balance.asset === asset);
+    if (!balance) return false;
+    let physicalRemaining = decimal(balance.spendable), ownedRemaining = decimal(quantity(allocation.owned, asset));
+    for (const order of sameAccount) {
+      const reserved = quantity(order.intent.reservation.debits, asset);
+      physicalRemaining = physicalRemaining.sub(reserved);
+      if (order.activationRoot === allocation.activationRoot) ownedRemaining = ownedRemaining.sub(reserved);
+    }
+    return physicalRemaining.compare(debit) >= 0 && ownedRemaining.compare(debit) >= 0;
+  });
+}
+
+export function attemptId(actionId: ActionId): string {
+  return orderDigest("coreza.live.order.attempt.v1/" + actionId);
+}
+
+export function isFinancialCounter(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 32 && /^[1-9]/.test(value) && !/[^0-9]/.test(value);
+}
+
+function authorityTime(value: unknown, max: number, min = 1): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function readOrder(value: unknown, key: string, allocation: RegisteredAllocation, maxTime: number): RetainedOrder {
+  requireFinancial(hasExactFields(value, ["activationRoot", "accountKey", "entryId", "preparedAtMs", "intent", "attempt", "unknown"]) &&
+    value.activationRoot === allocation.activationRoot && value.accountKey === allocation.accountKey &&
+    authorityTime(value.preparedAtMs, maxTime));
+  const { intent, preparedAtMs, unknown } = value;
+  const entryId = parseRedisEntryId(value.entryId);
+  requireFinancial(entryId && hasExactFields(intent, ["action", "account", "operation", "fingerprint", "request", "clientOrderId", "reservation"]) &&
+    hasExactFields(intent.action, ["version", "actionId", "eventId", "nodeId", "invocationPath", "effectSlot"]));
+  const { nodeId, invocationPath, effectSlot } = intent.action;
+  const source = allocation.scope.evidence.source;
+  const { eventId } = deriveEventIdentity(source.provenance, entryId);
+  const action = approvedOrderAction(allocation, eventId, readOrderSlot({ nodeId, invocationPath, effectSlot }));
+  requireFinancial(action && action.actionId === key);
+  const artifact = intent.request;
+  requireFinancial(hasExactFields(artifact, ["kind", "version", "byteLength", "digest", "base64"]) && typeof artifact.base64 === "string" &&
+    artifact.base64.length <= 4 * Math.ceil(MAX_ORDER_REQUEST_BYTES / 3));
+  const raw = decodeRecord(Buffer.from(artifact.base64, "base64"), MAX_ORDER_REQUEST_BYTES);
+  requireFinancial(raw);
+  const rebuilt = orderIntent(allocation, action, resolveOrderRequest(raw.value));
+  requireFinancial(rebuilt && isDeepStrictEqual(rebuilt, intent));
+  let attempt: RetainedAttempt | null = null;
+  if (value.attempt !== null) {
+    const item = value.attempt;
+    requireFinancial(hasExactFields(item, ["attemptId", "owner", "actionId", "fingerprint", "revision", "authorizedAtMs"]) &&
+      item.attemptId === attemptId(action.actionId) && item.actionId === action.actionId && item.fingerprint === rebuilt.fingerprint &&
+      isFinancialCounter(item.revision) && authorityTime(item.authorizedAtMs, maxTime, preparedAtMs) &&
+      hasExactFields(item.owner, ["source", "ownerId", "fence"]) && isCanonicalUuid(item.owner.ownerId) &&
+      isFinancialCounter(item.owner.fence) && isDeepStrictEqual(item.owner.source, source));
+    attempt = { attemptId: item.attemptId, owner: { source, ownerId: item.owner.ownerId, fence: item.owner.fence as Fence },
+      actionId: action.actionId, fingerprint: rebuilt.fingerprint, revision: item.revision as ActivationRevision,
+      authorizedAtMs: item.authorizedAtMs };
+  }
+  requireFinancial(unknown === null || (attempt && hasExactFields(unknown, ["evidence", "recordedAtMs"]) &&
+    isOrderDigest(unknown.evidence) && authorityTime(unknown.recordedAtMs, maxTime, attempt.authorizedAtMs)));
+  return { activationRoot: allocation.activationRoot, accountKey: allocation.accountKey, entryId,
+    preparedAtMs, intent: rebuilt, attempt, unknown: unknown as RetainedOrder["unknown"] };
+}
+
+export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: number, enrollment: FinancialEnrollment,
+  scopeFor: (root: string) => FinancialScope | undefined): FinancialState {
+  const decoded = decodeRecord(bytes, enrollment.quotaBytes);
+  requireFinancial(decoded && hasExactFields(decoded.value, ["revision", "actions", "blocks"]) && decoded.value.revision === revision &&
+    isFinancialCounter(revision));
+  const { actions, blocks } = decoded.value;
+  requireFinancial(actions && typeof actions === "object" && blocks && typeof blocks === "object");
+  const actionsKeys = Object.keys(actions), blockKeys = Object.keys(blocks);
+  requireFinancial(actionsKeys.length <= MAX_FINANCIAL_ACTIONS && blockKeys.length <= enrollment.accounts.length &&
+    hasExactFields(actions, actionsKeys) && hasExactFields(blocks, blockKeys));
+  const state: { revision: string; actions: Record<string, RetainedOrder>; blocks: Record<string, FinancialBlock> } =
+    { revision, actions: {}, blocks: {} };
+  const clients = new Set<string>();
+  const attempted = new Set<string>();
+  for (const key of actionsKeys) {
+    const raw = actions[key];
+    requireFinancial(isOrderDigest(key) && hasExactFields(raw, ["activationRoot", "accountKey", "entryId", "preparedAtMs", "intent", "attempt", "unknown"]) &&
+      typeof raw.activationRoot === "string");
+    const scope = scopeFor(raw.activationRoot);
+    const allocation = scope && financialAllocation(enrollment, scope);
+    requireFinancial(allocation && encodeRecord(raw).length <= MAX_ACTION_BYTES);
+    const order = readOrder(raw, key, allocation, maxTime);
+    const client = order.accountKey + ":" + order.intent.clientOrderId;
+    requireFinancial(!clients.has(client) && fitsReservation(state, allocation, order.intent) &&
+      (!order.attempt || !attempted.has(order.accountKey)));
+    clients.add(client);
+    if (order.attempt) attempted.add(order.accountKey);
+    state.actions[key] = order;
+  }
+  for (const key of blockKeys) {
+    const block = blocks[key];
+    requireFinancial(isOrderDigest(key) && hasExactFields(block, ["actionId", "reason", "evidence", "recordedAtMs"]) &&
+      isOrderDigest(block.actionId) && isOrderDigest(block.evidence) &&
+      (block.reason === "identity_conflict" || block.reason === "unknown_effect"));
+    const order = state.actions[block.actionId];
+    requireFinancial(order?.accountKey === key && authorityTime(block.recordedAtMs, maxTime, order.preparedAtMs) &&
+      (block.reason !== "unknown_effect" || (order.unknown?.evidence === block.evidence &&
+        order.unknown.recordedAtMs === block.recordedAtMs)));
+    state.blocks[key] = { actionId: order.intent.action.actionId, reason: block.reason, evidence: block.evidence,
+      recordedAtMs: block.recordedAtMs };
+  }
+  const orders = Object.values(state.actions);
+  requireFinancial(orders.every((order) => !order.unknown || state.blocks[order.accountKey]));
+  const changes = orders.reduce((count, order) => count + 1n + (order.attempt ? 1n : 0n) + (order.unknown ? 1n : 0n), 1n)
+    + BigInt(Object.values(state.blocks).filter(({ reason }) => reason === "identity_conflict").length);
+  requireFinancial(revision === String(changes) && encodeRecord(state).equals(bytes));
+  return state;
+}
+
+export function nextFinancialState(state: FinancialState, order: RetainedOrder, block?: FinancialBlock): FinancialState {
+  const revision = incrementOwnershipCounter(state.revision);
+  requireFinancial(revision && encodeRecord(order).length <= MAX_ACTION_BYTES);
+  return { revision, actions: { ...state.actions, [order.intent.action.actionId]: order },
+    blocks: block && !state.blocks[order.accountKey] ? { ...state.blocks, [order.accountKey]: block } : state.blocks };
+}
+
+export function scopedOrderEvidence(state: FinancialState, scope: FinancialScope, order: RetainedOrder): OrderEvidence | null {
+  if (scope.root !== order.activationRoot ||
+      (order.attempt && !sameSourceBinding(order.attempt.owner.source, scope.evidence.source))) return null;
+  const accountBlock = state.blocks[order.accountKey];
+  const { action, fingerprint, request } = order.intent;
+  const block = accountBlock?.actionId === action.actionId ? accountBlock : null;
+  let status: OrderEvidence["status"] = order.attempt ? "dispatch_authorized" : "prepared";
+  if (order.unknown) status = "unknown";
+  else if (block?.reason === "identity_conflict") status = "conflict";
+  return { ...order, status, accountBlock: block?.reason ?? (accountBlock ? "blocked" : null), block,
+    target: { kind: "order_intent", actionId: action.actionId, fingerprint,
+      request: { version: request.version, digest: request.digest }, attemptId: order.attempt?.attemptId ?? null } };
+}

@@ -4,6 +4,7 @@ import {
 } from "./admissionClaim";
 import { MAX_CHECKPOINT_BYTES } from "./inlineRecords";
 import { inlineRecordByteLimit } from "./recordBytes";
+import { FINANCIAL_LIMIT, FINANCIAL_RECOVERY_RESERVE, INITIAL_FINANCIAL_STATE, MAX_FINANCIAL_ACTIONS } from "./orderIntentState";
 
 export const ROOT_LIMIT = 3 * 1024 * 1024;
 export const RECOVERY_RESERVE = 64 * 1024;
@@ -288,6 +289,21 @@ local raw = orderedPending(KEYS[2], KEYS[3], ARGV[6], ARGV[2], ARGV[3], ARGV[4])
 if not raw or raw ~= ARGV[5] then return false end
 ` + readRoot;
 
+const structuralComparison = `local function same(a, b)
+  if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
+  for k, v in pairs(a) do if not same(v, b[k]) then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+local function increment(s)
+  for i = #s, 1, -1 do
+    local c = string.byte(s, i)
+    if c < 57 then return s:sub(1, i-1) .. string.char(c+1) .. string.rep('0', #s-i) end
+  end
+  if #s < 32 then return '1' .. string.rep('0', #s) end
+end
+`;
+
 const transition = `
 -- ARGV: quota, sample, nine prior slots, bootstrap, state, marker, owner, new claim ref/bytes, group, consumer, entry and raw.
 local now = clock()
@@ -305,20 +321,7 @@ else
 end
 local bootstrap, nextBytes, marker, ownerId = ARGV[12], ARGV[13], ARGV[14], ARGV[15]
 if #bootstrap > limits[2] or #nextBytes > limits[3] or #marker < 1 or #marker > limits[4] then return 'uncertain' end
-local function same(a, b)
-  if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
-  for k, v in pairs(a) do if not same(v, b[k]) then return false end end
-  for k in pairs(b) do if a[k] == nil then return false end end
-  return true
-end
-local function increment(s)
-  for i = #s, 1, -1 do
-    local c = string.byte(s, i)
-    if c < 57 then return s:sub(1, i-1) .. string.char(c+1) .. string.rep('0', #s-i) end
-  end
-  if #s < 32 then return '1' .. string.rep('0', #s) end
-end
-local nextRecord = cjson.decode(nextBytes)
+${structuralComparison}local nextRecord = cjson.decode(nextBytes)
 local next = nextRecord.state
 local null = cjson.null
 local recovery = false
@@ -574,3 +577,158 @@ export function decodeOwnershipSnapshot(reply: unknown): OwnershipSnapshot {
   }
   return { now, fields: row as Fields };
 }
+
+const financialRoot = `
+local financial = KEYS[#KEYS]
+local financialQuota, anchor = tonumber(ARGV[2]), ARGV[3]
+local financialFields = {'schema', 'anchor', 'state', 'revision', 'clockMs', 'usedBytes'}
+local function digest(value)
+  return type(value) == 'string' and #value == 64 and not value:find('[^a-f0-9]')
+end
+local function usedBytes(stateLength, revisionLength, timeLength)
+  -- Reserve six decimal digits for the usedBytes value itself.
+  local used = #financial + 6 + 1 + 64 + stateLength + revisionLength + timeLength
+  for _, field in ipairs(financialFields) do used = used + #field end
+  return used
+end
+local function loadFinancial()
+  if not financialQuota or financialQuota > ${FINANCIAL_LIMIT} or not digest(anchor) then return false end
+  local kind = redis.call('TYPE', financial).ok
+  if kind == 'none' then return nil end
+  if kind ~= 'hash' or redis.call('PTTL', financial) ~= -1 or redis.call('HLEN', financial) ~= 6 then return false end
+  local widths = {1, 64, financialQuota, 32, 16, 6}
+  local lengths = {}
+  for i, field in ipairs(financialFields) do
+    lengths[i] = redis.call('HSTRLEN', financial, field)
+    if lengths[i] < 1 or lengths[i] > widths[i] then return false end
+  end
+  local used = usedBytes(lengths[3], lengths[4], lengths[5])
+  if used > financialQuota then return false end
+  local expiry = redis.call('HPTTL', financial, 'FIELDS', #financialFields, unpack(financialFields))
+  if #expiry ~= #financialFields then return false end
+  for _, value in ipairs(expiry) do if value ~= -1 then return false end end
+  local row = redis.call('HMGET', financial, unpack(financialFields))
+  if row[1] ~= '1' or row[2] ~= anchor or not positive(row[4], 32) or
+      not positive(row[5], 16, '9007199254740991') or row[6] ~= tostring(used) then return false end
+  return row
+end
+local financialRow = loadFinancial()
+local now = clock()
+if financialRow == false or now < 1 or now > 9007199254740991 or
+    (financialRow and now < tonumber(financialRow[5])) then return false end
+`;
+
+export const readFinancialScript = common + financialRoot + `
+if #KEYS ~= 1 or #ARGV ~= 3 then return false end
+local time = string.format('%.0f', now)
+if not financialRow then return {time} end
+return {time, unpack(financialRow)}
+`;
+
+export const financialOrderScript = common + orderedProof + structuralComparison + financialRoot + `
+-- ARGV 1..3: activation quota, financial quota, financial anchor
+-- 4..13: authority sample and nine exact activation hash slots
+-- 14..22: ordered group, consumer, entry, raw, source control, owner, fence, revision, event ID
+-- 23..26: prior financial state, revision, clock, size
+-- 27..34: operation, candidate bytes/revision, action ID, account, activation root, evidence time, remaining margin
+if #ARGV ~= 34 then return false end
+local op, nextBytes, revision, id, account = ARGV[27], ARGV[28], ARGV[29], ARGV[30], ARGV[31]
+local initializing = op == 'initialize'
+local sample, margin = tonumber(ARGV[4]), tonumber(ARGV[34])
+if not positive(ARGV[4], 16, '9007199254740991') or now < sample or
+    not margin or margin < 0 or margin > ${ADMISSION_LEASE_BUDGET_MS} then return false end
+if op ~= 'check' and now - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
+local lease, source
+if initializing then
+  if #KEYS ~= 1 or financialRow then return 'conflict' end
+  if nextBytes ~= '${JSON.stringify(INITIAL_FINANCIAL_STATE)}' or revision ~= '1' then return false end
+else
+  if #KEYS ~= 4 or not financialRow or key == financial or KEYS[2] == financial or KEYS[3] == financial then return false end
+  for i = 3, 6 do if financialRow[i] ~= ARGV[20+i] then return 'conflict' end end
+  local row = loadRoot()
+  if not row or #row ~= 9 or now < tonumber(row[5]) then return false end
+  for i = 1, 9 do if row[i] ~= ARGV[4+i] then return 'conflict' end end
+  local state = cjson.decode(row[3]).state
+  local _, _, entry, event = claimNames(row[7])
+  lease = state.ownership ~= cjson.null and state.ownership.kind == 'held' and state.ownership.lease or nil
+  if entry ~= ARGV[16] or event ~= ARGV[22] or state.revision ~= ARGV[21] or
+      state.lifecycle ~= 'running' or state.recoveryBlock ~= cjson.null or not lease or
+      lease.ownerId ~= ARGV[19] or lease.fence ~= ARGV[20] or lease.status ~= 'active' or
+      state.source.provenance.streamKey ~= KEYS[2] or state.source.provenance.consumerGroup ~= ARGV[14] then return 'rejected' end
+  local raw, disposition = orderedPending(KEYS[2], KEYS[3], ARGV[18], ARGV[14], ARGV[15], entry)
+  if disposition == 'ineligible' or disposition == 'source_changed' then return 'rejected' end
+  if not raw or raw ~= ARGV[17] then return false end
+  source = publishing(KEYS[3], KEYS[2], ARGV[18])
+  if not source then return 'rejected' end
+end
+
+if op ~= 'check' and not initializing then
+  if not digest(id) or not digest(account) or key ~= ARGV[32] or #nextBytes < 1 or #nextBytes > financialQuota or
+      revision ~= increment(financialRow[4]) or ARGV[33] ~= ARGV[4] then return false end
+  local before, next = cjson.decode(financialRow[3]), cjson.decode(nextBytes)
+  local function count(object)
+    local n = 0
+    for _ in pairs(object) do n = n + 1 end
+    return n
+  end
+  local function others(a, b, except)
+    for k, v in pairs(a) do if k ~= except and not same(v, b[k]) then return false end end
+    for k in pairs(b) do if k ~= except and a[k] == nil then return false end end
+    return true
+  end
+  if count(next) ~= 3 or next.revision ~= revision or before.revision ~= financialRow[4] or
+      count(next.actions) > ${MAX_FINANCIAL_ACTIONS} or count(next.blocks) > 2 or
+      not others(before.actions, next.actions, id) or not others(before.blocks, next.blocks, account) then return false end
+  local old, order, block = before.actions[id], next.actions[id], next.blocks[account]
+  local previousBlock = before.blocks[account]
+  if not order or count(order) ~= 7 or order.activationRoot ~= key or order.accountKey ~= account or
+      order.entryId ~= ARGV[16] or order.intent.action.eventId ~= ARGV[22] or order.intent.action.actionId ~= id then return false end
+  if op == 'prepare' or op == 'authorize' then
+    if block or previousBlock then return false end
+    for _, retained in pairs(before.actions) do
+      if retained.accountKey == account and (retained.attempt ~= cjson.null or
+          (op == 'prepare' and retained.intent.clientOrderId == order.intent.clientOrderId)) then return false end
+    end
+  end
+  if op == 'prepare' then
+    if old or order.preparedAtMs ~= sample or order.attempt ~= cjson.null or order.unknown ~= cjson.null then return false end
+  else
+    if not old or not others(old, order, op == 'authorize' and 'attempt' or 'unknown') then return false end
+    if op == 'authorize' then
+      local attempt = order.attempt
+      if old.attempt ~= cjson.null or type(attempt) ~= 'table' or count(attempt) ~= 6 or not digest(attempt.attemptId) or
+          attempt.actionId ~= id or attempt.fingerprint ~= order.intent.fingerprint or attempt.revision ~= ARGV[21] or
+          attempt.authorizedAtMs ~= sample or attempt.owner.ownerId ~= ARGV[19] or attempt.owner.fence ~= ARGV[20] or
+          not same(attempt.owner.source, lease.source) then return false end
+    elseif op == 'conflict' or op == 'unknown' then
+      if op == 'conflict' then
+        if not same(old, order) or previousBlock then return false end
+      else
+        if type(old.attempt) ~= 'table' or old.attempt.owner.ownerId ~= ARGV[19] or old.attempt.owner.fence ~= ARGV[20] or
+            old.attempt.revision ~= ARGV[21] or old.unknown ~= cjson.null or type(order.unknown) ~= 'table' or
+            count(order.unknown) ~= 2 or not digest(order.unknown.evidence) or order.unknown.recordedAtMs ~= sample then return false end
+      end
+      if previousBlock then
+        if not same(previousBlock, block) then return false end
+      elseif type(block) ~= 'table' or count(block) ~= 4 or block.actionId ~= id or block.recordedAtMs ~= sample or
+          not digest(block.evidence) or (op == 'conflict' and block.reason ~= 'identity_conflict') or
+          (op == 'unknown' and (block.reason ~= 'unknown_effect' or block.evidence ~= order.unknown.evidence)) then return false end
+    else return false end
+  end
+end
+
+local final = clock()
+if final < now or final > 9007199254740991 then return false end
+if lease and (final >= math.min(lease.expiresAtMs, source.expiresAtMs) - margin or
+    aged(ARGV[16], final, source.maxAgeMs - margin)) then
+  return 'rejected'
+end
+local time = string.format('%.0f', final)
+if op == 'check' then return {time, unpack(financialRow)} end
+if final - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
+local used = usedBytes(#nextBytes, #revision, #time)
+if used > financialQuota - (op == 'prepare' and ${FINANCIAL_RECOVERY_RESERVE} or 0) then return 'rejected' end
+redis.call('HSET', financial, 'schema', '1', 'anchor', anchor, 'state', nextBytes, 'revision', revision,
+  'clockMs', time, 'usedBytes', tostring(used))
+return {'changed', time, tostring(used)}
+`;

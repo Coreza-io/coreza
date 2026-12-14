@@ -29,10 +29,11 @@ local function controlMatches(control, expected)
     and redis.call('TYPE', control).ok == 'string' and redis.call('PTTL', control) == -1
     and redis.call('STRLEN', control) == #expected and redis.call('GET', control) == expected
 end
-local function publishing(control, stream, expected, now)
+local function publishing(control, stream, expected, now, allowVersionTwo)
   if not controlMatches(control, expected) then return nil end
   local record = cjson.decode(expected)
-  if (record.version ~= 1 and record.version ~= 2) or record.stream ~= stream or record.lifecycle ~= 'publishing'
+  if (record.version ~= 1 and (not allowVersionTwo or record.version ~= 2))
+    or record.stream ~= stream or record.lifecycle ~= 'publishing'
     or record.gap ~= cjson.null or record.expiresAtMs <= (now or sourceTime()) then return nil end
   return record
 end
@@ -50,6 +51,8 @@ local function enrolledConsumer(record, name)
 end
 local function sourceCoverage(stream, record)
   if record.version ~= 1 and record.version ~= 2 then return nil end
+  if type(record.maxEntries) ~= 'number' or record.maxEntries % 1 ~= 0
+    or record.maxEntries < 1 or record.maxEntries > ${MAX_ROWS} then return nil end
   if redis.call('TYPE', stream).ok ~= 'stream' or redis.call('PTTL', stream) ~= -1 then return nil end
   local info = orderedMetadata(redis.call('XINFO', 'STREAM', stream))
   if info.groups ~= 1 or info.length > record.maxEntries or info['entries-added'] ~= info.length
@@ -104,14 +107,14 @@ end
 
 const publisherTimeScript = controlProof + `
 local now = sourceTime()
-if now <= 0 or now > 9007199254740991 or not publishing(KEYS[1], KEYS[2], ARGV[1], now) then return false end
+if now <= 0 or now > 9007199254740991 or not publishing(KEYS[1], KEYS[2], ARGV[1], now, true) then return false end
 return string.format('%.0f', now)
 `;
 
 const appendScript = controlProof + coverageProof + `
 local started = sourceTime()
 if started <= 0 or started > 9007199254740991 then return false end
-local source = publishing(KEYS[1], KEYS[2], ARGV[1], started)
+local source = publishing(KEYS[1], KEYS[2], ARGV[1], started, true)
 if not source then return 'inactive' end
 local rows, _, disposed = sourceCoverage(KEYS[2], source)
 if not rows then return 'gap' end
@@ -128,7 +131,7 @@ return {'appended', redis.call('XADD', KEYS[2], 'NOMKSTREAM', '*', '${FIELD}', A
 const confirmAppendScript = controlProof + coverageProof + `
 local started = sourceTime()
 if started <= 0 or started > 9007199254740991 then return false end
-local source = publishing(KEYS[1], KEYS[2], ARGV[1], started)
+local source = publishing(KEYS[1], KEYS[2], ARGV[1], started, true)
 if not source or not sourceCoverage(KEYS[2], source) then return false end
 local rows = redis.call('XRANGE', KEYS[2], ARGV[2], ARGV[2], 'COUNT', 1)
 if #rows ~= 1 or rows[1][1] ~= ARGV[2] or orderedRaw(rows[1][2]) ~= ARGV[3] then return false end

@@ -9,6 +9,9 @@ ALTER TABLE public.workflow_runs ADD COLUMN protected_live_publication jsonb;
 CREATE UNIQUE INDEX workflow_runs_protected_event_idx
   ON public.workflow_runs (execution_id, (protected_live_publication ->> 'eventId'))
   WHERE protected_live_publication IS NOT NULL;
+CREATE UNIQUE INDEX workflow_runs_protected_entry_idx
+  ON public.workflow_runs (execution_id, (protected_live_publication ->> 'entryId'))
+  WHERE protected_live_publication IS NOT NULL;
 
 -- The marker is installed only on an independently approved, fresh reporting activation.
 CREATE FUNCTION public.enroll_protected_live_history(
@@ -16,24 +19,28 @@ CREATE FUNCTION public.enroll_protected_live_history(
 ) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE
   activation public.live_strategies;
+  can_enroll boolean;
+  version_revision bigint;
 BEGIN
   IF p_activation_id IS NULL OR p_source_digest IS NULL OR p_source_digest !~ '^[0-9a-f]{64}$' THEN RETURN false; END IF;
   -- Serialize enrollment with inserts even if an insert starts before the activation is visible.
   PERFORM pg_advisory_xact_lock(hashtextextended('protected-live-history:' || p_activation_id::text, 0));
-  PERFORM 1 FROM public.workflows WHERE id = p_workflow_id AND user_id = p_user_id FOR NO KEY UPDATE;
+  SELECT is_active IS FALSE AND active_execution_id IS NULL INTO can_enroll
+    FROM public.workflows WHERE id = p_workflow_id AND user_id = p_user_id FOR NO KEY UPDATE;
   IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM public.workflow_versions WHERE id = p_version_id AND workflow_id = p_workflow_id FOR NO KEY UPDATE;
+  SELECT source_workflow_revision INTO version_revision FROM public.workflow_versions
+    WHERE id = p_version_id AND workflow_id = p_workflow_id FOR NO KEY UPDATE;
   IF NOT FOUND THEN RETURN false; END IF;
   SELECT * INTO activation FROM public.live_strategies
     WHERE id = p_activation_id AND execution_id = p_activation_id AND mode = 'live'
       AND user_id = p_user_id AND workflow_id = p_workflow_id AND workflow_version_id = p_version_id
       AND history_cleared_at IS NULL
     FOR UPDATE;
-  IF NOT FOUND THEN RETURN false; END IF;
+  IF NOT FOUND OR activation.source_workflow_revision IS DISTINCT FROM version_revision THEN RETURN false; END IF;
   IF activation.protected_live_source IS NOT NULL THEN
     RETURN activation.protected_live_source = p_source_digest;
   END IF;
-  IF activation.status <> 'pending'
+  IF NOT can_enroll OR activation.status <> 'pending'
       OR EXISTS (SELECT 1 FROM public.workflow_runs WHERE execution_id = p_activation_id) THEN RETURN false; END IF;
   UPDATE public.live_strategies SET protected_live_source = p_source_digest WHERE id = p_activation_id;
   RETURN true;
@@ -70,8 +77,10 @@ BEGIN
   SELECT v.* INTO graph FROM public.workflow_versions v
     JOIN public.workflows w ON w.id = v.workflow_id
     WHERE v.id = p_version_id AND w.id = p_workflow_id AND w.user_id = p_user_id;
-  IF NOT FOUND THEN RETURN 'ineligible'; END IF;
+  IF NOT FOUND OR activation.source_workflow_revision IS DISTINCT FROM graph.source_workflow_revision
+    THEN RETURN 'ineligible'; END IF;
 
+  IF p_full IS NOT JSON OBJECT WITH UNIQUE KEYS THEN RETURN 'conflict'; END IF;
   full_record := p_full::jsonb;
   publication := jsonb_build_object('version', 'live-full/v1', 'eventId', p_event_id,
     'sourceDigest', p_source_digest, 'entryId', full_record ->> 'entryId', 'digest', p_digest);
@@ -87,6 +96,8 @@ BEGIN
       OR full_record ->> 'sourceDigest' IS DISTINCT FROM p_source_digest
       OR coalesce(full_record ->> 'entryId', '') !~ '^(0|[1-9][0-9]{0,19})-(0|[1-9][0-9]{0,19})$'
       OR full_record ->> 'entryId' = '0-0'
+      OR split_part(full_record ->> 'entryId', '-', 1)::numeric > 18446744073709551615
+      OR split_part(full_record ->> 'entryId', '-', 2)::numeric > 18446744073709551615
       OR coalesce(full_record ->> 'status', '') NOT IN ('success', 'failed')
       OR jsonb_typeof(full_record -> 'result') IS DISTINCT FROM 'object'
       OR full_record #> '{result,success}' IS DISTINCT FROM to_jsonb(full_record ->> 'status' = 'success')
@@ -101,7 +112,10 @@ BEGIN
       THEN RETURN 'conflict'; END IF;
   started := (full_record ->> 'startedAt')::timestamptz;
   completed := (full_record ->> 'completedAt')::timestamptz;
-  IF completed < started THEN RETURN 'conflict'; END IF;
+  IF completed < started
+      OR to_char(started AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') <> full_record ->> 'startedAt'
+      OR to_char(completed AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') <> full_record ->> 'completedAt'
+      THEN RETURN 'conflict'; END IF;
 
   IF NOT p_verify_only THEN
     INSERT INTO public.workflow_runs (
@@ -120,7 +134,11 @@ BEGIN
     AND workflow_version_id = p_version_id;
   IF NOT FOUND THEN
     IF EXISTS (SELECT 1 FROM public.workflow_runs WHERE id = p_run_id OR (
-      execution_id = p_activation_id AND protected_live_publication ->> 'eventId' = p_event_id)) THEN RETURN 'conflict'; END IF;
+      execution_id = p_activation_id AND protected_live_publication IS NOT NULL AND (
+        protected_live_publication ->> 'eventId' = p_event_id
+        OR protected_live_publication ->> 'entryId' = publication ->> 'entryId'
+      )
+    )) THEN RETURN 'conflict'; END IF;
     RETURN 'absent';
   END IF;
   IF existing.protected_live_publication IS DISTINCT FROM publication
@@ -153,7 +171,7 @@ BEGIN
   IF NEW.execution_id IS NOT NULL THEN
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('protected-live-history:' || NEW.execution_id::text, 0));
     SELECT protected_live_source INTO source_digest FROM public.live_strategies
-      WHERE execution_id = NEW.execution_id FOR SHARE;
+      WHERE execution_id = NEW.execution_id;
   END IF;
   IF NEW.protected_live_publication IS NOT NULL OR source_digest IS NOT NULL THEN
     IF TG_OP <> 'INSERT' OR source_digest IS NULL

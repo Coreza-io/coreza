@@ -1,3 +1,6 @@
+import {
+  ADMISSION_FIELD, claimIndex, MAX_ADMISSION_BYTES, MAX_CLAIM_BYTES, MAX_CLAIM_REF_BYTES, MIN_CLAIM_REF_BYTES,
+} from "./admissionClaim";
 import { MAX_CHECKPOINT_BYTES } from "./inlineRecords";
 import { inlineRecordByteLimit } from "./recordBytes";
 
@@ -8,11 +11,21 @@ export const RENEW_MS = 10_000;
 export const CLOCK_TOLERANCE_MS = 250;
 export const FSYNC_MS = 1_500;
 export const COMMAND_MS = 3_000;
+export const OWNERSHIP_QUEUE_MS = 1_000;
+export const OWNERSHIP_SAMPLE_MS = 1_000;
+// EVAL, WAITAOF and post-read share one admission deadline. Consumption has two
+// reads. Target verification and ACL checks also spend the corresponding deadline.
+export const ADMISSION_WORK_MS = OWNERSHIP_SAMPLE_MS + 3 * COMMAND_MS;
+export const CONSUMPTION_WORK_MS = 2 * COMMAND_MS;
+export const CONSUMPTION_MARGIN_MS = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS + CLOCK_TOLERANCE_MS;
+export const ADMISSION_LEASE_BUDGET_MS = ADMISSION_WORK_MS + CONSUMPTION_MARGIN_MS;
+export const ADMISSION_RENEW_MS = Math.max(RENEW_MS, ADMISSION_LEASE_BUDGET_MS);
 
 const fields = ["schema", "bootstrap", "state", "reaffirm", "clockMs", "usedBytes"] as const;
 const bootstrapLimit = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
 const limits = [1, bootstrapLimit, bootstrapLimit + 64 * 1024, 167, 16, 7] as const;
-type Fields = [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer];
+type BaseFields = [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer];
+type Fields = BaseFields | [...BaseFields, Buffer, Buffer, Buffer];
 
 export type OwnershipSnapshot = { now: number; fields: Fields | null };
 
@@ -36,10 +49,23 @@ local function clock()
   local t = redis.call('TIME')
   return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 end
+local function entryId(id)
+  local a, b = id:match('^(%d+)%-(%d+)$')
+  local max = '18446744073709551615'
+  return a and id ~= '0-0' and (a == '0' or positive(a, 20, max)) and (b == '0' or positive(b, 20, max))
+end
+local function claimNames(ref)
+  local id, event = ref:match('^([^:]+):([a-f0-9]+)$')
+  if not id or #event ~= 64 or not entryId(id) then return nil end
+  return 'claim:' .. id, 'event:' .. event, id, event
+end
 local function loadRoot()
   local kind = redis.call('TYPE', key).ok
   if kind == 'none' then return nil end
-  if kind ~= 'hash' or redis.call('PTTL', key) ~= -1 or redis.call('HLEN', key) ~= #fields then return false end
+  if kind ~= 'hash' or redis.call('PTTL', key) ~= -1 then return false end
+  local count = redis.call('HLEN', key)
+  if count ~= 6 and count ~= 9 then return false end
+  local names = {unpack(fields)}
   local used = #key + limits[6]
   for i, field in ipairs(fields) do
     local len = redis.call('HSTRLEN', key, field)
@@ -47,14 +73,71 @@ local function loadRoot()
     used = used + #field
     if i ~= 6 then used = used + len end
   end
+  if count == 9 then
+    local refLength = redis.call('HSTRLEN', key, 'claimRef')
+    if refLength < ${MIN_CLAIM_REF_BYTES} or refLength > ${MAX_CLAIM_REF_BYTES} then return false end
+    local ref = redis.call('HMGET', key, 'claimRef')[1]
+    local claim, index = claimNames(ref)
+    if not claim then return false end
+    local len = redis.call('HSTRLEN', key, claim)
+    if len < 1 or len > ${MAX_CLAIM_BYTES} or redis.call('HSTRLEN', key, index) ~= #claim then return false end
+    names[7], names[8], names[9] = 'claimRef', claim, index
+    used = used + #names[7] + refLength + #claim + len + #index + #claim
+  end
   if used > quota then return false end
-  local row = redis.call('HMGET', key, unpack(fields))
-  if row[1] ~= '1' or not positive(row[5], 16, '9007199254740991') or row[6] ~= tostring(used) then return false end
+  local row = redis.call('HMGET', key, unpack(names))
+  if row[1] ~= (count == 6 and '1' or '2') or (count == 9 and row[9] ~= names[8])
+    or not positive(row[5], 16, '9007199254740991') or row[6] ~= tostring(used) then return false end
   return row
 end
 `;
 
-export const readOwnershipScript = common + `
+const streamProof = `
+local function metadata(pairs)
+  local values = {}
+  for i = 1, #pairs, 2 do values[pairs[i]] = pairs[i+1] end
+  return values
+end
+local function firstPending(stream, group, consumer, entry)
+  if stream == key or not entryId(entry) or #group < 1 or #group > 1024 or #consumer < 1 or #consumer > 1024
+    or redis.call('TYPE', stream).ok ~= 'stream' or redis.call('PTTL', stream) ~= -1 then return nil end
+  -- The enrolled exclusive producer bounds each value before XADD. COUNT only bounds rows.
+  local info = metadata(redis.call('XINFO', 'STREAM', stream))
+  if info.groups ~= 1 or info.length > 9007199254740991 or info['entries-added'] ~= info.length
+    or info['max-deleted-entry-id'] ~= '0-0' then return nil end
+  local groups = redis.call('XINFO', 'GROUPS', stream)
+  if #groups ~= 1 then return nil end
+  local state = metadata(groups[1])
+  if state.name ~= group or state.consumers > 1 then return nil end
+  if state.pending == 0 and state['last-delivered-id'] == '0-0'
+    and (not state['entries-read'] or state['entries-read'] == 0) then return nil, 'ineligible' end
+  local original = info['recorded-first-entry-id']
+  if info.length < 1 or type(original) ~= 'string' or not entryId(original)
+    or state['last-delivered-id'] ~= original or state.pending ~= 1 or state['entries-read'] ~= 1
+    or state.consumers ~= 1 then return nil end
+  -- The summary iterates consumers even when only one entry is pending.
+  local pending = redis.call('XPENDING', stream, group)
+  if pending[1] ~= 1 or pending[2] ~= original or pending[3] ~= original then return nil end
+  local detail = redis.call('XPENDING', stream, group, original, original, 1)
+  if #detail ~= 1 or detail[1][1] ~= original or detail[1][2] ~= consumer or detail[1][4] < 1 then return nil end
+  local first = redis.call('XRANGE', stream, '-', '+', 'COUNT', 1)
+  if #first ~= 1 or first[1][1] ~= original then return nil end
+  local data = first[1][2]
+  if #data ~= 2 or data[1] ~= '${ADMISSION_FIELD}' or #data[2] < 1 or #data[2] > ${MAX_ADMISSION_BYTES} then
+    return nil
+  end
+  if original ~= entry then return nil, 'ineligible' end
+  return data[2]
+end
+`;
+
+export const readAdmissionStreamScript = common + streamProof + `
+local raw, result = firstPending(KEYS[2], ARGV[2], ARGV[3], ARGV[4])
+if raw then return {raw} end
+return result or false
+`;
+
+const readRoot = `
 local row = loadRoot()
 local now = clock()
 if row == false or now <= 0 or now > 9007199254740991 or (row and now < tonumber(row[5])) then return false end
@@ -63,22 +146,28 @@ if not row then return {time} end
 return {time, unpack(row)}
 `;
 
+export const readOwnershipScript = common + readRoot;
+export const readConfirmedAdmissionScript = common + streamProof + `
+local raw = firstPending(KEYS[2], ARGV[2], ARGV[3], ARGV[4])
+if not raw or raw ~= ARGV[5] then return false end
+` + readRoot;
+
 const transition = `
--- ARGV: quota, sampled time, six prior fields, bootstrap bytes, state bytes, marker, owner UUID.
+-- ARGV: quota, sample, nine prior slots, bootstrap, state, marker, owner, new claim ref/bytes, group, consumer, entry and raw.
 local now = clock()
 if not positive(ARGV[2], 16, '9007199254740991') then return 'uncertain' end
 local sample = tonumber(ARGV[2])
 if now < sample or now > 9007199254740991 - ${LEASE_MS} then return 'uncertain' end
-if now - sample > 1000 then return 'rejected' end
+if now - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
 local row = loadRoot()
 if row == false or (row and now < tonumber(row[5])) then return 'uncertain' end
 if op == 'bootstrap' then
   if row then return 'rejected' end
 else
   if not row then return 'uncertain' end
-  for i = 1, #fields do if row[i] ~= ARGV[i+2] then return 'conflict' end end
+  for i = 1, 9 do if (row[i] or '') ~= ARGV[i+2] then return 'conflict' end end
 end
-local bootstrap, nextBytes, marker, ownerId = ARGV[9], ARGV[10], ARGV[11], ARGV[12]
+local bootstrap, nextBytes, marker, ownerId = ARGV[12], ARGV[13], ARGV[14], ARGV[15]
 if #bootstrap > limits[2] or #nextBytes > limits[3] or #marker < 1 or #marker > limits[4] then return 'uncertain' end
 local function same(a, b)
   if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
@@ -98,9 +187,19 @@ local next = nextRecord.state
 local null = cjson.null
 local recovery = false
 local clockMs = string.format('%.0f', now)
-if nextRecord.version ~= 1 or not positive(next.revision, 32)
-  or next.progress.admittedOrDisposedThrough ~= null or next.progress.appliedThrough ~= null
-  or next.oldestUnresolved ~= null or next.checkpoint.appliedThrough ~= null then return 'uncertain' end
+local nextVersion = op == 'admit' and 2 or (row and tonumber(row[1]) or 1)
+if nextRecord.version ~= nextVersion or not positive(next.revision, 32)
+  or next.progress.appliedThrough ~= null or next.checkpoint.appliedThrough ~= null then return 'uncertain' end
+if nextVersion == 1 and (next.progress.admittedOrDisposedThrough ~= null or next.oldestUnresolved ~= null) then
+  return 'uncertain'
+end
+local claimField, eventField
+if op == 'admit' or op == 'admissionBlock' then
+  local source = next.source.provenance
+  if source.streamKey ~= KEYS[2] or source.consumerGroup ~= ARGV[18] then return 'uncertain' end
+  local raw = firstPending(KEYS[2], ARGV[18], ARGV[19], ARGV[20])
+  if not raw or raw ~= ARGV[21] then return 'uncertain' end
+end
 
 if op == 'bootstrap' then
   local anchor = cjson.decode(bootstrap)
@@ -112,12 +211,14 @@ else
   bootstrap = row[2]
   local previous = cjson.decode(row[3])
   local old = previous.state
-  if previous.version ~= 1 or nextRecord.bootstrapEvidenceRef ~= previous.bootstrapEvidenceRef
-    or not same(old.source, next.source) or not same(old.checkpoint, next.checkpoint)
-    or not same(old.progress, next.progress) or old.oldestUnresolved ~= next.oldestUnresolved then return 'uncertain' end
+  if previous.version ~= tonumber(row[1]) or nextRecord.bootstrapEvidenceRef ~= previous.bootstrapEvidenceRef
+    or not same(old.source, next.source) or not same(old.checkpoint, next.checkpoint) then return 'uncertain' end
+  local hasClaim = row[1] == '2'
+  if op ~= 'admit' and (not same(old.progress, next.progress) or not same(old.oldestUnresolved, next.oldestUnresolved)
+    or nextRecord.claimDigest ~= previous.claimDigest) then return 'uncertain' end
   local blocked = old.recoveryBlock ~= null
-  local firstRecoveryBlock = op == 'recoverAcquire' and not blocked
-  if op ~= 'mark' and not firstRecoveryBlock and not same(old.recoveryBlock, next.recoveryBlock) then return 'uncertain' end
+  local firstRecoveryBlock = (op == 'recoverAcquire' or (op == 'acquire' and hasClaim)) and not blocked
+  if op ~= 'mark' and op ~= 'admissionBlock' and not firstRecoveryBlock and not same(old.recoveryBlock, next.recoveryBlock) then return 'uncertain' end
   local prior = old.ownership
   local lease = prior ~= null and prior.kind == 'held' and prior.lease or nil
   local held = next.ownership ~= null and next.ownership.kind == 'held' and next.ownership.lease or nil
@@ -136,7 +237,9 @@ else
           return 'rejected'
         end
         local block = next.recoveryBlock
-        if type(block) ~= 'table' or block.reason ~= 'unverified_authority' or block.blockingDelivery ~= null
+        local reason = hasClaim and 'interrupted_execution' or 'unverified_authority'
+        local delivery = hasClaim and old.oldestUnresolved or null
+        if type(block) ~= 'table' or block.reason ~= reason or not same(block.blockingDelivery, delivery)
           or block.recordedAtMs ~= sample or type(block.blockId) ~= 'string' or #block.blockId ~= 36 then
           return 'uncertain'
         end
@@ -154,8 +257,12 @@ else
         or next.lifecycle ~= lifecycle then return 'uncertain' end
     else
       if not lease or lease.ownerId ~= ownerId or lease.expiresAtMs <= now then return 'stale' end
-      if op == 'renew' then
-        if lease.expiresAtMs - now > ${RENEW_MS} then return 'rejected' end
+      if op == 'renew' or op == 'renewAdmission' then
+        local window = ${RENEW_MS}
+        if op == 'renewAdmission' and old.lifecycle == 'running' and lease.status == 'active' and not blocked and not hasClaim then
+          window = ${ADMISSION_RENEW_MS}
+        end
+        if lease.expiresAtMs - now > window then return 'rejected' end
         if not held or held.ownerId ~= ownerId or held.fence ~= lease.fence or held.status ~= lease.status
           or not same(held.source, lease.source) or held.expiresAtMs ~= sample + ${LEASE_MS}
           or held.expiresAtMs <= lease.expiresAtMs or next.lifecycle ~= old.lifecycle then return 'uncertain' end
@@ -168,28 +275,73 @@ else
           or not same(held.source, lease.source) or held.expiresAtMs ~= lease.expiresAtMs
           or next.lifecycle ~= lifecycle then return 'uncertain' end
       elseif op == 'release' then
+        if hasClaim and not blocked then return 'rejected' end
         if old.lifecycle ~= 'draining' and not (old.lifecycle == 'recovery_required' and lease.status == 'draining') then
           return 'rejected'
         end
         local released = next.ownership
         if released == null or released.kind ~= 'released' or released.fence ~= lease.fence
           or next.lifecycle ~= 'stopped' then return 'uncertain' end
-      elseif op == 'mark' then
+      elseif op == 'admit' then
+        if hasClaim or blocked or old.lifecycle ~= 'running' or lease.status ~= 'active'
+          or lease.expiresAtMs - now < ${ADMISSION_LEASE_BUDGET_MS} then return 'rejected' end
+        local anchor = cjson.decode(bootstrap)
+        if anchor.version ~= 1 or anchor.registrationEvidenceRef ~= nextRecord.bootstrapEvidenceRef
+          or not same(old.checkpoint, anchor.state.checkpoint) or old.progress.admittedOrDisposedThrough ~= null
+          or old.oldestUnresolved ~= null or old.progress.appliedThrough ~= null
+          or not same(next.ownership, prior) or next.lifecycle ~= 'running' then
+          return 'uncertain'
+        end
+        local id, event
+        claimField, eventField, id, event = claimNames(ARGV[16])
+        if not claimField or id ~= ARGV[20] or #ARGV[17] < 1 or #ARGV[17] > ${MAX_CLAIM_BYTES}
+          or type(nextRecord.claimDigest) ~= 'string' or #nextRecord.claimDigest ~= 64
+          or not nextRecord.claimDigest:match('^[a-f0-9]+$') then return 'uncertain' end
+        local claim = cjson.decode(ARGV[17])
+        local delivery = {source = old.source, entryId = id}
+        if claim.version ~= 1 or not same(claim.input.delivery, delivery) or claim.input.identity.eventId ~= event
+          or claim.ownerId ~= ownerId or claim.fence ~= lease.fence or claim.revision ~= next.revision
+          or claim.admittedAtMs ~= sample or next.progress.admittedOrDisposedThrough ~= id
+          or not same(next.oldestUnresolved, delivery) then return 'uncertain' end
+      elseif op == 'mark' or op == 'admissionBlock' then
         if blocked then return 'rejected' end
         if next.recoveryBlock == null or next.recoveryBlock.recordedAtMs ~= sample
           or next.lifecycle ~= 'recovery_required' or not same(next.ownership, prior) then return 'uncertain' end
         local delivery = next.recoveryBlock.blockingDelivery
         if delivery ~= null and not same(delivery.source, old.source) then return 'uncertain' end
+        if op == 'admissionBlock' and (not hasClaim or not same(delivery, old.oldestUnresolved)
+          or delivery.entryId ~= ARGV[20] or (next.recoveryBlock.reason ~= 'identity_conflict'
+          and next.recoveryBlock.reason ~= 'interrupted_execution')) then return 'uncertain' end
       end
-      recovery = blocked or op == 'mark'
+      recovery = blocked or op == 'mark' or op == 'admissionBlock'
     end
   end
 end
-local values = {'1', bootstrap, nextBytes, marker, clockMs}
+if op == 'admit' or op == 'admissionBlock' then
+  -- Recheck expiry and sample freshness after stream proof and record validation.
+  local beforeWrite = clock()
+  if beforeWrite < now or beforeWrite > 9007199254740991 - ${LEASE_MS} then return 'uncertain' end
+  if beforeWrite - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
+  local remaining = next.ownership.lease.expiresAtMs - beforeWrite
+  if remaining <= 0 then return 'stale' end
+  if op == 'admit' and remaining < ${ADMISSION_LEASE_BUDGET_MS} then return 'rejected' end
+  clockMs = string.format('%.0f', beforeWrite)
+end
+local values = {tostring(nextVersion), bootstrap, nextBytes, marker, clockMs}
 local used = #key + limits[6]
 for i, field in ipairs(fields) do
   used = used + #field
   if i ~= 6 then used = used + #values[i] end
+end
+if nextVersion == 2 then
+  local ref, claim, index
+  if op == 'admit' then
+    ref, claim, index = ARGV[16], ARGV[17], claimField
+  else
+    ref, claim, index = row[7], row[8], row[9]
+    claimField, eventField = claimNames(ref)
+  end
+  used = used + #'claimRef' + #ref + #claimField + #claim + #eventField + #index
 end
 if used > quota then
   if recovery then return 'uncertain' end
@@ -200,6 +352,9 @@ local result = {'changed', clockMs}
 if op == 'bootstrap' then
   redis.call('HSET', key, 'schema', '1', 'bootstrap', bootstrap, 'state', nextBytes,
     'reaffirm', marker, 'clockMs', clockMs, 'usedBytes', tostring(used))
+elseif op == 'admit' then
+  redis.call('HSET', key, 'schema', '2', 'state', nextBytes, 'clockMs', clockMs, 'usedBytes', tostring(used),
+    'claimRef', ARGV[16], claimField, ARGV[17], eventField, claimField)
 elseif op == 'reaffirm' then
   redis.call('HSET', key, 'reaffirm', marker, 'clockMs', clockMs, 'usedBytes', tostring(used))
 else
@@ -208,17 +363,20 @@ end
 return result
 `;
 
-export type OwnershipOperation = "bootstrap" | "acquire" | "recoverAcquire" | "renew" | "drain" | "release" | "mark" | "reaffirm";
+export type OwnershipOperation = "bootstrap" | "acquire" | "recoverAcquire" | "renew" | "renewAdmission" | "drain" | "release" | "mark" | "reaffirm" | "admit" | "admissionBlock";
 
 export const ownershipScripts: Readonly<Record<OwnershipOperation, string>> = {
   bootstrap: "local op = 'bootstrap'\n" + common + transition,
   acquire: "local op = 'acquire'\n" + common + transition,
   recoverAcquire: "local op = 'recoverAcquire'\n" + common + transition,
   renew: "local op = 'renew'\n" + common + transition,
+  renewAdmission: "local op = 'renewAdmission'\n" + common + transition,
   drain: "local op = 'drain'\n" + common + transition,
   release: "local op = 'release'\n" + common + transition,
   mark: "local op = 'mark'\n" + common + transition,
   reaffirm: "local op = 'reaffirm'\n" + common + transition,
+  admit: "local op = 'admit'\n" + common + streamProof + transition,
+  admissionBlock: "local op = 'admissionBlock'\n" + common + streamProof + transition,
 };
 
 export function readAuthorityTime(bytes: Buffer): number {
@@ -230,15 +388,19 @@ export function readAuthorityTime(bytes: Buffer): number {
 }
 
 export function decodeOwnershipSnapshot(reply: unknown): OwnershipSnapshot {
-  if (!Array.isArray(reply) || (reply.length !== 1 && reply.length !== 7) ||
+  if (!Array.isArray(reply) || (reply.length !== 1 && reply.length !== 7 && reply.length !== 10) ||
       !reply.every((field) => Buffer.isBuffer(field)) || reply[0].length > 16) {
     throw new Error("Invalid ownership snapshot reply");
   }
   const now = readAuthorityTime(reply[0]);
   const row = reply.slice(1) as Buffer[];
   if (!row.length) return { now, fields: null };
-  if (row.some((field, i) => !field.length || field.length > limits[i]) ||
-      !row[0].equals(Buffer.from("1")) || readAuthorityTime(row[4]) > now) {
+  const version = row.length === 9 ? "2" : "1";
+  const names = row.length === 9 ? claimIndex(row[6]) : null;
+  if (row.slice(0, 6).some((field, i) => !field.length || field.length > limits[i]) ||
+      !row[0].equals(Buffer.from(version)) || readAuthorityTime(row[4]) > now
+      || (version === "2" && (!names || !row[8].equals(Buffer.from(names.claimField)) || !row[7].length
+        || row[7].length > MAX_CLAIM_BYTES))) {
     throw new Error("Invalid ownership snapshot fields");
   }
   return { now, fields: row as Fields };

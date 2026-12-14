@@ -34,7 +34,7 @@ export type RegisteredScope = Readonly<{
   admission?: AdmissionRegistration;
 }>;
 
-type JournalSlot = "source" | "producer" | "publisher" | "reader" | "financial";
+type JournalSlot = "source" | "producer" | "publisher" | "reader" | "financial" | `financial_recovery_${1 | 2 | 3 | 4}`;
 type Attempt = { id: string; bootstrapSha256: string };
 export type JournalState =
   | { kind: "fresh" }
@@ -298,7 +298,7 @@ export class IsolatedOwnershipJournal {
 
   async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
     if (this.scopes.get(scope.root) !== scope || (slot && scope.admission?.kind !== "ordered_synthetic_v1") ||
-        (slot === "financial" && scope !== this.financialJournalScope)) throw new Error("Unenrolled ownership scope");
+        (slot?.startsWith("financial") && scope !== this.financialJournalScope)) throw new Error("Unenrolled ownership scope");
     const dir = await this.openEnrollment();
     let attempt: Buffer | null;
     let confirmed: Buffer | null;

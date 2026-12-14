@@ -440,7 +440,8 @@ export class PortfolioManager {
       const combinedQuantity = decimal(previousClosing?.accumulatedQuantity ?? 0).add(fill.quantity);
       const combinedNotional = decimal(previousClosing?.weightedExitPrice ?? 0).mul(previousClosing?.accumulatedQuantity ?? 0).add(fill.notional);
       const combinedGross = decimal(previousClosing?.accumulatedGrossPnl ?? 0).add(calculated.gross);
-      closing = { key: input.orderId, tradeId: previousClosing?.tradeId ?? randomUUID(), symbol: input.symbol, side: "buy",
+      closing = { key: input.orderId, tradeId: previousClosing?.tradeId ?? this.isolatedClosingId ?? randomUUID(),
+        symbol: input.symbol, side: "buy",
         entryOrderId: previousClosing?.entryOrderId ?? previousCost.entryOrderId, exitOrderId: input.orderId,
         entryPrice: combinedNotional.sub(combinedGross).div(combinedQuantity).toNumber(),
         weightedExitPrice: combinedNotional.div(combinedQuantity).toNumber(), accumulatedQuantity: combinedQuantity.toNumber(),
@@ -493,9 +494,37 @@ export class PortfolioManager {
       entryTime: pending.entryTime, exitTime: pending.latestExitTime, holdingPeriodBars: 0 };
   }
 
-  private constructor(userId: string, executionId: string) {
+  private constructor(userId: string, executionId: string, private readonly isolatedClosingId?: string) {
     this.userId = userId;
     this.executionId = executionId;
+  }
+
+  /** Replay an approved empty-position allocation without registering an active portfolio. */
+  static projectIsolatedOrder(input: Readonly<{
+    tenantId: string; actionId: string; accountScope: string; orderId: string; clientOrderId: string;
+    base: string; quote: string; openingCash: string; side: "buy" | "sell";
+    fills: readonly Readonly<{ id: string; quantity: string; price: string; fee: string; at: number }>[];
+    terminal: Readonly<{ status: string; at: number }> | null;
+  }>) {
+    const portfolio = new PortfolioManager(input.tenantId, input.actionId, input.actionId);
+    const cash = decimal(input.openingCash);
+    if (cash.compare("0") < 0) throw new Error("Invalid isolated opening cash");
+    portfolio.exactCash.set(input.quote, cash.toString());
+    portfolio.cashBook.set(input.quote, cash.toNumber());
+    const binding = { scope: input.accountScope, orderId: input.orderId, clientOrderId: input.clientOrderId,
+      symbol: input.base + "/" + input.quote, side: input.side, baseCurrency: input.quote,
+      feeAsset: input.quote, cumulative: false };
+    for (const fill of input.fills) {
+      const applied = portfolio.applyOrderEvent({ ...binding, executionId: fill.id, quantity: fill.quantity,
+        price: fill.price, fee: fill.fee, status: "partially_filled", timestamp: new Date(fill.at).toISOString() });
+      if (applied.reason || applied.quantity <= 0) throw new Error("Isolated execution was not projected");
+    }
+    if (input.terminal) portfolio.applyOrderEvent({ ...binding, status: input.terminal.status,
+      timestamp: new Date(input.terminal.at).toISOString() });
+    const progressKey = JSON.stringify([binding.scope, binding.symbol, binding.orderId]);
+    return { cash: portfolio.exactCash.get(input.quote), position: portfolio.openCosts.get(binding.symbol) ?? null,
+      progress: portfolio.fillProgress.get(progressKey) ?? null, fees: portfolio.feesTotalExact,
+      realized: portfolio.realizedTotalExact, trades: portfolio.trades };
   }
 
   /**

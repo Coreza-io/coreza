@@ -286,6 +286,14 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
 }
 
 export class BrokerExecutor implements INodeExecutor {
+  /** Inactive synthetic boundary. Real transport requires separate account and adapter qualification. */
+  async consumeIsolatedOrderDispatch(
+    authority: import("../../live/redis/redisOwnershipAuthority").IsolatedRedisOwnershipAuthority,
+    permit: import("../../live/eventLedger").DispatchPermit,
+  ) {
+    const { consumeIsolatedBrokerDispatch } = await import("../../live/redis/redisOwnershipAuthority");
+    return consumeIsolatedBrokerDispatch(authority, permit);
+  }
   readonly category = "Broker";
 
   async execute(

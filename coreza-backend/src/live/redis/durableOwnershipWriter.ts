@@ -6,15 +6,17 @@ import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { compareRedisEntryIds, parseRedisEntryId } from "../eventIdentity";
 import type { RedisEntryId } from "../eventLedger";
+import { orderDigest } from "../orderIdentity";
 import { sourceScripts, type OrderedProof } from "./orderedSourceRecovery";
 import { MAX_ADMISSION_BYTES, type AdmissionClaim } from "./admissionClaim";
 import { FINANCIAL_ROOT, isFinancialCounter, type FinancialState } from "./orderIntentState";
+import type { RecoveryGrant } from "./orderRecovery";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS, decodeOwnershipSnapshot, FSYNC_MS,
   OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
-  readOwnershipScript, readFinancialScript, financialOrderScript, type OwnershipOperation, type OwnershipSnapshot,
+  readOwnershipScript, readFinancialScript, financialOrderScript, financialRecoveryScript, type OwnershipOperation, type OwnershipSnapshot,
 } from "./ownershipTransitions";
 import { encodeRecord } from "./recordBytes";
 
@@ -53,6 +55,7 @@ export type IsolatedRedisTarget = Readonly<{
 
 export type StreamDelivery = Readonly<{ stream: string; group: string; consumer: string; entry: RedisEntryId; ordered?: OrderedProof }>;
 type SourceKeys = readonly [root: string, stream: string, control: string];
+export type FinancialRecoveryScope = Readonly<{ keys: SourceKeys; group: string; consumer: string }>;
 type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
 type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
@@ -80,7 +83,7 @@ export type TimedSnapshot = OwnershipSnapshot & { started: number; ended: number
 type ClockSample = Pick<TimedSnapshot, "now" | "started" | "ended">;
 type FinancialFields = readonly [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer];
 export type FinancialSnapshot = ClockSample & { fields: FinancialFields | null };
-export type FinancialRoot = Readonly<{ quota: number; anchor: string }>;
+export type FinancialRoot = Readonly<{ quota: number; anchor: string; schema: 1 | 2 }>;
 export type FinancialProof = StreamProof & Readonly<{
   ordered: OrderedProof & Readonly<{ expiresAtMs: number; live: () => boolean }>;
   root: string;
@@ -107,6 +110,48 @@ const MAX_ARGUMENT_BYTES = 5 * 1024 * 1024;
 function argumentsFit(keys: readonly string[], args: readonly Arg[], extraBytes = 0): boolean {
   return [...keys, ...args].reduce<number>((sum, arg) =>
     sum + (Buffer.isBuffer(arg) ? arg.length : Buffer.byteLength(String(arg))), extraBytes) <= MAX_ARGUMENT_BYTES;
+}
+
+export function financialSnapshotDigest(snapshot: FinancialSnapshot) {
+  if (!snapshot.fields) throw new OwnershipUncertain("snapshot");
+  return orderDigest(encodeRecord(snapshot.fields.map((field) => field.toString("base64"))));
+}
+
+function destructiveKeyCommands(key: string): Arg[][] {
+  return [["DEL", key], ["UNLINK", key], ["EXPIRE", key, 1], ["PEXPIRE", key, 1], ["EXPIREAT", key, 1],
+    ["PEXPIREAT", key, 1], ["PERSIST", key], ["RESTORE", key, 0, "probe", "REPLACE"], ["RENAME", key, key],
+    ["RENAMENX", key, key], ["COPY", key, key, "REPLACE"], ["MOVE", key, 0]];
+}
+
+function hashExpiryCommands(key: string): Arg[][] {
+  return [["HPERSIST", key, "FIELDS", 1, "state"], ["HEXPIRE", key, 1, "FIELDS", 1, "state"],
+    ["HPEXPIRE", key, 1, "FIELDS", 1, "state"], ["HEXPIREAT", key, 1, "FIELDS", 1, "state"],
+    ["HPEXPIREAT", key, 1, "FIELDS", 1, "state"]];
+}
+
+function hashWriteCommands(key: string): Arg[][] {
+  return [["HSET", key, "state", "probe"], ["HMSET", key, "state", "probe"], ["HSETNX", key, "state", "probe"],
+    ["HINCRBY", key, "revision", 1], ["HINCRBYFLOAT", key, "revision", 1]];
+}
+
+function financialSourceDenials(scope: FinancialRecoveryScope): Arg[][] {
+  const { keys, group, consumer } = scope;
+  const [activation, stream, control] = keys;
+  return [...keys.flatMap(destructiveKeyCommands), ...hashExpiryCommands(activation), ...hashWriteCommands(activation),
+    ["HDEL", activation, "state"], ["HGET", activation, "state"], ["HMGET", activation, "state"], ["HGETALL", activation],
+    ["HSCAN", activation, "0"], ["HLEN", activation], ["HSTRLEN", activation, "state"],
+    ["SET", control, "probe"], ["MSET", control, "probe"], ["MSETNX", control, "probe"], ["SETNX", control, "probe"],
+    ["SETEX", control, 1, "probe"], ["PSETEX", control, 1, "probe"], ["GETSET", control, "probe"], ["GETDEL", control],
+    ["GETEX", control, "PERSIST"], ["APPEND", control, "probe"], ["SETRANGE", control, 0, "probe"],
+    ["GET", control], ["MGET", control], ["STRLEN", control],
+    ["XADD", stream, "*", "data", "probe"], ["XTRIM", stream, "MINID", "1-0"], ["XDEL", stream, "1-0"],
+    ["XACK", stream, group, "1-0"], ["XSETID", stream, "1-0"], ["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"],
+    ["XGROUP", "SETID", stream, group, "0-0"], ["XGROUP", "DESTROY", stream, group],
+    ["XGROUP", "DELCONSUMER", stream, group, consumer], ["XGROUP", "CREATECONSUMER", stream, group, consumer],
+    ["XREAD", "STREAMS", stream, "0-0"], ["XREADGROUP", "GROUP", group, consumer, "STREAMS", stream, ">"],
+    ["XAUTOCLAIM", stream, group, consumer, 1000, "0-0"], ["XCLAIM", stream, group, consumer, 1000, "1-0"],
+    ["XRANGE", stream, "-", "+", "COUNT", 1], ["XREVRANGE", stream, "+", "-", "COUNT", 1], ["XLEN", stream],
+    ["XPENDING", stream, group], ["XINFO", "STREAM", stream], ["XINFO", "GROUPS", stream], ["XINFO", "CONSUMERS", stream, group]];
 }
 
 export function conservativeAuthorityTime(prior: ClockSample, current: ClockSample): number {
@@ -385,20 +430,31 @@ class DurableOwnershipWriter {
     const checks = this.writer.pipeline();
     for (const args of denied) checks.call("ACL", "DRYRUN", this.target.principal, ...args);
     const replies = await checks.exec();
-    if (!replies || replies.length !== denied.length ||
-        replies.some(([error]) => !error || !/^ERR (?:This user|User)/.test(error.message))) throw new OwnershipUncertain("session");
+    // Redis ACL DRYRUN returns the verbose permission denial as a bulk string.
+    // Errors such as a missing principal or unknown command are failed probes.
+    const prefix = `User ${this.target.principal} has no permissions to `;
+    if (!replies || replies.length !== denied.length || replies.some(([error, reply]) =>
+      error || typeof reply !== "string" || !reply.startsWith(prefix) ||
+      !/^(?:run the '[^\r\n]+' command|access the '[^\r\n]+' key)$/.test(reply.slice(prefix.length)))) {
+      throw new OwnershipUncertain("session");
+    }
     this.checkSockets();
   }
 
-  async checkFinancialRole(financial: FinancialRoot, sourceKeys?: SourceKeys, writing = false): Promise<void> {
-    const keys = [...(sourceKeys ?? []), FINANCIAL_ROOT];
+  async checkFinancialRole(financial: FinancialRoot, sourceKeys?: SourceKeys, writing = false,
+    recoveryScope?: FinancialRecoveryScope): Promise<void> {
+    const keys = [...(recoveryScope ? [] : sourceKeys ?? []), FINANCIAL_ROOT];
     const operations: Arg[][] = [["EVAL", "return 1", keys.length, ...keys], ["TYPE", FINANCIAL_ROOT], ["PTTL", FINANCIAL_ROOT],
       ["HLEN", FINANCIAL_ROOT], ["HSTRLEN", FINANCIAL_ROOT, "state"], ["HMGET", FINANCIAL_ROOT, "state"],
       ["HPTTL", FINANCIAL_ROOT, "FIELDS", 1, "state"], ["TIME"]];
     if (writing) operations.push(["HSET", FINANCIAL_ROOT, "anchor", financial.anchor], ["WAITAOF", 1, 0, FSYNC_MS]);
     await this.permissions(operations);
-    await this.deniedPermissions([["DEL", FINANCIAL_ROOT], ["PEXPIRE", FINANCIAL_ROOT, 1],
-      ["HDEL", FINANCIAL_ROOT, "state"], ["HPEXPIRE", FINANCIAL_ROOT, 1, "FIELDS", 1, "state"]]);
+    const denied: Arg[][] = [...destructiveKeyCommands(FINANCIAL_ROOT), ...hashExpiryCommands(FINANCIAL_ROOT),
+      ["SET", FINANCIAL_ROOT, "probe"], ["MSET", FINANCIAL_ROOT, "probe"], ["HDEL", FINANCIAL_ROOT, "state"],
+      ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]];
+    if (!writing) denied.push(...hashWriteCommands(FINANCIAL_ROOT));
+    if (recoveryScope) denied.push(...financialSourceDenials(recoveryScope));
+    await this.deniedPermissions(denied);
   }
 
   private checkClock(sample: ClockSample, previous = this.lastClock): void {
@@ -470,7 +526,7 @@ class DurableOwnershipWriter {
     const sample = { now, started, ended };
     this.checkClock(sample);
     if (reply.length === 1) return { ...sample, fields: null };
-    if (!schema.equals(Buffer.from("1")) || !anchor.equals(Buffer.from(root.anchor)) || state.length > root.quota ||
+    if (!schema.equals(Buffer.from(String(root.schema))) || !anchor.equals(Buffer.from(root.anchor)) || state.length > root.quota ||
         !isFinancialCounter(revision.toString("ascii")) || !revision.equals(Buffer.from(revision.toString("ascii"))) ||
         readAuthorityTime(writtenAt) > now || usedBytes.length > 6 ||
         !usedBytes.equals(Buffer.from(String(Buffer.byteLength(FINANCIAL_ROOT) + 47 +
@@ -484,7 +540,7 @@ class DurableOwnershipWriter {
     this.checkSockets();
     const started = performance.now();
     const client = writingConnection ? this.writer : this.reader;
-    const reply: unknown = await client.callBuffer("EVAL", readFinancialScript, 1, FINANCIAL_ROOT, 0, root.quota, root.anchor);
+    const reply: unknown = await client.callBuffer("EVAL", readFinancialScript, 1, FINANCIAL_ROOT, 0, root.quota, root.anchor, root.schema);
     const ended = performance.now();
     this.checkSockets();
     return this.decodeFinancialReply(reply, root, started, ended);
@@ -508,7 +564,7 @@ class DurableOwnershipWriter {
 
   async checkFinancial(root: FinancialRoot, expected: FinancialSnapshot, proof: FinancialProof, margin = 0): Promise<FinancialReply> {
     const { keys, args } = this.financialArguments(root, expected, proof);
-    args.push("check", "", "", "", "", "", "", margin);
+    args.push("check", "", "", "", "", "", "", margin, root.schema);
     if (!argumentsFit(keys, args) || !this.financialLive(proof, proof.prior, margin)) return "rejected";
     this.checkSockets();
     const started = performance.now();
@@ -541,7 +597,7 @@ class DurableOwnershipWriter {
     const state = encodeRecord(next);
     const reserve = change?.operation === "authorize" ? CONSUMPTION_MARGIN_MS : 0;
     args.push(change?.operation ?? "initialize", state, next.revision, change?.actionId ?? "", change?.accountKey ?? "",
-      proof?.root ?? "", proof ? sample.now : "", proof ? ADMISSION_WORK_MS + reserve : 0);
+      proof?.root ?? "", proof ? sample.now : "", proof ? ADMISSION_WORK_MS + reserve : 0, root.schema);
     if (!argumentsFit(keys, args) || (proof && !argumentsFit(keys, args.slice(0, 22), state.length + 160))) return "rejected";
     await this.verify();
     await this.checkFinancialRole(root, proof && [proof.root, proof.stream, proof.ordered.control], true);
@@ -550,6 +606,36 @@ class DurableOwnershipWriter {
         (proof && !this.financialLive(proof, sample, ADMISSION_WORK_MS + reserve))) return "rejected";
     const started = performance.now();
     const reply: unknown = await this.writer.call("EVAL", financialOrderScript, keys.length, ...keys, ...args);
+    return this.confirmFinancialWrite(root, reply, sample, started, state, next.revision, deadline, proof, reserve);
+  }
+
+  async recoverFinancial(root: FinancialRoot, prior: FinancialSnapshot, next: FinancialState,
+    operation: "grant" | "observe" | "capacity" | "project" | "complete",
+    grant: RecoveryGrant, scope: FinancialRecoveryScope, deadline: number): Promise<FinancialReply> {
+    if (!prior.fields || root.schema !== 2 || !grant.proof || scope.keys[0] !== grant.activationRoot)
+      throw new OwnershipUncertain("snapshot");
+    const priorDigest = financialSnapshotDigest(prior);
+    if (operation === "grant" && grant.proof.priorRootDigest !== priorDigest) throw new OwnershipUncertain("journal");
+    const keys = [FINANCIAL_ROOT];
+    const state = encodeRecord(next);
+    const args: Arg[] = [0, root.quota, root.anchor, prior.now, ...prior.fields.slice(2), operation, state, next.revision,
+      grant.ownerId, grant.fence, grant.actionId, grant.approval, grant.journalId, priorDigest, root.schema];
+    if (!argumentsFit(keys, args)) return "rejected";
+    await this.verify();
+    await this.checkFinancialRole(root, undefined, true, scope);
+    this.checkSockets();
+    if (performance.now() >= deadline || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS ||
+        conservativeAuthorityTime(prior, prior) >= grant.expiresAtMs) return "rejected";
+    const started = performance.now();
+    const reply: unknown = await this.writer.call("EVAL", financialRecoveryScript, keys.length, ...keys, ...args);
+    const result = await this.confirmFinancialWrite(root, reply, prior, started, state, next.revision, deadline);
+    if (typeof result !== "string" && conservativeAuthorityTime(prior, result) >= grant.expiresAtMs)
+      throw new OwnershipUncertain("revalidation");
+    return result;
+  }
+
+  private async confirmFinancialWrite(root: FinancialRoot, reply: unknown, sample: ClockSample, started: number,
+    state: Buffer, revision: string, deadline: number, proof?: FinancialProof, reserve = 0): Promise<FinancialReply> {
     const ended = performance.now();
     this.checkSockets();
     if (reply === "conflict" || reply === "rejected") return reply;
@@ -559,8 +645,8 @@ class DurableOwnershipWriter {
     }
     const changed = { now: readAuthorityTime(Buffer.from(reply[1])), started, ended };
     this.checkClock(changed, sample);
-    const expected: FinancialSnapshot = { ...changed, fields: [Buffer.from("1"), Buffer.from(root.anchor),
-      state, Buffer.from(next.revision), Buffer.from(reply[1]), Buffer.from(reply[2])] };
+    const expected: FinancialSnapshot = { ...changed, fields: [Buffer.from(String(root.schema)), Buffer.from(root.anchor),
+      state, Buffer.from(revision), Buffer.from(reply[1]), Buffer.from(reply[2])] };
     await this.confirmWrite();
     await this.verify();
     const current = proof ? await this.checkFinancial(root, expected, proof, reserve) : await this.readFinancial(root, true);

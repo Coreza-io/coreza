@@ -194,3 +194,57 @@ Reviewed current dev and merged #1091, root AGENTS.md Karpathy guidance, parent 
 ## 15. Reuse-first end-to-end plan review (2026-12-14)
 
 Reviewed current dev `2d2a2af1cc39b438d8a239d3222feb130f934f9f`, prior B2 plan, root AGENTS.md, parent L1/B1 contracts, current BrokerExecutor credential/auth/request/unknown handling, PortfolioExecutor broker reads and fill ownership, Alpaca operation configs, PortfolioManager exact accounting and random closing-trade ID, FillEventBus and financial reservation code. Consulted software-architecture-analysis, software-architecture, planning-and-task-breakdown and redis-core repository guidance. Source evidence supports reuse; no provider documentation qualification, test/build, Redis/broker operation or benchmark was performed. Design decisions: finite nonrenewable recovery grant; synthetic-first baseline/replay; existing broker transport only, no second capability registry, reporting obligation rather than worker wiring. Preserve H1/M1–M3 and all prior acceptance requirements. This is plan-only revision; no source changes or PR merge. Remaining blockers: provider/account qualification, actual Redis durability and contention, exact portfolio replay parity and reporting identity, full B1/B2 runtime acceptance and Q1. Proceed with minimal inactive implementation; any unsupported case stays blocked.
+
+## 16. Inactive implementation record
+
+Based on `dev` at `d2d91844`, with B1 and A3 merged. The new operations are callable through the isolated authority. Normal trading and reporting entry points have no B2 callers.
+
+| Criteria | Implementation and limits |
+|---|---|
+| B0 | Prepare and authorize share the durable conflict transition. Financial opening checks run before the ordered reader reservation. Financial inspection has a read-only role, and activation-scoped results omit the domain revision and root digest. |
+| B1, B2 | Synthetic enrollment and the existing BrokerExecutor one-use consume seam are callable. Provider-specific preparation, lookup, submission and transport classification remain gated. |
+| B3 | Independent approval binds the exact root, account/allocation, attempt or prepared intent, generation and approved observation digests. The durable grant is fenced, lasts 30 seconds of Redis authority time and has an independent journal slot. A subsequent grant needs separately approved continuity and old-sender isolation. Recovery has a dedicated role and does not depend on a live ordered source. |
+| B4 | The fill identity binds physical account, native execution ID and canonical scope. Exact individual economics have their own fingerprint. Matching replay produces observed evidence. Conflicting or unsupported approved evidence freezes the order and preserves the original commitment. |
+| B5 | One financial-root CAS retains the observation and fill receipt, progress, remaining commitment, exact risk deltas and predecessor-linked application/reporting obligation. Terminal release requires independently approved coverage, matching exact account evidence and a rebuilt projection of any fills. |
+| B6 | An isolated, unregistered PortfolioManager replays existing exact accounting from approved quote cash and zero opening base. The recovery session verifies cash, holding quantity, progress and fees before confirming a projection receipt. Pre-existing holdings without opening basis, ambiguous fill order and real-world correction/bust policy remain blocked. |
+| B7 | Scoped reads expose native/client associations, fills, recovery lifecycle, commitments, first block and projection evidence. Receipt obligations remain available for later reporting integration. Current SQL upserts and stream acknowledgment stay on their existing paths. |
+
+Schema 2 uses a fresh, independently enrolled domain at the existing singleton key. Schema 1 retains its B1 format and operations. A retained B1 root cannot take B2 mutations through this PR. Schema 2 permits two recovery obligations, two individual fills per order, four independently journaled grants, 22 total recovery entries, 640-byte observations and 5 KiB per-order recovery evidence. Recovery data is capped at 14 KiB within B1's 16 KiB reserve. Capacity or ambiguous writes preserve the held risk. Reconciled accounts remain paused for new risk in this slice.
+
+A caller opens the independently authorized financial recovery role, calls `beginFinancialRecovery`, and submits canonical observations individually through `reconcileOrderObservation`. The caller owns scheduling and cancellation. `projectRecoveredOrder` rebuilds outside the writer queue and confirms its receipt under the exact root CAS. `completeFinancialRecovery` releases only the unused commitment once terminal and projection evidence agree. The retained attempt and reporting obligation survive completion. The code has no automatic trading restart.
+
+The static review tightened completion and deduplication. Completion requires the current grant to process every approved observation, including the exact terminal observation. An order retains one execution identity scope shape throughout settlement. Ordinary recovery writes reserve one digest-only capacity block per unresolved slot, and grant sizing is checked before spending the journal reservation. The Redis script checks the fields that projection, release and capacity blocks may change. Financial recovery reads are limited to the approved action and omit the event authority's activation and delivery reads.
+
+### Provider qualification checked on 2026-12-14
+
+The public [Alpaca SDK source](https://github.com/alpacahq/alpaca-py/blob/c3e2503cdf17cae042ef362a84d4d65d94bf9e61/alpaca/trading/client.py#L157) confirms the client-ID lookup request. The public [Binance Spot contract](https://github.com/binance/binance-spot-api-docs/blob/bbc11e79619c2f8e864e20f03222d67992ebcce2/rest-api.md#new-order-trade) limits client-ID uniqueness to open orders and permits reuse after a fill. These facts support candidate queries and rule out assuming permanent broker idempotency. The Alpaca reference site was inaccessible from the workspace. SDK/source evidence does not qualify any account, provider completeness or retry policy.
+
+| Provider | Current source and qualification |
+|---|---|
+| Alpaca paper and live | [Existing operations](../../coreza-backend/src/brokers/alpaca/http/operations.ts) forward client ID on submit, read native orders and expose a fill page token. Fixed order-list limits, deployment host/account equivalence, complete histories, stable execution identity, fees, rejection semantics and transport retries remain unqualified. Both environments are outside B2 execution eligibility. |
+| Binance Spot | [Existing operations](../../coreza-backend/src/brokers/binance/http/operations.ts) and [custom spot close](../../coreza-backend/src/brokers/binance/closeSpotPosition.ts) map client IDs. Account route, execution scope and complete fill coverage remain unqualified. |
+| Binance futures and conditional | [Existing operations](../../coreza-backend/src/brokers/binance/http/operations.ts) distinguish standard and algo identifiers. Derivatives, conditional orders and native protection are outside the synthetic subset. |
+| Schwab | [Existing operations](../../coreza-backend/src/brokers/schwab/http/operations.ts) route by account hash and native order ID. Client ID, fill completeness and account equivalence remain unqualified. |
+| Dhan | [Existing operations](../../coreza-backend/src/brokers/dhan/http/operations.ts) use native order paths and [correlation IDs on submit](../../coreza-backend/src/brokers/dhan/helpers.ts). Identity scope and fill coverage remain unqualified. |
+| Hyperliquid and Alpaca News | [Hyperliquid](../../coreza-backend/src/brokers/hyperliquid/http/operations.ts) and [Alpaca News](../../coreza-backend/src/brokers/alpacaNews/ws/config.ts) provide data paths in the inspected source. They supply no eligible B2 trading route. |
+
+The source review traced manual, scheduled, live, paper, AI/tool, HTTP, owner-registry, fill-worker and backtest paths. Real-account coexistence, broker observation pagination, native protections, settlement on a pre-existing basis, re-enablement of new risk and C1/C2 reporting/ACK integration remain open. No tests, compiler, builds, Redis or broker operations were run.
+
+### PR #1092 targeted verdict follow-up
+
+The corrective implementation follows the [PR #1092 review findings](live-market-l1b-2-pr1092-review-fixes.md) on `dev` at `4d8ba882`.
+
+| Finding | Static result |
+|---|---|
+| H1 | Before reserving a new fence, the authority checks every retained grant against its confirmed independent journal record and checks every unused slot for orphan evidence. The current in-flight reservation is checked separately. Recovery mutations revalidate the journal chain and the exact financial root. |
+| H2 | Version 1 recovery proofs retain the approved root digest and canonical observation inventory within schema 2. The event history records approved observations that changed state and those that evaluated to a no-op. Projection revalidation records current-grant evidence. Completion derives a scoped receipt from the retained batch, terminal evidence, fill obligations and projection. Legacy schema 2 evidence remains inspectable and ineligible for corrected grants or release. |
+| M1 | A terminal observation with feasible missing executions returns a scoped waiting result without advancing revision or recording evaluation. Inconsistent identity, balances, quantity, notional or fees still block settlement. |
+| M2 | The writer qualifies the recovery role against the actual enrolled activation, stream, control key, group and consumer on open and before each recovery write. The Redis 7.4.12 implementation returns ACL denials as bulk strings, and the writer distinguishes those replies from errors and malformed replies. [Redis 7.4.12 ACL source](https://github.com/redis/redis/blob/7.4.12/src/acl.c#L3108) |
+
+The byte, event, grant and work limits are the existing B2 limits. Durable no-op and projection evidence can exhaust them sooner. Grant preflight reserves the evidence envelope and fixed receipt overhead, and incremental writes retain room for the first block. Event-publisher permission qualification remains a separate acceptance item. The A3 publisher previously expected the denial in the pipeline error field; the [targeted publisher ACL correction](live-market-l1a-3-publisher-acl-response-fix.md) below fixes that source-level mismatch.
+
+Verification was static. No tests, compiler checks, builds, Redis operations, broker calls, or benchmarks were run. Crash/restart behavior, ACL qualification, performance, and provider integration remain open.
+
+### A3 publisher ACL response correction
+
+The publisher opening check now requires exact OK replies for required probes and Redis 7.4.12 command/key denial bulk strings for forbidden probes, bound to the approved principal. It rejects actual errors, unexpected strings and incorrect reply counts. Existing probe lists, socket/deadline checks, fail-closed pause, authorization ordering and all B2 corrections are unchanged. Static source review only; no tests, builds, compiler checks, Redis/broker operations or benchmarks. Actual publisher ACL qualification, integrated A2/A3/B1/B2 acceptance, F3/F4/F6 and Q1 remain open.

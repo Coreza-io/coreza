@@ -1,4 +1,5 @@
 // Shared by the two CommonJS packages. All Redis keys used by these scripts are supplied in KEYS.
+const { createHash } = require("node:crypto");
 const MAX_ROWS = 128;
 const MAX_BYTES = 8192;
 const MAX_CONSUMERS = 4;
@@ -8,6 +9,14 @@ const FIELD = "data";
 function orderedSourceKeys(root, generation) {
   const control = root + ":ordered:v1";
   return { control, stream: control + ":stream:" + generation };
+}
+
+function orderedProvenanceDigest(provenance) {
+  const { activation, streamKey, generation, consumerGroup } = provenance;
+  const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = activation;
+  return createHash("sha256").update(JSON.stringify([
+    tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision, streamKey, generation, consumerGroup,
+  ])).digest("hex");
 }
 
 const controlProof = `
@@ -101,5 +110,5 @@ if #rows ~= 1 or rows[1][1] ~= ARGV[2] or orderedRaw(rows[1][2]) ~= ARGV[3] then
 return 1
 `;
 
-module.exports = { MAX_ROWS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, FIELD, orderedSourceKeys,
+module.exports = { MAX_ROWS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, FIELD, orderedSourceKeys, orderedProvenanceDigest,
   controlProof, coverageProof, appendScript, confirmAppendScript };

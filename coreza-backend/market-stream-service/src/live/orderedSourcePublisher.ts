@@ -3,7 +3,7 @@ import { statfs } from "node:fs/promises";
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
-import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, orderedSourceKeys,
+import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, orderedProvenanceDigest, orderedSourceKeys,
   type PublisherIdentity } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
@@ -81,7 +81,8 @@ export async function openOrderedSourcePublisher(options: Options) {
     throw new Error("Unsafe isolated publisher target");
   }
   const connectionId = randomUUID();
-  const identity = Object.freeze({ connectionId, manifest, journalIdentity, journalId, control, runId: target.runId,
+  const identity = Object.freeze({ connectionId, provenanceSha256: orderedProvenanceDigest(provenance),
+    manifest, journalIdentity, journalId, control, runId: target.runId,
     processId: target.processId, database: target.database, port: Number(endpoint.port), principal: target.principal });
   const client = openRedis(Redis, { REDIS_MARKET_STREAM_URL: marketUrl }, "market_stream");
   let stopped: Pause | undefined;
@@ -203,13 +204,16 @@ export async function openOrderedSourcePublisher(options: Options) {
       const timer = setTimeout(() => pause("uncertain"), 10_000);
       try {
         await verify();
+        if (performance.now() >= deadline) throw new Error("Ordered append deadline elapsed");
         const reply: unknown = await client.call("EVAL", appendScript, 2, keys.control, keys.stream, control, bytes);
-        if (stopped || socketOf(client) !== writingSocket || performance.now() >= deadline) return UNCONFIRMED;
+        entryId = Array.isArray(reply) && reply.length === 2 && reply[0] === "appended" ? parseRedisEntryId(reply[1]) : null;
+        if (stopped || socketOf(client) !== writingSocket || performance.now() >= deadline) {
+          throw new Error("Ordered append reply unconfirmed");
+        }
         if (reply === "inactive" || reply === "capacity" || reply === "age" || reply === "gap" || reply === "invalid") {
           pause(reply);
           return { kind: "paused", reason: reply };
         }
-        entryId = Array.isArray(reply) && reply.length === 2 && reply[0] === "appended" ? parseRedisEntryId(reply[1]) : null;
         if (!entryId) throw new Error("Unknown ordered append reply");
         requireLocalFsync(await client.call("WAITAOF", 1, 0, 1500));
         await verify();

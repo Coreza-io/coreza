@@ -172,6 +172,7 @@ local function readerEligibility(recovery)
     if state.lifecycle ~= 'running' or state.ownership.lease.status ~= 'active'
       or state.recoveryBlock ~= cjson.null then return nil, 'inactive' end
     source = publishing(KEYS[3], KEYS[2], ARGV[3])
+    if not source then return nil, 'source_inactive' end
   end
   if not source or state.source.provenance.streamKey ~= KEYS[2]
     or state.source.provenance.consumerGroup ~= source.group or not enrolledConsumer(source, ARGV[4])
@@ -179,7 +180,8 @@ local function readerEligibility(recovery)
   local rows, pending = sourceCoverage(KEYS[2], source)
   if not rows then return nil, 'gap' end
   now = sourceTime()
-  if state.ownership.lease.expiresAtMs <= now or (not recovery and source.expiresAtMs <= now) then return nil, 'inactive' end
+  if state.ownership.lease.expiresAtMs <= now then return nil, 'inactive' end
+  if not recovery and source.expiresAtMs <= now then return nil, 'source_inactive' end
   if not recovery and #rows > 0 and aged(rows[1][1], now, source.maxAgeMs) then return nil, 'age' end
   return source, rows, pending
 end
@@ -190,7 +192,11 @@ function reclaimPending(recovery: boolean): string {
     local source, rows, pending = readerEligibility(${recovery})
     if not source then return rows end
     if #pending == 0 or pending[1][2] == ARGV[4] then return 'waiting' end
-    return {'reclaimed', redis.call('XAUTOCLAIM', KEYS[2], source.group, ARGV[4], 1000, ARGV[5], 'COUNT', 10)}
+    local claimed = redis.call('XAUTOCLAIM', KEYS[2], source.group, ARGV[4], 1000, ARGV[5], 'COUNT', 10)
+    if #claimed ~= 3 or #claimed[2] > 10 or #claimed[3] > 100 then return false end
+    local projected = {}
+    for i, row in ipairs(claimed[2]) do projected[i] = {row[1], orderedRaw(row[2]) or false} end
+    return {'reclaimed', {claimed[1], projected, claimed[3]}}
   `;
 }
 
@@ -216,13 +222,16 @@ export const orderedReaderScripts = {
     local source, rows, pending = readerEligibility()
     if not source then return rows end
     if #pending == 0 or pending[1][2] ~= ARGV[4] then return 'waiting' end
-    return {'oldest', rows[1][1], orderedRaw(rows[1][2]) or false}
+    return {'oldest', {rows[1][1], orderedRaw(rows[1][2]) or false}}
   `,
   fresh: orderedReader + `
     local source, rows, pending = readerEligibility()
     if not source then return rows end
     if #pending ~= 0 or #rows == 0 then return 'waiting' end
-    return {'read', redis.call('XREADGROUP', 'GROUP', source.group, ARGV[4], 'COUNT', 1, 'STREAMS', KEYS[2], '>'), rows[1][1]}
+    local delivery = redis.call('XREADGROUP', 'GROUP', source.group, ARGV[4], 'COUNT', 1, 'STREAMS', KEYS[2], '>')
+    if not delivery or #delivery ~= 1 or delivery[1][1] ~= KEYS[2] or #delivery[1][2] ~= 1 then return false end
+    local row = delivery[1][2][1]
+    return {'read', {row[1], orderedRaw(row[2]) or false}, rows[1][1]}
   `,
   reclaim: orderedReader + reclaimPending(false),
   recoverPending: orderedReader + reclaimPending(true),

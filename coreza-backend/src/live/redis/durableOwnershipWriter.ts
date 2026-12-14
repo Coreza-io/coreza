@@ -6,7 +6,6 @@ import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { compareRedisEntryIds, parseRedisEntryId } from "../eventIdentity";
 import type { RedisEntryId } from "../eventLedger";
-import { FIELD } from "../../../market-stream-service/ordered-source.cjs";
 import { sourceScripts, type OrderedProof } from "./orderedSourceRecovery";
 import { MAX_ADMISSION_BYTES, type AdmissionClaim } from "./admissionClaim";
 import {
@@ -53,18 +52,20 @@ export type StreamDelivery = Readonly<{ stream: string; group: string; consumer:
 type SourceKeys = readonly [root: string, stream: string, control: string];
 type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
-type ReaderResult = "conflict" | "inactive" | "waiting" | "gap" | "age" |
+type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
   { kind: "oldest"; row: OrderedRow } | { kind: "scanned"; cursor: RedisEntryId | "0-0" } |
   { kind: "delivered"; row: OrderedRow };
 
 function orderedRow(value: unknown): OrderedRow {
-  if (!Array.isArray(value) || value.length !== 2 || !Buffer.isBuffer(value[0]) || value[0].length > 41 ||
-      !Array.isArray(value[1])) throw new OwnershipUncertain("mutation");
+  if (!Array.isArray(value) || value.length !== 2 || !Buffer.isBuffer(value[0]) || value[0].length > 41) {
+    throw new OwnershipUncertain("mutation");
+  }
   const id = parseRedisEntryId(value[0].toString("ascii"));
-  if (!id || !value[0].equals(Buffer.from(id))) throw new OwnershipUncertain("mutation");
-  const fields = value[1];
-  const raw = fields.length === 2 && Buffer.isBuffer(fields[0]) && fields[0].equals(Buffer.from(FIELD)) &&
-    Buffer.isBuffer(fields[1]) && fields[1].length > 0 && fields[1].length <= MAX_ADMISSION_BYTES ? fields[1] : null;
+  const raw: unknown = value[1];
+  if (!id || !value[0].equals(Buffer.from(id)) ||
+      (raw !== null && (!Buffer.isBuffer(raw) || raw.length === 0 || raw.length > MAX_ADMISSION_BYTES))) {
+    throw new OwnershipUncertain("mutation");
+  }
   return { id, raw };
 }
 
@@ -495,7 +496,7 @@ class DurableOwnershipWriter {
     return reply[0];
   }
 
-  async readSource(operation: "absent" | "control" | "inspect" | "time", keys: SourceKeys, expected = ""): Promise<unknown> {
+  async readSource(operation: "absent" | "control" | "eligible" | "inspect" | "time", keys: SourceKeys, expected = ""): Promise<unknown> {
     this.checkSockets();
     const reply: unknown = await this.reader.call("EVAL", sourceScripts[operation], keys.length, ...keys, expected);
     this.checkSockets();
@@ -551,28 +552,20 @@ class DurableOwnershipWriter {
     this.checkSockets();
     if (Buffer.isBuffer(reply)) {
       const status = reply.toString("utf8");
-      if (status === "conflict" || status === "inactive" || status === "waiting" || status === "gap" || status === "age") return status;
+      if (status === "conflict" || status === "inactive" || status === "source_inactive" ||
+          status === "waiting" || status === "gap" || status === "age") return status;
       throw new OwnershipUncertain("mutation");
     }
     if (!Array.isArray(reply) || !Buffer.isBuffer(reply[0])) throw new OwnershipUncertain("mutation");
     const tag = reply[0].toString("utf8");
-    if (operation === "oldest" && tag === "oldest" && reply.length === 3 && Buffer.isBuffer(reply[1])) {
-      const id = parseRedisEntryId(reply[1].toString("ascii"));
-      if (!id || !reply[1].equals(Buffer.from(id)) ||
-          (reply[2] !== null && (!Buffer.isBuffer(reply[2]) || reply[2].length < 1 || reply[2].length > MAX_ADMISSION_BYTES))) {
-        throw new OwnershipUncertain("snapshot");
-      }
-      return { kind: "oldest", row: { id, raw: reply[2] } };
+    if (operation === "oldest" && tag === "oldest" && reply.length === 2) {
+      return { kind: "oldest", row: orderedRow(reply[1]) };
     }
 
     let rows: OrderedRow[];
     let nextCursor: RedisEntryId | "0-0" = "0-0";
     if (operation === "fresh" && tag === "read" && reply.length === 3 && Buffer.isBuffer(reply[2])) {
-      const delivery: unknown = reply[1];
-      if (!Array.isArray(delivery) || delivery.length !== 1 || !Array.isArray(delivery[0]) ||
-          delivery[0].length !== 2 || !Buffer.isBuffer(delivery[0][0]) || !delivery[0][0].equals(Buffer.from(stream)) ||
-          !Array.isArray(delivery[0][1]) || delivery[0][1].length !== 1) throw new OwnershipUncertain("mutation");
-      const row = orderedRow(delivery[0][1][0]);
+      const row = orderedRow(reply[1]);
       if (!reply[2].equals(Buffer.from(row.id))) throw new OwnershipUncertain("mutation");
       rows = [row];
     } else if ((operation === "reclaim" || operation === "recoverPending") && tag === "reclaimed" && reply.length === 2) {

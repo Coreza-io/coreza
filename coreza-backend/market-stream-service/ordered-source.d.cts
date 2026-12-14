@@ -4,6 +4,11 @@ export const MAX_CONSUMERS: number;
 export const CONTROL_BYTES: number;
 export const FIELD: string;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
+export function orderedProvenanceDigest(provenance: Readonly<{
+  activation: Readonly<{ tenantId: string; workflowId: string; reportingActivationId: string;
+    workflowVersionId: string; graphRevision: string }>;
+  streamKey: string; generation: string; consumerGroup: string;
+}>): string;
 export const controlProof: string;
 export const coverageProof: string;
 export const appendScript: string;
@@ -43,6 +48,7 @@ export type SourceControl = Readonly<{
 
 export type PublisherIdentity = Readonly<{
   connectionId: string;
+  provenanceSha256: string;
   manifest: string;
   journalIdentity: string;
   journalId: string;

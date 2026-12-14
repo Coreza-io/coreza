@@ -46,7 +46,7 @@ export function decodeControl(raw: string, base: SourceControl): SourceControl |
     const granted = lifecycle === "publishing" && revision === "3" && producerFence === "1" && expiresAtMs > 0 && gap === null;
     const stopped = (lifecycle === "paused" && revision === "4" && producerFence === "1" && gap !== null) ||
       (lifecycle === "retired" && ((revision === "5" && producerFence === "1" && gap !== null) ||
-       (revision === "3" && producerFence === "0" && gap === null)));
+       ((revision === "2" || revision === "3") && producerFence === "0" && gap === null)));
     if (!(initial && producerFence === "0" && expiresAtMs === 0 && gap === null) && !granted &&
         !(stopped && expiresAtMs === 0)) return null;
     return JSON.stringify(record) === raw ? record : null;
@@ -149,7 +149,7 @@ export const sourceScripts = {
   retire: controlProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local state = cjson.decode(ARGV[1]).lifecycle
-    if state ~= 'paused' and state ~= 'ready' then return 'conflict' end
+    if state ~= 'paused' and state ~= 'ready' and state ~= 'reserved' then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   inspect: controlProof + coverageProof + `

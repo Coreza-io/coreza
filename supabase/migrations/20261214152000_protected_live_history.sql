@@ -285,14 +285,27 @@ BEGIN
   IF NEW.user_id IS DISTINCT FROM OLD.user_id AND EXISTS (
     SELECT 1 FROM public.live_strategies WHERE workflow_id = OLD.id AND protected_live_source IS NOT NULL
   ) THEN RAISE EXCEPTION 'Protected live workflow owner is immutable' USING ERRCODE = '40001'; END IF;
+  IF (NEW.is_active, NEW.active_execution_id) IS DISTINCT FROM (OLD.is_active, OLD.active_execution_id) AND EXISTS (
+    SELECT 1 FROM public.live_strategies WHERE workflow_id = OLD.id AND execution_id = OLD.active_execution_id
+      AND protected_live_source IS NOT NULL
+  ) THEN RAISE EXCEPTION 'Protected live activation requires isolated lifecycle ownership' USING ERRCODE = '40001'; END IF;
   RETURN NEW;
 END $$;
-CREATE TRIGGER guard_protected_live_workflow_owner BEFORE UPDATE OF user_id ON public.workflows
+CREATE TRIGGER guard_protected_live_workflow_owner BEFORE UPDATE OF user_id, is_active, active_execution_id ON public.workflows
   FOR EACH ROW EXECUTE FUNCTION public.guard_protected_live_workflow_owner();
 
 CREATE FUNCTION public.protected_live_history_ready() RETURNS boolean
 LANGUAGE sql STABLE SET search_path = '' AS $$
   SELECT NOT EXISTS (
+    SELECT 1 FROM (VALUES
+      ('public.workflow_runs'::regclass, 'variable_revision', 'text'::regtype),
+      ('public.workflow_runs'::regclass, 'protected_live_publication', 'jsonb'::regtype),
+      ('public.live_strategies'::regclass, 'protected_live_source', 'text'::regtype)
+    ) r(relation, name, data_type)
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
+      WHERE a.attrelid = r.relation AND a.attname = r.name AND a.atttypid = r.data_type
+        AND NOT a.attisdropped AND NOT a.attnotnull AND a.attgenerated = '' AND NOT a.atthasdef)
+  ) AND NOT EXISTS (
     SELECT 1 FROM (VALUES
       ('public.live_strategies'::regclass, 'live_strategies_protected_source_valid', 'guard_protected_live_activation'),
       ('public.workflow_runs'::regclass, 'workflow_runs_protected_revision_valid', 'guard_protected_live_run'),
@@ -300,13 +313,19 @@ LANGUAGE sql STABLE SET search_path = '' AS $$
       ('public.workflows'::regclass, NULL, 'guard_protected_live_workflow_owner')
     ) r(relation, constraint_name, trigger_name)
     WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
-      WHERE t.tgrelid = r.relation AND t.tgname = r.trigger_name AND t.tgenabled = 'O')
+      WHERE t.tgrelid = r.relation AND t.tgname = r.trigger_name AND t.tgenabled = 'O'
+        AND t.tgfoid = to_regprocedure('public.' || r.trigger_name || '()'))
       OR (r.constraint_name IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
         WHERE c.conrelid = r.relation AND c.conname = r.constraint_name AND c.convalidated))
   ) AND (
     SELECT count(*) = 2 FROM pg_catalog.pg_index WHERE indrelid = 'public.workflow_runs'::regclass
       AND indexrelid IN (to_regclass('public.workflow_runs_protected_event_idx'), to_regclass('public.workflow_runs_protected_entry_idx'))
-      AND indisvalid AND indisunique AND indpred IS NOT NULL
+      AND indisvalid AND indisunique AND pg_get_expr(indpred,indrelid) = '(protected_live_publication IS NOT NULL)'
+  ) AND NOT EXISTS (
+    SELECT 1 FROM (VALUES ('public.workflow_runs'::regclass), ('public.live_strategies'::regclass),
+      ('public.workflow_versions'::regclass)) r(relation)
+    WHERE has_table_privilege('service_role',r.relation,'TRUNCATE')
+      OR has_table_privilege('anon',r.relation,'TRUNCATE') OR has_table_privilege('authenticated',r.relation,'TRUNCATE')
   ) AND NOT EXISTS (
     SELECT 1 FROM (VALUES
       ('public.claim_protected_reporting_activation(uuid,uuid,uuid,bigint,uuid,text,boolean)', true),

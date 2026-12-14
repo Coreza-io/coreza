@@ -112,7 +112,7 @@ local function bootstrapMatches()
   local schema = redis.call('HMGET', KEYS[1], 'schema')[1]
   if schema ~= '4' then return #ARGV == 4 and (schema == '1' or schema == '2' or schema == '3') end
   local fields = {'schema', 'bootstrap', 'state', 'reaffirm', 'clockMs', 'usedBytes', 'ledger'}
-  if #ARGV ~= 11 or ARGV[11] ~= '[]' or redis.call('HLEN', KEYS[1]) ~= #fields then return false end
+  if #ARGV ~= 13 or ARGV[11] ~= '[]' or redis.call('HLEN', KEYS[1]) ~= #fields then return false end
   local ttl = redis.call('HPTTL', KEYS[1], 'FIELDS', #fields, unpack(fields))
   if #ttl ~= #fields then return false end
   for i, value in ipairs(ttl) do
@@ -122,20 +122,28 @@ local function bootstrapMatches()
   for i, value in ipairs(row) do if value ~= ARGV[4+i] then return false end end
   return true
 end
+local function withinSourceDeadline()
+  if #ARGV == 4 then return true end
+  local observed, cutoff = tonumber(ARGV[12]), tonumber(ARGV[13])
+  if not observed or not cutoff or observed < 1 or cutoff <= observed or cutoff > 9007199254740991 then return false end
+  local t = redis.call('TIME')
+  local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+  return now >= observed and now < cutoff
+end
 `;
 
 export const sourceScripts = {
   absent: "return redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3])",
   control: readControl,
   reserve: sourceRoot + `
-    if not bootstrapMatches() or redis.call('EXISTS', KEYS[2], KEYS[3]) ~= 0 then return 'conflict' end
+    if not bootstrapMatches() or redis.call('EXISTS', KEYS[2], KEYS[3]) ~= 0 or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'NX').ok
   `,
   initialize: controlProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1])
       or redis.call('EXISTS', KEYS[2]) ~= 0 then return 'conflict' end
     local record = cjson.decode(ARGV[1])
-    if record.lifecycle ~= 'reserved' or record.stream ~= KEYS[2] then return 'conflict' end
+    if record.lifecycle ~= 'reserved' or record.stream ~= KEYS[2] or not withinSourceDeadline() then return 'conflict' end
     return redis.call('XGROUP', 'CREATE', KEYS[2], record.group, '0-0', 'MKSTREAM').ok
   `,
   ready: controlProof + coverageProof + sourceRoot + `
@@ -143,7 +151,7 @@ export const sourceScripts = {
     local prior = cjson.decode(ARGV[1])
     if prior.lifecycle ~= 'reserved' or prior.stream ~= KEYS[2] then return 'conflict' end
     local rows = sourceCoverage(KEYS[2], prior)
-    if not rows or #rows ~= 0 then return 'conflict' end
+    if not rows or #rows ~= 0 or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   grant: controlProof + coverageProof + sourceRoot + `
@@ -158,13 +166,13 @@ export const sourceScripts = {
   `,
   pause: controlProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1])
-      or cjson.decode(ARGV[1]).lifecycle ~= 'publishing' then return 'conflict' end
+      or cjson.decode(ARGV[1]).lifecycle ~= 'publishing' or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   retire: controlProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local state = cjson.decode(ARGV[1]).lifecycle
-    if state ~= 'paused' and state ~= 'ready' and state ~= 'reserved' then return 'conflict' end
+    if (state ~= 'paused' and state ~= 'ready' and state ~= 'reserved') or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   inspect: controlProof + coverageProof + `

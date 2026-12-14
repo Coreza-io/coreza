@@ -134,22 +134,28 @@ function hashWriteCommands(key: string): Arg[][] {
     ["HINCRBY", key, "revision", 1], ["HINCRBYFLOAT", key, "revision", 1]];
 }
 
-function financialSourceDenials(scope: FinancialRecoveryScope): Arg[][] {
+function sourceWriteDenials(scope: FinancialRecoveryScope): Arg[][] {
   const { keys, group, consumer } = scope;
   const [activation, stream, control] = keys;
   return [...keys.flatMap(destructiveKeyCommands), ...hashExpiryCommands(activation), ...hashWriteCommands(activation),
-    ["HDEL", activation, "state"], ["HGET", activation, "state"], ["HMGET", activation, "state"], ["HGETALL", activation],
-    ["HSCAN", activation, "0"], ["HLEN", activation], ["HSTRLEN", activation, "state"],
+    ["HDEL", activation, "state"],
     ["SET", control, "probe"], ["MSET", control, "probe"], ["MSETNX", control, "probe"], ["SETNX", control, "probe"],
     ["SETEX", control, 1, "probe"], ["PSETEX", control, 1, "probe"], ["GETSET", control, "probe"], ["GETDEL", control],
     ["GETEX", control, "PERSIST"], ["APPEND", control, "probe"], ["SETRANGE", control, 0, "probe"],
-    ["GET", control], ["MGET", control], ["STRLEN", control],
     ["XADD", stream, "*", "data", "probe"], ["XTRIM", stream, "MINID", "1-0"], ["XDEL", stream, "1-0"],
     ["XACK", stream, group, "1-0"], ["XSETID", stream, "1-0"], ["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"],
     ["XGROUP", "SETID", stream, group, "0-0"], ["XGROUP", "DESTROY", stream, group],
     ["XGROUP", "DELCONSUMER", stream, group, consumer], ["XGROUP", "CREATECONSUMER", stream, group, consumer],
-    ["XREAD", "STREAMS", stream, "0-0"], ["XREADGROUP", "GROUP", group, consumer, "STREAMS", stream, ">"],
-    ["XAUTOCLAIM", stream, group, consumer, 1000, "0-0"], ["XCLAIM", stream, group, consumer, 1000, "1-0"],
+    ["XREADGROUP", "GROUP", group, consumer, "STREAMS", stream, ">"],
+    ["XAUTOCLAIM", stream, group, consumer, 1000, "0-0"], ["XCLAIM", stream, group, consumer, 1000, "1-0"]];
+}
+
+function financialSourceDenials(scope: FinancialRecoveryScope): Arg[][] {
+  const { keys: [activation, stream, control], group } = scope;
+  return [...sourceWriteDenials(scope),
+    ["HGET", activation, "state"], ["HMGET", activation, "state"], ["HGETALL", activation],
+    ["HSCAN", activation, "0"], ["HLEN", activation], ["HSTRLEN", activation, "state"],
+    ["GET", control], ["MGET", control], ["STRLEN", control], ["XREAD", "STREAMS", stream, "0-0"],
     ["XRANGE", stream, "-", "+", "COUNT", 1], ["XREVRANGE", stream, "+", "-", "COUNT", 1], ["XLEN", stream],
     ["XPENDING", stream, group], ["XINFO", "STREAM", stream], ["XINFO", "GROUPS", stream], ["XINFO", "CONSUMERS", stream, group]];
 }
@@ -157,6 +163,10 @@ function financialSourceDenials(scope: FinancialRecoveryScope): Arg[][] {
 export function conservativeAuthorityTime(prior: ClockSample, current: ClockSample): number {
   const elapsed = performance.now() + CLOCK_TOLERANCE_MS;
   return Math.max(prior.now + elapsed - prior.started, current.now + elapsed - current.started);
+}
+
+function outcomeWriteCutoff(sample: ClockSample, deadline: number): number {
+  return Math.floor(sample.now + deadline - sample.ended - CLOCK_TOLERANCE_MS);
 }
 
 export class OwnershipUncertain extends Error {
@@ -408,8 +418,18 @@ class DurableOwnershipWriter {
     this.checkSockets();
   }
 
-  async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection", keys: SourceKeys, group: string): Promise<void> {
+  async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection", keys: SourceKeys, group: string,
+    consumer = "fixture"): Promise<void> {
     const [root, stream, control] = keys;
+    const required: Arg[][] = [["EVAL", "return 1", 3, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]];
+    if (role === "inspection") {
+      await this.permissions([...required, ...keys.flatMap(key => [["TYPE", key], ["PTTL", key]]), ["STRLEN", control],
+        ["HPTTL", root, "FIELDS", 1, "ledger"], ["HMGET", root, "ledger"],
+        ["HSTRLEN", root, "ledger"], ["HLEN", root], ["TIME"], ["XINFO", "STREAM", stream],
+        ["XINFO", "CONSUMERS", stream, group], ["XPENDING", stream, group], ["XRANGE", stream, "-", "+", "COUNT", 1]]);
+      await this.deniedPermissions([...sourceWriteDenials({ keys, group, consumer }), ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]]);
+      return;
+    }
     const denied: Arg[][] = [
       ["XADD", stream, "*", "data", "fixture"], ["XTRIM", stream, "MINID", "1-0"],
       ["XDEL", stream, "1-0"], ["XACK", stream, group, "1-0"], ["XSETID", stream, "1-0"],
@@ -418,11 +438,11 @@ class DurableOwnershipWriter {
       ["PEXPIRE", root, 1], ["PEXPIRE", stream, 1], ["PEXPIRE", control, 1],
     ];
     if (role !== "initialization") denied.push(["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"]);
-    if (role === "runner" || role === "inspection") denied.push(["SET", control, "fixture"]);
-    if (role === "control" || role === "inspection") denied.push(["HSET", root, "state", "fixture"]);
+    if (role === "runner") denied.push(["SET", control, "fixture"]);
+    if (role === "control") denied.push(["HSET", root, "state", "fixture"]);
     if (role !== "runner") denied.push(["XREADGROUP", "GROUP", group, "fixture", "STREAMS", stream, ">"],
       ["XAUTOCLAIM", stream, group, "fixture", 1000, "0-0"]);
-    await this.permissions([["EVAL", "return 1", 3, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]]);
+    await this.permissions(required);
     await this.deniedPermissions(denied);
   }
 
@@ -519,18 +539,20 @@ class DurableOwnershipWriter {
     }
   }
 
-  async bootstrapOutcome(root: string, quota: number, bootstrap: Buffer): Promise<MutationReply> {
+  async bootstrapOutcome(root: string, quota: number, bootstrap: Buffer, deadline: number): Promise<MutationReply> {
     await this.verify();
     await this.checkPermissions(root);
     await this.permissions([["HPTTL", root, "FIELDS", 1, "ledger"]]);
     const prior = await this.read(root, quota, true, undefined, true);
     if (prior.fields) return "conflict";
-    if (!argumentsFit([root], [quota, prior.now, bootstrap]) || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS) {
+    const cutoff = outcomeWriteCutoff(prior, deadline);
+    if (!Number.isSafeInteger(cutoff) || cutoff <= prior.now || performance.now() >= deadline ||
+        !argumentsFit([root], [quota, prior.now, cutoff, bootstrap]) || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS) {
       return "rejected";
     }
     this.checkSockets();
     const started = performance.now();
-    const reply: unknown = await this.writer.call("EVAL", outcomeBootstrapScript, 1, root, quota, prior.now, bootstrap);
+    const reply: unknown = await this.writer.call("EVAL", outcomeBootstrapScript, 1, root, quota, prior.now, cutoff, bootstrap);
     const ended = performance.now();
     this.checkSockets();
     if (reply === "rejected") return reply;
@@ -803,16 +825,22 @@ class DurableOwnershipWriter {
 
   async changeSource(operation: SourceMutation, keys: SourceKeys, expected: string, next: string,
     group: string, bootstrap: Buffer = Buffer.alloc(0), state: Buffer = Buffer.alloc(0),
-    outcome?: Readonly<{ prior: TimedSnapshot; quota: number }>): Promise<boolean> {
+    outcome?: Readonly<{ prior: TimedSnapshot; quota: number; deadline: number }>): Promise<boolean> {
     await this.verify();
     const [, stream, control] = keys;
     const mutation: Arg[] = operation === "initialize"
       ? ["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"]
       : ["SET", control, next, operation === "reserve" ? "NX" : "XX"];
-    const args = [expected, next, bootstrap, state, ...(outcome?.prior.fields ?? [])];
-    if (outcome && (outcome.prior.fields?.length !== 7 || !argumentsFit(keys, args))) return false;
+    const args: Arg[] = [expected, next, bootstrap, state];
+    if (outcome) {
+      const cutoff = outcomeWriteCutoff(outcome.prior, outcome.deadline);
+      if (outcome.prior.fields?.length !== 7 || !Number.isSafeInteger(cutoff) || cutoff <= outcome.prior.now) return false;
+      args.push(...outcome.prior.fields, outcome.prior.now, cutoff);
+      if (!argumentsFit(keys, args)) return false;
+    }
     await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
       ...(outcome ? [["HPTTL", keys[0], "FIELDS", 1, "ledger"]] : [])]);
+    if (outcome && performance.now() >= outcome.deadline) return false;
     this.checkSockets();
     const result: unknown = await this.writer.call("EVAL", sourceScripts[operation], keys.length, ...keys, ...args);
     this.checkSockets();

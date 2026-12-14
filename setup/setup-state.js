@@ -25,8 +25,8 @@ function validState(state) {
   if (state.lineage === "fresh-bootstrap") {
     const manifest = state.manifest;
     if (!manifest || !isDigest(manifest.digest) || !Array.isArray(manifest.versions) ||
-        ![2, bootstrapVersions.length].includes(manifest.versions.length) || new Set(manifest.versions).size !== manifest.versions.length ||
-        !manifest.versions.every(version => typeof version === "string" && /^\d{14}$/.test(version))) return false;
+        ![2, bootstrapVersions.length].includes(manifest.versions.length) ||
+        !manifest.versions.every((version, i) => version === bootstrapVersions[i])) return false;
   } else if (state.manifest !== undefined || ["migration-intent", "recovery-required"].includes(state.phase)) {
     return false;
   }

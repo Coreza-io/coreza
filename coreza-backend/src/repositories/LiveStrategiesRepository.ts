@@ -61,11 +61,11 @@ export class LiveStrategiesRepository {
   }
 
   static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
-    return this.readSnapshot(userId, workflowId, executionId, false);
+    return (await this.readSnapshot(userId, workflowId, executionId, false)).snapshot;
   }
 
   static async getLegacyExecutionSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
-    return this.readSnapshot(userId, workflowId, executionId, true);
+    return (await this.readSnapshot(userId, workflowId, executionId, true)).snapshot;
   }
 
   static async resolveLegacyRunnerActivation(userId: string, workflowId: string, requestedId?: string) {
@@ -80,34 +80,36 @@ export class LiveStrategiesRepository {
     return { executionId, snapshot };
   }
 
-  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean): Promise<LiveWorkflowSnapshot | null> {
-    const { data, error } = await db.from("live_strategies")
-      .select("execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
-      .eq("id", executionId).eq("mode", "live").eq("user_id", userId).eq("workflow_id", workflowId)
-      .eq("workflow_versions.workflow_id", workflowId).maybeSingle();
+  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
+    Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string }> {
+    const lookup = db.from("live_strategies")
+      .select("user_id,workflow_id,workflow_version_id,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .eq("id", executionId).eq("mode", "live").eq("workflow_versions.workflow_id", workflowId);
+    // Execution routing needs to distinguish an unlinked legacy activation from a row owned by another scope.
+    const query = legacy ? lookup : lookup.eq("user_id", userId).eq("workflow_id", workflowId);
+    const { data, error } = await query.maybeSingle();
     if (error) throw error;
-    if (legacy && data?.execution_mode === "protected") throw createError("Protected activation requires isolated execution", 409);
-    return data?.workflow_versions ?? null;
+    if (!data) return { snapshot: null };
+    if (legacy) {
+      if (data.user_id !== userId || data.workflow_id !== workflowId || (data.workflow_version_id && !data.workflow_versions)) {
+        throw createError("Live activation binding could not be verified", 409);
+      }
+      if (data.execution_mode === "protected") throw createError("Protected activation requires isolated execution", 409);
+    }
+    return { snapshot: data.workflow_versions ?? null, reportingExecutionId: executionId };
   }
 
   static async getExecutionGraph<T extends { active_execution_id?: string | null; revision?: number | null; nodes?: unknown }>(
     userId: string, workflowId: string, current: T,
   ) {
     const activationId = current.active_execution_id ?? undefined;
-    const snapshot = activationId ? await this.getLegacyExecutionSnapshot(userId, workflowId, activationId) : null;
+    const activation = activationId ? await this.readSnapshot(userId, workflowId, activationId, true) : null;
+    const snapshot = activation?.snapshot;
     const workflow = snapshot ? {
       ...current, nodes: snapshot.nodes, edges: snapshot.edges, node_clusters: snapshot.node_clusters,
       revision: snapshot.source_workflow_revision,
     } : current;
-    if (snapshot || !activationId) return { workflow, reportingExecutionId: activationId };
-
-    // Existing activations may predate snapshots. Check the owned Live record
-    // before assigning its ID to scheduled or webhook history.
-    const { data: activation, error } = await db.from("live_strategies").select("id")
-      .eq("id", activationId).eq("mode", "live")
-      .eq("user_id", userId).eq("workflow_id", workflowId).maybeSingle();
-    if (error) throw error;
-    return { workflow, reportingExecutionId: activation ? activationId : undefined };
+    return { workflow, reportingExecutionId: activation?.reportingExecutionId };
   }
 
   static async status(id: string): Promise<string | null> {

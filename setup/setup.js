@@ -1085,10 +1085,16 @@ VITE_INACTIVITY_TIMEOUT=600000
 
     const pendingFresh = ["migration-intent", "recovery-required"].includes(previous?.phase);
     const pendingPublication = previous?.phase === "publishing";
-    if ((pendingFresh || pendingPublication || previous?.phase === "schema-verified") && previous?.manifest &&
-        (previous.manifest.digest !== manifest.identity.digest ||
-          previous.manifest.versions.join(",") !== manifest.identity.versions.join(","))) {
-      throw new Error("The bootstrap manifest changed during setup. Restore the original installer and review docs/SETUP.md.");
+    if ((pendingFresh || pendingPublication || previous?.phase === "schema-verified") && previous?.manifest) {
+      const matches = identity => previous.manifest.digest === identity.digest &&
+        previous.manifest.versions.join(",") === identity.versions.join(",");
+      // An existing database can reach local publication with the original two-file manifest.
+      const resumeLegacyPublication = pendingPublication && previous.project === this.config.projectId &&
+        previous.contract === contractDigest(this.projectRoot) && !empty(initialState) &&
+        manifest.legacyIdentity.versions.every(version => initialState.versions.includes(version)) && matches(manifest.legacyIdentity);
+      if (!matches(manifest.identity) && !resumeLegacyPublication) {
+        throw new Error("The bootstrap manifest changed during setup. Restore the original installer and review docs/SETUP.md.");
+      }
     }
     if (empty(initialState) && previous &&
         (previous.phase !== "migration-intent" || process.env.COREZA_SETUP_RETRY_FRESH_BOOTSTRAP !== this.config.projectId)) {

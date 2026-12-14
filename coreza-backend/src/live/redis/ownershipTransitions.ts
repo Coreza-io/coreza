@@ -319,12 +319,14 @@ end
 
 /** Schema 4 initialization is isolated from all legacy ownership mutations. */
 export const outcomeBootstrapScript = initialOutcomeRoot + `
-if #KEYS ~= 1 or #ARGV ~= 3 or not positive(ARGV[2], 16, '9007199254740991') then return false end
+if #KEYS ~= 1 or #ARGV ~= 4 or not positive(ARGV[2], 16, '9007199254740991')
+  or not positive(ARGV[3], 16, '9007199254740991') then return false end
 local now = clock()
 if now < tonumber(ARGV[2]) or now > 9007199254740991 then return false end
-if now - tonumber(ARGV[2]) >= ${OWNERSHIP_SAMPLE_MS} or redis.call('EXISTS', key) ~= 0 then return 'rejected' end
+if now >= tonumber(ARGV[3]) or now - tonumber(ARGV[2]) >= ${OWNERSHIP_SAMPLE_MS}
+  or redis.call('EXISTS', key) ~= 0 then return 'rejected' end
 local clockMs = string.format('%.0f', now)
-local row = {'4', ARGV[3], '${EMPTY_OUTCOME_STATE}', '-', clockMs, '0', '${EMPTY_OUTCOME_LEDGER}'}
+local row = {'4', ARGV[4], '${EMPTY_OUTCOME_STATE}', '-', clockMs, '0', '${EMPTY_OUTCOME_LEDGER}'}
 local size = outcomeSize(row)
 if not size then return 'rejected' end
 redis.call('HSET', key, 'schema', row[1], 'bootstrap', row[2], 'state', row[3], 'reaffirm', row[4],

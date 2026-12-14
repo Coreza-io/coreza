@@ -9,11 +9,15 @@ const migrations = [
 ];
 const versions = migrations.map(([file]) => file.split("_", 1)[0]);
 
-function bootstrapManifest(root) {
-  const files = migrations.map(([name, source]) => [name, fs.readFileSync(path.join(root, source), "utf8")]);
+function manifestIdentity(files) {
   const digest = createHash("sha256").update(JSON.stringify(files.map(([name, sql]) =>
     [name, sql.replace(/\r\n/g, "\n")]))).digest("hex");
-  return { files, identity: { versions, digest } };
+  return { versions: files.map(([name]) => name.split("_", 1)[0]), digest };
+}
+
+function bootstrapManifest(root) {
+  const files = migrations.map(([name, source]) => [name, fs.readFileSync(path.join(root, source), "utf8")]);
+  return { files, identity: manifestIdentity(files), legacyIdentity: manifestIdentity(files.slice(0, 2)) };
 }
 
 module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2] };

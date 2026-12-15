@@ -96,7 +96,7 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
           !isCanonicalUuid(admission.producerSession) || !Array.isArray(admission.consumers) ||
           admission.consumers.length < 1 || admission.consumers.length > MAX_CONSUMERS ||
           !admission.consumers.every(isCanonicalUuid) || new Set(admission.consumers).size !== admission.consumers.length ||
-          !Number.isSafeInteger(admission.maxEntries) || admission.maxEntries < 1 || admission.maxEntries > MAX_ROWS ||
+          !Number.isSafeInteger(admission.maxEntries) || admission.maxEntries < (continuous ? 2 : 1) || admission.maxEntries > MAX_ROWS ||
           !Number.isSafeInteger(admission.maxAgeMs) || admission.maxAgeMs < 1 || admission.maxAgeMs > 3_600_000 ||
           !Number.isSafeInteger(admission.sourceBudgetBytes) ||
           admission.sourceBudgetBytes < admission.maxEntries * (MAX_BYTES + 1024) + RECOVERY_RESERVE + (continuous ? RETENTION_BYTES + 1024 : 0) ||
@@ -513,7 +513,8 @@ export class IsolatedOwnershipJournal {
       if (Number(slot.slice(6)) !== latest + 1) throw new Error("Renewal sequence moved backwards or skipped");
     }
     if (slot.startsWith("outcome_") && result.kind === "fresh") {
-      const { head } = await this.trimHead(scope);
+      const { head, released } = await this.trimHead(scope);
+      if (!released) throw new Error("Unreleased outcome frontier");
       const proof = head?.reclamation && JSON.parse(Buffer.from(head.reclamation, "base64").toString("utf8"));
       const floor = proof ? proof.removed : 0;
       if (!Number.isSafeInteger(floor) || floor < 0 || Number(slot.slice(8)) <= floor ||

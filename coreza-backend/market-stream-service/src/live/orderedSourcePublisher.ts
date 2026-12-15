@@ -226,11 +226,16 @@ export async function openOrderedSourcePublisher(options: Options) {
     const required = [
       ["EVAL", "return 1", redisKeys.length, ...redisKeys], ["GET", keys.control],
       ["XADD", keys.stream, "NOMKSTREAM", "*", FIELD, "fixture"], ["WAITAOF", 1, 0, 1500],
-      ...(projection ? [["GET", projection], ["TYPE", projection], ["PTTL", projection], ["STRLEN", projection]] : []),
+      ...(projection ? [["GET", projection], ["TYPE", projection], ["PTTL", projection], ["STRLEN", projection],
+        ["TYPE", keys.stream], ["PTTL", keys.stream], ["XINFO", "STREAM", keys.stream],
+        ["XINFO", "GROUPS", keys.stream], ["XINFO", "CONSUMERS", keys.stream, provenance.consumerGroup],
+        ["XPENDING", keys.stream, provenance.consumerGroup], ["XPENDING", keys.stream, provenance.consumerGroup, "-", "+", 1],
+        ["XRANGE", keys.stream, "-", "+", "COUNT", 1]] : []),
     ] as const;
     const forbidden = [
       ["SET", keys.control, "fixture"], ["HSET", root, "state", "fixture"], ["DEL", keys.stream],
       ...(projection ? [["GET", root], ["HMGET", root, "ledger"], ["HGETALL", root], ["HGET", root, "ledger"],
+        ["HSCAN", root, 0], ["HSTRLEN", root, "ledger"], ["HLEN", root], ["HKEYS", root], ["HVALS", root],
         ["SET", projection, "probe"], ["DEL", projection], ["PEXPIRE", projection, 1], ["GETSET", projection, "probe"],
         ["APPEND", projection, "probe"], ["MSET", projection, "probe"], ["SETRANGE", projection, 0, "probe"],
         ["GETDEL", projection], ["RESTORE", projection, 0, "probe", "REPLACE"], ["RENAME", projection, projection]] : []),

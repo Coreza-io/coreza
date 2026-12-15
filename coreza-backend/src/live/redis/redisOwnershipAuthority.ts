@@ -1922,6 +1922,10 @@ class RedisOwnershipAuthority {
       const { snap, ledger, source: current } = context;
       const binding = leaseBinding(publisher, readerOwner, consumer);
       const revision = (old.lease?.revision ?? 0) + 1;
+      if (old.version === 3) {
+        const head = await this.journal.leaseHead(scope);
+        if (head.revision !== revision - 1 && head.revision !== revision) return uncertain;
+      }
       if (revision > (old.version === 3 ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) || conservativeAuthorityTime(snap.prior, snap.prior) >= old.expiresAtMs ||
           (old.lease ? old.lease.binding !== binding : control !== publisher.control)) return uncertain;
       const grant = await this.journal.status(scope, leaseSlot(old));

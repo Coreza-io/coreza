@@ -444,7 +444,10 @@ class DurableOwnershipWriter {
       ...(role === "initialization" || role === "outcomeRetention" ? [] : [["SET", projection, "probe"]]),
     ] : [];
     if (projection) {
-      required.push(["GET", projection], ["TYPE", projection], ["PTTL", projection], ["STRLEN", projection]);
+      required.push(["GET", projection], ["TYPE", projection], ["PTTL", projection], ["STRLEN", projection],
+        ["TYPE", stream], ["PTTL", stream], ["XINFO", "STREAM", stream], ["XINFO", "CONSUMERS", stream, group],
+        ["XPENDING", stream, group], ["XPENDING", stream, group, "-", "+", 1], ["XRANGE", stream, "-", "+", "COUNT", 1],
+        ["HMGET", root, "ledger"], ["HSTRLEN", root, "ledger"], ["HLEN", root], ["TIME"]);
       if (role === "initialization" || role === "outcomeRetention") required.push(["SET", projection, "probe"]);
     }
     if (role === "inspection" || role === "outcomeAck" || role === "outcomeReporting" || role === "outcomeRunner" || role === "outcomeRetention") {

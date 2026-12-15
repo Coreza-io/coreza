@@ -4,6 +4,7 @@ import { compareRedisEntryIds, deriveEventIdentity, hasExactFields, isCanonicalU
 import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest, SourceBinding } from "../eventLedger";
 import { protectedHistorySourceDigest } from "../protectedDelivery";
 import { isJsonObject, readProtectedEnvelope, readProtectedJson } from "../protectedJson";
+import { readProtectedStateSections, type ProtectedStateSection } from "../protectedOutcomeState";
 import type { DecodedActivationBootstrap } from "./activationBootstrap";
 import { actualEventInput, MAX_ADMISSION_BYTES } from "./admissionClaim";
 import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readVerifiedInlineArtifact } from "./inlineRecords";
@@ -93,27 +94,57 @@ function syntheticCheckpoint(count: number, eventId: string | null, entry: Redis
 
 // A nonzero revision requires the matching RAM overlay. Never encode variable values.
 function eventCheckpoint(source: SourceBinding, count: number, entry: RedisEntryId, graph: Sha256Digest | undefined,
-  variableRevision: string): Checkpoint & { state: InlineArtifact } {
+  variableRevision: string, stateful?: { predecessor: Sha256Digest; sections: readonly ProtectedStateSection[] }): Checkpoint & { state: InlineArtifact } {
   const { eventId } = deriveEventIdentity(source.provenance, entry);
+  if (stateful) {
+    const stateRevision = String(count + 1);
+    return { stateRevision, variableRevision, appliedThrough: entry,
+      state: artifact(CHECKPOINT_ARTIFACT_VERSION, { version: 3, count, eventId, entry, graph,
+        source: protectedHistorySourceDigest(source), predecessor: stateful.predecessor, stateRevision,
+        variableRevision, sections: stateful.sections }) };
+  }
   if (variableRevision === "0") return syntheticCheckpoint(count, eventId, entry);
   return { stateRevision: String(count + 1), variableRevision, appliedThrough: entry,
     state: artifact(CHECKPOINT_ARTIFACT_VERSION, { version: 2, count, eventId, entry, graph,
       source: protectedHistorySourceDigest(source), variableRevision }) };
 }
 
+function statefulContents(data: unknown) {
+  if (!hasExactFields(data, ["version", "count", "eventId", "entry", "graph", "source", "predecessor", "stateRevision",
+    "variableRevision", "sections"]) || data.version !== 3 || !digest(data.predecessor)) return null;
+  const sections = readProtectedStateSections(data.sections);
+  return sections && { predecessor: data.predecessor, sections };
+}
+
 function readEventCheckpoint(source: SourceBinding, count: number, entry: RedisEntryId, graph: Sha256Digest | undefined,
   state: unknown) {
   const verified = readVerifiedInlineArtifact(state, CHECKPOINT_ARTIFACT_VERSION, OUTCOME_CHECKPOINT_LIMIT);
   const data = verified && decodeRecord(verified.bytes, OUTCOME_CHECKPOINT_LIMIT)?.value;
-  const revision = hasExactFields(data, ["version", "count", "eventId", "entry", "graph", "source", "variableRevision"])
-    ? data.variableRevision : "0";
+  const stateful = statefulContents(data);
+  if (stateful && (!graph || !verified || !readProtectedJson(verified.bytes, { maxBytes: OUTCOME_CHECKPOINT_LIMIT }) ||
+      stateful.sections.some(section => (section.kind === "ema" && section.state.observedBars > count) ||
+        (section.kind === "window" && section.bars.length > count)))) return null;
+  const revision = data && typeof data === "object" && "variableRevision" in data ? data.variableRevision : "0";
   if (revision !== "0" && (!graph || !counter(revision) || BigInt(revision) > BigInt(count) * 8n)) return null;
-  const checkpoint = eventCheckpoint(source, count, entry, graph, revision);
-  return isDeepStrictEqual(state, checkpoint.state) ? checkpoint : null;
+  const checkpoint = eventCheckpoint(source, count, entry, graph, revision, stateful ?? undefined);
+  return isDeepStrictEqual(state, checkpoint.state) ? { checkpoint, stateful } : null;
+}
+
+/** Reads v3 only, including the graph/source binding and exact checkpoint position. */
+export function readStatefulOutcomeCheckpoint(checkpoint: Checkpoint, source: SourceBinding, graph: Sha256Digest) {
+  const count = Number(checkpoint.stateRevision) - 1;
+  if (!checkpoint.appliedThrough || !Number.isSafeInteger(count) || count < 1 || count > MAX_CONTINUOUS_COUNT ||
+      checkpoint.state.kind !== "inline") return null;
+  const decoded = readEventCheckpoint(source, count, checkpoint.appliedThrough, graph, checkpoint.state);
+  return decoded?.stateful && isDeepStrictEqual(checkpoint, decoded.checkpoint) ? decoded.stateful : null;
+}
+
+export function isOutcomeBootstrapCheckpoint(checkpoint: Checkpoint): boolean {
+  return isDeepStrictEqual(checkpoint, syntheticCheckpoint(0, null, null));
 }
 
 export function supportsOutcomeBootstrap(bootstrap: DecodedActivationBootstrap): boolean {
-  return isDeepStrictEqual(bootstrap.state.checkpoint, syntheticCheckpoint(0, null, null));
+  return isOutcomeBootstrapCheckpoint(bootstrap.state.checkpoint);
 }
 
 function readAnchor(value: unknown, source: SourceBinding, writtenAt: number, graph?: Sha256Digest): OutcomeAnchor | null {
@@ -126,7 +157,7 @@ function readAnchor(value: unknown, source: SourceBinding, writtenAt: number, gr
   const entry = parseRedisEntryId(value.lastRemoved);
   const checkpoint = value.checkpoint;
   if (!entry || !hasExactFields(checkpoint, ["stateRevision", "variableRevision", "appliedThrough", "state"])) return null;
-  const expected = readEventCheckpoint(source, value.count, entry, graph, checkpoint.state);
+  const expected = readEventCheckpoint(source, value.count, entry, graph, checkpoint.state)?.checkpoint;
   if (!expected || !isDeepStrictEqual(checkpoint, expected)) return null;
   return { sequence: value.sequence, count: value.count, lastRemoved: entry, fence: value.fence as Fence, owner: value.owner, at: value.at,
     source: value.source, digest: value.digest, checkpoint: expected };
@@ -156,7 +187,14 @@ function readPrefix(input: unknown, checkpoint: unknown, source: SourceBinding, 
   }
   const last = entries[entries.length - 1]?.entry ?? anchor?.lastRemoved;
   if (!last || !hasExactFields(checkpoint, ["stateRevision", "variableRevision", "appliedThrough", "state"])) return null;
-  const expected = readEventCheckpoint(source, (anchor?.count ?? 0) + entries.length, last, graph, checkpoint.state);
+  const decoded = readEventCheckpoint(source, (anchor?.count ?? 0) + entries.length, last, graph, checkpoint.state);
+  const expected = decoded?.checkpoint;
+  if (anchor && !entries.length && !isDeepStrictEqual(expected, anchor.checkpoint)) return null;
+  if (decoded && graph && anchor && entries.length) {
+    const prior = readStatefulOutcomeCheckpoint(anchor.checkpoint, source, graph);
+    const next = decoded.stateful;
+    if (!!prior !== !!next || (next && entries.length === 1 && next.predecessor !== anchor.checkpoint.state.digest)) return null;
+  }
   return expected && isDeepStrictEqual(checkpoint, expected) ? { entries, checkpoint: expected, ...(anchor && { anchor }) } : null;
 }
 
@@ -221,7 +259,8 @@ export function completeSyntheticEvent(claim: EventClaim, count: number, complet
 
 export function completeOutcome(claim: EventClaim, count: number, completedAt: number,
   result: { success: boolean; error?: { message: string }; data?: unknown; nodeResults?: unknown },
-  graph: { nodes: unknown; edges: unknown; nodeClusters: unknown }, variableRevision = "0") {
+  graph: { nodes: unknown; edges: unknown; nodeClusters: unknown }, variableRevision = "0",
+  sections?: readonly ProtectedStateSection[]) {
   if (!time(completedAt) || completedAt < claim.admittedAtMs) return null;
   const { tenantId, workflowId, reportingActivationId, workflowVersionId } = claim.delivery.source.provenance.activation;
   const { eventId, runId } = claim.identity;
@@ -229,7 +268,13 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
   if (variableRevision !== "0" && !counter(variableRevision)) return null;
   const advance = BigInt(variableRevision) - BigInt(claim.predecessor.variableRevision);
   if (advance < 0n || advance > 8n) return null;
-  const checkpoint = eventCheckpoint(claim.delivery.source, count, entryId, outcomeGraphDigest(graph), variableRevision);
+  const source = claim.delivery.source;
+  const graphDigest = outcomeGraphDigest(graph);
+  const priorState = readStatefulOutcomeCheckpoint(claim.predecessor, source, graphDigest);
+  if (sections ? (!result.success || (!priorState && !isOutcomeBootstrapCheckpoint(claim.predecessor))) : priorState) return null;
+  const checkpoint = eventCheckpoint(source, count, entryId, graphDigest, variableRevision,
+    sections && { predecessor: claim.predecessor.state.digest, sections });
+  if (sections && !readStatefulOutcomeCheckpoint(checkpoint, source, graphDigest)) return null;
   const payload = artifact(OUTCOME_FULL_VERSION, {
     version: OUTCOME_FULL_VERSION, tenantId, workflowId, activationId: reportingActivationId, workflowVersionId,
     sourceDigest: protectedHistorySourceDigest(claim.delivery.source), entryId, eventId, runId, status: result.success ? "success" : "failed",
@@ -247,8 +292,13 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
 
 function readWorkflowCompletion(claim: EventClaim, count: number, at: number, graph: Sha256Digest, failed: boolean,
   full: unknown, publication: unknown, state: unknown) {
-  const checkpoint = readEventCheckpoint(claim.delivery.source, count, claim.delivery.entryId, graph, state);
-  if (!checkpoint) return null;
+  const decoded = readEventCheckpoint(claim.delivery.source, count, claim.delivery.entryId, graph, state);
+  if (!decoded) return null;
+  const { checkpoint, stateful } = decoded;
+  const source = claim.delivery.source;
+  const priorState = readStatefulOutcomeCheckpoint(claim.predecessor, source, graph);
+  if (stateful ? (failed || stateful.predecessor !== claim.predecessor.state.digest ||
+      (!priorState && !isOutcomeBootstrapCheckpoint(claim.predecessor))) : priorState) return null;
   const advance = BigInt(checkpoint.variableRevision) - BigInt(claim.predecessor.variableRevision);
   if (advance < 0n || advance > 8n) return null;
   const history = { tenantId: claim.delivery.source.provenance.activation.tenantId,
@@ -351,7 +401,8 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
   if (continuous && (profile !== "continuous" || continuous.version !== 3)) return null;
   const versioned = continuous ?? finite;
   const first: unknown = versioned && Array.isArray(versioned.records) ? versioned.records[0] : undefined;
-  const graph = first && typeof first === "object" && "graph" in first && digest(first.graph) ? first.graph : undefined;
+  const firstRecord: unknown = first ?? (Array.isArray(wire) ? wire[0] : undefined);
+  const graph = firstRecord && typeof firstRecord === "object" && "graph" in firstRecord && digest(firstRecord.graph) ? firstRecord.graph : undefined;
   const anchor = continuous ? readAnchor(continuous.anchor, source, writtenAt, graph) : null;
   if (continuous && !anchor) return null;
   const prefix = versioned && (continuous || finite?.version === 2)
@@ -374,7 +425,7 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     const baseFields = ["entry", "raw", "owner", "fence", "admittedAt", "status", "completion", "ackIntent", "ack", "publication"] as const;
     const workflow = hasExactFields(value, [...baseFields, "graph"]) ? value.graph : undefined;
     if ((!hasExactFields(value, baseFields) && !hasExactFields(value, [...baseFields, "graph"])) ||
-        (workflow !== undefined && !digest(workflow)) ||
+        workflow !== graph ||
         typeof value.raw !== "string" || value.raw.length > 4 * Math.ceil(MAX_ADMISSION_BYTES / 3) ||
         !isCanonicalUuid(value.owner) || !counter(value.fence) || !time(value.admittedAt, writtenAt)) return null;
     const entry = parseRedisEntryId(value.entry);

@@ -34,7 +34,8 @@ import { compactOutcomePrefix, candidateOutcomeAnchor, completeOutcome, complete
   OUTCOME_RECORD_LIMIT, readOutcomeLedger, outcomeOrdinalBase,
   supportsOutcomeBootstrap, type OutcomeLedger, type OutcomeRecord, type OutcomeState } from "./outcomeLedger";
 import { inventoryDigest, readActiveRetentionIntent, retentionProjections, type ActiveRetentionIntent } from "./activeRetention";
-import { prepareOutcomeWorkflow, runOutcomeWorkflow, type ProtectedOutcomeWorkflow } from "../protectedOutcomeWorkflow";
+import { outcomeWorkflowPredecessor, prepareOutcomeWorkflow, runOutcomeWorkflow, supportsOutcomeWorkflowInput,
+  type ProtectedOutcomeWorkflow } from "../protectedOutcomeWorkflow";
 import { isOrderDigest, orderAccountKey, orderDigest, readOrderAccount, readOrderSlot, resolveOrderRequest,
   type OrderSlot, type ResolvedOrder } from "../orderIdentity";
 import {
@@ -2434,6 +2435,7 @@ class RedisOwnershipAuthority {
       const context = await this.outcomeContext(scope, opening.reservationId);
       if (!context || !supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
       const { snap, ledger, source: control } = context;
+      if (workflow && !outcomeWorkflowPredecessor(workflow, snap.state.checkpoint, scope.evidence.source)) return rejected();
       if (snap.state.checkpoint.variableRevision !== "0" && this.liveVariables?.checkpoint !== snap.state.checkpoint.state.digest)
         throw new OwnershipUncertain("revalidation");
       const reader = await this.currentReader(scope, opening, binding.consumerId, control);
@@ -2448,7 +2450,8 @@ class RedisOwnershipAuthority {
       const input = outcomeInput(scope.evidence.source, row.id, row.raw, !!workflow);
       const nextFence = incrementOwnershipCounter(ledger.state.revision);
       const entryMs = Number(row.id.split("-", 1)[0]);
-      if (!input || !nextFence || !Number.isSafeInteger(entryMs) || entryMs > observed.sample.now) return rejected();
+      if (!input || !nextFence || !Number.isSafeInteger(entryMs) || entryMs > observed.sample.now ||
+          (workflow && !supportsOutcomeWorkflowInput(workflow, row.raw))) return rejected();
       const revision = nextFence as ActivationRevision;
       const ageDeadline = entryMs + control.record.maxAgeMs;
       if (!Number.isSafeInteger(ageDeadline)) return rejected();
@@ -2483,6 +2486,9 @@ class RedisOwnershipAuthority {
     const ordinal = outcomeOrdinalBase(ledger) + count;
     const engineDeadline = Math.min(completionStartDeadline, performance.now() + reducerMs);
     const controller = new AbortController();
+    const abortExecution = () => controller.abort();
+    this.closed.signal.addEventListener("abort", abortExecution, { once: true });
+    if (this.closed.signal.aborted) abortExecution();
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Abort requests cooperative cancellation; the race also bounds our wait for a
     // non-cooperating async node. Late results have no path to the commit below.
@@ -2493,10 +2499,13 @@ class RedisOwnershipAuthority {
       }, Math.max(0, engineDeadline - performance.now()));
     });
     try {
-      if (!this.publisherLive(reader) || performance.now() >= engineDeadline) throw new OwnershipUncertain("revalidation");
-      const result = workflow && await Promise.race([runOutcomeWorkflow(workflow, claim, controller.signal, this.liveVariables?.restore), expired]);
+      if (controller.signal.aborted || !this.publisherLive(reader) || performance.now() >= engineDeadline) throw new OwnershipUncertain("revalidation");
+      const result = workflow && await Promise.race([
+        runOutcomeWorkflow(workflow, claim, controller.signal, this.liveVariables?.restore, engineDeadline), expired,
+      ]);
       const completedAt = acquired.now + Math.max(0, Math.floor(performance.now() - acquired.ended));
-      const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph, result.variableRevision) :
+      const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph,
+        result.variableRevision, result.sections ?? undefined) :
         completeSyntheticEvent(claim, ordinal, completedAt);
       const nextRevision = incrementOwnershipCounter(revision) as ActivationRevision | null;
       if (!complete || !nextRevision || controller.signal.aborted || performance.now() >= engineDeadline)
@@ -2536,6 +2545,7 @@ class RedisOwnershipAuthority {
       return uncertain;
     } finally {
       clearTimeout(timer);
+      this.closed.signal.removeEventListener("abort", abortExecution);
       controller.abort();
     }
   }

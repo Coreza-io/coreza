@@ -34,6 +34,8 @@ export type RuntimeOptions = {
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   nodeExecutorMap?: ReadonlyMap<string, INodeExecutor>;
+  isolatedParameters?: boolean;
+  maxInvocations?: number;
   dataContext: DataContext;
   indicatorStateManager: IndicatorStateManager;
   allowedExecutableNodeIds?: readonly string[];
@@ -203,6 +205,7 @@ export abstract class BaseExecutionRuntime {
             input,
             () => this.store.getAllResults() ?? {},
             ctx.variables,
+            this.options.isolatedParameters,
           );
           ctx.resolvedParams = resolved;
           return resolved;
@@ -458,6 +461,7 @@ export abstract class BaseExecutionRuntime {
 export class StandardExecutionRuntime extends BaseExecutionRuntime {
   private readonly edgePayload = new Map<string, any>();
   private readonly enqueuedKeys = new Set<string>();
+  private admittedInvocations = 0;
 
   private keyFor(item: QueueItem): string {
     const iterPart = item.meta?.originLoopId
@@ -470,6 +474,9 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     this.assertNodeAllowed(item.nodeId, "enqueue");
     const key = this.keyFor(item);
     if (this.enqueuedKeys.has(key)) return false;
+    if (this.options.maxInvocations !== undefined && ++this.admittedInvocations > this.options.maxInvocations) {
+      throw new Error("Workflow event invocation limit exceeded");
+    }
     this.enqueuedKeys.add(key);
     this.queue.enqueue(item);
     return true;
@@ -530,6 +537,7 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
   }
 
   resetForNextBar(full = false): void {
+    this.admittedInvocations = 0;
     this.resetVariableInvocations();
     this.failed.clear();
     this.failedNodeErrors.clear();

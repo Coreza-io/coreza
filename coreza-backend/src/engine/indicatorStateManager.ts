@@ -74,7 +74,7 @@ export function serializeParams(params: Record<string, any>): string {
     .join(":");
 }
 
-const STATE_VERSION = 4;
+export const STATE_VERSION = 4;
 
 const CALCULATION_PARAM_KEYS = [
   "period",
@@ -181,7 +181,18 @@ export class IndicatorStateManager {
   private redisTail: Promise<void> = Promise.resolve();
   private readonly updaterCache = new Map<string, IncrementalUpdater>();
 
-  constructor(private readonly ttlSeconds?: number, private readonly measureLive = false) {}
+  constructor(private readonly ttlSeconds?: number, private readonly measureLive = false,
+    readonly localOnly = false) {}
+
+  restoreLocalState(key: string, state: IndicatorState): void {
+    if (!this.localOnly || this.l1Cache.has(key)) throw new Error("Invalid local indicator restore");
+    this.l1Cache.set(key, state);
+  }
+
+  captureLocalStates(): ReadonlyMap<string, IndicatorState> {
+    if (!this.localOnly) throw new Error("Local indicator capture unavailable");
+    return this.l1Cache;
+  }
 
   private sequenceRedis<T>(work: () => Promise<T>): Promise<T> {
     const next = this.redisTail.then(work);
@@ -201,7 +212,7 @@ export class IndicatorStateManager {
 
   async getState(key: string): Promise<IndicatorState | null> {
     const fromL1 = this.l1Cache.get(key);
-    if (fromL1) return fromL1;
+    if (fromL1 || this.localOnly) return fromL1 ?? null;
     const pending = this.redisReads.get(key);
     if (pending) return pending;
     const read: Promise<IndicatorState | null> = this.sequenceRedis(async () => {
@@ -232,6 +243,7 @@ export class IndicatorStateManager {
 
   /** Reports the captured generation at its Redis confirmation boundary. */
   async setState(key: string, state: IndicatorState): Promise<ImmediateWriteOutcome> {
+    if (this.localOnly) throw new Error("Local indicator state requires synchronous writes");
     this.l1Cache.set(key, state);
     const generation = this.markDirty(key);
     const startedAt = this.measureLive ? timingNow() : 0;
@@ -265,6 +277,7 @@ export class IndicatorStateManager {
   }
 
   flushToRedis(): Promise<FlushOutcome> {
+    if (this.localOnly) throw new Error("Local indicator state cannot be flushed");
     const dirtyCount = this.dirtyKeys.size;
     if (this.measureLive) observeLive(liveIndicatorDirtyKeys, {}, dirtyCount);
     const captured: { key: string; generation: symbol; json: string }[] = [];
@@ -516,6 +529,7 @@ export class IndicatorStateManager {
   }
 
   async invalidate(key: string): Promise<void> {
+    if (this.localOnly) throw new Error("Local indicator invalidation requires a checkpoint codec");
     this.redisReads.delete(key);
     this.l1Cache.delete(key);
     this.dirtyKeys.delete(key);
@@ -531,6 +545,7 @@ export class IndicatorStateManager {
   }
 
   private clearPrefix(prefix: string): Promise<number> {
+    if (this.localOnly) throw new Error("Local indicator scope cannot be cleared in Redis");
     for (const key of this.redisReads.keys()) {
       if (key.startsWith(prefix)) this.redisReads.delete(key);
     }

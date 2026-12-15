@@ -1,6 +1,6 @@
 import { activeVariableSnapshots } from "../utils/metrics";
 import { readNodeResult } from "../contracts/nodeResult";
-import type { NodeResult } from "../nodes/types";
+import type { INodeExecutor, NodeResult } from "../nodes/types";
 import { LIVE_TIMING_ENABLED, timingNow, observeStage, type LiveExecutionTiming } from "../utils/liveTiming";
 import { DataContext, DataContextManager } from "./DataContext";
 import {
@@ -26,7 +26,7 @@ import {
 
 type NodeResults = NonNullable<WorkflowExecutionResult["nodeResults"]>;
 
-interface WorkflowRunOptions {
+export interface WorkflowRunOptions {
   executionId: string;
   reportingExecutionId?: string;
   workflowId: string;
@@ -38,6 +38,12 @@ interface WorkflowRunOptions {
   allowedExecutableNodeIds?: readonly string[];
   executionScope?: import("./types").NodeExecutionContext["executionScope"];
   boundaryOutputEdges?: readonly import("../nodes/types").WorkflowEdge[];
+  isolated?: {
+    dataContext: DataContext;
+    indicatorStateManager: IndicatorStateManager;
+    nodeExecutorMap: ReadonlyMap<string, INodeExecutor>;
+    maxInvocations: number;
+  };
 }
 
 interface ExecutionContextExtras {
@@ -129,13 +135,13 @@ export class WorkflowRun {
       options.workflowId,
     );
 
-    this.dataContext = DataContextManager.getInstance().getContext({
+    this.dataContext = options.isolated?.dataContext ?? DataContextManager.getInstance().getContext({
       executionId: options.executionId,
       workflowId: options.workflowId,
       userId: options.userId,
     });
 
-    this.indicatorStateManager = new IndicatorStateManager(
+    this.indicatorStateManager = options.isolated?.indicatorStateManager ?? new IndicatorStateManager(
       plan.isBacktest
         ? ENGINE_CONFIG.BACKTEST_INDICATOR_RETENTION_SECONDS
         : undefined,
@@ -166,7 +172,9 @@ export class WorkflowRun {
       executionMode: this.plan.executionMode,
       nodes: [...this.plan.nodes],
       edges: [...this.plan.edges],
-      nodeExecutorMap: this.plan.nodeExecutorMap,
+      nodeExecutorMap: this.options.isolated?.nodeExecutorMap ?? this.plan.nodeExecutorMap,
+      isolatedParameters: !!this.options.isolated,
+      maxInvocations: this.options.isolated?.maxInvocations,
       dataContext: this.dataContext,
       indicatorStateManager: this.indicatorStateManager,
       allowedExecutableNodeIds: this.options.allowedExecutableNodeIds,
@@ -334,7 +342,8 @@ export class WorkflowRun {
     this.disposed = true;
     this.variables = undefined;
     this.runtime.releaseVariables();
-    DataContextManager.getInstance().destroyContext(this.options.executionId);
+    if (this.options.isolated) this.dataContext.destroy();
+    else DataContextManager.getInstance().destroyContext(this.options.executionId);
     this.indicatorStateManager.clearL1Cache();
   }
 

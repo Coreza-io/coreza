@@ -77,4 +77,4 @@ export type PublisherIdentity = Readonly<{
 }>;
 
 export type ProducerRenewal = (opening: PublisherIdentity, current: PublisherIdentity,
-  signal: AbortSignal, deadline: number) => Promise<string | null>;
+  signal: AbortSignal, deadline: number, adopt: (candidate: string) => Promise<string>) => Promise<string | null>;

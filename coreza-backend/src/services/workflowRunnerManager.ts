@@ -55,7 +55,7 @@ export class WorkflowRunnerManager {
     reader: IsolatedRedisOwnershipAuthority, publisher: {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
     }, reaffirmation?: IsolatedOwnershipOptions) {
-    publisher.startRenewal((opening, current, publisherSignal, deadline) => reader.withOutcomeMaintenance(source, async () => {
+    publisher.startRenewal((opening, current, publisherSignal, deadline, adopt) => reader.withOutcomeMaintenance(source, async () => {
       // Leave the existing command timeout and clock tolerance for publisher adoption.
       const cutoff = deadline - 3_250;
       if (performance.now() >= cutoff) return null;
@@ -97,10 +97,10 @@ export class WorkflowRunnerManager {
       try {
         const first = await run("renew", options);
         if (first.kind === "deferred" && live()) return null;
-        if (first.kind === "confirmed" && live()) return first.control;
+        if (first.kind === "confirmed" && live()) return await adopt(first.control);
         // Exactly one re-opened control session; never reserve a new candidate.
         const recovered = first.kind === "reaffirm" ? first : await run("recoverRenewal", options);
-        if (recovered.kind === "confirmed" && live()) return recovered.control;
+        if (recovered.kind === "confirmed" && live()) return await adopt(recovered.control);
         if (!reaffirmation || !live()) throw new Error("Producer renewal needs independent reaffirmation");
         const { principal: oldPrincipal, ...oldTarget } = options.target;
         const { principal: recoveryPrincipal, ...recoveryTarget } = reaffirmation.target;
@@ -108,7 +108,7 @@ export class WorkflowRunnerManager {
             reaffirmation.manifestSha256 !== options.manifestSha256 || reaffirmation.journalDirectory !== options.journalDirectory)
           throw new Error("Producer reaffirmation target mismatch");
         const confirmed = await run("reaffirmRenewal", reaffirmation);
-        if (confirmed.kind === "confirmed" && live()) return confirmed.control;
+        if (confirmed.kind === "confirmed" && live()) return await adopt(confirmed.control);
         throw new Error("Producer renewal remains unconfirmed");
       } catch (error) {
         // Close the actual reader before releasing maintenance on any unresolved attempt.

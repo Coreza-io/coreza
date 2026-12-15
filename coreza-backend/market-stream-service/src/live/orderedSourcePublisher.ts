@@ -289,27 +289,43 @@ export async function openOrderedSourcePublisher(options: Options) {
     renewal = (async () => {
       await verify();
       if (stopped || !withinGrant()) return pause("inactive");
-      const bytes = await request(opening, identity, lifetime.signal, deadline);
-      if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket) return pause("uncertain");
-      if (bytes === null) return schedule(250);
-      if (typeof bytes !== "string" || Buffer.byteLength(bytes) > CONTROL_BYTES) return pause("uncertain");
-      const next: unknown = JSON.parse(bytes);
-      if (!hasExactFields(next, [...Object.keys(initial), "lease"]) ||
-          !hasExactFields(next.lease, ["revision", "binding"]) ||
-          typeof next.lease.revision !== "number" || next.lease.revision !== (lease?.revision ?? 0) + 1 || next.lease.revision > MAX_RENEWALS ||
-          typeof next.lease.binding !== "string" || !/^[a-f0-9]{64}$/.test(next.lease.binding) ||
-          (lease && next.lease.binding !== lease.binding) || typeof next.expiresAtMs !== "number" ||
-          !Number.isSafeInteger(next.expiresAtMs) || next.expiresAtMs <= grantExpiry ||
-          JSON.stringify({ ...initial, expiresAtMs: next.expiresAtMs, lease: next.lease }) !== bytes) return pause("uncertain");
-      const started = performance.now();
-      const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, bytes);
-      observeClock(reply, started, performance.now());
-      if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
-          next.expiresAtMs - Number(reply) > 30_000) return pause("uncertain");
-      lease = { revision: next.lease.revision, binding: next.lease.binding };
-      grantExpiry = next.expiresAtMs;
-      control = bytes;
-      identity = Object.freeze({ ...opening, control });
+      let adopted: string | undefined;
+      let adopting = false;
+      const original = control;
+      // Adoption must occur inside the reader's maintenance callback. A
+      // confirmed Redis grant alone must not release that gate.
+      const adopt = async (bytes: string): Promise<string> => {
+        if (adopting || adopted || control !== original || performance.now() >= deadline ||
+            !withinGrant() || stopped || socketOf(client) !== writingSocket) throw new Error("Producer adoption unavailable");
+        adopting = true;
+        if (typeof bytes !== "string" || Buffer.byteLength(bytes) > CONTROL_BYTES) throw new Error("Invalid producer grant");
+        const next: unknown = JSON.parse(bytes);
+        if (!hasExactFields(next, [...Object.keys(initial), "lease"]) ||
+            !hasExactFields(next.lease, ["revision", "binding"]) ||
+            typeof next.lease.revision !== "number" || next.lease.revision !== (lease?.revision ?? 0) + 1 ||
+            next.lease.revision > MAX_RENEWALS || typeof next.lease.binding !== "string" ||
+            !/^[a-f0-9]{64}$/.test(next.lease.binding) || (lease && next.lease.binding !== lease.binding) ||
+            typeof next.expiresAtMs !== "number" || !Number.isSafeInteger(next.expiresAtMs) ||
+            next.expiresAtMs <= grantExpiry ||
+            JSON.stringify({ ...initial, expiresAtMs: next.expiresAtMs, lease: next.lease }) !== bytes)
+          throw new Error("Invalid producer successor");
+        const started = performance.now();
+        const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, bytes);
+        observeClock(reply, started, performance.now());
+        if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
+            next.expiresAtMs - Number(reply) > 30_000) throw new Error("Unconfirmed producer adoption");
+        lease = { revision: next.lease.revision, binding: next.lease.binding };
+        grantExpiry = next.expiresAtMs;
+        control = bytes;
+        identity = Object.freeze({ ...opening, control });
+        adopted = bytes;
+        return bytes;
+      };
+      const bytes = await request(opening, identity, lifetime.signal, deadline, adopt);
+      if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket)
+        return pause("uncertain");
+      if (bytes === null && !adopting && !adopted) return schedule(250);
+      if (!adopted || bytes !== adopted || control !== adopted) return pause("uncertain");
       schedule(4_000);
     })().catch(() => pause("uncertain")).finally(() => {
       clearTimeout(timeout);

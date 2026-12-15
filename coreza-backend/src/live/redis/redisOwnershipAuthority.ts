@@ -2539,21 +2539,24 @@ class RedisOwnershipAuthority {
     const completionStartDeadline = outerDeadline - OUTCOME_COMPLETION_MS;
     const admit = async (deadline: number) => {
       const context = await this.outcomeContext(scope, opening.reservationId);
-      if (!context || !supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
+      if (!context) throw new OwnershipUncertain("revalidation");
+      if (!supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
       const { snap, ledger, source: control } = context;
       if (workflow && !outcomeWorkflowPredecessor(workflow, snap.state.checkpoint, scope.evidence.source)) return rejected();
       if (snap.state.checkpoint.variableRevision !== "0" && this.liveVariables?.checkpoint !== snap.state.checkpoint.state.digest)
         throw new OwnershipUncertain("revalidation");
       const reader = await this.currentReader(scope, opening, binding.consumerId, control);
-      if (!reader || !this.publisherLive(reader) || control.record.lifecycle !== "publishing" || ledger.state.block ||
-          ledger.records.length >= OUTCOME_RECORD_LIMIT || ledger.records.some(record => record.graph !== workflow?.digest) ||
+      if (!reader || control.record.lifecycle !== "publishing" || !this.publisherLive(reader))
+        throw new OwnershipUncertain("revalidation");
+      if (ledger.state.block || ledger.records.length >= OUTCOME_RECORD_LIMIT || ledger.records.some(record => record.graph !== workflow?.digest) ||
           ledger.deliveries.some(record => record.kind !== "committed" || !record.receipt)) {
         return rejected();
       }
       if (!await this.verifiedDisposedOutcomes(scope, ledger)) throw new OwnershipUncertain("journal");
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       const row = observed?.row;
-      if (!observed || observed.pending || !row?.raw || !this.publisherLive(reader)) return rejected();
+      if (!this.publisherLive(reader)) throw new OwnershipUncertain("revalidation");
+      if (!observed || observed.pending || !row?.raw) return rejected();
       const input = outcomeInput(scope.evidence.source, row.id, row.raw, !!workflow);
       const nextFence = incrementOwnershipCounter(ledger.state.revision);
       const entryMs = Number(row.id.split("-", 1)[0]);
@@ -2577,7 +2580,10 @@ class RedisOwnershipAuthority {
         owner: this.ownerId, disposed, live: () => this.publisherLive(reader) };
       const acquired = await this.writer.changeOutcome(control.keys, scope.quotaBytes, { ...proof, operation: "admit",
         prior: snap.prior, state: encodeOutcomeState(state), ledger: encodeOutcomeLedger(records, ledger.prefix) }, deadline);
-      if (typeof acquired === "string") return rejected(acquired === "conflict" ? "revision_conflict" : "precondition_failed");
+      if (typeof acquired === "string") {
+        if (!this.publisherLive(reader)) throw new OwnershipUncertain("revalidation");
+        return rejected(acquired === "conflict" ? "revision_conflict" : "precondition_failed");
+      }
 
       // Only the confirmed admission returns this one-use execution capability.
       const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");

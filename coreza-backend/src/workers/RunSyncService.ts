@@ -58,6 +58,7 @@ export class RunSyncService {
   private protectedRoots: readonly string[] = [];
   private readonly protectedPasses = new Map<string, { controller: AbortController; work: Promise<void> }>();
   private protectedCursor = 0;
+  private readonly protectedHistoryNext = new Set<string>();
   private readonly continuousMaintenance = new Map<string, { source: SourceBinding; live: () => boolean;
     reclaim: (options: IsolatedOwnershipOptions, signal: AbortSignal, source: SourceBinding) => Promise<"reclaimed" | "deferred" | "uncertain"> }>();
 
@@ -87,11 +88,9 @@ export class RunSyncService {
    */
   start(protectedOptions?: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions, lifecycle?: ProtectedLifecycleOptions): void {
     if (protectedOptions && !this.protectedOptions) {
-      if (retention && (retention.manifestSha256 !== protectedOptions.manifestSha256 ||
-          retention.journalDirectory !== protectedOptions.journalDirectory)) throw new Error("Mismatched retention inventory");
       const { principal, ...target } = protectedOptions.target;
-      const principals = new Set([principal, ...(retention ? [retention.target.principal] : [])]);
-      for (const role of [lifecycle?.initialization, lifecycle?.inspection, lifecycle?.recovery, lifecycle?.control]) {
+      const principals = new Set([principal]);
+      for (const role of [retention, lifecycle?.initialization, lifecycle?.inspection, lifecycle?.recovery, lifecycle?.control]) {
         if (!role) continue;
         const { principal: rolePrincipal, ...roleTarget } = role.target;
         if (role.manifestSha256 !== protectedOptions.manifestSha256 || role.journalDirectory !== protectedOptions.journalDirectory ||
@@ -138,6 +137,7 @@ export class RunSyncService {
     this.retentionOptions = undefined;
     this.protectedLifecycle = undefined;
     this.protectedRoots = [];
+    this.protectedHistoryNext.clear();
     const passes = [...this.protectedPasses.values()];
     for (const { controller } of passes) controller.abort();
     // Keep even a non-cooperating callback tracked and fenced across a restart.
@@ -182,7 +182,12 @@ export class RunSyncService {
         logger.warn("Protected reporting scope timed out");
         abort();
       }, 30_000);
-      const work = this.syncNextProtectedScope(root, options, controller.signal, this.retentionOptions, this.protectedLifecycle).catch(() => {
+      // Alternate priority before I/O so a timed-out action cannot starve the
+      // other path for this root. The existing slot still tracks actual work.
+      const historyFirst = this.protectedHistoryNext.delete(root);
+      if (this.protectedLifecycle && !historyFirst) this.protectedHistoryNext.add(root);
+      const work = this.syncNextProtectedScope(root, options, controller.signal, this.retentionOptions,
+        this.protectedLifecycle, historyFirst).catch(() => {
         logger.warn("Protected run sync deferred");
       }).finally(() => {
         clearTimeout(timer);
@@ -195,7 +200,8 @@ export class RunSyncService {
   }
 
   private async syncNextProtectedScope(root: string, options: IsolatedOwnershipOptions, signal: AbortSignal,
-    retention?: IsolatedOwnershipOptions, lifecycle?: ProtectedLifecycleOptions): Promise<void> {
+    retention: IsolatedOwnershipOptions | undefined, lifecycle: ProtectedLifecycleOptions | undefined,
+    historyFirst: boolean): Promise<void> {
     const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
     signal.throwIfAborted();
     const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
@@ -260,17 +266,13 @@ export class RunSyncService {
       }
     }
 
-    const { observation, results } = await withAuthority(options, "outcomeReporting", "report",
-      ordered => ordered.kind === "inspect" && !ordered.recovery, async (authority, scopedSignal) => {
-        const observation = lifecycle ? await authority.inspectOutcomeLifecycle(source) : undefined;
-        const results = await this.syncProtectedRuns(authority, scopedSignal);
-        return { observation, results };
-      });
-    if (results.length) logger.info({ statuses: results.map(result => result.status) }, "Protected history pass");
-    signal.throwIfAborted();
-
-    // A receipt or cleanup changed the inspected state. Reinspect next pass.
-    if (observation && !results.some(result => result.status === "published" || result.status === "cleaned")) {
+    const reportingApproval = (ordered: OrderedApproval) => ordered.kind === "inspect" && !ordered.recovery;
+    if (lifecycle && !historyFirst) {
+      // Keep inspection in its own session. A failed source read cannot close
+      // the session used to publish an independently witnessed FULL.
+      const observation = await withAuthority(options, "outcomeReporting", "report", reportingApproval,
+        authority => authority.inspectOutcomeLifecycle(source));
+      signal.throwIfAborted();
       if (observation.kind === "uncertain" || observation.kind === "repair_required") {
         logger.info({ status: observation.kind }, "Protected lifecycle deferred");
         return;
@@ -324,10 +326,14 @@ export class RunSyncService {
             ordered.activationStateSha256 === observation.stateSha256,
           (authority, scopedSignal) => LiveStrategiesRepository.retireProtected(authority, source, scopedSignal));
         logger.info({ status: result }, "Protected retirement pass");
-        if (result !== "confirmed") return;
+        return;
       }
     }
 
+    const results = await withAuthority(options, "outcomeReporting", "report", reportingApproval,
+      (authority, scopedSignal) => this.syncProtectedRuns(authority, scopedSignal));
+    if (results.length) logger.info({ statuses: results.map(result => result.status) }, "Protected history pass");
+    signal.throwIfAborted();
     if (!retention || retention.signal?.aborted || results.some(result => result.status !== "cleaned")) return;
     const compact = await withAuthority(retention, "outcomeRetention", "compact", ordered => ordered.kind === "inspect",
       async authority => {

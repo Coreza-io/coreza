@@ -624,7 +624,7 @@ class DurableOwnershipWriter {
         !/^\d{1,3}$/.test(rows.toString("ascii"))) return null;
     const sample = { now: orderedAuthorityTime(clock), started, ended: performance.now() };
     this.checkClock(sample);
-    return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw]) : null, count: Number(rows.toString("ascii")) };
+    return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw.length ? raw : null]) : null, count: Number(rows.toString("ascii")) };
   }
 
   async readActiveRetention(keys: SourceKeys, quota: number, control: string, projections: readonly [string, string, string],

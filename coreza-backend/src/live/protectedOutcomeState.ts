@@ -5,9 +5,8 @@ import { STATE_VERSION, requiredWarmupBars, type IndicatorState } from "../engin
 import { RSI_ALGORITHM } from "../nodes/logic/indicators";
 import { hasExactFields, isBoundedIdentityString } from "./eventIdentity";
 
-const LEGACY_WINDOW_LIMIT = 32;
-export const STATEFUL_OUTCOME_WRITE_VERSION = 4;
-export const PROTECTED_WINDOW_V4_LIMIT = 500;
+export const STATEFUL_OUTCOME_VERSION = 4;
+export const PROTECTED_WINDOW_LIMIT = 500;
 export const PROTECTED_EMA_PERIOD_LIMIT = 500;
 export const PROTECTED_WORKFLOW_NODE_LIMIT = 9;
 
@@ -132,14 +131,13 @@ function expandedInternal(indicator: ExpandedIndicator, params: Record<string, n
       break;
     }
     case "rsi": {
-      keys = ["period", "avgGain", "avgLoss", "prevClose", "count"];
-      const currentAlgorithm = hasExactFields(internal, [...keys, "algorithm"]) && internal.algorithm === RSI_ALGORITHM;
-      if (currentAlgorithm) keys = [...keys, "algorithm"];
-      if (!hasExactFields(internal, keys) || internal.period !== period || internal.count !== n - 1 ||
+      keys = ["period", "avgGain", "avgLoss", "prevClose", "count", "algorithm"];
+      if (!hasExactFields(internal, keys) || internal.algorithm !== RSI_ALGORITHM ||
+          internal.period !== period || internal.count !== n - 1 ||
           !finite(internal.prevClose) || !finite(internal.avgGain) || internal.avgGain < 0 ||
           !finite(internal.avgLoss) || internal.avgLoss < 0 ||
-          (currentAlgorithm && ((n === 1 && (internal.avgGain !== 0 || internal.avgLoss !== 0)) ||
-            (n <= period + 1 && value.previousValue !== 0)))) return null;
+          (n === 1 && (internal.avgGain !== 0 || internal.avgLoss !== 0)) ||
+          (n <= period + 1 && value.previousValue !== 0)) return null;
       const rs = internal.avgLoss === 0 ? Infinity : internal.avgGain / internal.avgLoss;
       if (value.currentValue !== (value.isReady ? 100 - 100 / (1 + rs) : 0)) return null;
       break;
@@ -317,18 +315,16 @@ function isConsolidatorState(value: unknown): value is ConsolidatorState {
     Number(workingBar.low) <= Number(lastInput.low) && Number(workingBar.volume) >= Number(lastInput.volume);
 }
 
-export function readProtectedStateSections(value: unknown, version: 3 | 4): readonly ProtectedStateSection[] | null {
-  if (!Array.isArray(value) || value.length < 1 ||
-      value.length > (version === 3 ? 3 : PROTECTED_WORKFLOW_NODE_LIMIT - 1)) return null;
-  const kinds = new Set<string>();
+export function readProtectedStateSections(value: unknown): readonly ProtectedStateSection[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > PROTECTED_WORKFLOW_NODE_LIMIT - 1) return null;
   let lastId = "";
   const sections: ProtectedStateSection[] = [];
   for (const candidate of value as unknown[]) {
     if (!candidate || typeof candidate !== "object" || !("kind" in candidate) || !("nodeId" in candidate) ||
         !isBoundedIdentityString(candidate.nodeId) || candidate.nodeId <= lastId ||
-        typeof candidate.kind !== "string" || (version === 3 && kinds.has(candidate.kind))) return null;
+        typeof candidate.kind !== "string") return null;
     const { kind, nodeId } = candidate;
-    if (version === 4 && kind === "empty" && hasExactFields(candidate, ["nodeId", "kind", "ownerKind"]) &&
+    if (kind === "empty" && hasExactFields(candidate, ["nodeId", "kind", "ownerKind"]) &&
         (candidate.ownerKind === "ema" || candidate.ownerKind === "indicator" || candidate.ownerKind === "window" ||
           candidate.ownerKind === "consolidator")) {
       sections.push({ nodeId, kind, ownerKind: candidate.ownerKind });
@@ -342,18 +338,18 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4): read
         internalState: { prevEma: state.internalState.prevEma, multiplier: state.internalState.multiplier, period: state.internalState.period },
         ...(state.lastWarmupTs !== undefined && { lastWarmupTs: state.lastWarmupTs }),
       } });
-    } else if (version === 4 && kind === "indicator" && hasExactFields(candidate, ["nodeId", "kind", "state"])) {
+    } else if (kind === "indicator" && hasExactFields(candidate, ["nodeId", "kind", "state"])) {
       const state = readExpandedIndicatorState(candidate.state);
       if (!state) return null;
       sections.push({ nodeId, kind, state });
     } else if (kind === "window" && hasExactFields(candidate, ["nodeId", "kind", "size", "bars"]) &&
         finite(candidate.size) && Number.isInteger(candidate.size) && candidate.size >= 1 &&
-        candidate.size <= (version === 3 ? LEGACY_WINDOW_LIMIT : PROTECTED_WINDOW_V4_LIMIT) &&
+        candidate.size <= PROTECTED_WINDOW_LIMIT &&
         Array.isArray(candidate.bars) && candidate.bars.length > 0 && candidate.bars.length <= candidate.size) {
       const bars: ProtectedWindowBar[] = [];
       for (const bar of candidate.bars as unknown[]) {
         if (isProtectedCandle(bar)) bars.push(candleFields(bar));
-        else if (version === 4 && isDerivedWindowBar(bar)) bars.push({ timestamp: bar.timestamp, open: bar.open,
+        else if (isDerivedWindowBar(bar)) bars.push({ timestamp: bar.timestamp, open: bar.open,
           high: bar.high, low: bar.low, close: bar.close, volume: bar.volume, endTimestamp: bar.endTimestamp });
         else return null;
       }
@@ -369,7 +365,6 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4): read
     } else {
       return null;
     }
-    kinds.add(kind);
     lastId = nodeId;
   }
   return sections;

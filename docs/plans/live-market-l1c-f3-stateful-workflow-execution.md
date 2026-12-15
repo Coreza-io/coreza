@@ -112,6 +112,8 @@ Reviewed the source and diff without running tests. Provider history/live handof
 
 ## Checkpoint writer and result budget
 
+The current F3 checkpoint format supersedes the stateful reader and rollout policy recorded here. [Current F3 checkpoint format](#current-f3-checkpoint-format)
+
 Based on draft PR #1094 at `fcc755a9` and latest `dev` at `e7234e48`. New protected stateful events write v4 for every eligible graph and validate each successor before completion. Stateless outcomes keep v1/v2 and the RAM-only variable overlay. The ledger reconstructs v3 from its original version and canonical bytes. Confirmed v3 outcomes remain readable for recovery, ACK, publication and reclaim. A v3 predecessor cannot start new stateful execution on the v4 writer.
 
 Admission and the isolated executor already use `outcomeResultBudget`. Kept the separate owner-state estimate, preflight reservations for copied windows and variable/output metadata, and the aggregate runtime check before routing. The validator replaces a node's prior contribution when it runs again. Final artifact validation, Redis quota and completion reserve remain in effect. Allocation-time limits and maximum-profile qualification remain open.
@@ -126,3 +128,11 @@ Updated the existing continuation fixture for single-EMA v4 writing and added fi
 The v4 writer uses the same successor validation for single and multiple owners. Legacy v3 reconstruction still selects the decoded version. The shared result budget now charges the two copies of a workflow failure message in FULL in addition to the node result. Continued errors add no workflow failure charge by themselves. This closes an undercount before further node routing and preserves final artifact validation and the existing failure disposition.
 
 Source and Git diff review only. Runtime continuation, recovery and resource qualification remain unverified.
+
+## Current F3 checkpoint format
+
+On draft PR #1094 at `10422d22`, the v3 stateful payload and untagged RSI state were development formats. The protected decoder now accepts v4 stateful payloads with the current RSI algorithm marker. Restore, completion, reporting and retention use that decoder. Rejected payloads cannot provide stateless progress. The v1/v2 stateless artifacts and the finite and continuous ledger and trim formats retain their existing encodings.
+
+Old disposable F3 scopes require a fresh activation. Reconcile any required old scope using its original authority before switching versions. Preserve unresolved events and recovery evidence. Deployment inventory was unavailable, and this change assumes F3 was undeployed as stated in the review decision.
+
+Updated the continuation fixtures to reject correctly framed unsupported versions and untagged or incorrectly tagged RSI state. Source and Git diff review only. No tests or builds ran. Runtime continuation, recovery, reclamation and capacity remain unverified. Historical handoff and qualified Store and `$state` remain gated.

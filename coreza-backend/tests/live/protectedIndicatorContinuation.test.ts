@@ -27,7 +27,7 @@ function graph(names: readonly string[]): OutcomeGraph {
     values: { symbol: "TEST", timeframe: "1m", period: i === 1 ? 3 : 2, candle_data: "{{ $json.data.BarSeries[0].bars[0] }}" } }));
   return { nodes: [trigger, ...nodes], edges: nodes.map(node => ({ id: "e" + node.id, source: trigger.id, target: node.id })), nodeClusters: [] };
 }
-async function step(workflow: NonNullable<ReturnType<typeof prepareOutcomeWorkflow>>, previous: Checkpoint, n: number, close: number) {
+function candleClaim(previous: Checkpoint, n: number, close: number): EventClaim {
   const time = 1700000100000 + (n - 1) * 60000;
   const entry = parseRedisEntryId(String(time) + "-0")!;
   const raw = Buffer.from(JSON.stringify({ version: 1, provenance: source.provenance, payload: { data: {
@@ -35,11 +35,14 @@ async function step(workflow: NonNullable<ReturnType<typeof prepareOutcomeWorkfl
   } } }));
   const input = outcomeInput(source, entry, raw, true);
   if (!input) throw new Error("Invalid fixture input");
-  const claim: EventClaim = { ...input, predecessor: previous, admittedAtMs: time + 1,
+  return { ...input, predecessor: previous, admittedAtMs: time + 1,
     admittedBy: { source, ownerId: "66666666-6666-4666-8666-666666666666", fence: String(n) as Fence } };
+}
+async function step(workflow: NonNullable<ReturnType<typeof prepareOutcomeWorkflow>>, previous: Checkpoint, n: number, close: number) {
+  const claim = candleClaim(previous, n, close);
   const result = await runOutcomeWorkflow(workflow, claim, new AbortController().signal);
   if (!result) throw new Error("Expected protected workflow result");
-  const complete = completeOutcome(claim, n, time + 2, result.result, result.graph, result.variableRevision, result.sections);
+  const complete = completeOutcome(claim, n, claim.admittedAtMs + 1, result.result, result.graph, result.variableRevision, result.sections);
   if (!complete) throw new Error("Expected encodable checkpoint");
   return complete.checkpoint;
 }
@@ -50,7 +53,6 @@ test("preserves independent EMA/SMA/RSI/ATR states across isolated event runs", 
   let checkpoint = bootstrap();
   for (const [i, close] of [10, 12, 14].entries()) checkpoint = await step(workflow, checkpoint, i + 1, close);
   const decoded = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
-  expect(decoded?.version).toBe(4);
   const states = decoded?.sections.flatMap(section => section.kind === "ema" || section.kind === "indicator" ? [section.state] : []) ?? [];
   expect(states).toHaveLength(5);
   expect(states.map(state => state.observedBars)).toEqual([3, 3, 3, 3, 3]);
@@ -59,8 +61,13 @@ test("preserves independent EMA/SMA/RSI/ATR states across isolated event runs", 
   expect(states[2].currentValue).toBe(13);
   expect(states[3].currentValue).toBe(100);
   expect(states[4].currentValue).toBeCloseTo(3.75, 8);
-  expect(readProtectedStateSections(decoded?.sections, 3)).toBeNull();
-  expect(readProtectedStateSections(decoded?.sections, 4)).not.toBeNull();
+  expect(readProtectedStateSections(decoded?.sections)).not.toBeNull();
+  const rsi = decoded?.sections.find(section => section.nodeId === "i3");
+  if (rsi?.kind !== "indicator") throw new Error("Expected RSI state");
+  const { algorithm, ...untagged } = rsi.state.internalState;
+  expect(algorithm).toBe("wilder/v2");
+  expect(readProtectedStateSections([{ ...rsi, state: { ...rsi.state, internalState: untagged } }])).toBeNull();
+  expect(readProtectedStateSections([{ ...rsi, state: { ...rsi.state, internalState: { ...untagged, algorithm: "unknown" } } }])).toBeNull();
 });
 
 test("writes and resumes a single EMA checkpoint in v4", async () => {
@@ -68,33 +75,26 @@ test("writes and resumes a single EMA checkpoint in v4", async () => {
   if (!workflow) throw new Error("Expected existing graph");
   const first = await step(workflow, bootstrap(), 1, 10);
   const second = await step(workflow, first, 2, 12);
-  expect(readStatefulOutcomeCheckpoint(first, source, workflow.digest)?.version).toBe(4);
+  if (first.state.kind !== "inline") throw new Error("Expected inline checkpoint");
+  expect(JSON.parse(Buffer.from(first.state.base64, "base64").toString("utf8")).version).toBe(4);
+  expect(readStatefulOutcomeCheckpoint(first, source, workflow.digest)).not.toBeNull();
   const decoded = readStatefulOutcomeCheckpoint(second, source, workflow.digest);
-  expect(decoded?.version).toBe(4);
   expect(decoded?.sections[0]).toMatchObject({ kind: "ema", state: { observedBars: 2, previousValue: 10 } });
 });
 
-test("reads exact legacy v3 bytes and gates continuation", () => {
+test.each([3, 5])("rejects a validly framed unsupported stateful payload v%i", async version => {
   const workflow = prepareOutcomeWorkflow(graph(["EMA"]));
   if (!workflow) throw new Error("Expected existing graph");
-  // Canonical v3 bytes from the pre-change format, independent of completeOutcome.
-  const bytes = Buffer.from(
-    '{"version":3,"count":1,"eventId":"7aea23e5d6f9d7733878f1a8f8500ff70245d103fcb1148cb9900f857ccfb141",' +
-    '"entry":"1700000100000-0","graph":"4423f449d81dbe73522f8acb6dcb497a9bedb5b22633ba79e4a57faebf388fd5",' +
-    '"source":"a6ede5606fcd2c5add90e7a675a2e4429ea22ceeb7e3c774e09eb0ad6314690d",' +
-    '"predecessor":"24efec9b6e3238ab4ad0448dbb349b1dc258e1c660087bf2921f88d261c3b25b","stateRevision":"2","variableRevision":"0",' +
-    '"sections":[{"nodeId":"i0","kind":"ema","state":{"version":4,"indicator":"ema","params":{"period":2},' +
-    '"currentValue":10,"previousValue":0,"lastBarTime":"1700000100000","warmupCompleted":false,"isReady":false,' +
-    '"observedBars":1,"requiredWarmupBars":2,"internalState":{"prevEma":10,"multiplier":0.6666666666666666,"period":2},' +
-    '"lastWarmupTs":1700000100000}}]}',
-  );
-  const checkpoint: Checkpoint = { stateRevision: "2", variableRevision: "0", appliedThrough: parseRedisEntryId("1700000100000-0")!,
-    state: { kind: "inline", version: "live-checkpoint/v1", byteLength: 754, base64: bytes.toString("base64"),
-      digest: "023283a3818e245e4bbb56a790bf90a5437cbb50c298988805405f9d450d1af2" as Sha256Digest } };
-  const decoded = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
-  expect(decoded?.version).toBe(3);
-  expect(decoded?.sections[0]).toMatchObject({ kind: "ema", state: { observedBars: 1, currentValue: 10 } });
+  const first = await step(workflow, bootstrap(), 1, 10);
+  if (first.state.kind !== "inline") throw new Error("Expected inline checkpoint");
+  const payload = JSON.parse(Buffer.from(first.state.base64, "base64").toString("utf8"));
+  const bytes = Buffer.from(JSON.stringify({ ...payload, version }));
+  const checkpoint: Checkpoint = { ...first, state: { ...first.state, byteLength: bytes.length, base64: bytes.toString("base64"),
+    digest: createHash("sha256").update(bytes).digest("hex") as Sha256Digest } };
+  expect(readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)).toBeNull();
   expect(outcomeWorkflowPredecessor(workflow, checkpoint, source)).toBeNull();
+  const claim = candleClaim(checkpoint, 2, 12);
+  expect(completeOutcome(claim, 2, claim.admittedAtMs + 1, { success: true }, workflow.graph)).toBeNull();
 });
 
 test("rejects invalid state and excessive aggregate snapshot size", async () => {
@@ -106,7 +106,7 @@ test("rejects invalid state and excessive aggregate snapshot size", async () => 
   const decoded = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)!;
   const section = decoded.sections[0];
   if (section.kind !== "indicator") throw new Error("Expected indicator section");
-  expect(readProtectedStateSections([{ ...section, state: { ...section.state, internalState: { ...section.state.internalState, window: [10, 11] } } }], 4)).toBeNull();
+  expect(readProtectedStateSections([{ ...section, state: { ...section.state, internalState: { ...section.state.internalState, window: [10, 11] } } }])).toBeNull();
   const oversized = graph(Array.from({ length: 8 }, () => "SMA"));
   for (const node of oversized.nodes.slice(1)) node.values!.period = 500;
   expect(prepareOutcomeWorkflow(oversized)).toBeNull();
@@ -148,7 +148,6 @@ test("retains a shared window above 32 candles and reads it without a second che
   let checkpoint = bootstrap();
   for (let i = 1; i <= 65; i++) checkpoint = await step(workflow, checkpoint, i, i);
   const decoded = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
-  expect(decoded?.version).toBe(4);
   expect(decoded?.sections).toHaveLength(2);
   const window = decoded?.sections[0];
   expect(window?.kind === "window" && window.bars.map(bar => bar.close)).toEqual(Array.from({ length: 64 }, (_, i) => i + 2));

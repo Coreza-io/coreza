@@ -8,7 +8,6 @@ import { buildConsolidatorStateKey } from "../engine/consolidation/consolidatorS
 import { TimeBarConsolidator } from "../engine/consolidation/TimeBarConsolidator";
 import { compileEditTemplate } from "../nodes/logic/editTemplate";
 import { TYPED_EXPRESSION_FEATURES } from "../nodes/logic/safeExpression";
-import { RSI_ALGORITHM } from "../nodes/logic/indicators";
 import { isTypedEditFieldRow } from "../nodes/logic/typedEditFieldRow";
 import { VARIABLE_LIMITS } from "../variables/contract";
 import { GraphRuntime } from "../engine/graphRuntime";
@@ -24,13 +23,13 @@ import type { Checkpoint, EventClaim, SourceBinding } from "./eventLedger";
 import { isJsonObject, readProtectedEnvelope, readProtectedJson, resolveJsonLimits, type JsonObject, type JsonValue } from "./protectedJson";
 import { encodeRecord } from "./redis/recordBytes";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
-import { isOutcomeBootstrapCheckpoint, OUTCOME_CHECKPOINT_LIMIT, OUTCOME_FULL_LIMIT, OUTCOME_INVOCATION_LIMIT, outcomeGraphDigest, readStatefulOutcomeCheckpoint } from "./redis/outcomeLedger";
+import { OUTCOME_CHECKPOINT_LIMIT, OUTCOME_FULL_LIMIT, OUTCOME_INVOCATION_LIMIT, outcomeGraphDigest, readOutcomeCheckpoint } from "./redis/outcomeLedger";
 import { buildExecutionScopedKey } from "../utils/executionKey";
 import { parseTimeframe } from "../utils/timeframe";
 import { resolveNodeIdentity } from "../utils/referenceResolution";
 import { FIELD_VALUE_MODES_KEY, isFixedField, parameterEntries } from "../utils/fieldValueModes";
 import { normalizeCandle } from "../marketData/normalizeCandles";
-import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_V4_LIMIT, PROTECTED_WORKFLOW_NODE_LIMIT, STATEFUL_OUTCOME_WRITE_VERSION, readProtectedStateSections,
+import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_LIMIT, PROTECTED_WORKFLOW_NODE_LIMIT, readProtectedStateSections,
   type ExpandedIndicator, type ProtectedWindowBar, type ProtectedStateSection } from "./protectedOutcomeState";
 
 export type OutcomeGraph = Readonly<{ nodes: WorkflowNode[]; edges: WorkflowEdge[]; nodeClusters: unknown[] }>;
@@ -106,7 +105,7 @@ function stateNode(node: WorkflowNode): StateNode | null {
     if (node.name === "RollingWindow" && hasExactFields(values, [...common, "operation", "size"]) &&
         values.operation === "set" && typeof values.candle_data === "string" && (SOURCE_CANDLE.test(values.candle_data) || fromConsolidator)) {
       const binding = series(values.symbol, values.timeframe);
-      const size = boundedInteger(values.size, PROTECTED_WINDOW_V4_LIMIT);
+      const size = boundedInteger(values.size, PROTECTED_WINDOW_LIMIT);
       if (!binding || size === null) return null;
       return { ...binding, ...derived, nodeId, kind: "window", size };
     }
@@ -313,10 +312,12 @@ function windowBarTime(bar: ProtectedWindowBar): number {
 }
 
 export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, checkpoint: Checkpoint, source: SourceBinding) {
-  const contents = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
-  if (checkpoint.appliedThrough === null) return isOutcomeBootstrapCheckpoint(checkpoint) ? [] : null;
+  const decoded = readOutcomeCheckpoint(checkpoint, source, workflow.digest);
+  if (!decoded) return null;
+  if (checkpoint.appliedThrough === null) return [];
+  const contents = decoded.stateful;
   if (!workflow.stateNodes.length) return contents ? null : [];
-  if (!contents || contents.version !== STATEFUL_OUTCOME_WRITE_VERSION || contents.sections.length !== workflow.stateOwners.length) return null;
+  if (!contents || contents.sections.length !== workflow.stateOwners.length) return null;
   for (const [index, node] of workflow.stateOwners.entries()) {
     const section = contents.sections[index];
     if (section.nodeId !== node.nodeId) return null;
@@ -327,8 +328,7 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
     if (section.kind !== node.kind ||
         (section.kind === "ema" && node.kind === "ema" && section.state.params[node.periodKey] !== node.period) ||
         (section.kind === "indicator" && node.kind === "indicator" &&
-          (section.state.indicator !== node.indicator || !isDeepStrictEqual(section.state.params, node.params) ||
-            (node.indicator === "rsi" && section.state.internalState.algorithm !== RSI_ALGORITHM))) ||
+          (section.state.indicator !== node.indicator || !isDeepStrictEqual(section.state.params, node.params))) ||
         (section.kind === "window" && node.kind === "window" && (section.size !== node.size ||
           section.bars.some((bar, index) =>
             (node.fromConsolidator ? !("timestamp" in bar) : !("time" in bar)) ||
@@ -568,7 +568,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     if (states.size !== capturedIndicators) return null;
     // Snapshot the candidate before disposing the working stores. Canonical JSON drops optional undefined fields.
     const captured = candidate.length ? readProtectedStateSections(
-      readProtectedJson(encodeRecord(candidate), { maxBytes: OUTCOME_CHECKPOINT_LIMIT })?.value, STATEFUL_OUTCOME_WRITE_VERSION) : undefined;
+      readProtectedJson(encodeRecord(candidate), { maxBytes: OUTCOME_CHECKPOINT_LIMIT })?.value) : undefined;
     if (captured === null) return null;
     return { result: historyResult, graph: workflow.graph,
       variableRevision, restore: run.stageLiveVariables(), sections: captured };

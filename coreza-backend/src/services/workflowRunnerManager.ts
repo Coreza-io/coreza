@@ -55,8 +55,9 @@ export class WorkflowRunnerManager {
     reader: IsolatedRedisOwnershipAuthority, publisher: {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
     }) {
-    publisher.startRenewal(async (opening, current, signal) => {
-      options.signal?.throwIfAborted();
+    publisher.startRenewal(async (opening, current, publisherSignal) => {
+      const signal = options.signal ? AbortSignal.any([publisherSignal, options.signal]) : publisherSignal;
+      signal.throwIfAborted();
       const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
       const { isDeepStrictEqual } = await import("node:util");
       const authority = await openIsolatedRedisOwnershipAuthority({ ...options, signal, authorize: async identity => {
@@ -69,7 +70,7 @@ export class WorkflowRunnerManager {
             grant.readerOwner !== reader.ownerId || !isDeepStrictEqual(grant.publisher, opening) ||
             grant.control !== current.control || !isDeepStrictEqual(publisher.continuity(), current)) return null;
         return { ...approval, scopes: [{ ...entry, ordered: { ...grant,
-          continuity: () => !signal.aborted && !options.signal?.aborted && reader.status === "ready" &&
+          continuity: () => !signal.aborted && reader.status === "ready" &&
             isDeepStrictEqual(grant.continuity(), current) ? publisher.continuity() : null } }] };
       } });
       const close = () => authority.close();

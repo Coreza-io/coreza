@@ -1779,8 +1779,8 @@ class RedisOwnershipAuthority {
       const attempt = await this.journal.reserve(scope, Buffer.from(bytes), slot);
       if (!attempt) return rejected("revision_conflict");
       const fields = snap.prior.fields!;
-      if (!live() || !await this.writer.changeSource("renew", keys, control, bytes, record.group, fields[1], fields[2],
-          { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: coverage.evidence })) throw new OwnershipUncertain("mutation");
+      if (!await this.writer.changeSource("renew", keys, control, bytes, record.group, fields[1], fields[2],
+          { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: coverage.evidence, live })) throw new OwnershipUncertain("mutation");
       if (!live()) throw new OwnershipUncertain("revalidation");
       await this.journal.confirm(scope, attempt, slot);
       const clock = await this.writer.readProducerClock(keys, bytes, true, true);

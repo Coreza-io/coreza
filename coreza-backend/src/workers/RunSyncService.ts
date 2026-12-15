@@ -151,13 +151,17 @@ export class RunSyncService {
       if (scope?.admission?.kind !== "ordered_synthetic_v2" || (await journal.status(scope, "source")).kind !== "known") return;
       const source = scope.evidence.source;
       const open = (config: IsolatedOwnershipOptions, session: "outcomeReporting" | "outcomeRetention") =>
-        openIsolatedRedisOwnershipAuthority({ ...config, signal, authorize: async identity => {
-          signal.throwIfAborted();
-          const approval = await config.authorize(identity, signal, copySourceBinding(source));
-          if (signal.aborted || approval?.session !== session) return null;
-          const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
-          return binding ? { ...approval, scopes: [binding] } : null;
-        } });
+        openIsolatedRedisOwnershipAuthority({
+          ...config,
+          signal: config.signal ? AbortSignal.any([signal, config.signal]) : signal,
+          authorize: async (identity, openingSignal) => {
+            openingSignal?.throwIfAborted();
+            const approval = await config.authorize(identity, openingSignal, copySourceBinding(source));
+            if (openingSignal?.aborted || approval?.session !== session) return null;
+            const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
+            return binding ? { ...approval, scopes: [binding] } : null;
+          },
+        });
       authority = await open(options, "outcomeReporting");
       signal.throwIfAborted();
       const results = await this.syncProtectedRuns(authority, signal);

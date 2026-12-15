@@ -940,7 +940,9 @@ class DurableOwnershipWriter {
 
   async changeSource(operation: SourceMutation, keys: SourceKeys, expected: string, next: string,
     group: string, bootstrap: Buffer = Buffer.alloc(0), state: Buffer = Buffer.alloc(0),
-    outcome?: Readonly<{ prior: TimedSnapshot; quota: number; deadline: number; coverage?: readonly Buffer[] }>): Promise<boolean> {
+    outcome?: Readonly<{
+      prior: TimedSnapshot; quota: number; deadline: number; coverage?: readonly Buffer[]; live?: () => boolean;
+    }>): Promise<boolean> {
     await this.verify();
     const [, stream, control] = keys;
     const mutation: Arg[] = operation === "initialize"
@@ -955,7 +957,7 @@ class DurableOwnershipWriter {
     }
     await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
       ...(outcome ? [["HPTTL", keys[0], "FIELDS", 1, "ledger"]] : [])]);
-    if (outcome && performance.now() >= outcome.deadline) return false;
+    if (outcome && (performance.now() >= outcome.deadline || (outcome.live && !outcome.live()))) return false;
     this.checkSockets();
     const result: unknown = await this.writer.call("EVAL", sourceScripts[operation], keys.length, ...keys, ...args);
     this.checkSockets();

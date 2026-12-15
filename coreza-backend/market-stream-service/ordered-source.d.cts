@@ -3,6 +3,10 @@ export const MAX_ROWS: number;
 export const MAX_BYTES: number;
 export const MAX_CONSUMERS: number;
 export const CONTROL_BYTES: number;
+export const RETENTION_BYTES: number;
+export const MAX_CONTINUOUS_COUNT: number;
+export function orderedRetentionKey(root: string, generation: string): string;
+export const retentionProof: string;
 export const FIELD: string;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
 export function orderedProvenanceDigest(provenance: Readonly<{

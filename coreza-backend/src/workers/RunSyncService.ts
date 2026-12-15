@@ -20,7 +20,7 @@ import { IsolatedOwnershipJournal, MAX_SCOPES } from "../live/redis/isolatedOwne
 import { activationRootKey } from "../live/redis/activationBootstrap";
 import { copySourceBinding, sameSourceBinding } from "../live/protectedDelivery";
 import type { SourceBinding } from "../live/eventLedger";
-import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, RunnerApproval } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, RunnerApproval, OutcomeDrainAck } from "../live/redis/redisOwnershipAuthority";
 
 export type ProtectedLifecycleOptions = Readonly<{
   initialization?: IsolatedOwnershipOptions;
@@ -163,6 +163,33 @@ export class RunSyncService {
     if (root && this.protectedRoots.includes(root)) this.runProtectedPass(root);
   }
 
+  /** A drain may only ACK the exact committed pending row through the independently configured ACK role. */
+  async acknowledgeProtectedDrain(source: SourceBinding, expected: OutcomeDrainAck, signal?: AbortSignal): Promise<boolean> {
+    const config = this.protectedLifecycle?.recovery;
+    if (!config || signal?.aborted || config.signal?.aborted || performance.now() >= expected.deadline) return false;
+    const timeout = AbortSignal.timeout(Math.max(0, Math.floor(expected.deadline - performance.now())));
+    const scopedSignal = AbortSignal.any([timeout, ...(signal ? [signal] : []), ...(config.signal ? [config.signal] : [])]);
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal,
+      authorize: async (identity, openingSignal) => {
+        openingSignal?.throwIfAborted();
+        const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), "recoverOutcome");
+        const binding = approval?.scopes.find(entry => sameSourceBinding(entry.source, source));
+        const ordered = binding?.ordered;
+        return !openingSignal?.aborted && approval?.session === "outcomeAck" && binding &&
+          ordered?.kind === "inspect" && ordered.recovery && !ordered.recovery.reclaim &&
+          ordered.recovery.control === expected.control && ordered.recovery.activationStateSha256 === expected.stateSha256
+          ? { ...approval, scopes: [binding] } : null;
+      },
+    });
+    try {
+      scopedSignal.throwIfAborted();
+      const result = await authority.recoverOutcome(source, { entryId: expected.entryId, deadline: expected.deadline });
+      return !scopedSignal.aborted && result.kind === "applied" && result.value.kind === "committed" &&
+        !!result.value.receipt && result.value.claim.delivery.entryId === expected.entryId;
+    } finally { await authority.closeAndDrain(); }
+  }
+
   private runProtectedPass(preferred?: string): void {
     const options = this.protectedOptions;
     if (!options || options.signal?.aborted) return;
@@ -202,7 +229,7 @@ export class RunSyncService {
   private async syncNextProtectedScope(root: string, options: IsolatedOwnershipOptions, signal: AbortSignal,
     retention: IsolatedOwnershipOptions | undefined, lifecycle: ProtectedLifecycleOptions | undefined,
     historyFirst: boolean): Promise<void> {
-    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const { openIsolatedRedisOwnershipAuthority, matchesOutcomeStop } = await import("../live/redis/redisOwnershipAuthority");
     signal.throwIfAborted();
     const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
     signal.throwIfAborted();
@@ -319,9 +346,15 @@ export class RunSyncService {
       }
       if ((observation.kind === "blocked" || observation.kind === "recover_blocked" || observation.kind === "idle") && lifecycle?.control) {
         // The provider supplies an explicit stop decision even for idle sources.
+        const stop = await journal.status(scope, "stop", true);
+        if (stop.kind === "attempted") {
+          logger.info({ reason: "stop_evidence_unconfirmed" }, "Protected lifecycle deferred");
+          return;
+        }
         const result = await withAuthority(lifecycle.control, "outcomeControl", "sealOutcome",
           ordered => ordered.kind === "retire" && ordered.control === observation.control &&
-            ordered.activationRevision === observation.revision,
+            ordered.activationRevision === observation.revision &&
+            (stop.kind === "fresh" || matchesOutcomeStop(stop.attempt.stop, registration.attempt.id, ordered.control, ordered.clean)),
           authority => authority.changeOrderedSource(source));
         logger.info({ status: result.kind }, "Protected source seal pass");
         return;

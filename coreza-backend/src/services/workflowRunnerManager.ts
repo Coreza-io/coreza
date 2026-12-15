@@ -9,7 +9,7 @@ import { WorkflowRunner } from "./WorkflowRunner";
 import type { ProducerRenewal, ProducerMaintenance, PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import { parseRedisEntryId } from "../live/eventIdentity";
 import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
-import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, OutcomeDrainBoundary } from "../live/redis/redisOwnershipAuthority";
 
 type IsolatedPublisherStop = Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: RedisEntryId | null }>;
 
@@ -271,31 +271,33 @@ export class WorkflowRunnerManager {
   /** The caller fences upstream before handing the isolated participants back. */
   async stopIsolatedStrategy(options: IsolatedOwnershipOptions, source: SourceBinding,
     reader: IsolatedRedisOwnershipAuthority, publisher: {
+      beginDrain(): OutcomeDrainBoundary | null;
       stopAtBoundary(): Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: string | null }> | null;
       close(): void;
     }, fenceUpstream: () => void) {
     options.signal?.throwIfAborted();
-    const boundary: { stop?: IsolatedPublisherStop } = {};
+    let stopped: IsolatedPublisherStop | undefined;
+    const close = () => { publisher.close(); reader.close(); };
+    options.signal?.addEventListener("abort", close, { once: true });
     try {
       fenceUpstream();
-      await reader.withOutcomeMaintenance(source, async () => {
-        const stop = publisher.stopAtBoundary();
-        if (stop) {
-          const lastEntryId = parseRedisEntryId(stop.lastEntryId);
-          if (stop.lastEntryId === null || lastEntryId) boundary.stop = { ...stop, lastEntryId };
-        }
-        reader.close();
-        return boundary.stop?.control ?? null;
-      });
+      const boundary = await reader.drainOutcome(source, () => publisher.beginDrain(),
+        () => publisher.stopAtBoundary(), expected =>
+          RunSyncService.getInstance().acknowledgeProtectedDrain(source, expected, options.signal));
+      if (boundary) {
+        const lastEntryId = parseRedisEntryId(boundary.lastEntryId);
+        if (boundary.lastEntryId === null || lastEntryId) stopped = { ...boundary, lastEntryId };
+      }
     } finally {
-      if (!boundary.stop) publisher.close();
+      options.signal?.removeEventListener("abort", close);
+      if (!stopped) publisher.close();
       await reader.closeAndDrain();
       RunSyncService.getInstance().requestProtectedPass(source);
     }
-    if (!boundary.stop) return { kind: "deferred" as const };
-    // Keep the exact drain evidence for a fresh approval after grant expiry.
-    const result = await this.sealDrainedIsolatedSource(options, source, boundary.stop).catch(() => null);
-    return { kind: result?.kind === "confirmed" ? "sealed" as const : "deferred" as const, stop: boundary.stop };
+    if (!stopped) return { kind: "deferred" as const };
+    // The confirmed journal record also supplies the exact retry after grant expiry/restart.
+    const result = await this.sealDrainedIsolatedSource(options, source, stopped).catch(() => null);
+    return { kind: result?.kind === "confirmed" ? "sealed" as const : "deferred" as const, stop: stopped };
   }
 
   /** Fence the exact drained publisher before asking Redis to seal its source. */

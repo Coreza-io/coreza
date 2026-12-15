@@ -222,7 +222,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   // finite JSON number and comma; 2 KiB per owner includes metadata and its bounded ID.
   const stateOwners = stateNodes.filter((node): node is StateOwner => node.kind !== "windowGet");
   const stateBudget = 2048 + stateOwners.reduce((bytes, state) => bytes + 2048 + Buffer.byteLength(JSON.stringify(state.nodeId)) +
-    (state.kind === "window" ? state.size * 256 :
+    (state.kind === "window" ? state.size * 384 :
       state.kind === "indicator" ? localIndicatorArraySlots(state.indicator, state.params) * 26 : 0), 0);
   if (stateBudget > OUTCOME_CHECKPOINT_LIMIT) return null;
   const plan = WorkflowPlan.compile(graph.nodes, graph.edges, "live");
@@ -327,14 +327,20 @@ export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow,
     // Expanded profiles reserve the known worst-case window outputs (including
     // each separate reader), scalar Edit Fields copies, and result bookkeeping.
     let bytes = baseBytes.length + 4096;
+    // The protected JSON parser also bounds values, independent of encoded bytes.
+    const jsonNodes = (value: unknown): number => value !== null && typeof value === "object" ?
+      1 + Object.values(value).reduce((sum: number, child: unknown) => sum + jsonNodes(child), 0) : 1;
+    let nodes = jsonNodes(historyInput) + 128;
     for (const node of workflow.graph.nodes) {
       if (node.id === workflow.triggerId) continue;
       bytes += 2048 + 6 * Buffer.byteLength(JSON.stringify(node.id));
+      nodes += 128;
       const state = workflow.stateNodes.find(owner => owner.nodeId === node.id);
       if (state?.kind === "window" || state?.kind === "windowGet") {
         const writer = state.kind === "window" ? state : workflow.stateOwners.find(owner => owner.kind === "window" && sameSeries(owner, state));
         if (writer?.kind !== "window") return false;
-        bytes += (writer.size + 1) * 256;
+        bytes += (writer.size + 1) * 384;
+        nodes += (writer.size + 1) * 10;
       }
       if (node.name === "Edit Fields") for (const row of node.values?.fields ?? []) {
         if (row.dataType === "string") bytes += row.valueMode === "fixed" ?
@@ -344,10 +350,11 @@ export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow,
     }
     if (workflow.loop) {
       bytes += workflow.loop.executionOrder.reduce((total, id) => total + Buffer.byteLength(JSON.stringify(id)) + 32, 0);
+      nodes += workflow.loop.executionOrder.length;
       // Persistent Edit Fields expose at most one final result per node; their
       // final variable input metadata is bounded by the per-row scalar limit.
     }
-    if (bytes > OUTCOME_FULL_LIMIT) return false;
+    if (bytes > OUTCOME_FULL_LIMIT || nodes > 20_000) return false;
   }
   const seriesBinding = workflow.sourceSeries;
   if (!seriesBinding) return workflow.stateNodes.length === 0;

@@ -5,6 +5,7 @@ import { prepareOutcomeWorkflow, runOutcomeWorkflow, type OutcomeGraph } from ".
 import { completeOutcome, outcomeInput, readStatefulOutcomeCheckpoint } from "../../src/live/redis/outcomeLedger";
 import { readProtectedStateSections, validProtectedSuccessor } from "../../src/live/protectedOutcomeState";
 import { prepareProtectedLoop } from "../../src/live/protectedLoopPolicy";
+import { requiredWarmupBars } from "../../src/engine/indicatorStateManager";
 
 const source = {
   provenance: { activation: {
@@ -197,4 +198,24 @@ test("rejects dropped owners and impossible indicator/window state transitions",
   if (section.kind !== "indicator") throw new Error("Expected indicator");
   expect(validProtectedSuccessor(prior, [{ ...section, state: { ...section.state, observedBars: 4 } }, next[1]])).toBe(false);
   expect(validProtectedSuccessor(prior, [{ nodeId: section.nodeId, kind: "empty", ownerKind: "indicator" }, next[1]])).toBe(false);
+});
+
+test("Ichimoku retains nullable displaced channels until the shared readiness frontier", async () => {
+  const fixture = graph(["Ichimoku"]);
+  delete fixture.nodes[1].values!.period;
+  const params = { conversion_period: 2, base_period: 3, leading_span_b_period: 4, displacement: 2 };
+  Object.assign(fixture.nodes[1].values!, params);
+  expect(requiredWarmupBars("ichimoku", params)).toBe(6);
+  const workflow = prepareOutcomeWorkflow(fixture);
+  if (!workflow) throw new Error("Expected bounded Ichimoku graph");
+  let checkpoint = bootstrap();
+  for (let i = 1; i <= 7; i++) {
+    checkpoint = await step(workflow, checkpoint, i, i + 10);
+    const section = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections[0];
+    if (section?.kind !== "indicator") throw new Error("Expected Ichimoku state");
+    expect(section.state.isReady).toBe(i >= 6);
+    expect(section.state.observedBars).toBe(i);
+    const current = section.state.currentValue as Record<string, unknown>;
+    expect(current.senkouB === null).toBe(i < 6);
+  }
 });

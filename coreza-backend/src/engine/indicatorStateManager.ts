@@ -156,7 +156,8 @@ export function requiredWarmupBars(
         positivePeriod(params.k_period) + positivePeriod(params.d_period) - 1
       );
     case "ichimoku":
-      return positivePeriod(params.leading_span_b_period);
+      return Math.max(positivePeriod(params.conversion_period), positivePeriod(params.base_period),
+        positivePeriod(params.leading_span_b_period), 1) + positivePeriod(params.displacement);
     case "volume-oscillator":
     case "volumeoscillator":
       return positivePeriod(params.long_period);

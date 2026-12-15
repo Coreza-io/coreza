@@ -1,7 +1,7 @@
 /** Fixed, bounded calculation parameters for isolated incremental execution.
  * Ordinary indicator callers retain their existing parameter resolution. */
 export type LocalIndicator = "ema" | "sma" | "rsi" | "atr" | "macd" | "bollinger bands" | "obv" |
-  "vwap" | "volume-oscillator" | "adx" | "stochastic" | "support-resistance";
+  "vwap" | "volume-oscillator" | "adx" | "stochastic" | "ichimoku" | "support-resistance";
 export type LocalIndicatorParams = Record<string, number | string>;
 export const LOCAL_INDICATOR_PERIOD_LIMIT = 500;
 
@@ -18,6 +18,7 @@ export function localIndicatorType(name: string): LocalIndicator | null {
     case "volumeoscillator": case "volume-oscillator": return "volume-oscillator";
     case "adx": return "adx";
     case "stoch": case "stochastic": return "stochastic";
+    case "ichimoku": case "ichimoku cloud": return "ichimoku";
     case "supportresistance": case "support & resistance": case "support-resistance": return "support-resistance";
     default: return null;
   }
@@ -82,6 +83,10 @@ export function readLocalIndicatorParams(indicator: LocalIndicator, raw: unknown
   if (indicator === "adx") return exact(value, ["period"]) ? periods(["period"]) : null;
   // An extra smoothing parameter is not implemented by the shared incremental updater.
   if (indicator === "stochastic") return exact(value, ["k_period", "d_period"]) ? periods(["k_period", "d_period"]) : null;
+  if (indicator === "ichimoku") {
+    const keys = ["conversion_period", "base_period", "leading_span_b_period", "displacement"];
+    return exact(value, keys) ? periods(keys) : null;
+  }
   if (indicator === "support-resistance") {
     const lookback = period("lookback_period"), levels = period("num_levels", 5), sensitivity = number(value.sensitivity);
     if (!exact(value, ["method", "lookback_period", "sensitivity", "num_levels"]) ||
@@ -98,6 +103,8 @@ export function localIndicatorArraySlots(indicator: LocalIndicator, params: Loca
     case "atr": return params.smoothing === "simple" ? Number(params.period) : 0;
     case "bollinger bands": return Number(params.period);
     case "stochastic": return 2 * Number(params.k_period) + Number(params.d_period);
+    case "ichimoku": return 2 * Math.max(Number(params.conversion_period), Number(params.base_period),
+      Number(params.leading_span_b_period)) + 3 * Number(params.displacement);
     case "support-resistance": return 2 * Number(params.lookback_period);
     default: return 0;
   }

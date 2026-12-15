@@ -98,6 +98,10 @@ function levels(value: unknown, max: number, pivot: boolean): boolean {
 }
 
 function expandedOutput(indicator: ExpandedIndicator, value: unknown, params: Record<string, number | string>): boolean {
+  if (indicator === "ichimoku") {
+    const fields = ["tenkan", "kijun", "senkouA", "senkouB", "chikou"] as const;
+    return value === 0 || (hasExactFields(value, fields) && fields.every(key => value[key] === null || finite(value[key])));
+  }
   // The existing manager represents a missing value as numeric zero during warmup.
   if (indicator === "macd" || indicator === "bollinger bands" || indicator === "adx" || indicator === "stochastic" ||
       indicator === "support-resistance") {
@@ -216,6 +220,31 @@ function expandedInternal(indicator: ExpandedIndicator, params: Record<string, n
           !numberArray(internal.kValues, Math.min(d, Math.max(0, n - k + 1))) || !finite(internal.kRunningSum) ||
           (internal.lastValue !== null && !numericRecord(internal.lastValue, ["k", "d"])) ||
           !isDeepStrictEqual(value.currentValue, internal.lastValue ?? 0)) return null;
+      break;
+    }
+    case "ichimoku": {
+      keys = ["conversionPeriod", "basePeriod", "spanPeriod", "displacement", "maxPeriod", "highWindow",
+        "lowWindow", "spanAQueue", "spanBQueue", "closeQueue", "lastClose", "lastValue"];
+      const conversion = Number(params.conversion_period), base = Number(params.base_period);
+      const span = Number(params.leading_span_b_period), displacement = Number(params.displacement);
+      const max = Math.max(conversion, base, span), queued = Math.min(displacement, n);
+      const nullableQueue = (queue: unknown, minimum: number) => Array.isArray(queue) && queue.length === queued &&
+        queue.every((item, index) => n - queued + index + 1 < minimum ? item === null : finite(item));
+      if (!hasExactFields(internal, keys) || internal.conversionPeriod !== conversion || internal.basePeriod !== base ||
+          internal.spanPeriod !== span || internal.displacement !== displacement || internal.maxPeriod !== max ||
+          !numberArray(internal.highWindow, Math.min(max, n)) || !numberArray(internal.lowWindow, Math.min(max, n)) ||
+          !nullableQueue(internal.spanAQueue, Math.max(conversion, base)) || !nullableQueue(internal.spanBQueue, span) ||
+          !numberArray(internal.closeQueue, queued) || !finite(internal.lastClose) || internal.lastValue !== null) return null;
+      const output = value.currentValue;
+      if (!hasExactFields(output, ["tenkan", "kijun", "senkouA", "senkouB", "chikou"])) return null;
+      const { highWindow, lowWindow } = internal;
+      const midpoint = (period: number) => n < period ? null :
+        (Math.max(...highWindow.slice(-period)) + Math.min(...lowWindow.slice(-period))) / 2;
+      if (output.tenkan !== midpoint(conversion) || output.kijun !== midpoint(base) ||
+          !(n < Math.max(conversion, base) + displacement ? output.senkouA === null : finite(output.senkouA)) ||
+          !(n < span + displacement ? output.senkouB === null : finite(output.senkouB)) ||
+          !(n <= displacement ? output.chikou === null : finite(output.chikou)) ||
+          internal.closeQueue[queued - 1] !== internal.lastClose) return null;
       break;
     }
     case "support-resistance": {

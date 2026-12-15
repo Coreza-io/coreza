@@ -80,6 +80,15 @@ export class WorkflowRunnerManager {
     };
   }
 
+  async recoverIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
+    return authority.recoverOutcome(source);
+  }
+
+  /** Only independently approved, already sealed sources can release the active SQL link. */
+  async retireIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
+    return LiveStrategiesRepository.retireProtected(authority, source);
+  }
+
   async startIsolatedReporting(options: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions): Promise<void> {
     const { default: runSync } = await import("../workers/RunSyncService");
     runSync.start(options, retention);

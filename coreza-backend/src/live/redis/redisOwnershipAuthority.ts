@@ -77,6 +77,8 @@ type OrderedApproval =
   | Readonly<{ kind: "renew"; reservationId: string; control: string; activationRevision: ActivationRevision;
       publisher: PublisherIdentity; readerOwner: string; continuity: () => PublisherIdentity | null }>
   | Readonly<{ kind: "openPublisher"; reservationId: string; control: string; publisher: PublisherIdentity }>
+  | Readonly<{ kind: "terminal"; reservationId: string; control: string; activationStateSha256: string;
+      disposition: "cancelled" | "failed" }>
   | Readonly<{ kind: "grant" | "retire"; reservationId: string; control: string; activationRevision: ActivationRevision }>
   | Readonly<{ kind: "pause"; reservationId: string; control: string; activationRevision: ActivationRevision;
       evidence: Readonly<{ reason: SourceGap; entryId: string | null; publisher?: PublisherIdentity; openingControl?: string }> }>;
@@ -214,6 +216,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   inspectOrderedSource(source: SourceBinding): Promise<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain>;
   executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>>;
   recoverOutcome(source: SourceBinding): Promise<OutcomeRecovery>;
+  confirmTerminal(source: SourceBinding): Promise<Readonly<{ digest: string; status: "failed" | "cancelled" }> | null>;
   readReportableDelivery(delivery: DeliveryLocator): Promise<Extract<DeliveryRecord, { kind: "committed" }> | null>;
   pendingOutcomeHistory(): Promise<readonly OutcomeHistoryWork[]>;
   syncOutcomeHistory(delivery: DeliveryLocator, signal?: AbortSignal): Promise<OutcomeHistorySync>;
@@ -252,6 +255,10 @@ export function executeIsolatedOutcomeEvent(authority: IsolatedRedisOwnershipAut
 export function initializeIsolatedOutcome(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding, checkpoint: Checkpoint):
   Promise<SourceChangeResult | Rejection | typeof uncertain> {
   return isolatedOrderAuthorities.has(authority) ? authority.initializeOutcomeRuntime(source, checkpoint) : Promise.resolve(rejected());
+}
+
+export async function confirmIsolatedTerminal(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
+  return isolatedOrderAuthorities.has(authority) ? authority.confirmTerminal(source) : null;
 }
 
 /** Only a retained committed record from this authority can feed protected SQL publication. */
@@ -418,7 +425,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
         (approval.financial || !((sessionMode === "initialization" && approved?.kind === "initialize") ||
           (sessionMode === "control" && approved?.kind === "retire") ||
           (sessionMode === "outcomeControl" && (approved?.kind === "grant" || approved?.kind === "renew" || approved?.kind === "openPublisher" ||
-            approved?.kind === "pause" || approved?.kind === "retire")) ||
+            approved?.kind === "pause" || approved?.kind === "terminal" || approved?.kind === "retire")) ||
           (sessionMode === "recovery" && approved?.kind === "inspect" && !approved.recovery) ||
           (sessionMode === "outcomeExecution" && approved?.kind === "reader") ||
           (sessionMode === "outcomeAck" && approved?.kind === "inspect" && approved.recovery && !approved.recovery.reclaim) ||
@@ -580,6 +587,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     inspectOrderedSource: authority.inspectOrderedSource.bind(authority),
     executeOutcomeEvent: authority.executeOutcomeEvent.bind(authority),
     recoverOutcome: authority.recoverOutcome.bind(authority),
+    confirmTerminal: authority.confirmTerminal.bind(authority),
     readReportableDelivery: authority.readReportableDelivery.bind(authority),
     pendingOutcomeHistory: authority.pendingOutcomeHistory.bind(authority),
     syncOutcomeHistory: (delivery, signal) => authority.syncOutcomeHistory(facade, delivery, signal),
@@ -1770,7 +1778,7 @@ class RedisOwnershipAuthority {
       if (!attempt) return rejected("revision_conflict");
       const fields = snap.prior.fields!;
       if (!live() || !await this.writer.changeSource("renew", keys, control, bytes, record.group, fields[1], fields[2],
-          { prior: snap.prior, quota: scope.quotaBytes, deadline, disposed })) throw new OwnershipUncertain("mutation");
+          { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: disposed })) throw new OwnershipUncertain("mutation");
       if (!live()) throw new OwnershipUncertain("revalidation");
       await this.journal.confirm(scope, attempt, slot);
       const clock = await this.writer.readProducerClock(keys, bytes, true, true);
@@ -2033,6 +2041,62 @@ class RedisOwnershipAuthority {
       clearTimeout(timer);
       controller.abort();
     }
+  }
+
+  /** Independent retirement approval is restricted to nonfinancial schema 4 sources. */
+  async confirmTerminal(source: SourceBinding) {
+    const scope = this.scope(source);
+    const binding = scope && this.scopes.get(scope.root);
+    const approval = binding?.ordered;
+    if (!scope || !binding || !orderedScope(scope) || scope.admission.kind !== "ordered_synthetic_v2" ||
+        this.mode !== "outcomeControl" || approval?.kind !== "terminal" || this.financial) return null;
+    return this.writer.run<{ digest: string; status: "failed" | "cancelled" } | null>(async deadline => {
+      const context = await this.outcomeContext(scope, approval.reservationId);
+      if (!context || context.source.raw !== approval.control || context.source.record.lifecycle !== "retired" ||
+          sha256(context.snap.prior.fields![2]) !== approval.activationStateSha256) return null;
+      const { snap, ledger, source: control } = context;
+      const fields = snap.prior.fields!;
+      const proof = await this.writer.sealedRows(control.keys, control.raw, fields[2], binding.consumerId);
+      if (!proof) return null;
+      const { block, trim } = ledger.state;
+      const retained = [...(ledger.prefix?.entries ?? []), ...ledger.records];
+      const rows = [...retained.slice(0, trim?.count ?? 0).map(item => ({ id: item.entry, raw: Buffer.from(item.raw, "base64") })),
+        ...proof.rows];
+      const disposed = proof.disposed + (trim?.count ?? 0);
+      const acknowledged = outcomeDisposed(ledger).length;
+      if (retained.some((record, i) => rows[i]?.id !== record.entry || rows[i].raw.toString("base64") !== record.raw)) return null;
+      if (block?.reason === "source_gap") {
+        const orphan = rows[disposed];
+        if (!proof.pending || orphan?.id !== block.entry || orphan.raw.length !== block.byteLength ||
+            sha256(orphan.raw) !== block.rawDigest || disposed !== retained.length) return null;
+      } else if (block?.reason === "ack_unverified") {
+        if (ledger.records.at(-1)?.status !== "committed" || proof.pending || disposed !== acknowledged + 1 || disposed !== retained.length ||
+            !ledger.records.at(-1)?.ackIntent) return null;
+      } else if (block?.reason === "interrupted_execution") {
+        if (!proof.pending || disposed !== acknowledged || rows[disposed]?.id !== block.entry ||
+            ledger.records.at(-1)?.status !== "executing") return null;
+      } else if (proof.pending || disposed !== acknowledged || acknowledged !== retained.length) return null;
+      const status: "failed" | "cancelled" = block || rows.length > retained.length || control.record.gap ? "failed" : "cancelled";
+      if (approval.disposition !== status) return null;
+      // Publication and compaction may advance independently. Bind stable evidence
+      // so an ambiguous SQL response can still be verified after those transitions.
+      const evidence = encodeRecord({ control: control.raw, status, checkpoint: snap.state.checkpoint.state.digest,
+        block, disposed, pending: proof.pending ? binding.consumerId : null,
+        rows: rows.map(row => [row.id, row.raw.length, sha256(row.raw)]) });
+      const digest = sha256(evidence);
+      const journal = await this.journal.status(scope, "terminal");
+      const attempt = journal.kind === "fresh" ? await this.journal.reserve(scope, evidence, "terminal") : journal.attempt;
+      if (!attempt || attempt.bootstrapSha256 !== digest || !await this.writer.changeSource("terminal", control.keys,
+          control.raw, control.raw, control.record.group, fields[1], fields[2],
+          { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: proof.evidence })) return null;
+      // The barrier also confirms retained FULL obligations. No ACK is inferred.
+      for (const [index, delivery] of ledger.deliveries.entries()) {
+        if (delivery.kind === "committed")
+          await this.confirmOutcomeWitness(scope, (ledger.prefix?.entries.length ?? 0) + index + 1, delivery);
+      }
+      if (journal.kind !== "known") await this.journal.confirm(scope, attempt, "terminal");
+      return { digest, status };
+    }, null, null, OUTCOME_FOLLOWUP_MS);
   }
 
   async recoverOutcome(source: SourceBinding): Promise<OutcomeRecovery> {

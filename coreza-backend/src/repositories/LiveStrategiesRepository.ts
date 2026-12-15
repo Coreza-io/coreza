@@ -6,7 +6,8 @@ import { finiteMetrics, reportingPages } from "../reporting/persistence";
 
 import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import type { SourceBinding } from "../live/eventLedger";
-import { isSourceBinding, protectedHistoryClaimArguments } from "../live/protectedDelivery";
+import { copySourceBinding, isSourceBinding, protectedHistoryClaimArguments } from "../live/protectedDelivery";
+import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 import type { IsolatedOwnershipJournal } from "../live/redis/isolatedOwnershipJournal";
 import type { OutcomeGraph } from "../live/protectedOutcomeWorkflow";
 
@@ -59,6 +60,28 @@ export class LiveStrategiesRepository {
       if (current.kind !== "known") await journal.confirm(scope, attempt, "reporting");
       return "confirmed";
     } catch { return "unconfirmed"; }
+  }
+
+  static async retireProtected(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding):
+    Promise<"confirmed" | "unconfirmed" | "conflict" | "ineligible"> {
+    if (!isSourceBinding(source)) return "ineligible";
+    const binding = copySourceBinding(source);
+    const { confirmIsolatedTerminal } = await import("../live/redis/redisOwnershipAuthority");
+    const proof = await confirmIsolatedTerminal(authority, binding);
+    if (!proof) return "unconfirmed";
+    const args = { ...protectedHistoryClaimArguments(binding), p_terminal_digest: proof.digest, p_status: proof.status };
+    // Never retry a lost mutation as a different decision. A subsequent call
+    // revalidates the same sealed journal and the RPC accepts exact duplicates.
+    for (const verifyOnly of [false, true]) {
+      try {
+        const { data, error } = await supabase.rpc("retire_protected_live_activation", { ...args, p_verify_only: verifyOnly })
+          .abortSignal(AbortSignal.timeout(5_000));
+        if (error) continue;
+        if (data === "verified") return "confirmed";
+        if (data === "conflict" || data === "ineligible") return data;
+      } catch { /* Verify the unchanged identity after an ambiguous response. */ }
+    }
+    return "unconfirmed";
   }
 
   /** Read the immutable pinned snapshot once for independent capability validation. */

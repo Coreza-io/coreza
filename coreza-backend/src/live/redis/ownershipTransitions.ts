@@ -530,9 +530,14 @@ elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
        current.status ~= 'committed' or next.ackIntent == cjson.null or next.ackIntent.owner ~= expectedOwner then return 'conflict' end
     if op == 'ack' and (current.ackIntent == cjson.null or current.ackIntent.owner ~= expectedOwner or
        next.ack == cjson.null or next.ack.owner ~= expectedOwner) then return 'conflict' end
-  elseif not ((current.status == 'executing' and owner and owner.expiresAtMs <= started and disposed == disposedCount and
-      #pending == 1 and pending[1][1] == entry) or (current.status == 'committed' and #pending == 0 and disposed == disposedCount + 1)) then
-    return 'conflict'
+  else
+    local block = nextState.block
+    if type(block) ~= 'table' or block.entry ~= entry or ARGV[16] ~= prior[7] then return 'conflict' end
+    if current.status == 'executing' then
+      if block.reason ~= 'interrupted_execution' or not owner or owner.expiresAtMs > started or disposed ~= disposedCount or
+        #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer then return 'conflict' end
+    elseif current.status ~= 'committed' or block.reason ~= 'ack_unverified' or #pending ~= 0 or
+      disposed ~= disposedCount + 1 then return 'conflict' end
   end
 elseif op == 'compact' then
   if disposed ~= disposedCount or #pending ~= 0 or #records < 2 or #nextRecords ~= 1 or next.entry ~= current.entry or

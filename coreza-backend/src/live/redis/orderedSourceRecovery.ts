@@ -113,7 +113,7 @@ return redis.call('GET', KEYS[3])
 `;
 
 const sourceRoot = `
-local function bootstrapMatches(allowLedger, renewal)
+local function bootstrapMatches(allowLedger, extraProof)
   if not (redis.call('TYPE', KEYS[1]).ok == 'hash' and redis.call('PTTL', KEYS[1]) == -1
     and redis.call('HSTRLEN', KEYS[1], 'bootstrap') == #ARGV[3]
     and redis.call('HMGET', KEYS[1], 'bootstrap')[1] == ARGV[3]
@@ -122,7 +122,7 @@ local function bootstrapMatches(allowLedger, renewal)
   local schema = redis.call('HMGET', KEYS[1], 'schema')[1]
   if schema ~= '4' then return #ARGV == 4 and (schema == '1' or schema == '2' or schema == '3') end
   local fields = {'schema', 'bootstrap', 'state', 'reaffirm', 'clockMs', 'usedBytes', 'ledger'}
-  if (renewal and #ARGV < 13 or not renewal and #ARGV ~= 13) or (not allowLedger and ARGV[11] ~= '[]') or redis.call('HLEN', KEYS[1]) ~= #fields then return false end
+  if (extraProof and #ARGV < 13 or not extraProof and #ARGV ~= 13) or (not allowLedger and ARGV[11] ~= '[]') or redis.call('HLEN', KEYS[1]) ~= #fields then return false end
   local ttl = redis.call('HPTTL', KEYS[1], 'FIELDS', #fields, unpack(fields))
   if #ttl ~= #fields then return false end
   for i, value in ipairs(ttl) do
@@ -142,7 +142,40 @@ local function withinSourceDeadline()
 end
 `;
 
+// Sealed evidence is retained even when delivery is interrupted. This script
+// never advances the group, fabricates an ACK or removes an unread suffix.
+const sealedSource = controlProof + coverageProof + sourceRoot + `
+local function sealed(control, state)
+  if not controlMatches(KEYS[3], control) then return nil end
+  local source = cjson.decode(control)
+  if source.version ~= 2 or source.lifecycle ~= 'retired' or source.stream ~= KEYS[2] or
+     source.expiresAtMs ~= 0 or (state.owner and state.owner ~= cjson.null and state.owner.expiresAtMs > sourceTime()) then return nil end
+  if state.trim and state.trim.phase ~= 'confirmed' then return nil end
+  if source.revision == '2' and redis.call('EXISTS', KEYS[2]) == 0 then return {'0', ''} end
+  local rows, pending, disposed = sourceCoverage(KEYS[2], source, state.trim and state.trim.count, state.trim and state.trim.lastRemoved)
+  if not rows or #pending > 1 then return nil end
+  local proof = {tostring(disposed), pending[1] and pending[1][2] or ''}
+  for _, row in ipairs(rows) do
+    local raw = orderedRaw(row[2])
+    if not raw then return nil end
+    table.insert(proof, row[1])
+    table.insert(proof, raw)
+  end
+  return proof
+end
+`;
+const terminalProof = sealedSource + `
+  if ARGV[5] ~= '4' or ARGV[1] ~= ARGV[2] or not bootstrapMatches(true, true) then return 'conflict' end
+  local proof = sealed(ARGV[1], cjson.decode(ARGV[4]))
+  if not proof or #ARGV ~= 13 + #proof then return 'conflict' end
+  for i, value in ipairs(proof) do if value ~= ARGV[13+i] then return 'conflict' end end
+  if not withinSourceDeadline() then return 'conflict' end
+`;
+
 export const sourceScripts = {
+  sealedRows: sealedSource + "return sealed(ARGV[1], cjson.decode(ARGV[2])) or false",
+  terminal: terminalProof + "return redis.call('SET', KEYS[3], ARGV[1], 'XX').ok",
+  verifyTerminal: terminalProof + "return 'OK'",
   absent: "return redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3])",
   control: readControl,
   reserve: sourceRoot + `

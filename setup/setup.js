@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -986,6 +986,10 @@ VITE_INACTIVITY_TIMEOUT=600000
       throw new Error(`Supabase project ${ref} already has Auth users, Storage buckets or custom schemas. Choose an unused project or an existing Coreza installation.`);
     }
     const versions = state.history_present ? await management.migrationVersions(ref) : [];
+    if (versions.includes(retirementVersion)) {
+      if (!versions.includes(protectedHistoryVersion)) throw new Error("Protected history migration missing before retirement.");
+      await management.verifyProtectedRetirement(ref);
+    }
     return { ...state, versions };
   }
 
@@ -1088,10 +1092,11 @@ VITE_INACTIVITY_TIMEOUT=600000
     if ((pendingFresh || pendingPublication || previous?.phase === "schema-verified") && previous?.manifest) {
       const matches = identity => previous.manifest.digest === identity.digest &&
         previous.manifest.versions.join(",") === identity.versions.join(",");
-      // An existing database can reach local publication with the original two-file manifest.
+      // An existing database can reach local publication with the earlier bootstrap manifests.
       const resumeLegacyPublication = pendingPublication && previous.project === this.config.projectId &&
         previous.contract === contractDigest(this.projectRoot) && !empty(initialState) &&
-        manifest.legacyIdentity.versions.every(version => initialState.versions.includes(version)) && matches(manifest.legacyIdentity);
+        manifest.legacyIdentities.some(identity => matches(identity) &&
+          identity.versions.every(version => initialState.versions.includes(version)));
       if (!matches(manifest.identity) && !resumeLegacyPublication) {
         throw new Error("The bootstrap manifest changed during setup. Restore the original installer and review docs/SETUP.md.");
       }
@@ -1116,7 +1121,9 @@ VITE_INACTIVITY_TIMEOUT=600000
     const verifyFresh = (state, exact) => {
       const requiresProtectedHistory = exact || previous?.manifest?.versions.includes(protectedHistoryVersion) ||
         state.versions.includes(protectedHistoryVersion);
-      const required = requiresProtectedHistory ? bootstrapVersions : bootstrapVersions.filter(version => version !== protectedHistoryVersion);
+      const requiresRetirement = exact || previous?.manifest?.versions.includes(retirementVersion) ||
+        state.versions.includes(retirementVersion);
+      const required = bootstrapVersions.slice(0, requiresRetirement ? 4 : requiresProtectedHistory ? 3 : 2);
       const missing = required.filter(version => !state.versions.includes(version));
       try {
         if (missing.length) throw new Error(`Missing bootstrap migrations: ${missing.join(", ")}.`);

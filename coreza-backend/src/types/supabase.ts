@@ -269,6 +269,16 @@ export interface Database {
           p_source_digest: string; p_expected_revision: number; p_verify_only: boolean };
         Returns: string;
       };
+      protected_live_retirement_ready: {
+        Args: Record<PropertyKey, never>;
+        Returns: boolean;
+      };
+      retire_protected_live_activation: {
+        Args: Database["public"]["Functions"]["claim_protected_reporting_activation"]["Args"] & {
+          p_terminal_digest: string; p_status: "cancelled" | "failed";
+        };
+        Returns: string;
+      };
       publish_protected_live_history: {
         Args: Omit<Database["public"]["Functions"]["claim_protected_reporting_activation"]["Args"], "p_expected_revision"> & {
           p_run_id: string; p_event_id: string; p_digest: string; p_full: string; p_verify_only: boolean;

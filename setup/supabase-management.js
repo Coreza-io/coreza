@@ -289,6 +289,10 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
         throw invalidPreflightResponse();
       }
     },
+    async verifyProtectedRetirement(ref) {
+      const rows = await queryDatabase(ref, "SELECT public.protected_live_retirement_ready() AS ready");
+      if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.ready !== true) throw invalidPreflightResponse();
+    },
     async inspectDatabase(ref, query) {
       const rows = await queryDatabase(ref, query);
       const state = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;

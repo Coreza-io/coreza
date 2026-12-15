@@ -378,11 +378,12 @@ database as unused.
 
 For an empty project, setup records its migration intent and stages
 `00000000000000_coreza_initial_schema.sql`,
-`20261209090000_backtest_history_archive.sql` and
-`20261214152000_protected_live_history.sql` in that order in a temporary workspace.
+`20261209090000_backtest_history_archive.sql`,
+`20261214152000_protected_live_history.sql` and
+`20261215045024_protected_live_retirement.sql` in that order in a temporary workspace.
 It rechecks that the project is empty immediately before pushing. It verifies all
-three versions in the remote ledger and checks the base, archive and protected
-history contracts. Existing projects use the read-only contract check.
+four versions in the remote ledger and checks the base, archive, protected
+history and retirement contracts. Existing projects use the read-only contract check.
 
 `node_executions` is no longer created or required by setup; existing copies are
 left in place. Per-node SQL history endpoints retain their empty response shape.
@@ -455,7 +456,9 @@ Upgrade existing projects explicitly before rerunning setup:
    For protected live history, review and stage the [additive history migration](../supabase/migrations/20261214152000_protected_live_history.sql)
    after the existing reporting and pinned-version schema. It supplies nullable
    `workflow_runs.variable_revision` metadata on installer projects and checks that
-   historical-lineage projects use the compatible text column.
+   historical-lineage projects use the compatible text column. Stage the
+   [retirement migration](../supabase/migrations/20261215045024_protected_live_retirement.sql)
+   after protected history and before using the isolated retirement path.
 3. Stage the reviewed migration set and project configuration in a separate
    workspace. With CLI 3.0.0, use an explicit `--remote` target and preview with
    `db push --remote --dry-run` before applying selected migrations. Reconcile

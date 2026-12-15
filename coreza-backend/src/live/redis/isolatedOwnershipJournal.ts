@@ -34,7 +34,7 @@ export type RegisteredScope = Readonly<{
   admission?: AdmissionRegistration;
 }>;
 
-type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "financial" |
+type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "financial" |
   `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}` | `lease_${number}`;
 type Attempt = { id: string; bootstrapSha256: string };
 export type JournalState =
@@ -334,7 +334,7 @@ export class IsolatedOwnershipJournal {
     const enrolledSlot = !slot || (slot.startsWith("lease_") ? !!lease && kind === "ordered_synthetic_v2" &&
       Number(lease[1]) <= MAX_RENEWALS : outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
       Number(outcomeOrdinal[1]) <= admission.maxEntries :
-      slot === "reporting" ? kind === "ordered_synthetic_v2" :
+      slot === "reporting" || slot === "terminal" ? kind === "ordered_synthetic_v2" :
       kind === "ordered_synthetic_v1" || (kind === "ordered_synthetic_v2" &&
         (slot === "source" || slot === "producer" || slot === "publisher" || slot === "reader")));
     if (this.scopes.get(scope.root) !== scope || !enrolledSlot ||

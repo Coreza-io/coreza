@@ -219,3 +219,28 @@ test("Ichimoku retains nullable displaced channels until the shared readiness fr
     expect(current.senkouB === null).toBe(i < 6);
   }
 });
+
+test("admits a multi-EMA comparison using the canonical named outputs", async () => {
+  const fixture = graph(["EMA", "EMA", "If"]);
+  fixture.nodes[3].values = { conditions: [{ left: "{{ $('i0').json.data.Current }}",
+    right: "{{ $('i1').json.data.Current }}", operator: ">", dataType: "number" }] };
+  fixture.edges[2].source = "i0";
+  fixture.edges.push({ id: "ema-slow", source: "i1", target: "i2" });
+  const workflow = prepareOutcomeWorkflow(fixture);
+  if (!workflow) throw new Error("Expected crossover graph");
+  let checkpoint = bootstrap();
+  for (let i = 1; i <= 3; i++) checkpoint = await step(workflow, checkpoint, i, i * 2 + 10);
+  expect(readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections).toHaveLength(2);
+  fixture.nodes[3].values!.conditions[0].left = "{{ $('missing').json.data.Current }}";
+  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+});
+
+test("admits a bounded Switch with exact output handles and rejects unknown handles", () => {
+  const fixture = graph(["Switch", "Compute"]);
+  fixture.nodes[1].values = { cases: [{ left: 2, right: 2, operator: "===", outputName: "case1" }], enableFallback: true };
+  fixture.nodes[2].values = { value: 2, operator: "multiply", arg1: 3 };
+  fixture.edges[1].source = "i0"; fixture.edges[1].sourceHandle = "case1";
+  expect(prepareOutcomeWorkflow(fixture)).not.toBeNull();
+  fixture.edges[1].sourceHandle = "unknown";
+  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+});

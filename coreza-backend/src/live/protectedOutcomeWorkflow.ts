@@ -125,7 +125,13 @@ function stateNode(node: WorkflowNode): StateNode | null {
   return null;
 }
 
-function scalar(value: unknown): boolean {
+function scalar(value: unknown, nodes?: readonly WorkflowNode[]): boolean {
+  if (nodes && typeof value === "string" && value.length <= 256 && !/\.(?:constructor|prototype)(?:\.|\s|\})/.test(value)) {
+    const selector = /^\{\{\s*\$\(\s*(['"])([A-Za-z0-9_ -]{1,64})\1\s*\)\.json(?:\.[A-Za-z][A-Za-z0-9_]{0,31}){1,4}\s*\}\}$/.exec(value);
+    if (selector) {
+      try { return !!resolveNodeIdentity(selector[2], nodes); } catch { return false; }
+    }
+  }
   return value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value)) ||
     (typeof value === "string" && value.length <= 256 && (!/[{$]/.test(value) ||
       (/^\{\{\s*\$json(?:\.[A-Za-z][A-Za-z0-9_]{0,31}){1,4}\s*\}\}$/.test(value) &&
@@ -154,12 +160,32 @@ function boundedFields(values: unknown, nodes: readonly WorkflowNode[]) {
   return true;
 }
 
-function boundedCompute(values: unknown): boolean {
+function boundedCompute(values: unknown, nodes: readonly WorkflowNode[]): boolean {
   if (!hasExactFields(values, ["value", "operator"]) && !hasExactFields(values, ["value", "operator", "arg1"])) return false;
-  if (typeof values.operator !== "string" || !scalar(values.value)) return false;
+  if (typeof values.operator !== "string" || !scalar(values.value, nodes)) return false;
   if (["abs", "floor", "ceil"].includes(values.operator)) return !("arg1" in values);
   return ["add", "subtract", "multiply", "divide", "modulo"].includes(values.operator) &&
-    "arg1" in values && scalar(values.arg1);
+    "arg1" in values && scalar(values.arg1, nodes);
+}
+
+function switchHandles(values: unknown, nodes: readonly WorkflowNode[]): ReadonlySet<string> | null {
+  if (!values || typeof values !== "object" || Array.isArray(values)) return null;
+  const config = values as Record<string, unknown>;
+  if (Object.keys(config).some(key => !["cases", "enableFallback", "defaultCase"].includes(key)) ||
+      (config.enableFallback !== undefined && config.enableFallback !== true) ||
+      (config.defaultCase !== undefined && config.defaultCase !== "fallback") ||
+      !Array.isArray(config.cases) || !config.cases.length || config.cases.length > 8) return null;
+  const handles = new Set(["fallback"]);
+  for (const condition of config.cases as unknown[]) {
+    if ((!hasExactFields(condition, ["left", "right", "operator", "outputName"]) &&
+        (!hasExactFields(condition, ["left", "right", "operator", "outputName", "dataType"]) ||
+          !["any", "number", "string", "boolean"].some(type => type === condition.dataType))) ||
+        typeof condition.operator !== "string" || !IF_OPERATORS.has(condition.operator) ||
+        typeof condition.outputName !== "string" || !/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(condition.outputName) ||
+        handles.has(condition.outputName) || !scalar(condition.left, nodes) || !scalar(condition.right, nodes)) return null;
+    handles.add(condition.outputName);
+  }
+  return handles;
 }
 
 /** Admit only the inspected executor branches, with a fixed candle series for stateful nodes. */
@@ -173,6 +199,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   if (!trigger) return null;
   const ids = new Set<string>();
   const stateNodes: StateNode[] = [];
+  const switchOutputs = new Map<string, ReadonlySet<string>>();
   for (const node of graph.nodes) {
     if (!isBoundedIdentityString(node.id) || ids.has(node.id) || ["__proto__", "constructor", "prototype"].includes(node.id) ||
         node.node_type === "sub" ||
@@ -191,7 +218,13 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     }
     const values: unknown = node.values;
     if (node.name === "Loop" && loop?.loopId === node.id) continue;
-    if (node.name === "Compute" && boundedCompute(values)) continue;
+    if (node.name === "Compute" && boundedCompute(values, graph.nodes)) continue;
+    if (node.name === "Switch") {
+      const handles = switchHandles(values, graph.nodes);
+      if (!handles) return null;
+      switchOutputs.set(node.id, handles);
+      continue;
+    }
     if (node.name === "Edit Fields" && boundedFields(values, graph.nodes)) continue;
     if (node.name !== "If" || (!hasExactFields(values, ["conditions"]) &&
         (!hasExactFields(values, ["conditions", "logicalOp"]) || (values.logicalOp !== "AND" && values.logicalOp !== "OR"))) ||
@@ -201,7 +234,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
           (!hasExactFields(condition, ["left", "right", "operator", "dataType"]) ||
           !["any", "number", "string", "boolean"].some(type => type === condition.dataType))) ||
           typeof condition.operator !== "string" || !IF_OPERATORS.has(condition.operator) ||
-          !scalar(condition.left) || !scalar(condition.right)) return null;
+          !scalar(condition.left, graph.nodes) || !scalar(condition.right, graph.nodes)) return null;
     }
   }
   const edgeIds = new Set<string>();
@@ -209,6 +242,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     const source = graph.nodes.find(node => node.id === edge.source);
     const validSourceHandle = source !== trigger && source?.name === "If"
       ? edge.sourceHandle === "true" || edge.sourceHandle === "false"
+      : source?.name === "Switch" ? !!switchOutputs.get(source.id)?.has(edge.sourceHandle ?? "")
       : source?.name === "Loop" && loop ? edge.sourceHandle === "loop" || edge.sourceHandle === "done"
       : edge.sourceHandle == null || edge.sourceHandle === "" || edge.sourceHandle === "output";
     if (!isBoundedIdentityString(edge.id) || edgeIds.has(edge.id) || !ids.has(edge.source) || !ids.has(edge.target) ||

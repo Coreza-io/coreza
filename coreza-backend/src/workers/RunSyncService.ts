@@ -163,31 +163,41 @@ export class RunSyncService {
     if (root && this.protectedRoots.includes(root)) this.runProtectedPass(root);
   }
 
-  /** A drain may only ACK the exact committed pending row through the independently configured ACK role. */
+  /** A drain uses the same bounded scope slot and shutdown cancellation as scheduled work. */
   async acknowledgeProtectedDrain(source: SourceBinding, expected: OutcomeDrainAck, signal?: AbortSignal): Promise<boolean> {
     const config = this.protectedLifecycle?.recovery;
-    if (!config || signal?.aborted || config.signal?.aborted || performance.now() >= expected.deadline) return false;
+    const root = activationRootKey(source.provenance.activation);
+    if (!config || !root || !this.protectedRoots.includes(root) || this.protectedPasses.has(root) ||
+        this.protectedPasses.size >= MAX_SCOPES || signal?.aborted || config.signal?.aborted ||
+        !Number.isFinite(expected.deadline) || performance.now() >= expected.deadline) return false;
+    const controller = new AbortController();
     const timeout = AbortSignal.timeout(Math.max(0, Math.floor(expected.deadline - performance.now())));
-    const scopedSignal = AbortSignal.any([timeout, ...(signal ? [signal] : []), ...(config.signal ? [config.signal] : [])]);
-    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
-    const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal,
-      authorize: async (identity, openingSignal) => {
-        openingSignal?.throwIfAborted();
-        const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), "recoverOutcome");
-        const binding = approval?.scopes.find(entry => sameSourceBinding(entry.source, source));
-        const ordered = binding?.ordered;
-        return !openingSignal?.aborted && approval?.session === "outcomeAck" && binding &&
-          ordered?.kind === "inspect" && ordered.recovery && !ordered.recovery.reclaim &&
-          ordered.recovery.control === expected.control && ordered.recovery.activationStateSha256 === expected.stateSha256
-          ? { ...approval, scopes: [binding] } : null;
-      },
-    });
-    try {
+    const scopedSignal = AbortSignal.any([controller.signal, timeout, ...(signal ? [signal] : []),
+      ...(config.signal ? [config.signal] : []), ...(this.protectedOptions?.signal ? [this.protectedOptions.signal] : [])]);
+    const work = (async () => {
+      const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
       scopedSignal.throwIfAborted();
-      const result = await authority.recoverOutcome(source, { entryId: expected.entryId, deadline: expected.deadline });
-      return !scopedSignal.aborted && result.kind === "applied" && result.value.kind === "committed" &&
-        !!result.value.receipt && result.value.claim.delivery.entryId === expected.entryId;
-    } finally { await authority.closeAndDrain(); }
+      const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal,
+        authorize: async (identity, openingSignal) => {
+          openingSignal?.throwIfAborted();
+          const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), "recoverOutcome");
+          const binding = approval?.scopes.find(entry => sameSourceBinding(entry.source, source));
+          const ordered = binding?.ordered;
+          return !openingSignal?.aborted && approval?.session === "outcomeAck" && binding &&
+            ordered?.kind === "inspect" && ordered.recovery && !ordered.recovery.reclaim &&
+            ordered.recovery.control === expected.control && ordered.recovery.activationStateSha256 === expected.stateSha256
+            ? { ...approval, scopes: [binding] } : null;
+        },
+      });
+      try {
+        scopedSignal.throwIfAborted();
+        const result = await authority.recoverOutcome(source, { entryId: expected.entryId, deadline: expected.deadline });
+        return !scopedSignal.aborted && result.kind === "applied" && result.value.kind === "committed" &&
+          !!result.value.receipt && result.value.claim.delivery.entryId === expected.entryId;
+      } finally { await authority.closeAndDrain(); }
+    })().catch(() => false).finally(() => { this.protectedPasses.delete(root); });
+    this.protectedPasses.set(root, { controller, work: work.then(() => undefined) });
+    return work;
   }
 
   private runProtectedPass(preferred?: string): void {
@@ -338,7 +348,9 @@ export class RunSyncService {
           signal.throwIfAborted();
           logger.info({ status: result?.kind ?? "approval_unavailable" }, "Protected outcome recovery pass");
           // A successful reaffirmation changes the exact state; inspect again next pass.
-          if (result && (result.kind === "applied" || result.kind === "retained" || result.kind === "recovery_required")) return;
+          if (result && (result.kind === "applied" || result.kind === "retained" ||
+              result.kind === "recovery_required" || result.kind === "uncertain" ||
+              (result.kind === "rejected" && result.reason === "revision_conflict"))) return;
         } else {
           logger.info({ reason: "recovery_approval_required" }, "Protected lifecycle deferred");
         }

@@ -2657,8 +2657,12 @@ class RedisOwnershipAuthority {
                 deadline: boundary.deadline })) return null;
         } else {
           const budget = OUTCOME_JOB_MS - OUTCOME_REDUCER_MS + (this.workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS);
-          if (performance.now() + budget > boundary.deadline) return null;
-          const result = await this.runOutcomeEvent(source, boundary.deadline, next.entryId);
+          // A new claim must leave the full independently approved ACK budget.
+          // With the current lease this may exclude unread rows; retain them
+          // for failed retirement instead of starting work we cannot drain.
+          const executionCutoff = boundary.deadline - OUTCOME_FOLLOWUP_MS - OWNERSHIP_QUEUE_MS;
+          if (performance.now() + budget > executionCutoff) return null;
+          const result = await this.runOutcomeEvent(source, executionCutoff, next.entryId);
           if (result.kind !== "applied") return null;
         }
       }

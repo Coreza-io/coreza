@@ -96,12 +96,12 @@ function syntheticCheckpoint(count: number, eventId: string | null, entry: Redis
 
 // A nonzero revision requires the matching RAM overlay. Never encode variable values.
 function eventCheckpoint(source: SourceBinding, count: number, entry: RedisEntryId, graph: Sha256Digest | undefined,
-  variableRevision: string, stateful?: { predecessor: Sha256Digest; sections: readonly ProtectedStateSection[] }): Checkpoint & { state: InlineArtifact } {
+  variableRevision: string, stateful?: { version: 3 | 4; predecessor: Sha256Digest; sections: readonly ProtectedStateSection[] }): Checkpoint & { state: InlineArtifact } {
   const { eventId } = deriveEventIdentity(source.provenance, entry);
   if (stateful) {
     const stateRevision = String(count + 1);
     return { stateRevision, variableRevision, appliedThrough: entry,
-      state: artifact(CHECKPOINT_ARTIFACT_VERSION, { version: protectedStateVersion(stateful.sections), count, eventId, entry, graph,
+      state: artifact(CHECKPOINT_ARTIFACT_VERSION, { version: stateful.version, count, eventId, entry, graph,
         source: protectedHistorySourceDigest(source), predecessor: stateful.predecessor, stateRevision,
         variableRevision, sections: stateful.sections }) };
   }
@@ -278,7 +278,7 @@ export function completeSyntheticEvent(claim: EventClaim, count: number, complet
 export function completeOutcome(claim: EventClaim, count: number, completedAt: number,
   result: { success: boolean; error?: { message: string }; data?: unknown; nodeResults?: unknown },
   graph: { nodes: unknown; edges: unknown; nodeClusters: unknown }, variableRevision = "0",
-  sections?: readonly ProtectedStateSection[]) {
+  sections?: readonly ProtectedStateSection[], statefulVersion = sections ? protectedStateVersion(sections) : 3) {
   if (!time(completedAt) || completedAt < claim.admittedAtMs) return null;
   const { tenantId, workflowId, reportingActivationId, workflowVersionId } = claim.delivery.source.provenance.activation;
   const { eventId, runId } = claim.identity;
@@ -291,9 +291,9 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
   const graphDigest = outcomeGraphDigest(graph);
   const priorState = readStatefulOutcomeCheckpoint(claim.predecessor, source, graphDigest);
   if (sections ? (!result.success || (!priorState && !isOutcomeBootstrapCheckpoint(claim.predecessor)) ||
-      (priorState && priorState.version !== protectedStateVersion(sections))) : priorState) return null;
+      (priorState && priorState.version !== statefulVersion)) : priorState) return null;
   const checkpoint = eventCheckpoint(source, count, entryId, graphDigest, variableRevision,
-    sections && { predecessor: claim.predecessor.state.digest, sections });
+    sections && { version: statefulVersion, predecessor: claim.predecessor.state.digest, sections });
   if (sections && !readStatefulOutcomeCheckpoint(checkpoint, source, graphDigest)) return null;
   const payload = artifact(OUTCOME_FULL_VERSION, {
     version: OUTCOME_FULL_VERSION, tenantId, workflowId, activationId: reportingActivationId, workflowVersionId,

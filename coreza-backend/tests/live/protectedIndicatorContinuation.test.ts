@@ -27,7 +27,7 @@ function graph(names: readonly string[]): OutcomeGraph {
   return { nodes: [trigger, ...nodes], edges: nodes.map(node => ({ id: "e" + node.id, source: trigger.id, target: node.id })), nodeClusters: [] };
 }
 async function step(workflow: NonNullable<ReturnType<typeof prepareOutcomeWorkflow>>, previous: Checkpoint, n: number, close: number) {
-  const time = 1700000000000 + n * 60000;
+  const time = 1700000100000 + (n - 1) * 60000;
   const entry = parseRedisEntryId(String(time) + "-0")!;
   const raw = Buffer.from(JSON.stringify({ version: 1, provenance: source.provenance, payload: { data: {
     type: "bar", BarSeries: [{ symbol: "TEST", interval: "1Min", bars: [{ time, open: close, high: close + 2, low: close - 1, close, volume: 10 }] }],
@@ -38,7 +38,7 @@ async function step(workflow: NonNullable<ReturnType<typeof prepareOutcomeWorkfl
     admittedBy: { source, ownerId: "66666666-6666-4666-8666-666666666666", fence: String(n) as Fence } };
   const result = await runOutcomeWorkflow(workflow, claim, new AbortController().signal);
   if (!result) throw new Error("Expected protected workflow result");
-  const complete = completeOutcome(claim, n, time + 2, result.result, result.graph, result.variableRevision, result.sections);
+  const complete = completeOutcome(claim, n, time + 2, result.result, result.graph, result.variableRevision, result.sections, result.statefulVersion);
   if (!complete) throw new Error("Expected encodable checkpoint");
   return complete.checkpoint;
 }
@@ -103,4 +103,44 @@ test("continues the additional bounded scalar and multi-channel updaters", async
   expect(sections?.every(section => section.kind === "indicator" && section.state.observedBars === 6)).toBe(true);
   const obv = sections?.find(section => section.nodeId === "i2");
   expect(obv?.kind === "indicator" && obv.state.currentValue).toBe(40);
+});
+
+test("retains a shared window above 32 candles and reads it without a second checkpoint owner", async () => {
+  const fixture = graph(["RollingWindow", "RollingWindow", "EMA"]);
+  fixture.nodes[1].values = { symbol: "TEST", timeframe: "1m", operation: "set", size: 64,
+    candle_data: "{{ $json.data.BarSeries[0].bars[0] }}" };
+  fixture.nodes[2].values = { symbol: "TEST", timeframe: "1m", operation: "get" };
+  fixture.nodes[3].values!.candle_data = "{{ $json.data.latest }}";
+  fixture.edges[1].source = "i0";
+  fixture.edges[2].source = "i1";
+  const workflow = prepareOutcomeWorkflow(fixture);
+  if (!workflow) throw new Error("Expected shared window graph");
+  let checkpoint = bootstrap();
+  for (let i = 1; i <= 65; i++) checkpoint = await step(workflow, checkpoint, i, i);
+  const decoded = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
+  expect(decoded?.version).toBe(4);
+  expect(decoded?.sections).toHaveLength(2);
+  const window = decoded?.sections[0];
+  expect(window?.kind === "window" && window.bars.map(bar => bar.close)).toEqual(Array.from({ length: 64 }, (_, i) => i + 2));
+});
+
+test("retains an uninitialized derived EMA until a Consolidator emits a completed candle", async () => {
+  const fixture = graph(["Consolidator", "If", "EMA"]);
+  fixture.nodes[1].values = { symbol: "TEST", source_timeframe: "1m", target_timeframe: "5m", timezone: "UTC",
+    candle_data: "{{ $json.data.BarSeries[0].bars[0] }}" };
+  fixture.nodes[2].values = { conditions: [{ left: "{{ $json.data.emitted }}", operator: "===", right: true, dataType: "boolean" }] };
+  fixture.nodes[3].values = { symbol: "TEST", timeframe: "5m", period: 2, candle_data: "{{ $('i0').json.data.bar }}" };
+  fixture.edges[1].source = "i0";
+  fixture.edges[2].source = "i1";
+  fixture.edges[2].sourceHandle = "true";
+  const workflow = prepareOutcomeWorkflow(fixture);
+  if (!workflow) throw new Error("Expected derived timeframe graph");
+  let checkpoint = bootstrap();
+  for (let i = 1; i <= 4; i++) checkpoint = await step(workflow, checkpoint, i, i + 10);
+  expect(readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections[1]).toEqual({ nodeId: "i2", kind: "empty", ownerKind: "ema" });
+  checkpoint = await step(workflow, checkpoint, 5, 15);
+  const ema = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections[1];
+  expect(ema?.kind === "ema" && ema.state.currentValue).toBe(15);
+  checkpoint = await step(workflow, checkpoint, 6, 16);
+  expect(readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections[1]).toEqual(ema);
 });

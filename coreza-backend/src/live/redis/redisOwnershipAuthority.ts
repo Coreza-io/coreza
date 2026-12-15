@@ -2535,7 +2535,7 @@ class RedisOwnershipAuthority {
       ]);
       const completedAt = acquired.now + Math.max(0, Math.floor(performance.now() - acquired.ended));
       const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph,
-        result.variableRevision, result.sections ?? undefined) :
+        result.variableRevision, result.sections ?? undefined, result.statefulVersion) :
         completeSyntheticEvent(claim, ordinal, completedAt);
       const nextRevision = incrementOwnershipCounter(revision) as ActivationRevision | null;
       if (!complete || !nextRevision || controller.signal.aborted || performance.now() >= engineDeadline)

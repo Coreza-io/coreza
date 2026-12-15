@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 import { localIndicatorType, readLocalIndicatorParams, type LocalIndicator } from "../engine/localIndicatorConfig";
-import type { ConsolidatorState } from "../engine/consolidation/TimeBarConsolidator";
+import type { ConsolidatedBar, ConsolidatorState } from "../engine/consolidation/TimeBarConsolidator";
 import { STATE_VERSION, requiredWarmupBars, type IndicatorState } from "../engine/indicatorStateManager";
 import { hasExactFields, isBoundedIdentityString } from "./eventIdentity";
 
 export const PROTECTED_WINDOW_LIMIT = 32;
+export const PROTECTED_WINDOW_V4_LIMIT = 500;
 export const PROTECTED_EMA_PERIOD_LIMIT = 500;
 export const PROTECTED_WORKFLOW_NODE_LIMIT = 9;
 
@@ -13,10 +14,13 @@ export type ProtectedCandle = Readonly<{
 }>;
 
 export type ExpandedIndicator = Exclude<LocalIndicator, "ema">;
+export type ProtectedWindowBar = ProtectedCandle | ConsolidatedBar;
+export type ProtectedOwnerKind = "ema" | "indicator" | "window" | "consolidator";
 export type ProtectedStateSection =
   | { nodeId: string; kind: "ema"; state: IndicatorState }
   | { nodeId: string; kind: "indicator"; state: IndicatorState }
-  | { nodeId: string; kind: "window"; size: number; bars: readonly ProtectedCandle[] }
+  | { nodeId: string; kind: "window"; size: number; bars: readonly ProtectedWindowBar[] }
+  | { nodeId: string; kind: "empty"; ownerKind: ProtectedOwnerKind }
   | { nodeId: string; kind: "consolidator"; state: ConsolidatorState };
 
 const OHLCV = ["open", "high", "low", "close", "volume"] as const;
@@ -46,6 +50,15 @@ export function isProtectedCandle(value: unknown): value is ProtectedCandle {
 function candleFields(bar: ProtectedCandle) {
   return { time: bar.time, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume,
     ...(bar.vwap !== undefined && { vwap: bar.vwap }) };
+}
+
+function isDerivedWindowBar(value: unknown): value is ConsolidatedBar {
+  if (!hasExactFields(value, ["timestamp", ...OHLCV, "endTimestamp"]) ||
+      !isoTimestamp(value.timestamp) || !isoTimestamp(value.endTimestamp) ||
+      Date.parse(value.endTimestamp) <= Date.parse(value.timestamp) ||
+      !finite(value.open) || !finite(value.high) || !finite(value.low) || !finite(value.close) || !finite(value.volume)) return false;
+  return value.high >= Math.max(value.open, value.close, value.low) &&
+    value.low <= Math.min(value.open, value.close) && value.volume >= 0;
 }
 
 function isEmaState(value: unknown): value is IndicatorState {
@@ -78,8 +91,8 @@ function numberArray(value: unknown, length: number): value is number[] {
 }
 
 function levels(value: unknown, max: number, pivot: boolean): boolean {
-  if (!(pivot ? hasExactFields(value, ["pivot", "resistance", "support"]) && finite(value.pivot) :
-      hasExactFields(value, ["resistance", "support"]))) return false;
+  if (!hasExactFields(value, ["resistance", "support", ...(pivot ? ["pivot"] : [])]) ||
+      (pivot && !finite(value.pivot))) return false;
   return Array.isArray(value.resistance) && value.resistance.length <= max && value.resistance.every(finite) &&
     Array.isArray(value.support) && value.support.length <= max && value.support.every(finite);
 }
@@ -256,7 +269,8 @@ function readExpandedIndicatorState(value: unknown): IndicatorState | null {
 
 /** The v3 profile remains byte-compatible; only new or repeated owners require v4. */
 export function protectedStateVersion(sections: readonly ProtectedStateSection[]): 3 | 4 {
-  return sections.some(section => section.kind === "indicator") ||
+  return sections.some(section => section.kind === "indicator" || section.kind === "empty" ||
+    (section.kind === "window" && (section.size > PROTECTED_WINDOW_LIMIT || section.bars.some(bar => "timestamp" in bar)))) ||
     new Set(sections.map(section => section.kind)).size !== sections.length ? 4 : 3;
 }
 
@@ -286,7 +300,11 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): 
         !isBoundedIdentityString(candidate.nodeId) || candidate.nodeId <= lastId ||
         typeof candidate.kind !== "string" || (version === 3 && kinds.has(candidate.kind))) return null;
     const { kind, nodeId } = candidate;
-    if (kind === "ema" && hasExactFields(candidate, ["nodeId", "kind", "state"]) && isEmaState(candidate.state)) {
+    if (version === 4 && kind === "empty" && hasExactFields(candidate, ["nodeId", "kind", "ownerKind"]) &&
+        (candidate.ownerKind === "ema" || candidate.ownerKind === "indicator" || candidate.ownerKind === "window" ||
+          candidate.ownerKind === "consolidator")) {
+      sections.push({ nodeId, kind, ownerKind: candidate.ownerKind });
+    } else if (kind === "ema" && hasExactFields(candidate, ["nodeId", "kind", "state"]) && isEmaState(candidate.state)) {
       const state = candidate.state;
       sections.push({ nodeId, kind, state: {
         version: state.version, indicator: state.indicator, params: { ...state.params },
@@ -301,10 +319,17 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): 
       if (!state) return null;
       sections.push({ nodeId, kind, state });
     } else if (kind === "window" && hasExactFields(candidate, ["nodeId", "kind", "size", "bars"]) &&
-        finite(candidate.size) && Number.isInteger(candidate.size) && candidate.size >= 1 && candidate.size <= PROTECTED_WINDOW_LIMIT &&
-        Array.isArray(candidate.bars) && candidate.bars.length > 0 && candidate.bars.length <= candidate.size &&
-        candidate.bars.every(isProtectedCandle)) {
-      sections.push({ nodeId, kind, size: candidate.size, bars: candidate.bars.map(candleFields) });
+        finite(candidate.size) && Number.isInteger(candidate.size) && candidate.size >= 1 &&
+        candidate.size <= (version === 3 ? PROTECTED_WINDOW_LIMIT : PROTECTED_WINDOW_V4_LIMIT) &&
+        Array.isArray(candidate.bars) && candidate.bars.length > 0 && candidate.bars.length <= candidate.size) {
+      const bars: ProtectedWindowBar[] = [];
+      for (const bar of candidate.bars as unknown[]) {
+        if (isProtectedCandle(bar)) bars.push(candleFields(bar));
+        else if (version === 4 && isDerivedWindowBar(bar)) bars.push({ timestamp: bar.timestamp, open: bar.open,
+          high: bar.high, low: bar.low, close: bar.close, volume: bar.volume, endTimestamp: bar.endTimestamp });
+        else return null;
+      }
+      sections.push({ nodeId, kind, size: candidate.size, bars });
     } else if (kind === "consolidator" && hasExactFields(candidate, ["nodeId", "kind", "state"]) && isConsolidatorState(candidate.state)) {
       const { workingBar, lastInput, lastEmittedEndTimestamp } = candidate.state;
       const barFields = ({ timestamp, open, high, low, close, volume }: ConsolidatorState["lastInput"]) =>
@@ -319,5 +344,5 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): 
     kinds.add(kind);
     lastId = nodeId;
   }
-  return protectedStateVersion(sections) === version ? sections : null;
+  return version === 4 || protectedStateVersion(sections) === 3 ? sections : null;
 }

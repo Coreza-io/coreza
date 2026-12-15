@@ -6,7 +6,7 @@ import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
-  type ProducerRenewal, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
+  type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
 import type { RedisEntryId, StreamProvenance } from "./eventWire";
@@ -156,10 +156,11 @@ export async function openOrderedSourcePublisher(options: Options) {
     firstClock ??= sample;
     lastClock = sample;
   };
-  const withinGrant = () => !!firstClock && !!lastClock && Math.max(
+  const remainingGrant = () => !firstClock || !lastClock ? 0 : grantExpiry - Math.max(
     firstClock.now + performance.now() - firstClock.started + CLOCK_TOLERANCE_MS,
     lastClock.now + performance.now() - lastClock.started + CLOCK_TOLERANCE_MS,
-  ) < grantExpiry;
+  );
+  const withinGrant = () => remainingGrant() > 0;
   const pause = (reason: Pause, report = true) => {
     if (stopped) return;
     stopped = reason;
@@ -280,6 +281,9 @@ export async function openOrderedSourcePublisher(options: Options) {
     wake = setTimeout(beginRenewal, delay);
     wake.unref();
   };
+  // The real isolated workflow envelope is 23 s; maintain that runway,
+  // rather than spending a lease revision at an arbitrary fixed cadence.
+  const nextRenewalDelay = () => continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
   const beginRenewal = (): void => {
     const request = renew;
     if (stopped || !request || renewal) return;
@@ -337,7 +341,7 @@ export async function openOrderedSourcePublisher(options: Options) {
         return pause("uncertain");
       if (bytes === null && !adopting && !adopted) return schedule(250);
       if (!adopted || bytes !== adopted || control !== adopted) return pause("uncertain");
-      schedule(4_000);
+      schedule(nextRenewalDelay());
     })().catch(() => pause("uncertain")).finally(() => {
       clearTimeout(timeout);
       renewal = undefined;
@@ -350,6 +354,59 @@ export async function openOrderedSourcePublisher(options: Options) {
       if (renew || sourceVersion === 1 || stopped || !withinGrant()) throw new Error("Producer cannot renew");
       renew = request;
       schedule(0);
+    },
+    /** The same lane gates appends, renewal and reclamation. At most one
+     * input may wait in the existing append path; overflow is a source gap. */
+    async requestMaintenance(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain"> {
+      if (!continuous || !projection || !authorized || stopped || !renew || pending || renewal || signal?.aborted)
+        return "deferred";
+      // Reserve the next existing 10 s renewal watchdog, without extending
+      // the current grant. Renew first if the remaining interval is too short.
+      if (remainingGrant() <= 20_000 + CLOCK_TOLERANCE_MS) {
+        schedule(0);
+        return "deferred";
+      }
+      clearTimeout(wake);
+      renewalDue = false;
+      const deadline = performance.now() + Math.min(10_000, remainingGrant() - 10_000 - CLOCK_TOLERANCE_MS);
+      const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+      const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
+      let result: "reclaimed" | "deferred" | "uncertain" = "uncertain";
+      const original = control;
+      renewal = (async () => {
+        await verify();
+        combined.throwIfAborted();
+        let adopted: string | undefined;
+        let adopting = false;
+        const adopt = async (bytes: string, cancellation?: AbortSignal) => {
+          combined.throwIfAborted();
+          cancellation?.throwIfAborted();
+          if (adopting || adopted || control !== original || stopped || !withinGrant() ||
+              socketOf(client) !== writingSocket || performance.now() >= deadline) throw new Error("Retention adoption unavailable");
+          adopting = true;
+          const started = performance.now();
+          const reply: unknown = await client.call("EVAL", publisherTimeScript, redisKeys.length, ...redisKeys, original, bytes);
+          observeClock(reply, started, performance.now());
+          combined.throwIfAborted();
+          cancellation?.throwIfAborted();
+          if (stopped || !withinGrant() || socketOf(client) !== writingSocket || performance.now() >= deadline)
+            throw new Error("Unconfirmed retention adoption");
+          adopted = bytes;
+          return bytes;
+        };
+        const bytes = await request(opening, identity, combined, deadline, adopt);
+        combined.throwIfAborted();
+        if (stopped || !withinGrant() || performance.now() >= deadline) throw new Error("Retention deadline elapsed");
+        if (bytes === null && !adopting && !adopted) result = "deferred";
+        else if (adopted && bytes === adopted) result = "reclaimed";
+        else throw new Error("Unadopted retention projection");
+      })().catch(() => { pause("uncertain"); }).finally(() => {
+        clearTimeout(timeout);
+        renewal = undefined;
+        if (!stopped) schedule(nextRenewalDelay());
+      });
+      await renewal;
+      return result;
     },
     continuity() {
       if (!authorized || stopped || socketOf(client) !== writingSocket) return null;

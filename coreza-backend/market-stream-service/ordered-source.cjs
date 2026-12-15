@@ -250,7 +250,8 @@ const publisherTimeScript = controlProof + coverageProof + `
 local now = sourceTime()
 local source = publishing(KEYS[1], KEYS[2], ARGV[1], now, true)
 if now <= 0 or now > 9007199254740991 or not source or
-  (source.version == 3 and not sourceCoverage(KEYS[2], source)) then return false end
+  (source.version == 3 and not sourceCoverage(KEYS[2], source)) or
+  (#ARGV == 2 and (source.version ~= 3 or not controlMatches(KEYS[3], ARGV[2]))) then return false end
 return string.format('%.0f', now)
 `;
 

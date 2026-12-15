@@ -15,6 +15,9 @@ import { RedisKeys } from "../infra/redisKeys";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
 import { IsolatedOwnershipJournal, MAX_SCOPES } from "../live/redis/isolatedOwnershipJournal";
+import { activationRootKey } from "../live/redis/activationBootstrap";
+import { copySourceBinding, sameSourceBinding } from "../live/protectedDelivery";
+import type { SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
 /**
@@ -42,6 +45,8 @@ export class RunSyncService {
   private protectedRoots: readonly string[] = [];
   private readonly protectedPasses = new Map<string, { controller: AbortController; work: Promise<void> }>();
   private protectedCursor = 0;
+  private readonly continuousMaintenance = new Map<string, { source: SourceBinding; live: () => boolean;
+    reclaim: (options: IsolatedOwnershipOptions, signal: AbortSignal) => Promise<"reclaimed" | "deferred" | "uncertain"> }>();
 
   private constructor() {}
 
@@ -50,6 +55,18 @@ export class RunSyncService {
       RunSyncService.instance = new RunSyncService();
     }
     return RunSyncService.instance;
+  }
+
+  /** Registration comes from the existing actual isolated reader/publisher
+   * manager, not a user request or a newly created worker. */
+  registerContinuousMaintenance(source: SourceBinding, coordinator: {
+    live: () => boolean; reclaim: (options: IsolatedOwnershipOptions, signal: AbortSignal) => Promise<"reclaimed" | "deferred" | "uncertain">;
+  }): void {
+    const root = activationRootKey(source.provenance.activation);
+    for (const [key, entry] of this.continuousMaintenance) if (!entry.live()) this.continuousMaintenance.delete(key);
+    if (!root || this.continuousMaintenance.has(root) || this.continuousMaintenance.size >= MAX_SCOPES || !coordinator.live())
+      throw new Error("Continuous maintenance participant conflict");
+    this.continuousMaintenance.set(root, { source: copySourceBinding(source), ...coordinator });
   }
 
   /**
@@ -156,7 +173,8 @@ export class RunSyncService {
           signal: config.signal ? AbortSignal.any([signal, config.signal]) : signal,
           authorize: async (identity, openingSignal) => {
             openingSignal?.throwIfAborted();
-            const approval = await config.authorize(identity, openingSignal, copySourceBinding(source));
+            const approval = await config.authorize(identity, openingSignal, copySourceBinding(source),
+              session === "outcomeRetention" ? "compact" : "report");
             if (openingSignal?.aborted || approval?.session !== session) return null;
             const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
             return binding ? { ...approval, scopes: [binding] } : null;
@@ -175,8 +193,19 @@ export class RunSyncService {
         signal.throwIfAborted();
         retention.signal?.throwIfAborted();
         const compact = await authority.compactOutcomeHistory(source);
-        // Compaction changes the approved revision. Trim needs a fresh pass afterward.
-        if (!signal.aborted && !retention.signal?.aborted && compact === "deferred") await authority.trimSealedOutcome(source);
+        // Compaction changes the approved revision. Active trim obtains a new
+        // independently approved authority inside the original participant gate.
+        if (!signal.aborted && !retention.signal?.aborted && compact !== "uncertain") {
+          if (scope.admission.profile === "continuous_v1") {
+            authority.close();
+            const coordinator = this.continuousMaintenance.get(root);
+            if (coordinator && sameSourceBinding(coordinator.source, source) && coordinator.live()) {
+              const result = await coordinator.reclaim(retention, signal);
+              if (result === "uncertain") this.continuousMaintenance.delete(root);
+              logger.info({ status: result }, "Protected active reclamation pass");
+            } else if (coordinator) this.continuousMaintenance.delete(root);
+          } else if (compact === "deferred") await authority.trimSealedOutcome(source);
+        }
       } finally {
         retention.signal?.removeEventListener("abort", closeAuthority);
       }

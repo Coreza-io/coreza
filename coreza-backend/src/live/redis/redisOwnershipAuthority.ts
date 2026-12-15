@@ -326,7 +326,8 @@ export type IsolatedOwnershipOptions = Readonly<{
   manifestSha256: string;
   journalDirectory: string;
   /** An independent fixture owner verifies enrollment, storage history and old-writer isolation on restart. */
-  authorize: (identity: ContinuityIdentity, signal?: AbortSignal, source?: SourceBinding) => Promise<RunnerApproval | null>;
+  authorize: (identity: ContinuityIdentity, signal?: AbortSignal, source?: SourceBinding,
+    purpose?: "renew" | "recoverRenewal" | "reaffirmRenewal" | "activeTrim" | "recoverTrim" | "compact" | "report") => Promise<RunnerApproval | null>;
   /** Optional cancellation of authority construction; never grants any permission. */
   signal?: AbortSignal;
 }>;
@@ -2128,9 +2129,18 @@ class RedisOwnershipAuthority {
       const projection = decodeRetentionProjection(initialProjection, retentionBinding);
       if (!projection) return uncertain;
       const head = await this.journal.trimHead(scope, true);
+      const last = head.head?.reclamation && readActiveRetentionIntent(Buffer.from(head.head.reclamation, "base64"), retentionBinding);
+      const finalImage = !!last && initialProjection === last.nextProjection &&
+        snap.prior.fields![2].toString("utf8") === last.finalState && sha256(snap.prior.fields![6]) === last.newLedger;
       const stored = head.pending ?? (head.head && (projection.phase === "maintenance" ||
-        (ledger.state.maintenance && projection.phase === "ready")) ? head.head : null);
+        ledger.state.maintenance || finalImage) ? head.head : null);
       const known = !!stored && !head.pending;
+      if (finalImage && known && last && !recovering && conservativeAuthorityTime(snap.prior, snap.prior) >= last.cutoffMs) {
+        if (!await this.confirmedRetention(scope, ledger) || !live()) return uncertain;
+        await this.journal.pruneContinuous(scope, "outcome", projection.removed);
+        await this.journal.pruneContinuous(scope, "trim", projection.sequence - 1);
+        return { kind: "reclaimed", projection: initialProjection };
+      }
       let intent: ActiveRetentionIntent;
       let attempt: NonNullable<Awaited<ReturnType<IsolatedOwnershipJournal["reserveTrim"]>>>;
       let candidate: Buffer;
@@ -2175,6 +2185,12 @@ class RedisOwnershipAuthority {
       } else {
         if (recovering || projection.phase !== "ready" || !await this.confirmedRetention(scope, ledger))
           return uncertain;
+        // Reclaim a previously confirmed cleanup backlog before allocating a
+        // new operation. This is safe only in the exact ready state above.
+        if (projection.sequence > 0) {
+          await this.journal.pruneContinuous(scope, "outcome", projection.removed);
+          await this.journal.pruneContinuous(scope, "trim", projection.sequence - 1);
+        }
         const anchor = candidateOutcomeAnchor(ledger, source);
         const prefix = ledger.prefix?.entries;
         const survivor = ledger.records[0];

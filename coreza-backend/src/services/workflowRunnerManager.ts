@@ -3,9 +3,10 @@ import { RedisKeys } from "../infra/redisKeys";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
+import { RunSyncService } from "../workers/RunSyncService";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
-import type { ProducerRenewal, PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
+import type { ProducerRenewal, ProducerMaintenance, PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
@@ -54,6 +55,7 @@ export class WorkflowRunnerManager {
   startIsolatedProducerRenewal(options: IsolatedOwnershipOptions, source: SourceBinding,
     reader: IsolatedRedisOwnershipAuthority, publisher: {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
+      requestMaintenance?(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain">;
     }, reaffirmation?: IsolatedOwnershipOptions) {
     publisher.startRenewal((opening, current, publisherSignal, deadline, adopt) => reader.withOutcomeMaintenance(source, async () => {
       // Leave the existing command timeout and clock tolerance for publisher adoption.
@@ -73,7 +75,7 @@ export class WorkflowRunnerManager {
         const scopedSignal = config.signal ? AbortSignal.any([config.signal, signal]) : signal;
         const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal, authorize: async identity => {
           scopedSignal.throwIfAborted();
-          const approval = await config.authorize(identity, scopedSignal, binding);
+          const approval = await config.authorize(identity, scopedSignal, binding, kind);
           const entry = approval?.scopes[0];
           const grant = entry?.ordered;
           if (approval?.session !== (kind === "reaffirmRenewal" ? "outcomeReporting" : "outcomeControl") ||
@@ -121,6 +123,94 @@ export class WorkflowRunnerManager {
         clearTimeout(timer);
       }
     }));
+    if (publisher.requestMaintenance) {
+      const original = publisher.continuity();
+      if (original && JSON.parse(original.control).version === 3) {
+        RunSyncService.getInstance().registerContinuousMaintenance(source, {
+          live: () => reader.status === "ready" && !!publisher.continuity() && !options.signal?.aborted,
+          reclaim: (retention, signal) => this.reclaimContinuousAtBoundary(options, retention, source, reader,
+            publisher as typeof publisher & Required<Pick<typeof publisher, "requestMaintenance">>, signal),
+        });
+      }
+    }
+  }
+
+  private async reclaimContinuousAtBoundary(controlOptions: IsolatedOwnershipOptions, retention: IsolatedOwnershipOptions,
+    source: SourceBinding, reader: IsolatedRedisOwnershipAuthority, publisher: {
+      continuity(): PublisherIdentity | null;
+      requestMaintenance(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain">;
+    }, passSignal: AbortSignal) {
+    const { isDeepStrictEqual } = await import("node:util");
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
+    const { principal: controller, ...target } = controlOptions.target;
+    const { principal: retainer, ...retentionTarget } = retention.target;
+    if (controller === retainer || !isDeepStrictEqual(target, retentionTarget) ||
+        retention.manifestSha256 !== controlOptions.manifestSha256 || retention.journalDirectory !== controlOptions.journalDirectory)
+      return "deferred" as const;
+    const binding = copySourceBinding(source);
+    return publisher.requestMaintenance((opening, current, publisherSignal, deadline, adopt) =>
+      reader.withOutcomeMaintenance(binding, async () => {
+        const cutoff = deadline - 3_250;
+        if (performance.now() >= cutoff) return null;
+        const timerController = new AbortController();
+        const signals = [passSignal, publisherSignal, timerController.signal, controlOptions.signal, retention.signal]
+          .filter((item): item is AbortSignal => !!item);
+        const signal = AbortSignal.any(signals);
+        const timer = setTimeout(() => timerController.abort(), Math.max(0, cutoff - performance.now()));
+        const live = () => !signal.aborted && performance.now() < cutoff && reader.status === "ready" &&
+          isDeepStrictEqual(publisher.continuity(), current);
+        const run = async () => {
+          if (!live()) throw new Error("Retention participants unavailable");
+          const authority = await openIsolatedRedisOwnershipAuthority({ ...retention, signal, authorize: async identity => {
+            signal.throwIfAborted();
+            const approval = await retention.authorize(identity, signal, binding, "activeTrim");
+            const entry = approval?.scopes[0], grant = entry?.ordered;
+            if (!live() || approval?.session !== "outcomeRetention" || approval.scopes.length !== 1 ||
+                !entry || !sameSourceBinding(entry.source, binding) || grant?.kind !== "activeTrim" ||
+                grant.readerOwner !== reader.ownerId || grant.control !== current.control ||
+                !isDeepStrictEqual(grant.publisher, opening)) return null;
+            return { ...approval, scopes: [{ ...entry, ordered: { ...grant,
+              continuity: () => live() && isDeepStrictEqual(grant.continuity(), current) ? publisher.continuity() : null } }] };
+          } });
+          const close = () => authority.close();
+          signal.addEventListener("abort", close, { once: true });
+          try {
+            signal.throwIfAborted();
+            return await authority.reclaimActiveOutcome(binding, cutoff);
+          } finally { signal.removeEventListener("abort", close); close(); }
+        };
+        try {
+          const first = await run();
+          if (first.kind === "deferred" && live()) return null;
+          const result = first.kind === "reclaimed" ? first : await run();
+          if (result.kind !== "reclaimed" || !live()) throw new Error("Active reclamation remains uncertain");
+          // The original socket observes the exact released projection while
+          // the actual reader still holds its exclusion gate.
+          const cancellation = [passSignal, controlOptions.signal, retention.signal].filter((item): item is AbortSignal => !!item);
+          return await adopt(result.projection, AbortSignal.any(cancellation));
+        } catch (error) { reader.close(); throw error; }
+        finally { clearTimeout(timer); }
+      }), passSignal);
+  }
+
+  /** Independently approved exact recovery after original authority expiry. */
+  async recoverInterruptedIsolatedRetention(options: IsolatedOwnershipOptions, source: SourceBinding) {
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
+    const binding = copySourceBinding(source);
+    const authority = await openIsolatedRedisOwnershipAuthority({ ...options, authorize: async (identity, signal) => {
+      const approval = await options.authorize(identity, signal, binding, "recoverTrim");
+      const entry = approval?.scopes[0];
+      return approval?.session === "outcomeRetention" && approval.scopes.length === 1 && entry &&
+        entry.ordered?.kind === "recoverTrim" && sameSourceBinding(entry.source, binding) ? approval : null;
+    } });
+    const close = () => authority.close();
+    options.signal?.addEventListener("abort", close, { once: true });
+    try {
+      options.signal?.throwIfAborted();
+      return await authority.reclaimActiveOutcome(binding, performance.now() + 15_000);
+    } finally { options.signal?.removeEventListener("abort", close); close(); }
   }
 
   /** Inspect an interrupted lease without reopening its publisher or reader. */

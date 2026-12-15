@@ -120,14 +120,14 @@ function readAnchor(value: unknown, source: SourceBinding, writtenAt: number, gr
       typeof value.count !== "number" || !Number.isSafeInteger(value.count) ||
       value.count < 1 || value.count > MAX_CONTINUOUS_COUNT || !counter(value.fence) ||
       !isCanonicalUuid(value.owner) || !time(value.at, writtenAt) ||
-      value.source !== protectedHistorySourceDigest(source) || !digest(value.digest)) return null;
+      !digest(value.source) || value.source !== protectedHistorySourceDigest(source) || !digest(value.digest)) return null;
   const entry = parseRedisEntryId(value.lastRemoved);
   const checkpoint = value.checkpoint;
   if (!entry || !hasExactFields(checkpoint, ["stateRevision", "variableRevision", "appliedThrough", "state"])) return null;
   const expected = readEventCheckpoint(source, value.count, entry, graph, checkpoint.state);
   if (!expected || !isDeepStrictEqual(checkpoint, expected)) return null;
   return { count: value.count, lastRemoved: entry, fence: value.fence as Fence, owner: value.owner, at: value.at,
-    source: protectedHistorySourceDigest(source), digest: value.digest, checkpoint: expected };
+    source: value.source, digest: value.digest, checkpoint: expected };
 }
 
 function readPrefix(input: unknown, checkpoint: unknown, source: SourceBinding, writtenAt: number, graph?: Sha256Digest,
@@ -170,7 +170,7 @@ export function candidateOutcomeAnchor(ledger: OutcomeLedger, source: SourceBind
         typeof record.completion?.full !== "string")) return null;
   const count = outcomeOrdinalBase(ledger);
   const binding = protectedHistorySourceDigest(source);
-  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_CONTINUOUS_COUNT ||
+  if (!digest(binding) || !Number.isSafeInteger(count) || count < 1 || count > MAX_CONTINUOUS_COUNT ||
       (prefix.anchor && prefix.anchor.source !== binding) || prefix.checkpoint.appliedThrough !== last.entry) return null;
   const hash = createHash("sha256").update(encodeRecord({
     domain: "coreza/live/removed-prefix/v1", source: binding,

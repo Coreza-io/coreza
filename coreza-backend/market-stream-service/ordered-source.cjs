@@ -159,44 +159,7 @@ local function retentionDigest(value)
 end
 local function retentionEntry(value)
   if type(value) ~= 'string' or #value > 41 then return false end
-  local ms, seq = value:match('^(%d+)%-(%d+) controlProof + `
-local now = sourceTime()
-if now <= 0 or now > 9007199254740991 or not publishing(KEYS[1], KEYS[2], ARGV[1], now, true) then return false end
-return string.format('%.0f', now)
-`;
-
-const appendScript = controlProof + coverageProof + `
-local started = sourceTime()
-if started <= 0 or started > 9007199254740991 then return false end
-local source = publishing(KEYS[1], KEYS[2], ARGV[1], started, true)
-if not source then return 'inactive' end
-local rows, _, disposed = sourceCoverage(KEYS[2], source)
-if not rows then return 'gap' end
-if #ARGV[2] == 0 or #ARGV[2] > ${MAX_BYTES} then return 'invalid' end
-if #rows >= source.maxEntries then return 'capacity' end
-local now = sourceTime()
-if now < started or now > 9007199254740991 then return false end
-if now >= source.expiresAtMs then return 'inactive' end
-local oldestUnresolved = rows[disposed + 1]
-if oldestUnresolved and aged(oldestUnresolved[1], now, source.maxAgeMs) then return 'age' end
-return {'appended', redis.call('XADD', KEYS[2], 'NOMKSTREAM', '*', '${FIELD}', ARGV[2]), string.format('%.0f', now)}
-`;
-
-const confirmAppendScript = controlProof + coverageProof + `
-local started = sourceTime()
-if started <= 0 or started > 9007199254740991 then return false end
-local source = publishing(KEYS[1], KEYS[2], ARGV[1], started, true)
-if not source or not sourceCoverage(KEYS[2], source) then return false end
-local rows = redis.call('XRANGE', KEYS[2], ARGV[2], ARGV[2], 'COUNT', 1)
-if #rows ~= 1 or rows[1][1] ~= ARGV[2] or orderedRaw(rows[1][2]) ~= ARGV[3] then return false end
-local now = sourceTime()
-if now < started or now >= source.expiresAtMs or now > 9007199254740991 then return false end
-return string.format('%.0f', now)
-`;
-
-module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, orderedProvenanceDigest,
-  controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };
-)
+  local ms, seq = value:match('^(%d+)%-(%d+)$')
   if not ms or not seq then return false end
   for _, part in ipairs({ms, seq}) do
     if (#part > 1 and part:sub(1,1) == '0') or #part > 20 or
@@ -221,50 +184,13 @@ local function readRetentionProjection(stream, projection, source)
   if count ~= 9 or value.version ~= 1 or value.binding ~= source.retentionBinding or
     not retentionDigest(value.prefixDigest) or type(value.sequence) ~= 'number' or value.sequence % 1 ~= 0 or
     value.sequence < 0 or value.sequence > ${MAX_CONTINUOUS_COUNT} or
-    type(value.removed) ~= 'number' or value.removed % 1 ~= 0 or value.removed < 0 or
-    value.removed > ${MAX_CONTINUOUS_COUNT} then return nil end
+    type(value.removed) ~= 'number' or value.removed % 1 ~= 0 or
+    value.removed < 0 or value.removed > ${MAX_CONTINUOUS_COUNT} then return nil end
   if value.phase == 'ready' then
     if value.operation ~= cjson.null then return nil end
   elseif value.phase == 'maintenance' then
     if type(value.operation) ~= 'string' or #value.operation ~= 36 or
-      not value.operation:match('^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+ controlProof + `
-local now = sourceTime()
-if now <= 0 or now > 9007199254740991 or not publishing(KEYS[1], KEYS[2], ARGV[1], now, true) then return false end
-return string.format('%.0f', now)
-`;
-
-const appendScript = controlProof + coverageProof + `
-local started = sourceTime()
-if started <= 0 or started > 9007199254740991 then return false end
-local source = publishing(KEYS[1], KEYS[2], ARGV[1], started, true)
-if not source then return 'inactive' end
-local rows, _, disposed = sourceCoverage(KEYS[2], source)
-if not rows then return 'gap' end
-if #ARGV[2] == 0 or #ARGV[2] > ${MAX_BYTES} then return 'invalid' end
-if #rows >= source.maxEntries then return 'capacity' end
-local now = sourceTime()
-if now < started or now > 9007199254740991 then return false end
-if now >= source.expiresAtMs then return 'inactive' end
-local oldestUnresolved = rows[disposed + 1]
-if oldestUnresolved and aged(oldestUnresolved[1], now, source.maxAgeMs) then return 'age' end
-return {'appended', redis.call('XADD', KEYS[2], 'NOMKSTREAM', '*', '${FIELD}', ARGV[2]), string.format('%.0f', now)}
-`;
-
-const confirmAppendScript = controlProof + coverageProof + `
-local started = sourceTime()
-if started <= 0 or started > 9007199254740991 then return false end
-local source = publishing(KEYS[1], KEYS[2], ARGV[1], started, true)
-if not source or not sourceCoverage(KEYS[2], source) then return false end
-local rows = redis.call('XRANGE', KEYS[2], ARGV[2], ARGV[2], 'COUNT', 1)
-if #rows ~= 1 or rows[1][1] ~= ARGV[2] or orderedRaw(rows[1][2]) ~= ARGV[3] then return false end
-local now = sourceTime()
-if now < started or now >= source.expiresAtMs or now > 9007199254740991 then return false end
-return string.format('%.0f', now)
-`;
-
-module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, FIELD, orderedSourceKeys, orderedProvenanceDigest,
-  controlProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };
-) then return nil end
+      not value.operation:match('^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$') then return nil end
   else return nil end
   if value.removed == 0 then
     if value.lastRemoved ~= '0-0' or value.maxDeletedEntryId ~= '0-0' then return nil end
@@ -314,5 +240,5 @@ if now < started or now >= source.expiresAtMs or now > 9007199254740991 then ret
 return string.format('%.0f', now)
 `;
 
-module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, FIELD, orderedSourceKeys, orderedProvenanceDigest,
-  controlProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };
+module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, orderedProvenanceDigest,
+  controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

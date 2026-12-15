@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, realpath, stat } from "node:fs/promises";
+import { mkdir, open, realpath, stat, statfs } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid } from "../eventIdentity";
 import type { SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
 import { activationRootKey, initialBootstrapByteLength, type BootstrapRegistrationEvidence } from "./activationBootstrap";
 import { readInitialCheckpointBinding } from "./inlineRecords";
-import { MAX_BYTES, MAX_CONSUMERS, MAX_RENEWALS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_BYTES, MAX_CONSUMERS, MAX_RENEWALS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
 import { ROOT_LIMIT, RECOVERY_RESERVE, OUTCOME_CHECKPOINT_LIMIT, fitsOutcomeBootstrapQuota } from "./ownershipTransitions";
 import { FINANCIAL_ROOT, snapshotFinancialEnrollment, type FinancialEnrollment } from "./orderIntentState";
 
@@ -36,7 +36,21 @@ export type RegisteredScope = Readonly<{
 
 type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "financial" |
   `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}` | `lease_${number}`;
-type Attempt = { id: string; bootstrapSha256: string };
+export type RenewalIntent = Readonly<{ version: 1; previous: string; candidate: string; frontier: string }>;
+type Attempt = { id: string; bootstrapSha256: string; renewal?: RenewalIntent };
+const LEASE_RECORD_BYTES = 32 * 1024;
+
+function renewalIntent(value: unknown): RenewalIntent | null {
+  if (!hasExactFields(value, ["version", "previous", "candidate", "frontier"]) || value.version !== 1 ||
+      typeof value.previous !== "string" || typeof value.candidate !== "string" ||
+      typeof value.frontier !== "string" || !/^[a-f0-9]{64}$/.test(value.frontier)) return null;
+  for (const encoded of [value.previous, value.candidate]) {
+    if (!encoded.length || encoded.length > 4 * Math.ceil(CONTROL_BYTES / 3)) return null;
+    const raw = Buffer.from(encoded, "base64");
+    if (!raw.length || raw.length > CONTROL_BYTES || raw.toString("base64") !== encoded) return null;
+  }
+  return { version: 1, previous: value.previous, candidate: value.candidate, frontier: value.frontier };
+}
 export type JournalState =
   | { kind: "fresh" }
   | { kind: "attempted"; attempt: Attempt }
@@ -166,7 +180,7 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
 }
 
-async function readPrivate(path: string, max: number): Promise<Buffer | null> {
+async function readPrivate(path: string, max: number, durable = false): Promise<Buffer | null> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error) => {
     if (isMissing(error)) return null;
     throw error;
@@ -185,6 +199,7 @@ async function readPrivate(path: string, max: number): Promise<Buffer | null> {
     }
     const after = await handle.stat();
     if (total !== info.size || info.ctimeMs !== after.ctimeMs) throw new Error("Changed isolated journal record");
+    if (durable) await handle.sync();
     return buffer.subarray(0, total);
   } finally {
     await handle.close();
@@ -322,10 +337,11 @@ export class IsolatedOwnershipJournal {
     return Buffer.from(JSON.stringify({
       manifest: this.manifestSha256, root: scope.root, evidenceRef: scope.evidence.evidenceRef,
       id: attempt.id, bootstrapSha256: attempt.bootstrapSha256, ...(slot && { slot }),
+      ...(attempt.renewal && { renewal: attempt.renewal }),
     }));
   }
 
-  async status(scope: RegisteredScope, slot?: JournalSlot): Promise<JournalState> {
+  async status(scope: RegisteredScope, slot?: JournalSlot, durable = false): Promise<JournalState> {
     const admission = scope.admission;
     const kind = admission?.kind;
     const outcomeSlot = slot?.startsWith("outcome_");
@@ -345,8 +361,10 @@ export class IsolatedOwnershipJournal {
     try {
       const paths = this.paths(scope, slot);
       const root = "/proc/self/fd/" + dir.fd + "/";
-      attempt = await readPrivate(root + basename(paths.attempt), 8192);
-      confirmed = await readPrivate(root + basename(paths.confirmed), 8192);
+      const limit = lease ? LEASE_RECORD_BYTES : 8192;
+      attempt = await readPrivate(root + basename(paths.attempt), limit, durable);
+      confirmed = await readPrivate(root + basename(paths.confirmed), limit, durable);
+      if (durable) await dir.sync();
       if (await IsolatedOwnershipJournal.directoryIdentity(this.directory) !== this.identity) {
         throw new Error("Changed journal directory");
       }
@@ -358,12 +376,17 @@ export class IsolatedOwnershipJournal {
     if (!attempt && !confirmed && !previous) return { kind: "fresh" };
     if (!attempt || (confirmed && !confirmed.equals(attempt))) throw new Error("Inconsistent ownership journal");
     const value: unknown = JSON.parse(attempt.toString("utf8"));
-    if (!hasExactFields(value, ["manifest", "root", "evidenceRef", "id", "bootstrapSha256", ...(slot ? ["slot"] as const : [])]) ||
+    const fields = ["manifest", "root", "evidenceRef", "id", "bootstrapSha256", ...(slot ? ["slot"] as const : [])] as const;
+    const versioned = hasExactFields(value, [...fields, "renewal"]);
+    const intent = versioned ? renewalIntent(value.renewal) : null;
+    if ((!versioned && !hasExactFields(value, fields)) || (versioned && (!lease || !intent)) ||
         !isCanonicalUuid(value.id) || typeof value.bootstrapSha256 !== "string" ||
-        !digestPattern.test(value.bootstrapSha256)) throw new Error("Invalid ownership reservation");
-    const parsed = { id: value.id, bootstrapSha256: value.bootstrapSha256 };
+        !digestPattern.test(value.bootstrapSha256) ||
+        (intent && sha256(Buffer.from(intent.candidate, "base64")) !== value.bootstrapSha256))
+      throw new Error("Invalid ownership reservation");
+    const parsed: Attempt = { id: value.id, bootstrapSha256: value.bootstrapSha256, ...(intent && { renewal: intent }) };
     if (!attempt.equals(this.encode(scope, parsed, slot))) throw new Error("Ownership reservation binding changed");
-    if (previous && (previous.attempt.id !== parsed.id || previous.attempt.bootstrapSha256 !== parsed.bootstrapSha256 ||
+    if (previous && (!this.encode(scope, previous.attempt, slot).equals(this.encode(scope, parsed, slot)) ||
         (previous.kind === "known" && !confirmed))) throw new Error("Ownership journal history moved backwards");
     const observed = { kind: confirmed ? "known" : "attempted", attempt: parsed } as const;
     this.observed.set(key, observed);
@@ -376,6 +399,37 @@ export class IsolatedOwnershipJournal {
     if (!await writeExclusive(this.directory, this.paths(scope, slot).attempt, this.encode(scope, attempt, slot), this.identity)) return null;
     this.observed.set(this.paths(scope, slot).attempt, { kind: "attempted", attempt });
     return attempt;
+  }
+
+  async reserveRenewal(scope: RegisteredScope, slot: `lease_${number}`, previous: string, candidate: string,
+    frontier: string): Promise<Attempt | null> {
+    if ((await this.status(scope, slot)).kind !== "fresh") return null;
+    const intent = renewalIntent({ version: 1, previous: Buffer.from(previous).toString("base64"),
+      candidate: Buffer.from(candidate).toString("base64"), frontier });
+    if (!intent) return null;
+    const attempt = { id: randomUUID(), bootstrapSha256: sha256(candidate), renewal: intent };
+    const bytes = this.encode(scope, attempt, slot);
+    // Bound the finite lease journal, including allocation overhead, for every enrolled root.
+    const space = await statfs(this.directory, { bigint: true });
+    const required = BigInt(this.roots.length * MAX_RENEWALS * 2) *
+      (BigInt(LEASE_RECORD_BYTES) + 2n * space.bsize);
+    if (bytes.length > LEASE_RECORD_BYTES || space.bavail * space.bsize < required) return null;
+    if (!await writeExclusive(this.directory, this.paths(scope, slot).attempt, bytes, this.identity)) return null;
+    this.observed.set(this.paths(scope, slot).attempt, { kind: "attempted", attempt });
+    return attempt;
+  }
+
+  /** Only exact renewal evidence is idempotent; generic one-use confirmations stay strict. */
+  async confirmRenewal(scope: RegisteredScope, slot: `lease_${number}`, attempt: Attempt): Promise<void> {
+    const bytes = this.encode(scope, attempt, slot);
+    const current = await this.status(scope, slot, true);
+    if (current.kind === "fresh" || !this.encode(scope, current.attempt, slot).equals(bytes))
+      throw new Error("Changed renewal reservation");
+    if (current.kind === "attempted")
+      await writeExclusive(this.directory, this.paths(scope, slot).confirmed, bytes, this.identity);
+    const final = await this.status(scope, slot, true);
+    if (final.kind !== "known" || !this.encode(scope, final.attempt, slot).equals(bytes))
+      throw new Error("Unconfirmed renewal reservation");
   }
 
   async confirm(scope: RegisteredScope, attempt: Attempt, slot?: JournalSlot): Promise<void> {

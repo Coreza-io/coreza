@@ -281,12 +281,16 @@ export async function openOrderedSourcePublisher(options: Options) {
     }
     renewalDue = false;
     if (lease?.revision === MAX_RENEWALS) return pause("capacity");
-    const timeout = setTimeout(() => pause("uncertain"), 10_000);
+    const now = performance.now();
+    const conservativeNow = Math.max(firstClock!.now + now - firstClock!.started,
+      lastClock!.now + now - lastClock!.started) + CLOCK_TOLERANCE_MS;
+    const deadline = now + Math.min(10_000, grantExpiry - conservativeNow);
+    const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - now));
     renewal = (async () => {
       await verify();
       if (stopped || !withinGrant()) return pause("inactive");
-      const bytes = await request(opening, identity, lifetime.signal);
-      if (!withinGrant() || stopped || socketOf(client) !== writingSocket) return pause("uncertain");
+      const bytes = await request(opening, identity, lifetime.signal, deadline);
+      if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket) return pause("uncertain");
       if (bytes === null) return schedule(250);
       if (typeof bytes !== "string" || Buffer.byteLength(bytes) > CONTROL_BYTES) return pause("uncertain");
       const next: unknown = JSON.parse(bytes);
@@ -300,7 +304,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       const started = performance.now();
       const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, bytes);
       observeClock(reply, started, performance.now());
-      if (!withinGrant() || stopped || socketOf(client) !== writingSocket ||
+      if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
           next.expiresAtMs - Number(reply) > 30_000) return pause("uncertain");
       lease = { revision: next.lease.revision, binding: next.lease.binding };
       grantExpiry = next.expiresAtMs;

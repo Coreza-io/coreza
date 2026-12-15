@@ -54,35 +54,68 @@ export class WorkflowRunnerManager {
   startIsolatedProducerRenewal(options: IsolatedOwnershipOptions, source: SourceBinding,
     reader: IsolatedRedisOwnershipAuthority, publisher: {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
-    }) {
-    publisher.startRenewal((opening, current, publisherSignal) => reader.withOutcomeMaintenance(source, async () => {
-      const signal = options.signal ? AbortSignal.any([publisherSignal, options.signal]) : publisherSignal;
-      signal.throwIfAborted();
+    }, reaffirmation?: IsolatedOwnershipOptions) {
+    publisher.startRenewal((opening, current, publisherSignal, deadline) => reader.withOutcomeMaintenance(source, async () => {
+      // Leave the existing command timeout and clock tolerance for publisher adoption.
+      const cutoff = deadline - 3_250;
+      if (performance.now() >= cutoff) return null;
+      const timerController = new AbortController();
+      const signal = AbortSignal.any([publisherSignal, timerController.signal, ...(options.signal ? [options.signal] : [])]);
+      const timer = setTimeout(() => timerController.abort(), Math.max(0, cutoff - performance.now()));
       const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
       const { isDeepStrictEqual } = await import("node:util");
-      const authority = await openIsolatedRedisOwnershipAuthority({ ...options, signal, authorize: async identity => {
-        const { copySourceBinding } = await import("../live/protectedDelivery");
-        signal.throwIfAborted();
-        const approval = await options.authorize(identity, signal, copySourceBinding(source));
-        const entry = approval?.scopes[0];
-        const grant = entry?.ordered;
-        if (approval?.session !== "outcomeControl" || approval.scopes.length !== 1 || !entry || grant?.kind !== "renew" ||
-            grant.readerOwner !== reader.ownerId || !isDeepStrictEqual(grant.publisher, opening) ||
-            grant.control !== current.control || !isDeepStrictEqual(publisher.continuity(), current)) return null;
-        return { ...approval, scopes: [{ ...entry, ordered: { ...grant,
-          continuity: () => !signal.aborted && reader.status === "ready" &&
-            isDeepStrictEqual(grant.continuity(), current) ? publisher.continuity() : null } }] };
-      } });
-      const close = () => authority.close();
-      signal.addEventListener("abort", close, { once: true });
+      const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
+      const binding = copySourceBinding(source);
+      const live = () => !signal.aborted && performance.now() < cutoff && reader.status === "ready" &&
+        isDeepStrictEqual(publisher.continuity(), current);
+      const run = async (kind: "renew" | "recoverRenewal" | "reaffirmRenewal", config: IsolatedOwnershipOptions) => {
+        if (!live()) throw new Error("Producer renewal cutoff or continuity lost");
+        const scopedSignal = config.signal ? AbortSignal.any([config.signal, signal]) : signal;
+        const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal, authorize: async identity => {
+          scopedSignal.throwIfAborted();
+          const approval = await config.authorize(identity, scopedSignal, binding);
+          const entry = approval?.scopes[0];
+          const grant = entry?.ordered;
+          if (approval?.session !== (kind === "reaffirmRenewal" ? "outcomeReporting" : "outcomeControl") ||
+              approval.scopes.length !== 1 || !entry || !sameSourceBinding(entry.source, binding) || grant?.kind !== kind ||
+              grant.readerOwner !== reader.ownerId || !isDeepStrictEqual(grant.publisher, opening) ||
+              grant.control !== current.control || !live()) return null;
+          return { ...approval, scopes: [{ ...entry, ordered: { ...grant,
+            continuity: () => !scopedSignal.aborted && live() && isDeepStrictEqual(grant.continuity(), current)
+              ? publisher.continuity() : null } }] };
+        } });
+        const close = () => authority.close();
+        scopedSignal.addEventListener("abort", close, { once: true });
+        try {
+          scopedSignal.throwIfAborted();
+          return await authority.renewProducerGrant(binding, cutoff);
+        } finally {
+          scopedSignal.removeEventListener("abort", close);
+          close();
+        }
+      };
       try {
-        signal.throwIfAborted();
-        const result = await authority.changeOrderedSource(source);
-        if (result.kind === "uncertain") throw new Error("Producer renewal unconfirmed");
-        return result.kind === "confirmed" ? result.control : null;
+        const first = await run("renew", options);
+        if (first.kind === "deferred") return null;
+        if (first.kind === "confirmed" && live()) return first.control;
+        // Exactly one re-opened control session; never reserve a new candidate.
+        const recovered = first.kind === "reaffirm" ? first : await run("recoverRenewal", options);
+        if (recovered.kind === "confirmed" && live()) return recovered.control;
+        if (!reaffirmation || !live()) throw new Error("Producer renewal needs independent reaffirmation");
+        const { principal: oldPrincipal, ...oldTarget } = options.target;
+        const { principal: recoveryPrincipal, ...recoveryTarget } = reaffirmation.target;
+        if (oldPrincipal === recoveryPrincipal || !isDeepStrictEqual(oldTarget, recoveryTarget) ||
+            reaffirmation.manifestSha256 !== options.manifestSha256 || reaffirmation.journalDirectory !== options.journalDirectory)
+          throw new Error("Producer reaffirmation target mismatch");
+        const confirmed = await run("reaffirmRenewal", reaffirmation);
+        if (confirmed.kind === "confirmed" && live()) return confirmed.control;
+        throw new Error("Producer renewal remains unconfirmed");
+      } catch (error) {
+        // Close the actual reader before releasing maintenance on any unresolved attempt.
+        reader.close();
+        throw error;
       } finally {
-        signal.removeEventListener("abort", close);
-        close();
+        clearTimeout(timer);
       }
     }));
   }

@@ -68,6 +68,10 @@ type Snapshot = {
   outcome?: OutcomeLedger;
 };
 type Change<T> = { state: ActivationState; value: () => T; marker?: string; block?: PersistedRecoveryBlock };
+type RenewalApproval = Readonly<{ kind: "renew" | "recoverRenewal" | "reaffirmRenewal"; reservationId: string;
+  control: string; activationRevision: ActivationRevision; publisher: PublisherIdentity; readerOwner: string;
+  continuity: () => PublisherIdentity | null }>;
+type RenewalResult = SourceChangeResult | Readonly<{ kind: "deferred" | "reaffirm" }> | typeof uncertain;
 type OrderedApproval =
   | Readonly<{ kind: "initialize"; reservationId: null }>
   | Readonly<{ kind: "resumeInitialization"; reservationId: string }>
@@ -75,8 +79,7 @@ type OrderedApproval =
       continuity: () => PublisherIdentity | null }>
   | Readonly<{ kind: "inspect"; reservationId: string;
       recovery?: Readonly<{ control: string; activationStateSha256: string; reclaim?: "verified_pel_only" }> }>
-  | Readonly<{ kind: "renew"; reservationId: string; control: string; activationRevision: ActivationRevision;
-      publisher: PublisherIdentity; readerOwner: string; continuity: () => PublisherIdentity | null }>
+  | RenewalApproval
   | Readonly<{ kind: "openPublisher"; reservationId: string; control: string; publisher: PublisherIdentity }>
   | Readonly<{ kind: "terminal"; reservationId: string; control: string; activationStateSha256: string;
       disposition: "cancelled" | "failed" }>
@@ -208,6 +211,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   initializeOutcomeRuntime(source: SourceBinding, checkpoint: Checkpoint): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   initializeOrderedSource(source: SourceBinding, checkpoint: Checkpoint): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   authorizeOrderedPublisher(source: SourceBinding, identity: PublisherIdentity): Promise<Readonly<{ connectionId: string }> | null>;
+  renewProducerGrant(source: SourceBinding, deadline: number): Promise<RenewalResult>;
   changeOrderedSource(source: SourceBinding, reason?: SourceGap, possibleEntryId?: string | null): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   /**
    * Caller runs one step at a time with the independently current owner/fence/revision.
@@ -428,18 +432,19 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     if (scope.admission?.kind === "ordered_synthetic_v2" &&
         (approval.financial || !((sessionMode === "initialization" && (approved?.kind === "initialize" || approved?.kind === "resumeInitialization")) ||
           (sessionMode === "control" && approved?.kind === "retire") ||
-          (sessionMode === "outcomeControl" && (approved?.kind === "grant" || approved?.kind === "renew" || approved?.kind === "openPublisher" ||
+          (sessionMode === "outcomeControl" && (approved?.kind === "grant" || approved?.kind === "renew" || approved?.kind === "recoverRenewal" || approved?.kind === "openPublisher" ||
             approved?.kind === "pause" || approved?.kind === "terminal" || approved?.kind === "retire")) ||
           (sessionMode === "recovery" && approved?.kind === "inspect" && !approved.recovery) ||
           (sessionMode === "outcomeExecution" && approved?.kind === "reader") ||
           (sessionMode === "outcomeAck" && approved?.kind === "inspect" && approved.recovery && !approved.recovery.reclaim) ||
           (sessionMode === "outcomeRetention" && approved?.kind === "inspect" && approved.recovery && !approved.recovery.reclaim) ||
-          (sessionMode === "outcomeReporting" && approved?.kind === "inspect" && !approved.recovery)))) {
+          (sessionMode === "outcomeReporting" && ((approved?.kind === "inspect" && !approved.recovery) || approved?.kind === "reaffirmRenewal"))))) {
       throw new Error(approval.financial ?
         `Schema 4 financial execution is unavailable (existing allowance ${outcomeBudgetMs(true)} ms)` :
         "Protected outcome mode requires independent isolated approval");
     }
-    const ordered = approved && (approved.kind === "openPublisher" || approved.kind === "renew" || approved.kind === "reader"
+    const ordered = approved && (approved.kind === "openPublisher" || approved.kind === "renew" || approved.kind === "recoverRenewal" ||
+      approved.kind === "reaffirmRenewal" || approved.kind === "reader"
       ? { ...approved, publisher: snapshotPublisher(approved.publisher) }
       : approved.kind === "inspect" ? { ...approved, recovery: approved.recovery && { ...approved.recovery } }
       : approved.kind === "retire" && approved.clean ? { ...approved, clean: {
@@ -594,6 +599,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     initializeOrderedSource: authority.initializeOrderedSource.bind(authority),
     changeOrderedSource: authority.changeOrderedSource.bind(authority),
     authorizeOrderedPublisher: authority.authorizeOrderedPublisher.bind(authority),
+    renewProducerGrant: authority.renewProducerGrant.bind(authority),
     stepOrderedSource: authority.stepOrderedSource.bind(authority),
     inspectOrderedSource: authority.inspectOrderedSource.bind(authority),
     executeOutcomeEvent: authority.executeOutcomeEvent.bind(authority),
@@ -1821,50 +1827,97 @@ class RedisOwnershipAuthority {
     }, null, null, ADMISSION_WORK_MS);
   }
 
-  private async renewProducer(scope: OrderedScope, approval: Extract<OrderedApproval, { kind: "renew" }>) {
+  async renewProducerGrant(source: SourceBinding, outerDeadline: number): Promise<RenewalResult> {
+    const scope = this.scope(source);
+    const approval = scope && this.scopes.get(scope.root)?.ordered;
+    if (!scope || !orderedScope(scope) || !approval ||
+        (approval.kind !== "renew" && approval.kind !== "recoverRenewal" && approval.kind !== "reaffirmRenewal") ||
+        !Number.isFinite(outerDeadline)) return uncertain;
+    return this.renewProducer(scope, approval, outerDeadline);
+  }
+
+  private async renewProducer(scope: OrderedScope, approval: RenewalApproval, outerDeadline: number): Promise<RenewalResult> {
     const consumer = this.scopes.get(scope.root)?.consumerId;
-    if (!consumer || this.mode !== "outcomeControl" || !isCanonicalUuid(approval.readerOwner)) return rejected();
+    const reaffirm = approval.kind === "reaffirmRenewal";
+    if (!consumer || this.mode !== (reaffirm ? "outcomeReporting" : "outcomeControl") ||
+        !isCanonicalUuid(approval.readerOwner)) return uncertain;
     const { publisher, readerOwner, control, continuity } = approval;
-    const live = () => isDeepStrictEqual(continuity(), { ...publisher, control });
-    return this.writer.run<SourceChangeResult | Rejection | typeof uncertain>(async deadline => {
+    const live = () => performance.now() < outerDeadline && isDeepStrictEqual(continuity(), { ...publisher, control });
+    return this.writer.run<RenewalResult>(async deadline => {
+      const old = decodeControl(control, controlRecord(scope, this.journal.manifestSha256, approval.reservationId));
       const context = await this.outcomeContext(scope, approval.reservationId);
-      if (!context || context.source.raw !== control || !live()) return rejected("revision_conflict");
-      const { snap, ledger, source: { keys, record } } = context;
+      if (!old || old.version !== 2 || old.lifecycle !== "publishing" || !context || !live()) return uncertain;
+      const { snap, ledger, source: current } = context;
       const binding = leaseBinding(publisher, readerOwner, consumer);
-      const revision = (record.lease?.revision ?? 0) + 1;
-      if (record.version !== 2 || record.lifecycle !== "publishing" || record.expiresAtMs <= snap.prior.now ||
-          revision > MAX_RENEWALS || (record.lease ? record.lease.binding !== binding : control !== publisher.control) ||
-          ledger.state.block || ledger.state.trim || (ledger.state.owner && ledger.state.owner.id !== readerOwner) ||
-          ledger.deliveries.some(item => item.kind !== "committed" || !item.receipt)) return rejected();
-      const grant = await this.journal.status(scope, leaseSlot(record));
+      const revision = (old.lease?.revision ?? 0) + 1;
+      if (revision > MAX_RENEWALS || conservativeAuthorityTime(snap.prior, snap.prior) >= old.expiresAtMs ||
+          (old.lease ? old.lease.binding !== binding : control !== publisher.control)) return uncertain;
+      const grant = await this.journal.status(scope, leaseSlot(old));
       const opening = await this.journal.status(scope, "publisher");
       const reader = await this.journal.status(scope, "reader");
       const evidence = Buffer.from(JSON.stringify({ control: publisher.control, owner: readerOwner, consumer }));
       if (grant.kind !== "known" || grant.attempt.bootstrapSha256 !== sha256(Buffer.from(control)) ||
           opening.kind !== "known" || opening.attempt.bootstrapSha256 !== sha256(publisherEvidence(publisher)) ||
-          reader.kind !== "known" || reader.attempt.bootstrapSha256 !== sha256(evidence)) return rejected();
+          reader.kind !== "known" || reader.attempt.bootstrapSha256 !== sha256(evidence)) return uncertain;
+      const slot = `lease_${revision}` as const;
+      const stored = await this.journal.status(scope, slot, approval.kind !== "renew");
+      const fresh = stored.kind === "fresh";
+      // Deferral never releases a prepared or possibly-sent renewal.
+      const defer: RenewalResult = fresh && approval.kind === "renew" && current.raw === control && live()
+        ? { kind: "deferred" } : uncertain;
+      if (ledger.state.block || ledger.state.trim || (ledger.state.owner && ledger.state.owner.id !== readerOwner) ||
+          ledger.deliveries.some(item => item.kind !== "committed" || !item.receipt)) return defer;
       const disposed = outcomeDisposed(ledger);
-      const coverage = await this.writer.sourceRows(keys, control, snap.prior.fields![2], consumer, "renew");
-      if (!coverage || coverage.pending || coverage.disposed !== disposed.length || coverage.rows.length >= record.maxEntries ||
+      const coverage = await this.writer.sourceRows(current.keys, current.raw, snap.prior.fields![2], consumer, "renew");
+      if (!coverage || coverage.pending || coverage.disposed !== disposed.length || coverage.rows.length >= old.maxEntries ||
           disposed.some((item, i) => coverage.rows[i]?.id !== item.entry || coverage.rows[i].raw.toString("base64") !== item.raw))
-        return rejected();
-      const next = { ...record, expiresAtMs: snap.prior.now + LEASE_MS, lease: { revision, binding } };
-      const bytes = JSON.stringify(next);
-      if (next.expiresAtMs <= record.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES ||
-          conservativeAuthorityTime(snap.prior, snap.prior) >= record.expiresAtMs || !live()) return rejected();
-      const slot = leaseSlot(next);
-      const attempt = await this.journal.reserve(scope, Buffer.from(bytes), slot);
-      if (!attempt) return rejected("revision_conflict");
-      const fields = snap.prior.fields!;
-      if (!await this.writer.changeSource("renew", keys, control, bytes, record.group, fields[1], fields[2],
-          { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: coverage.evidence, live })) throw new OwnershipUncertain("mutation");
-      if (!live()) throw new OwnershipUncertain("revalidation");
-      await this.journal.confirm(scope, attempt, slot);
-      const clock = await this.writer.readProducerClock(keys, bytes, true, true);
-      if (!clock || !live() || conservativeAuthorityTime(snap.prior, clock) >= record.expiresAtMs)
-        throw new OwnershipUncertain("revalidation");
+        return defer;
+      const frontier = sha256(encodeRecord([approval.reservationId, sha256(snap.prior.fields![1]), binding,
+        ledger.state.checkpoint, snap.state.checkpoint.state.digest, ledger.state.owner ?? null, coverage.disposed,
+        coverage.evidence.map(item => item.toString("base64")), opening.attempt.bootstrapSha256, reader.attempt.bootstrapSha256]));
+      let bytes: string;
+      let attempt;
+      if (fresh) {
+        if (approval.kind !== "renew" || current.raw !== control) return uncertain;
+        const next = { ...old, expiresAtMs: snap.prior.now + LEASE_MS, lease: { revision, binding } };
+        bytes = JSON.stringify(next);
+        if (next.expiresAtMs <= old.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES || !live()) return defer;
+        attempt = await this.journal.reserveRenewal(scope, slot, control, bytes, frontier);
+        if (!attempt) return uncertain;
+      } else {
+        // The old digest-only format remains readable but cannot prove the original prepared frontier.
+        const intent = stored.attempt.renewal;
+        if (!intent || intent.previous !== Buffer.from(control).toString("base64") || intent.frontier !== frontier)
+          return uncertain;
+        bytes = Buffer.from(intent.candidate, "base64").toString("utf8");
+        const next = decodeControl(bytes, controlRecord(scope, this.journal.manifestSha256, approval.reservationId));
+        if (!next || next.lifecycle !== "publishing" || next.lease?.revision !== revision ||
+            next.lease.binding !== binding || next.expiresAtMs <= old.expiresAtMs ||
+            JSON.stringify({ ...old, expiresAtMs: next.expiresAtMs, lease: { revision, binding } }) !== bytes ||
+            stored.attempt.bootstrapSha256 !== sha256(Buffer.from(bytes))) return uncertain;
+        attempt = stored.attempt;
+      }
+      if (!live() || performance.now() >= deadline ||
+          conservativeAuthorityTime(snap.prior, snap.prior) >= old.expiresAtMs) return uncertain;
+      if (current.raw === bytes) {
+        if (!reaffirm) return { kind: "reaffirm" };
+        if (!await this.writer.reaffirmRenewal(current.keys, scope.quotaBytes, snap.prior, bytes,
+            old.expiresAtMs, coverage.evidence, deadline, live)) return uncertain;
+      } else if (current.raw === control) {
+        if (reaffirm || stored.kind === "known" || (!fresh && approval.kind !== "recoverRenewal")) return uncertain;
+        const fields = snap.prior.fields!;
+        // A false reply is definitive no-write for this invocation. A previous unknown
+        // invocation might still apply; only the exact same candidate is ever retried.
+        if (!await this.writer.changeSource("renew", current.keys, control, bytes, old.group, fields[1], fields[2],
+            { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: coverage.evidence, live })) return uncertain;
+      } else return uncertain;
+      if (!live() || performance.now() >= deadline) return uncertain;
+      await this.journal.confirmRenewal(scope, slot, attempt);
+      const clock = await this.writer.readProducerClock(current.keys, bytes, true, true);
+      if (!clock || !live() || performance.now() >= deadline ||
+          conservativeAuthorityTime(snap.prior, clock) >= old.expiresAtMs) return uncertain;
       return { kind: "confirmed", control: bytes };
-    }, rejected(), uncertain, ADMISSION_WORK_MS);
+    }, uncertain, uncertain, ADMISSION_WORK_MS, outerDeadline);
   }
 
   async changeOrderedSource(source: SourceBinding, reason?: SourceGap, possibleEntryId?: string | null):
@@ -1873,7 +1926,10 @@ class RedisOwnershipAuthority {
     const approval = scope && this.scopes.get(scope.root)?.ordered;
     if (!scope || !orderedScope(scope) || (this.mode !== "control" && this.mode !== "outcomeControl") ||
         !approval) return rejected();
-    if (approval.kind === "renew") return this.renewProducer(scope, approval);
+    if (approval.kind === "renew") {
+      const result = await this.renewProducer(scope, approval, performance.now() + ADMISSION_WORK_MS);
+      return result.kind === "confirmed" ? result : result.kind === "deferred" ? rejected() : uncertain;
+    }
     if (approval.kind !== "grant" && approval.kind !== "pause" && approval.kind !== "retire") return rejected();
     const op = approval.kind;
     const outcome = scope.admission.kind === "ordered_synthetic_v2";
@@ -1989,7 +2045,7 @@ class RedisOwnershipAuthority {
   async readReportableDelivery(delivery: DeliveryLocator): Promise<Extract<DeliveryRecord, { kind: "committed" }> | null> {
     const scope = this.scope(delivery.source);
     const id = parseRedisEntryId(delivery.entryId);
-    if (!scope || !id || this.mode !== "outcomeReporting") return null;
+    if (!scope || !id || this.mode !== "outcomeReporting" || this.scopes.get(scope.root)?.ordered?.kind !== "inspect") return null;
     const result = await this.writer.run<Extract<DeliveryRecord, { kind: "committed" }> | null | typeof uncertain>(async () => {
       const ledger = (await this.snapshot(scope))?.outcome;
       if (!ledger) return null;
@@ -2343,7 +2399,7 @@ class RedisOwnershipAuthority {
   async pendingOutcomeHistory(): Promise<readonly OutcomeHistoryWork[]> {
     if (this.mode !== "outcomeReporting") return [];
     const [binding] = this.scopes.values();
-    if (!binding) return [];
+    if (!binding || binding.ordered?.kind !== "inspect") return [];
     const pending = await this.writer.run<OutcomeHistoryWork[] | null>(async () => {
       const snap = await this.snapshot(binding.scope);
       return snap?.outcome?.records.flatMap<OutcomeHistoryWork>(record => record.completion && typeof record.completion.full !== "string"

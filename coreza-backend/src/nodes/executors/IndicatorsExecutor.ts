@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { resultSuccess } from "../../contracts/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -623,6 +624,7 @@ export class IndicatorsExecutor implements INodeExecutor {
     }
 
     for (const bar of parsed.bars) {
+      if (context?.indicatorStateManager?.localOnly && window.count && isDeepStrictEqual(window.at(0), bar)) continue;
       window.add(bar);
     }
     const payload = buildRollingWindowPayload(window, requestedSymbol, requestedTimeframe);

@@ -98,3 +98,13 @@ Reviewed draft PR #1094 from `c33e5bc4` against `dev` at `e7234e48`. F1 renewal 
 | R5 stateful configurations | Partial. Chained same-series window readers still depend on a single writer. Protected window restore and capture guard chronological continuity. Multi-series and multiple-writer profiles, weekly/custom VWAP and generalized Stochastic smoothing remain gated. |
 
 Verification was limited to source and diff inspection. Backend and market-stream-service compilation, runtime parity, provider handoff, maximum window capacity above 32, F1/F2 crash recovery and repeated reclamation, Redis/SQL durability and Q1–Q20 remain unverified. Keep the PR draft.
+
+
+### Follow-up source review
+
+- Protected enrollment rejects expressions that read legacy `$state`. A fall-through expression could otherwise make a missing shared value look like an ordinary default. The check uses the compiled expression and preserves fixed literals and RAM-only `$vars`.
+- Derived owners require an If gate that actually evaluates the Consolidator's emitted flag. The protected state key uses the same trimmed anchor as the executor.
+- Stateful admission compares a candidate candle with the preceding retained source candle. Older or conflicting same-time input receives no permit. An exact repeat leaves indicator counts and the rolling window unchanged. The durable event still follows the existing outcome protocol for its own stream entry.
+- OBV now seeds an empty incremental state with the first volume, including zero or negative starting prices, and historical initialization records the previous OBV.
+
+Reviewed the source and diff without running tests. Provider history/live handoff, qualified Store and `$state` persistence, aggregate runtime qualification and the F1/F2 release gates remain open.

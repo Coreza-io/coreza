@@ -902,8 +902,10 @@ export class IndicatorService {
         return {
           warmUp: (bars) => {
             let obv = 0;
+            let previousValue = 0;
             let prevClose: number | null = null;
             for (const bar of bars) {
+              previousValue = obv;
               const close = asClose(bar);
               const volume = asVolume(bar);
               if (prevClose == null) obv = volume;
@@ -915,20 +917,15 @@ export class IndicatorService {
             return {
               internalState: { obv, prevClose },
               value: obv,
-
+              previousValue,
               lastBarTime: bars.length ? asBarTime(bars[bars.length - 1]) : "",
             };
           },
           update: (state, bar) => {
             const close = asClose(bar);
             const volume = asVolume(bar);
-            const obv =
-              state.obv +
-              (close > state.prevClose
-                ? volume
-                : close < state.prevClose
-                  ? -volume
-                  : 0);
+            const obv = state.prevClose === null ? volume :
+              state.obv + (close > state.prevClose ? volume : close < state.prevClose ? -volume : 0);
 
             state.obv = obv;
             state.prevClose = close;

@@ -2480,8 +2480,9 @@ class RedisOwnershipAuthority {
       const input = outcomeInput(scope.evidence.source, row.id, row.raw, !!workflow);
       const nextFence = incrementOwnershipCounter(ledger.state.revision);
       const entryMs = Number(row.id.split("-", 1)[0]);
+      const previous = workflow?.sourceSeries && ledger.records.at(-1);
       if (!input || !nextFence || !Number.isSafeInteger(entryMs) || entryMs > observed.sample.now ||
-          (workflow && !supportsOutcomeWorkflowInput(workflow, row.raw))) return rejected();
+          (workflow && !supportsOutcomeWorkflowInput(workflow, row.raw, previous ? Buffer.from(previous.raw, "base64") : undefined))) return rejected();
       const revision = nextFence as ActivationRevision;
       const ageDeadline = entryMs + control.record.maxAgeMs;
       if (!Number.isSafeInteger(ageDeadline)) return rejected();

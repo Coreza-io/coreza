@@ -1,3 +1,6 @@
+import type { WorkflowRun } from "../engine/workflowRun";
+import { isTypedEditFieldRow } from "../nodes/logic/typedEditFieldRow";
+import { validateVariable } from "../variables/contract";
 import { WorkflowPlan } from "../engine/workflowPlan";
 import { resultSuccess } from "../contracts/nodeResult";
 import { ControlFlowExecutor } from "../nodes/executors/ControlFlowExecutor";
@@ -19,7 +22,25 @@ function scalar(value: unknown): boolean {
         !/\.(?:constructor|prototype)(?:\.|\s|\})/.test(value))));
 }
 
-/** Supports one streaming trigger and a bounded tree of the existing stateless If executor. */
+function boundedFields(values: unknown) {
+  if (!hasExactFields(values, ["fields", "persistent"]) || typeof values.persistent !== "boolean" ||
+      !Array.isArray(values.fields) || !values.fields.length || values.fields.length > 8) return false;
+  const names = new Set<string>();
+  for (const row of values.fields) {
+    if (!hasExactFields(row, ["fieldName", "dataType", "valueMode", "value"]) || !isTypedEditFieldRow(row) ||
+        names.has(row.fieldName) || row.dataType === "array" || row.dataType === "object") return false;
+    try { validateVariable(row.fieldName, null); } catch { return false; }
+    names.add(row.fieldName);
+    if (row.valueMode === "fixed") {
+      if (typeof row.value !== row.dataType || !scalar(row.value)) return false;
+    } else if (typeof row.value !== "string" || row.value.length > 256 ||
+        !/^\{\{\s*\$(?:vars\.[A-Za-z_][A-Za-z0-9_]{0,63}|json(?:\.[A-Za-z][A-Za-z0-9_]{0,31}){1,4})\s*\}\}$/.test(row.value) ||
+        /\.(?:constructor|prototype)(?:\.|\s|\})/.test(row.value)) return false;
+  }
+  return true;
+}
+
+/** One streaming trigger and a bounded, effect-free tree of shared control-flow executors. */
 export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   if (graph.nodes.length < 2 || graph.nodes.length > 9 || graph.edges.length !== graph.nodes.length - 1 ||
       graph.nodeClusters.length || [...graph.nodes, ...graph.edges].some(item => !item || typeof item !== "object" || Array.isArray(item)) ||
@@ -33,6 +54,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     ids.add(node.id);
     if (node === trigger) continue;
     const values: unknown = node.values;
+    if (node.name === "Edit Fields" && !classifyTrigger(node) && boundedFields(values)) continue;
     if (node.name !== "If" || classifyTrigger(node) || (!hasExactFields(values, ["conditions"]) &&
         (!hasExactFields(values, ["conditions", "logicalOp"]) || (values.logicalOp !== "AND" && values.logicalOp !== "OR"))) ||
         !Array.isArray(values.conditions) || values.conditions.length < 1 || values.conditions.length > 8) return null;
@@ -49,7 +71,8 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   for (const edge of graph.edges) {
     if (!isBoundedIdentityString(edge.id) || edgeIds.has(edge.id) || !ids.has(edge.source) || !ids.has(edge.target) ||
         edge.target === trigger.id || destinations.has(edge.target) ||
-        (edge.source !== trigger.id && edge.sourceHandle !== "true" && edge.sourceHandle !== "false")) return null;
+        (edge.source !== trigger.id && (graph.nodes.find(node => node.id === edge.source)?.name === "If"
+          ? edge.sourceHandle !== "true" && edge.sourceHandle !== "false" : !!edge.sourceHandle))) return null;
     destinations.add(edge.target);
     edgeIds.add(edge.id);
   }
@@ -67,7 +90,8 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
 
 export type ProtectedOutcomeWorkflow = NonNullable<ReturnType<typeof prepareOutcomeWorkflow>>;
 
-export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, claim: EventClaim, signal: AbortSignal) {
+export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, claim: EventClaim, signal: AbortSignal,
+  restore?: ReturnType<WorkflowRun["stageLiveVariables"]>) {
   if (signal.aborted || claim.input.kind !== "inline") return null;
   const input = readProtectedEnvelope(Buffer.from(claim.input.base64, "base64"));
   if (input.kind !== "valid") return null;
@@ -76,12 +100,15 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     executionMode: "live", reportingExecutionId: reportingActivationId, abortSignal: signal, flushPolicy: "never",
     allowedExecutableNodeIds: workflow.graph.nodes.filter(node => node.id !== workflow.triggerId).map(node => node.id) });
   try {
+    restore?.(run);
+    if ((run.variableRevision ?? "0") !== claim.predecessor.variableRevision || signal.aborted) return null;
     const data = input.envelope.payload.data;
     run.setRunId(claim.identity.runId);
     run.preloadResults({ [workflow.triggerId]: resultSuccess(data) });
     const result = await run.executeFromEntries({ data }, workflow.downstream);
-    if (signal.aborted || run.variableRevision !== undefined || run.getIndicatorStateManager().dirtyCount !== 0) return null;
-    return { result: serializeWorkflowRunResult(result), graph: workflow.graph };
+    if (signal.aborted || run.getIndicatorStateManager().dirtyCount !== 0) return null;
+    return { result: serializeWorkflowRunResult(result), graph: workflow.graph,
+      variableRevision: run.variableRevision ?? "0", restore: run.stageLiveVariables() };
   } finally {
     run.destroy();
   }

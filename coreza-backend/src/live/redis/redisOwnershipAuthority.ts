@@ -600,6 +600,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
 
 class RedisOwnershipAuthority {
   private workflow: ProtectedOutcomeWorkflow | undefined;
+  private liveVariables?: { checkpoint: Sha256Digest; restore: NonNullable<Parameters<typeof runOutcomeWorkflow>[3]> };
 
   async approveOutcomeGraph(source: SourceBinding): Promise<void> {
     const { LiveStrategiesRepository } = await import("../../repositories/LiveStrategiesRepository");
@@ -626,6 +627,7 @@ class RedisOwnershipAuthority {
     private readonly mode: RunnerApproval["session"], private readonly publisherTarget: PublisherTarget,
     private readonly authorityBudgetBytes: number, private readonly financial?: FinancialSession) {
     writer.onQuarantine = () => {
+      this.liveVariables = undefined;
       this.permits.clear();
       this.scan = undefined;
       this.clearOrderEffects();
@@ -1927,6 +1929,8 @@ class RedisOwnershipAuthority {
       const context = await this.outcomeContext(scope, opening.reservationId);
       if (!context || !supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
       const { snap, ledger, source: control } = context;
+      if (snap.state.checkpoint.variableRevision !== "0" && this.liveVariables?.checkpoint !== snap.state.checkpoint.state.digest)
+        throw new OwnershipUncertain("revalidation");
       const reader = await this.currentReader(scope, opening, binding.consumerId, control);
       if (!reader || !this.publisherLive(reader) || control.record.lifecycle !== "publishing" || ledger.state.block ||
           ledger.records.length >= OUTCOME_RECORD_LIMIT || ledger.records.some(record => record.graph !== workflow?.digest) ||
@@ -1985,9 +1989,9 @@ class RedisOwnershipAuthority {
     });
     try {
       if (!this.publisherLive(reader) || performance.now() >= engineDeadline) throw new OwnershipUncertain("revalidation");
-      const result = workflow && await Promise.race([runOutcomeWorkflow(workflow, claim, controller.signal), expired]);
+      const result = workflow && await Promise.race([runOutcomeWorkflow(workflow, claim, controller.signal, this.liveVariables?.restore), expired]);
       const completedAt = acquired.now + Math.max(0, Math.floor(performance.now() - acquired.ended));
-      const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph) :
+      const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph, result.variableRevision) :
         completeSyntheticEvent(claim, ordinal, completedAt);
       const nextRevision = incrementOwnershipCounter(revision) as ActivationRevision | null;
       if (!complete || !nextRevision || controller.signal.aborted || performance.now() >= engineDeadline)
@@ -2013,6 +2017,13 @@ class RedisOwnershipAuthority {
         return { kind: "applied", value, revision: nextRevision };
       }, uncertain, uncertain, OUTCOME_COMPLETION_MS - OWNERSHIP_QUEUE_MS, outerDeadline);
       // A queue timeout after durable admission is not an unused permit.
+      if (completion.kind === "applied" && result?.restore) {
+        if (this.status !== "ready" || performance.now() >= outerDeadline || !this.publisherLive(reader)) {
+          this.writer.close();
+          return uncertain;
+        }
+        this.liveVariables = { checkpoint: complete.checkpoint.state.digest, restore: result.restore };
+      }
       if (completion.kind === "uncertain") this.writer.close();
       return completion;
     } catch {

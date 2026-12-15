@@ -119,3 +119,10 @@ Admission and the isolated executor already use `outcomeResultBudget`. Kept the 
 The checkout, isolated entry points and GitHub Actions history provided no evidence of deployment from this draft. The available Cloud onboarding record contains no F3 activation inventory. Confirm active isolated scopes before rollout. Keep any active v3 scope on its compatible reader and writer until it is disposed or explicitly reconciled, then use a fresh activation. Reader rollback must retain v4 decoding once a v4 artifact has been committed.
 
 Updated the existing continuation fixture for single-EMA v4 writing and added fixed v3 bytes and digest independent of the writer. Verification was limited to source tracing and Git diff checks. Fixtures, builds, runtime continuation, recovery and reclaim were unverified. Historical handoff, qualified Store and `$state`, and F1/F2/F3 release gates remain open.
+
+
+### Checkpoint and budget review
+
+The v4 writer uses the same successor validation for single and multiple owners. Legacy v3 reconstruction still selects the decoded version. The shared result budget now charges the two copies of a workflow failure message in FULL in addition to the node result. Continued errors add no workflow failure charge by themselves. This closes an undercount before further node routing and preserves final artifact validation and the existing failure disposition.
+
+Source and Git diff review only. Runtime continuation, recovery and resource qualification remain unverified.

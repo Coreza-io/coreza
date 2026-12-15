@@ -362,6 +362,7 @@ function checkOutcomeResults(budget: NonNullable<ReturnType<typeof outcomeResult
   const sizes = new Map<string, { bytes: number; nodes: number }>();
   let bytes = 0;
   let nodes = 0;
+  let failureBytes = 0;
   let overflow = false;
   const fail = () => {
     overflow = true;
@@ -369,12 +370,16 @@ function checkOutcomeResults(budget: NonNullable<ReturnType<typeof outcomeResult
   };
   return {
     overflowed: () => overflow,
-    check(nodeId: string, result: NodeResult) {
+    check(nodeId: string, result: NodeResult, workflowFailureMessage?: string) {
       if (overflow) return fail();
       const publicResult = serializeNodeResult(result);
       if (result.status !== publicResult.status) return fail();
+      if (workflowFailureMessage !== undefined) {
+        // FULL repeats the workflow failure in result.error.message and errorMessage.
+        failureBytes = 2 * Buffer.byteLength(JSON.stringify(workflowFailureMessage));
+      }
       const prior = sizes.get(nodeId);
-      const availableBytes = budget.bytes - bytes + (prior?.bytes ?? 0);
+      const availableBytes = budget.bytes - bytes - failureBytes + (prior?.bytes ?? 0);
       const availableNodes = budget.nodes - nodes + (prior?.nodes ?? 0);
       const encoded = encodeRecord(publicResult);
       const entryBytes = encoded.length + Buffer.byteLength(JSON.stringify(nodeId)) + 2;

@@ -36,7 +36,7 @@ export type RuntimeOptions = {
   nodeExecutorMap?: ReadonlyMap<string, INodeExecutor>;
   isolatedParameters?: boolean;
   maxInvocations?: number;
-  checkNodeResult?: (nodeId: string, result: NodeResult) => void;
+  checkNodeResult?: (nodeId: string, result: NodeResult, workflowFailureMessage?: string) => void;
   dataContext: DataContext;
   indicatorStateManager: IndicatorStateManager;
   allowedExecutableNodeIds?: readonly string[];
@@ -329,7 +329,8 @@ export abstract class BaseExecutionRuntime {
     const result = continuation ? readNodeResult(continuation)
       : error instanceof NodeResultError ? error.result : resultFailure(errorMessage);
     const recorded = withVariableInputs(result, variableInputs);
-    this.options.checkNodeResult?.(nodeId, recorded);
+    const stop = !continuation && (this.options.mode === "fail-fast" || (!!node && isPersistentVariableEdit(node)));
+    this.options.checkNodeResult?.(nodeId, recorded, stop ? errorMessage : this.getFailureMessage());
     this.store.setNodeResult(nodeId, recorded);
     this.nodeResultObserver?.(nodeId, recorded, startedAt === undefined ? 0 : performance.now() - startedAt);
     if (continuation) {
@@ -338,7 +339,7 @@ export abstract class BaseExecutionRuntime {
       for (const edge of outgoing) this.routeEdge(edge, readNodeResult(continuation), meta);
       return;
     }
-    if (this.options.mode === "fail-fast" || isPersistentVariableEdit(this.graph.nodeById.get(nodeId))) throw error;
+    if (stop) throw error;
   }
 
   executeOnce(item: QueueItem): void | Promise<void> {

@@ -482,7 +482,15 @@ local nextPrefix, nextRecords = nextWire.entries or {}, nextWire.records or next
 if source.version == 3 then
   if not rootRetentionMatches(KEYS[2], source, nextWire) then return 'conflict' end
   if (wire.anchor and not nextWire.anchor) or (nextWire.anchor and not wire.anchor) or
-    (wire.anchor and cjson.encode(wire.anchor) ~= cjson.encode(nextWire.anchor)) then return 'conflict' end
+    (wire.anchor and (wire.anchor.sequence ~= nextWire.anchor.sequence or wire.anchor.count ~= nextWire.anchor.count or
+      wire.anchor.digest ~= nextWire.anchor.digest or wire.anchor.source ~= nextWire.anchor.source or
+      wire.anchor.lastRemoved ~= nextWire.anchor.lastRemoved or wire.anchor.fence ~= nextWire.anchor.fence or
+      wire.anchor.owner ~= nextWire.anchor.owner or wire.anchor.at ~= nextWire.anchor.at or
+      wire.anchor.checkpoint.state.digest ~= nextWire.anchor.checkpoint.state.digest or
+      wire.anchor.checkpoint.state.base64 ~= nextWire.anchor.checkpoint.state.base64 or
+      wire.anchor.checkpoint.appliedThrough ~= nextWire.anchor.checkpoint.appliedThrough or
+      wire.anchor.checkpoint.stateRevision ~= nextWire.anchor.checkpoint.stateRevision or
+      wire.anchor.checkpoint.variableRevision ~= nextWire.anchor.checkpoint.variableRevision)) then return 'conflict' end
 elseif wire.anchor or nextWire.anchor then return 'conflict' end
 local current = records[#records]
 local next = nextRecords[#nextRecords]

@@ -181,7 +181,7 @@ export function candidateOutcomeAnchor(ledger: OutcomeLedger, source: SourceBind
     previous: prefix.anchor?.digest ?? null, previousCount: prefix.anchor?.count ?? 0,
     entries: prefix.entries.map(row => ({ entry: row.entry, rawDigest: createHash("sha256")
       .update(Buffer.from(row.raw, "base64")).digest("hex"), fence: row.fence,
-      owner: row.owner, at: row.at, publication: row.publication })),
+      owner: row.owner, at: row.at, publication: row.publication, witness: row.witness })),
     checkpoint: prefix.checkpoint.state.digest,
   })).digest("hex") as Sha256Digest;
   return { sequence: (prefix.anchor?.sequence ?? 0) + 1, count, lastRemoved: last.entry, fence: last.fence, owner: last.owner, at: last.at,

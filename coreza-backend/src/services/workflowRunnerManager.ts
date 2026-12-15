@@ -123,15 +123,14 @@ export class WorkflowRunnerManager {
         clearTimeout(timer);
       }
     }));
-    if (publisher.requestMaintenance) {
-      const original = publisher.continuity();
-      if (original && JSON.parse(original.control).version === 3) {
-        RunSyncService.getInstance().registerContinuousMaintenance(source, {
-          live: () => reader.status === "ready" && !!publisher.continuity() && !options.signal?.aborted,
-          reclaim: (retention, signal) => this.reclaimContinuousAtBoundary(options, retention, source, reader,
-            publisher as typeof publisher & Required<Pick<typeof publisher, "requestMaintenance">>, signal),
-        });
-      }
+    const requestMaintenance = publisher.requestMaintenance?.bind(publisher);
+    const original = publisher.continuity();
+    if (requestMaintenance && original && JSON.parse(original.control).version === 3) {
+      RunSyncService.getInstance().registerContinuousMaintenance(source, {
+        live: () => reader.status === "ready" && !!publisher.continuity() && !options.signal?.aborted,
+        reclaim: (retention, signal, registeredSource) => this.reclaimContinuousAtBoundary(options, retention, registeredSource, reader,
+          { continuity: () => publisher.continuity(), requestMaintenance }, signal),
+      });
     }
   }
 

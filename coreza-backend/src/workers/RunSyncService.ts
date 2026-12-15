@@ -46,7 +46,7 @@ export class RunSyncService {
   private readonly protectedPasses = new Map<string, { controller: AbortController; work: Promise<void> }>();
   private protectedCursor = 0;
   private readonly continuousMaintenance = new Map<string, { source: SourceBinding; live: () => boolean;
-    reclaim: (options: IsolatedOwnershipOptions, signal: AbortSignal) => Promise<"reclaimed" | "deferred" | "uncertain"> }>();
+    reclaim: (options: IsolatedOwnershipOptions, signal: AbortSignal, source: SourceBinding) => Promise<"reclaimed" | "deferred" | "uncertain"> }>();
 
   private constructor() {}
 
@@ -60,7 +60,7 @@ export class RunSyncService {
   /** Registration comes from the existing actual isolated reader/publisher
    * manager, not a user request or a newly created worker. */
   registerContinuousMaintenance(source: SourceBinding, coordinator: {
-    live: () => boolean; reclaim: (options: IsolatedOwnershipOptions, signal: AbortSignal) => Promise<"reclaimed" | "deferred" | "uncertain">;
+    live: () => boolean; reclaim: (options: IsolatedOwnershipOptions, signal: AbortSignal, source: SourceBinding) => Promise<"reclaimed" | "deferred" | "uncertain">;
   }): void {
     const root = activationRootKey(source.provenance.activation);
     for (const [key, entry] of this.continuousMaintenance) if (!entry.live()) this.continuousMaintenance.delete(key);
@@ -200,7 +200,7 @@ export class RunSyncService {
             authority.close();
             const coordinator = this.continuousMaintenance.get(root);
             if (coordinator && sameSourceBinding(coordinator.source, source) && coordinator.live()) {
-              const result = await coordinator.reclaim(retention, signal);
+              const result = await coordinator.reclaim(retention, signal, coordinator.source);
               if (result === "uncertain") this.continuousMaintenance.delete(root);
               logger.info({ status: result }, "Protected active reclamation pass");
             } else if (coordinator) this.continuousMaintenance.delete(root);

@@ -2096,12 +2096,15 @@ class RedisOwnershipAuthority {
     if (!projection || projection.phase !== "ready") return false;
     const head = await this.journal.trimHead(scope);
     const anchor = ledger.prefix?.anchor;
-    if (head.pending || head.sequence !== projection.sequence || (anchor?.sequence ?? 0) !== projection.sequence ||
+    if (!head.released || head.pending || head.sequence !== projection.sequence || (anchor?.sequence ?? 0) !== projection.sequence ||
         (anchor?.count ?? 0) !== projection.removed || (anchor?.lastRemoved ?? "0-0") !== projection.lastRemoved ||
         (anchor?.digest ?? record.retentionBinding) !== projection.prefixDigest) return false;
     if (!head.head) return head.sequence === 0;
     const intent = head.head.reclamation && readActiveRetentionIntent(Buffer.from(head.head.reclamation, "base64"), record.retentionBinding);
-    return !!intent && intent.sequence === head.sequence && intent.nextProjection === raw;
+    if (!intent || intent.sequence !== head.sequence || intent.nextProjection !== raw) return false;
+    this.journal.forgetContinuous(scope, "outcome", projection.removed);
+    this.journal.forgetContinuous(scope, "trim", projection.sequence - 1);
+    return true;
   }
 
   /** F2: actual bounded active reclamation or exact interrupted-operation recovery.
@@ -2121,7 +2124,7 @@ class RedisOwnershipAuthority {
       const context = await this.outcomeContext(scope, approval.reservationId, true);
       if (!context || context.source.raw !== approval.control || context.source.record.version !== 3 ||
           !context.source.record.retentionBinding) return uncertain;
-      let { snap, ledger } = context;
+      const { snap, ledger } = context;
       const control = context.source;
       const retentionBinding = control.record.retentionBinding;
       const initialProjection = await this.writer.readSource("projectionRead", control.keys);
@@ -2132,15 +2135,8 @@ class RedisOwnershipAuthority {
       const last = head.head?.reclamation && readActiveRetentionIntent(Buffer.from(head.head.reclamation, "base64"), retentionBinding);
       const finalImage = !!last && initialProjection === last.nextProjection &&
         snap.prior.fields![2].toString("utf8") === last.finalState && sha256(snap.prior.fields![6]) === last.newLedger;
-      const stored = head.pending ?? (head.head && (projection.phase === "maintenance" ||
-        ledger.state.maintenance || finalImage) ? head.head : null);
+      const stored = head.pending ?? (!head.released ? head.head : null);
       const known = !!stored && !head.pending;
-      if (finalImage && known && last && !recovering && conservativeAuthorityTime(snap.prior, snap.prior) >= last.cutoffMs) {
-        if (!await this.confirmedRetention(scope, ledger) || !live()) return uncertain;
-        await this.journal.pruneContinuous(scope, "outcome", projection.removed);
-        await this.journal.pruneContinuous(scope, "trim", projection.sequence - 1);
-        return { kind: "reclaimed", projection: initialProjection };
-      }
       let intent: ActiveRetentionIntent;
       let attempt: NonNullable<Awaited<ReturnType<IsolatedOwnershipJournal["reserveTrim"]>>>;
       let candidate: Buffer;
@@ -2176,7 +2172,7 @@ class RedisOwnershipAuthority {
         const digest = sha256(snap.prior.fields![6]);
         if (digest === intent.oldLedger) {
           const clean = { ...ledger, state: { ...ledger.state, maintenance: undefined } };
-          const anchor = candidateOutcomeAnchor(clean, source);
+          const anchor = candidateOutcomeAnchor(clean, scope.evidence.source);
           if (!anchor || anchor.count !== intent.removed || anchor.sequence !== intent.sequence) return uncertain;
           candidate = encodeOutcomeLedger(ledger.records, { entries: [], checkpoint: anchor.checkpoint, anchor });
         } else if (digest === intent.newLedger) candidate = snap.prior.fields![6];
@@ -2191,10 +2187,13 @@ class RedisOwnershipAuthority {
           await this.journal.pruneContinuous(scope, "outcome", projection.removed);
           await this.journal.pruneContinuous(scope, "trim", projection.sequence - 1);
         }
-        const anchor = candidateOutcomeAnchor(ledger, source);
+        const anchor = candidateOutcomeAnchor(ledger, scope.evidence.source);
         const prefix = ledger.prefix?.entries;
         const survivor = ledger.records[0];
-        if (!anchor || !prefix?.length || !survivor || !ledger.state.owner) return { kind: "deferred" };
+        if (!anchor || !prefix?.length || !survivor || !ledger.state.owner) {
+          return finalImage && last && last.control === control.raw && head.released && live()
+            ? { kind: "reclaimed", projection: initialProjection } : { kind: "deferred" };
+        }
         // Three barriers plus the existing clock reserve must fit before intent.
         if (performance.now() + 3 * (FSYNC_MS + CLOCK_TOLERANCE_MS) >= deadline) return { kind: "deferred" };
         const coverage = await this.writer.sourceRows(control.keys, control.raw, snap.prior.fields![2], binding.consumerId, "renew");
@@ -2282,6 +2281,7 @@ class RedisOwnershipAuthority {
         control.raw, projections, Buffer.from(intent.finalState), candidate, intent.batch, intent.boundary, rows,
         cutoff, currentLive, recovering);
       if (!released || !currentLive()) return uncertain;
+      await this.journal.confirmTrimRelease(scope, intent.sequence, attempt);
       const verified = readOutcomeLedger(snap.bootstrap, released.fields![2], released.fields![6], released.now, "continuous");
       if (!verified || !await this.confirmedRetention(scope, verified)) return uncertain;
       // A lost cleanup response is safe: the confirmed head still excludes old
@@ -2344,6 +2344,11 @@ class RedisOwnershipAuthority {
   private async currentReader(scope: OrderedScope, opening: Extract<OrderedApproval, { kind: "reader" }>,
     consumer: string, current: { record: SourceControl; raw: string }) {
     const { record, raw } = current;
+    if (record.version === 3) {
+      const head = await this.journal.leaseHead(scope);
+      if (head.pending || head.revision !== (record.lease?.revision ?? 0)) return null;
+      this.journal.forgetContinuous(scope, "lease", head.revision - 2);
+    }
     if (!record.lease) return raw === opening.control ? opening : null;
     if (record.lease.binding !== leaseBinding(opening.publisher, this.ownerId, consumer)) return null;
     const grant = await this.journal.status(scope, leaseSlot(record));

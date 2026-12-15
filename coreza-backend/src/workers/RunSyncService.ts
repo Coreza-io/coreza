@@ -14,6 +14,7 @@ import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
+import { IsolatedOwnershipJournal, MAX_SCOPES } from "../live/redis/isolatedOwnershipJournal";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
 /**
@@ -37,8 +38,9 @@ export class RunSyncService {
   private nextHistoryCleanupAt = 0;
   private isRunning = false;
   private protectedOptions: IsolatedOwnershipOptions | undefined;
-  private protectedPass: Promise<void> | undefined;
-  private protectedPassController: AbortController | undefined;
+  private retentionOptions: IsolatedOwnershipOptions | undefined;
+  private protectedRoots: readonly string[] = [];
+  private readonly protectedPasses = new Map<string, { controller: AbortController; work: Promise<void> }>();
   private protectedCursor = 0;
 
   private constructor() {}
@@ -53,8 +55,14 @@ export class RunSyncService {
   /**
    * Start the periodic sync service
    */
-  start(protectedOptions?: IsolatedOwnershipOptions): void {
-    if (protectedOptions && !this.protectedOptions) this.protectedOptions = protectedOptions;
+  start(protectedOptions?: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions): void {
+    if (protectedOptions && !this.protectedOptions) {
+      if (retention && (retention.manifestSha256 !== protectedOptions.manifestSha256 ||
+          retention.journalDirectory !== protectedOptions.journalDirectory)) throw new Error("Mismatched retention inventory");
+      this.protectedRoots = IsolatedOwnershipJournal.reportingRoots(protectedOptions.manifest, protectedOptions.manifestSha256);
+      this.protectedOptions = protectedOptions;
+      this.retentionOptions = retention;
+    }
     if (this.syncInterval) {
       if (protectedOptions) this.runProtectedPass();
       else logger.warn("RunSyncService already running");
@@ -87,53 +95,89 @@ export class RunSyncService {
       logger.info("RunSyncService stopped");
     }
     this.protectedOptions = undefined;
-    this.protectedPassController?.abort();
-    // Drain the actual work, not just the deadline notification. The server's
-    // existing shutdown watchdog handles an independently stuck dependency.
-    await this.protectedPass;
+    this.retentionOptions = undefined;
+    this.protectedRoots = [];
+    const passes = [...this.protectedPasses.values()];
+    for (const { controller } of passes) controller.abort();
+    // Keep even a non-cooperating callback tracked and fenced across a restart.
+    if (passes.length) await new Promise<void>(resolve => {
+      const timer = setTimeout(() => {
+        logger.warn({ count: this.protectedPasses.size }, "Protected reporting still draining after cancellation");
+        resolve();
+      }, 5_000);
+      void Promise.all(passes.map(pass => pass.work)).then(() => { clearTimeout(timer); resolve(); });
+    });
   }
 
   private runProtectedPass(): void {
     const options = this.protectedOptions;
-    if (!options || this.protectedPass) return;
-    const controller = new AbortController();
-    this.protectedPassController = controller;
-    this.protectedPass = this.syncNextProtectedScope(options, controller).catch(() => {
-      logger.warn("Protected run sync deferred");
-    }).finally(() => {
-      this.protectedPassController = undefined;
-      this.protectedPass = undefined;
-    });
+    if (!options || options.signal?.aborted || this.protectedPasses.size >= MAX_SCOPES) return;
+    // Advance before any I/O. One stuck approval can occupy only its own slot.
+    for (let i = 0; i < this.protectedRoots.length; i++) {
+      const root = this.protectedRoots[this.protectedCursor % this.protectedRoots.length];
+      this.protectedCursor = (this.protectedCursor + 1) % this.protectedRoots.length;
+      if (this.protectedPasses.has(root)) continue;
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      options.signal?.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(() => {
+        logger.warn("Protected reporting scope timed out");
+        abort();
+      }, 30_000);
+      const work = this.syncNextProtectedScope(root, options, controller.signal, this.retentionOptions).catch(() => {
+        logger.warn("Protected run sync deferred");
+      }).finally(() => {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", abort);
+        this.protectedPasses.delete(root);
+      });
+      this.protectedPasses.set(root, { controller, work });
+      return;
+    }
   }
 
-  private async syncNextProtectedScope(options: IsolatedOwnershipOptions, controller: AbortController): Promise<void> {
+  private async syncNextProtectedScope(root: string, options: IsolatedOwnershipOptions, signal: AbortSignal,
+    retention?: IsolatedOwnershipOptions): Promise<void> {
     let authority: IsolatedRedisOwnershipAuthority | undefined;
     const closeAuthority = () => authority?.close();
-    controller.signal.addEventListener("abort", closeAuthority, { once: true });
-    const timer = setTimeout(() => controller.abort(), 30_000);
+    signal.addEventListener("abort", closeAuthority, { once: true });
     try {
-      const { IsolatedOwnershipJournal } = await import("../live/redis/isolatedOwnershipJournal");
       const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
-      const { sameSourceBinding } = await import("../live/protectedDelivery");
-      if (controller.signal.aborted) return;
+      const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
+      signal.throwIfAborted();
       const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
-      const roots = journal.roots;
-      if (!roots.length || controller.signal.aborted) return;
-      const scope = journal.scopeByRoot(roots[this.protectedCursor % roots.length]);
-      this.protectedCursor = (this.protectedCursor + 1) % roots.length;
-      if (scope?.admission?.kind !== "ordered_synthetic_v2" || (await journal.status(scope, "source")).kind !== "known" ||
-          controller.signal.aborted) return;
-      authority = await openIsolatedRedisOwnershipAuthority({ ...options, signal: controller.signal, authorize: async identity => {
-        if (controller.signal.aborted) return null;
-        const approval = await options.authorize(identity);
-        if (controller.signal.aborted || approval?.session !== "outcomeReporting") return null;
-        const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, scope.evidence.source));
-        return binding ? { ...approval, scopes: [binding] } : null;
-      } });
-      if (!controller.signal.aborted) await this.syncProtectedRuns(authority, controller.signal);
+      signal.throwIfAborted();
+      const scope = journal.scopeByRoot(root);
+      if (scope?.admission?.kind !== "ordered_synthetic_v2" || (await journal.status(scope, "source")).kind !== "known") return;
+      const source = scope.evidence.source;
+      const open = (config: IsolatedOwnershipOptions, session: "outcomeReporting" | "outcomeRetention") =>
+        openIsolatedRedisOwnershipAuthority({ ...config, signal, authorize: async identity => {
+          signal.throwIfAborted();
+          const approval = await config.authorize(identity, signal, copySourceBinding(source));
+          if (signal.aborted || approval?.session !== session) return null;
+          const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
+          return binding ? { ...approval, scopes: [binding] } : null;
+        } });
+      authority = await open(options, "outcomeReporting");
+      signal.throwIfAborted();
+      const results = await this.syncProtectedRuns(authority, signal);
+      if (results.length) logger.info({ statuses: results.map(result => result.status) }, "Protected history pass");
+      if (!retention || retention.signal?.aborted || signal.aborted || authority.status !== "ready" ||
+          results.some(result => result.status !== "cleaned")) return;
+      authority.close();
+      retention.signal?.addEventListener("abort", closeAuthority, { once: true });
+      try {
+        authority = await open(retention, "outcomeRetention");
+        signal.throwIfAborted();
+        retention.signal?.throwIfAborted();
+        const compact = await authority.compactOutcomeHistory(source);
+        // Compaction changes the approved revision. Trim needs a fresh pass afterward.
+        if (!signal.aborted && !retention.signal?.aborted && compact === "deferred") await authority.trimSealedOutcome(source);
+      } finally {
+        retention.signal?.removeEventListener("abort", closeAuthority);
+      }
     } finally {
-      clearTimeout(timer);
-      controller.signal.removeEventListener("abort", closeAuthority);
+      signal.removeEventListener("abort", closeAuthority);
       authority?.close();
     }
   }
@@ -141,6 +185,7 @@ export class RunSyncService {
   /** An independently opened reporting authority supplies its bounded durable inventory on each pass. */
   async syncProtectedRuns(authority: IsolatedRedisOwnershipAuthority, signal?: AbortSignal) {
     const results = [];
+    signal?.throwIfAborted();
     for (const work of await authority.pendingOutcomeHistory()) {
       if (signal?.aborted) break;
       const status = await (work.kind === "publish" ? authority.syncOutcomeHistory(work.delivery, signal) :

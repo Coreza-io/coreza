@@ -43,7 +43,7 @@ export type JournalState =
   | { kind: "known"; attempt: Attempt };
 
 const digestPattern = /^[0-9a-f]{64}$/;
-const MAX_SCOPES = 32;
+export const MAX_SCOPES = 32;
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const sha256 = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
 
@@ -245,6 +245,13 @@ export class IsolatedOwnershipJournal {
   private constructor(private readonly directory: string, private readonly bytes: Buffer,
     private readonly scopes: Map<string, RegisteredScope>, readonly identity: string,
     readonly manifestSha256: string, readonly financial: FinancialEnrollment | undefined) {}
+
+  /** Scheduling only. Each pass still opens and verifies the enrolled journal. */
+  static reportingRoots(manifest: IsolatedOwnershipManifest, digest: string) {
+    const { scopes, bytes } = snapshotManifest(manifest);
+    if (sha256(bytes) !== digest) throw new Error("Unapproved reporting inventory");
+    return [...scopes.values()].filter(scope => scope.admission?.kind === "ordered_synthetic_v2").map(scope => scope.root);
+  }
 
   static async open(directory: string, manifest: IsolatedOwnershipManifest,
     expectedDigest: string): Promise<IsolatedOwnershipJournal> {

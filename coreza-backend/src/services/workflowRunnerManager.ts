@@ -80,9 +80,9 @@ export class WorkflowRunnerManager {
     };
   }
 
-  async startIsolatedReporting(options: IsolatedOwnershipOptions): Promise<void> {
+  async startIsolatedReporting(options: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions): Promise<void> {
     const { default: runSync } = await import("../workers/RunSyncService");
-    runSync.start(options);
+    runSync.start(options, retention);
   }
 
   private async startRunner(

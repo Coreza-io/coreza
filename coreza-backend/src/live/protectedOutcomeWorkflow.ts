@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { prepareProtectedLoop, matchesProtectedLoopResult } from "./protectedLoopPolicy";
 import { localIndicatorType, readLocalIndicatorParams, localIndicatorArraySlots, type LocalIndicatorParams } from "../engine/localIndicatorConfig";
 import type { WorkflowRun } from "../engine/workflowRun";
 import { DataContext } from "../engine/DataContext";
@@ -153,11 +154,21 @@ function boundedFields(values: unknown, nodes: readonly WorkflowNode[]) {
   return true;
 }
 
+function boundedCompute(values: unknown): boolean {
+  if (!hasExactFields(values, ["value", "operator"]) && !hasExactFields(values, ["value", "operator", "arg1"])) return false;
+  if (typeof values.operator !== "string" || !scalar(values.value)) return false;
+  if (["abs", "floor", "ceil"].includes(values.operator)) return !("arg1" in values);
+  return ["add", "subtract", "multiply", "divide", "modulo"].includes(values.operator) &&
+    "arg1" in values && scalar(values.arg1);
+}
+
 /** Admit only the inspected executor branches, with a fixed candle series for stateful nodes. */
 export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   if (graph.nodes.length < 2 || graph.nodes.length > PROTECTED_WORKFLOW_NODE_LIMIT || graph.edges.length > 16 ||
       graph.nodeClusters.length || [...graph.nodes, ...graph.edges].some(item => !item || typeof item !== "object" || Array.isArray(item)) ||
       !readProtectedJson(encodeRecord(graph), { maxBytes: 32 * 1024 })) return null;
+  const loop = graph.nodes.some(node => node.name === "Loop") ? prepareProtectedLoop(graph.nodes, graph.edges) : null;
+  if (graph.nodes.some(node => node.name === "Loop") && !loop) return null;
   const trigger = graph.nodes.find(node => classifyTrigger(node) === "streaming");
   if (!trigger) return null;
   const ids = new Set<string>();
@@ -179,6 +190,8 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
       continue;
     }
     const values: unknown = node.values;
+    if (node.name === "Loop" && loop?.loopId === node.id) continue;
+    if (node.name === "Compute" && boundedCompute(values)) continue;
     if (node.name === "Edit Fields" && boundedFields(values, graph.nodes)) continue;
     if (node.name !== "If" || (!hasExactFields(values, ["conditions"]) &&
         (!hasExactFields(values, ["conditions", "logicalOp"]) || (values.logicalOp !== "AND" && values.logicalOp !== "OR"))) ||
@@ -196,10 +209,12 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     const source = graph.nodes.find(node => node.id === edge.source);
     const validSourceHandle = source !== trigger && source?.name === "If"
       ? edge.sourceHandle === "true" || edge.sourceHandle === "false"
+      : source?.name === "Loop" && loop ? edge.sourceHandle === "loop" || edge.sourceHandle === "done"
       : edge.sourceHandle == null || edge.sourceHandle === "" || edge.sourceHandle === "output";
     if (!isBoundedIdentityString(edge.id) || edgeIds.has(edge.id) || !ids.has(edge.source) || !ids.has(edge.target) ||
         edge.target === trigger.id || !validSourceHandle ||
-        (edge.targetHandle != null && edge.targetHandle !== "" && edge.targetHandle !== "input")) return null;
+        (edge.targetHandle != null && edge.targetHandle !== "" && edge.targetHandle !== "input" &&
+          !(edge.target === loop?.loopId && edge.targetHandle === "in"))) return null;
     edgeIds.add(edge.id);
   }
   // Keep the existing root/record reserve. Bound aggregate typed state before admitting
@@ -211,12 +226,12 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
       state.kind === "indicator" ? localIndicatorArraySlots(state.indicator, state.params) * 26 : 0), 0);
   if (stateBudget > OUTCOME_CHECKPOINT_LIMIT) return null;
   const plan = WorkflowPlan.compile(graph.nodes, graph.edges, "live");
-  const topo = plan.graph.topoSort();
+  const topo = loop ? [trigger.id, ...new Set(loop.executionOrder)] : plan.graph.topoSort();
   if (topo.length !== graph.nodes.length) return null;
   for (const node of graph.nodes) {
     if (node === trigger) continue;
     const incoming = plan.graph.getIncomingEdges(node.id);
-    if (!incoming.length || (incoming.length > 1 && incoming.some(edge => edge.source === trigger.id))) return null;
+    if (!incoming.length || (node.id !== loop?.loopId && incoming.length > 1 && incoming.some(edge => edge.source === trigger.id))) return null;
     // A join can become ready at most once. Each disjunction can receive only one If branch.
     const origins = plan.graph.branchOrigins.get(node.id);
     for (const group of plan.graph.dependenciesByTarget.get(node.id)?.branchGroups ?? []) {
@@ -245,7 +260,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
       const gateInput = plan.graph.getIncomingEdges(edge.source);
       const conditions = gate?.values?.conditions;
       const condition = Array.isArray(conditions) && conditions.length === 1 ? conditions[0] : null;
-      let upstream: WorkflowNode | undefined;
+      let upstream: ReturnType<typeof resolveNodeIdentity>;
       try { upstream = resolveNodeIdentity(state.fromConsolidator, graph.nodes); } catch { return null; }
       const consolidator = stateNodes.find(node => node.nodeId === upstream?.id);
       if (gate?.name !== "If" || edge.sourceHandle !== "true" || gateInput.length !== 1 ||
@@ -265,11 +280,11 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
       graph.nodes.some(node => node !== trigger && !stateNodes.some(state => state.nodeId === node.id) &&
         !(plan.nodeExecutorMap.get(node.id) instanceof ControlFlowExecutor))) return null;
   const downstream = graph.edges.filter(edge => edge.source === trigger.id).map(edge => edge.target);
-  const statefulVersion: 3 | 4 = stateNodes.some(node => node.kind === "indicator" || node.kind === "windowGet" ||
+  const statefulVersion: 3 | 4 = loop || stateNodes.some(node => node.kind === "indicator" || node.kind === "windowGet" ||
     node.fromConsolidator || (node.kind === "window" && node.size > PROTECTED_WINDOW_LIMIT)) ||
     new Set(stateOwners.map(node => node.kind)).size !== stateOwners.length ? 4 : 3;
   stateOwners.sort((a, b) => a.nodeId < b.nodeId ? -1 : 1);
-  return { graph, plan, triggerId: trigger.id, downstream, sourceSeries, stateNodes, stateOwners, optionalStateIds, statefulVersion,
+  return { graph, plan, triggerId: trigger.id, downstream, sourceSeries, stateNodes, stateOwners, optionalStateIds, statefulVersion, loop,
     digest: outcomeGraphDigest(graph) };
 }
 
@@ -278,6 +293,8 @@ export type ProtectedOutcomeWorkflow = NonNullable<ReturnType<typeof prepareOutc
 export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, checkpoint: Checkpoint, source: SourceBinding) {
   const contents = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
   if (checkpoint.appliedThrough === null) return isOutcomeBootstrapCheckpoint(checkpoint) ? [] : null;
+  if (workflow.loop) return contents?.version === 4 && contents.sections.length === 0 &&
+    isDeepStrictEqual(contents.loop, workflow.loop.receipt) ? contents.sections : null;
   if (!workflow.stateNodes.length) return contents ? null : [];
   if (!contents || contents.version !== workflow.statefulVersion || contents.sections.length !== workflow.stateOwners.length) return null;
   for (const [index, node] of workflow.stateOwners.entries()) {
@@ -324,6 +341,11 @@ export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow,
           Buffer.byteLength(JSON.stringify(row.value)) : Math.max(raw.length, VARIABLE_LIMITS.valueBytes);
         if (typeof row.value === "string" && row.valueMode === "expression" && row.value.includes("$vars.")) bytes += VARIABLE_LIMITS.valueBytes;
       }
+    }
+    if (workflow.loop) {
+      bytes += workflow.loop.executionOrder.reduce((total, id) => total + Buffer.byteLength(JSON.stringify(id)) + 32, 0);
+      // Persistent Edit Fields expose at most one final result per node; their
+      // final variable input metadata is bounded by the per-row scalar limit.
     }
     if (bytes > OUTCOME_FULL_LIMIT) return false;
   }
@@ -375,7 +397,9 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
   }
   const run = workflow.plan.createRun({ executionId: claim.identity.runId, workflowId, userId: tenantId,
     executionMode: "live", reportingExecutionId: reportingActivationId, abortSignal: signal, flushPolicy: "never",
-    isolated: { dataContext, indicatorStateManager, nodeExecutorMap, maxInvocations: workflow.graph.nodes.length - 1 },
+    ...(workflow.loop && { mode: "fail-fast" as const }),
+    isolated: { dataContext, indicatorStateManager, nodeExecutorMap, maxInvocations: workflow.loop?.executionOrder.length ?? workflow.graph.nodes.length - 1,
+      ...(workflow.loop && { protectedLoop: workflow.loop }) },
     allowedExecutableNodeIds: workflow.graph.nodes.filter(node => node.id !== workflow.triggerId).map(node => node.id) });
   try {
     const priorSections = new Map(sections.map(section => [section.nodeId, encodeRecord(section)]));
@@ -398,7 +422,10 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     run.preloadResults({ [workflow.triggerId]: triggerResult });
     const result = await run.executeFromEntries({ data }, workflow.downstream);
     if (signal.aborted || performance.now() >= deadline || (workflow.stateNodes.length && !result.success)) return null;
+    if (workflow.loop && (!matchesProtectedLoopResult(workflow.loop, result) ||
+        result.nodeResults?.[workflow.loop.loopId]?.control?.loopCompleted !== true)) return null;
     const historyResult = serializeWorkflowRunResult(result);
+    if (workflow.loop && !matchesProtectedLoopResult(workflow.loop, historyResult)) return null;
     const variableRevision = run.variableRevision ?? "0";
     const states = indicatorStateManager.captureLocalStates();
     const candidate: ProtectedStateSection[] = [];
@@ -446,7 +473,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     }
     if (states.size !== capturedIndicators) return null;
     // Snapshot the candidate before disposing the working stores. Canonical JSON drops optional undefined fields.
-    const captured = candidate.length ? readProtectedStateSections(readProtectedJson(encodeRecord(candidate))?.value, workflow.statefulVersion) : undefined;
+    const captured = workflow.loop ? [] : candidate.length ? readProtectedStateSections(readProtectedJson(encodeRecord(candidate))?.value, workflow.statefulVersion) : undefined;
     if (captured === null) return null;
     return { result: historyResult, graph: workflow.graph,
       variableRevision, restore: run.stageLiveVariables(), sections: captured, statefulVersion: workflow.statefulVersion };

@@ -4,6 +4,7 @@ import { parseRedisEntryId } from "../../src/live/eventIdentity";
 import { prepareOutcomeWorkflow, runOutcomeWorkflow, type OutcomeGraph } from "../../src/live/protectedOutcomeWorkflow";
 import { completeOutcome, outcomeInput, readStatefulOutcomeCheckpoint } from "../../src/live/redis/outcomeLedger";
 import { readProtectedStateSections } from "../../src/live/protectedOutcomeState";
+import { prepareProtectedLoop } from "../../src/live/protectedLoopPolicy";
 
 const source = {
   provenance: { activation: {
@@ -145,4 +146,39 @@ test("retains an uninitialized derived EMA until a Consolidator emits a complete
   expect(ema?.kind === "ema" && ema.state.currentValue).toBe(15);
   checkpoint = await step(workflow, checkpoint, 6, 16);
   expect(readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections[1]).toEqual(ema);
+});
+
+function loopGraph(): OutcomeGraph {
+  const fixture = graph(["Loop", "Edit Fields", "Compute"]);
+  fixture.nodes[1].values = { inputArray: "[1,2,3]", batchSize: 1, parallel: false, aggregate: false, continueOnError: false };
+  fixture.nodes[2].values = { persistent: true, fields: [{ fieldName: "index", dataType: "number", valueMode: "expression", value: "{{ $json.data.CurrentIndex }}" }] };
+  fixture.nodes[3].values = { value: 2, operator: "multiply", arg1: 3 };
+  fixture.edges[1].source = "i0"; fixture.edges[1].sourceHandle = "loop";
+  fixture.edges[2].source = "i0"; fixture.edges[2].sourceHandle = "done";
+  fixture.edges.push({ id: "feedback", source: "i1", target: "i0", targetHandle: "in" });
+  return fixture;
+}
+
+test("completes a sequential Loop, counting each persistent Edit Fields invocation in the checkpoint", async () => {
+  const workflow = prepareOutcomeWorkflow(loopGraph());
+  if (!workflow) throw new Error("Expected bounded Loop graph");
+  const first = await step(workflow, bootstrap(), 1, 10);
+  expect(first.variableRevision).toBe("3");
+  const decoded = readStatefulOutcomeCheckpoint(first, source, workflow.digest);
+  expect(decoded?.version).toBe(4);
+  expect(decoded?.sections).toEqual([]);
+  expect(decoded?.loop).toEqual({ invocations: 8, variableWrites: 3 });
+});
+
+test("rejects parallel, unbounded or disconnected Loop feedback", () => {
+  const fixture = loopGraph();
+  expect(prepareProtectedLoop(fixture.nodes, fixture.edges)?.executionOrder).toEqual(["i0","i1","i0","i1","i0","i1","i0","i2"]);
+  fixture.nodes[1].values!.parallel = true;
+  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+  fixture.nodes[1].values!.parallel = false;
+  fixture.nodes[1].values!.inputArray = Array.from({ length: 9 }, () => 1);
+  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+  fixture.nodes[1].values!.inputArray = "[1,2]";
+  fixture.edges[3].target = "i2";
+  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
 });

@@ -36,6 +36,7 @@ export type RuntimeOptions = {
   nodeExecutorMap?: ReadonlyMap<string, INodeExecutor>;
   isolatedParameters?: boolean;
   maxInvocations?: number;
+  protectedLoop?: { loopId: string; feedbackEdgeId: string; bodyIds: readonly string[] };
   dataContext: DataContext;
   indicatorStateManager: IndicatorStateManager;
   allowedExecutableNodeIds?: readonly string[];
@@ -462,6 +463,7 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
   private readonly edgePayload = new Map<string, any>();
   private readonly enqueuedKeys = new Set<string>();
   private admittedInvocations = 0;
+  private readonly admittedInvocationKeys = new Set<string>();
 
   private keyFor(item: QueueItem): string {
     const iterPart = item.meta?.originLoopId
@@ -475,7 +477,12 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     const key = this.keyFor(item);
     if (this.enqueuedKeys.has(key)) return false;
     if (this.options.maxInvocations !== undefined) {
-      if (this.executionOrder.includes(item.nodeId)) throw new Error("Duplicate workflow event invocation");
+      const loop = this.options.protectedLoop;
+      const repeated = loop && item.meta?.originLoopId === loop.loopId &&
+        (item.nodeId === loop.loopId || loop.bodyIds.includes(item.nodeId));
+      const invocation = JSON.stringify([item.nodeId, repeated ? item.meta?.iterIndex : null]);
+      if (this.admittedInvocationKeys.has(invocation)) throw new Error("Duplicate workflow event invocation");
+      this.admittedInvocationKeys.add(invocation);
       if (++this.admittedInvocations > this.options.maxInvocations) throw new Error("Workflow event invocation limit exceeded");
     }
     this.enqueuedKeys.add(key);
@@ -500,6 +507,13 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     if (this.graph.isSubNode(edge.source) || this.graph.isSubNode(edge.target)) return;
     this.assertNodeAllowed(edge.source, "route");
     this.assertNodeAllowed(edge.target, "route");
+    const loop = this.options.protectedLoop;
+    if (loop && edge.id === loop.feedbackEdgeId) {
+      if (edge.target !== loop.loopId || meta?.originLoopId !== loop.loopId || meta.iterIndex === undefined)
+        throw new Error("Invalid protected Loop feedback");
+      this.enqueue({ nodeId: edge.target, input: payload, meta });
+      return;
+    }
     if (this.routeOrderedLoopJoin(edge, payload, meta)) return;
     this.edgePayload.set(edge.id, payload);
 
@@ -539,6 +553,7 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
 
   resetForNextBar(full = false): void {
     this.admittedInvocations = 0;
+    this.admittedInvocationKeys.clear();
     this.resetVariableInvocations();
     this.failed.clear();
     this.failedNodeErrors.clear();

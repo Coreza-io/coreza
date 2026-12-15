@@ -3,7 +3,7 @@ import type { Checkpoint, EventClaim, Fence, Sha256Digest } from "../../src/live
 import { parseRedisEntryId } from "../../src/live/eventIdentity";
 import { prepareOutcomeWorkflow, runOutcomeWorkflow, type OutcomeGraph } from "../../src/live/protectedOutcomeWorkflow";
 import { completeOutcome, outcomeInput, readStatefulOutcomeCheckpoint } from "../../src/live/redis/outcomeLedger";
-import { readProtectedStateSections } from "../../src/live/protectedOutcomeState";
+import { readProtectedStateSections, validProtectedSuccessor } from "../../src/live/protectedOutcomeState";
 import { prepareProtectedLoop } from "../../src/live/protectedLoopPolicy";
 
 const source = {
@@ -181,4 +181,20 @@ test("rejects parallel, unbounded or disconnected Loop feedback", () => {
   fixture.nodes[1].values!.inputArray = "[1,2]";
   fixture.edges[3].target = "i2";
   expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+});
+
+test("rejects dropped owners and impossible indicator/window state transitions", async () => {
+  const workflow = prepareOutcomeWorkflow(graph(["SMA", "SMA"]));
+  if (!workflow) throw new Error("Expected multiple owners");
+  const first = await step(workflow, bootstrap(), 1, 10);
+  const second = await step(workflow, first, 2, 12);
+  const prior = readStatefulOutcomeCheckpoint(first, source, workflow.digest)!.sections;
+  const next = readStatefulOutcomeCheckpoint(second, source, workflow.digest)!.sections;
+  expect(validProtectedSuccessor(prior, next)).toBe(true);
+  expect(validProtectedSuccessor(next, prior)).toBe(false);
+  expect(validProtectedSuccessor(prior, next.slice(1))).toBe(false);
+  const section = next[0];
+  if (section.kind !== "indicator") throw new Error("Expected indicator");
+  expect(validProtectedSuccessor(prior, [{ ...section, state: { ...section.state, observedBars: 4 } }, next[1]])).toBe(false);
+  expect(validProtectedSuccessor(prior, [{ nodeId: section.nodeId, kind: "empty", ownerKind: "indicator" }, next[1]])).toBe(false);
 });

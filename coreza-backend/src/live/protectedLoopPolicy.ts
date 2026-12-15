@@ -28,7 +28,10 @@ export function prepareProtectedLoop(nodes: unknown, edges: unknown): ProtectedL
   if (!plain(values) || Object.keys(values).some(key => !["inputArray", "batchSize", "parallel", "aggregate", "continueOnError", "maxConcurrency", "throttleMs"].includes(key)) ||
       (values.parallel !== undefined && values.parallel !== false) ||
       (values.aggregate !== undefined && values.aggregate !== false) ||
-      (values.continueOnError !== undefined && values.continueOnError !== false)) return null;
+      (values.continueOnError !== undefined && values.continueOnError !== false) ||
+      ![values.maxConcurrency, values.throttleMs].every(value => value === undefined ||
+        (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 10000) ||
+        (typeof value === "string" && /^\d{1,4}$/.test(value)))) return null;
   const batchSize = typeof values.batchSize === "string" && /^[1-8]$/.test(values.batchSize) ? Number(values.batchSize) : values.batchSize ?? 1;
   if (typeof batchSize !== "number" || !Number.isInteger(batchSize) || batchSize < 1 || batchSize > PROTECTED_LOOP_ITEM_LIMIT) return null;
   let items: unknown = values.inputArray;

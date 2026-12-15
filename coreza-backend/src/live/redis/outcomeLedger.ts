@@ -7,7 +7,7 @@ import { compareRedisEntryIds, deriveEventIdentity, hasExactFields, isCanonicalU
 import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest, SourceBinding } from "../eventLedger";
 import { protectedHistorySourceDigest } from "../protectedDelivery";
 import { isJsonObject, readProtectedEnvelope, readProtectedJson } from "../protectedJson";
-import { PROTECTED_WORKFLOW_NODE_LIMIT, protectedStateVersion, readProtectedStateSections, type ProtectedStateSection } from "../protectedOutcomeState";
+import { PROTECTED_WORKFLOW_NODE_LIMIT, protectedStateVersion, readProtectedStateSections, validProtectedSuccessor, type ProtectedStateSection } from "../protectedOutcomeState";
 import type { DecodedActivationBootstrap } from "./activationBootstrap";
 import { actualEventInput, MAX_ADMISSION_BYTES } from "./admissionClaim";
 import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readVerifiedInlineArtifact } from "./inlineRecords";
@@ -155,6 +155,7 @@ function readEventCheckpoint(source: SourceBinding, count: number, entry: RedisE
         (section.kind === "window" && section.bars.length > count)))) return null;
   const revision = data && typeof data === "object" && "variableRevision" in data ? data.variableRevision : "0";
   if (revision !== "0" && (!graph || !counter(revision) || BigInt(revision) > BigInt(count) * variableWriteLimit(stateful?.sections, stateful?.loop))) return null;
+  if (stateful?.loop && BigInt(revision as string) !== BigInt(count) * BigInt(stateful.loop.variableWrites)) return null;
   const checkpoint = eventCheckpoint(source, count, entry, graph, revision, stateful ?? undefined);
   return isDeepStrictEqual(state, checkpoint.state) ? { checkpoint, stateful } : null;
 }
@@ -223,7 +224,8 @@ function readPrefix(input: unknown, checkpoint: unknown, source: SourceBinding, 
     const prior = readStatefulOutcomeCheckpoint(anchor.checkpoint, source, graph);
     const next = decoded.stateful;
     if (!!prior !== !!next || (prior && next && (prior.version !== next.version || !isDeepStrictEqual(prior.loop, next.loop))) ||
-        (next && entries.length === 1 && next.predecessor !== anchor.checkpoint.state.digest)) return null;
+        (next && entries.length === 1 && (next.predecessor !== anchor.checkpoint.state.digest ||
+          (next.version === 4 && !validProtectedSuccessor(prior?.sections, next.sections))))) return null;
   }
   return expected && isDeepStrictEqual(checkpoint, expected) ? { entries, checkpoint: expected, ...(anchor && { anchor }) } : null;
 }
@@ -307,6 +309,7 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
   const priorState = readStatefulOutcomeCheckpoint(claim.predecessor, source, graphDigest);
   if (sections ? (!result.success || (!priorState && !isOutcomeBootstrapCheckpoint(claim.predecessor)) ||
       (priorState && (priorState.version !== statefulVersion || !isDeepStrictEqual(priorState.loop, loop)))) : priorState) return null;
+  if (sections && statefulVersion === 4 && !validProtectedSuccessor(priorState?.sections, sections)) return null;
   const checkpoint = eventCheckpoint(source, count, entryId, graphDigest, variableRevision,
     sections && { version: statefulVersion, predecessor: claim.predecessor.state.digest, sections, ...(loop && { loop }) });
   if (sections && !readStatefulOutcomeCheckpoint(checkpoint, source, graphDigest)) return null;
@@ -340,6 +343,7 @@ function readWorkflowCompletion(claim: EventClaim, count: number, at: number, gr
   if (stateful ? (failed || stateful.predecessor !== claim.predecessor.state.digest ||
       (!priorState && !isOutcomeBootstrapCheckpoint(claim.predecessor)) ||
       (priorState && (priorState.version !== stateful.version || !isDeepStrictEqual(priorState.loop, stateful.loop)))) : priorState) return null;
+  if (stateful?.version === 4 && !validProtectedSuccessor(priorState?.sections, stateful.sections)) return null;
   const advance = BigInt(checkpoint.variableRevision) - BigInt(claim.predecessor.variableRevision);
   if (advance < 0n || advance > variableWriteLimit(stateful?.sections, stateful?.loop) ||
       (stateful?.loop && advance !== BigInt(stateful.loop.variableWrites))) return null;

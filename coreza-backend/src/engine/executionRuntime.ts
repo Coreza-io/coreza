@@ -469,7 +469,8 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     const iterPart = item.meta?.originLoopId
       ? `@loop:${item.meta.originLoopId}:${item.meta.iterIndex ?? "na"}`
       : "";
-    return `${item.nodeId}${iterPart}`;
+    return this.options.maxInvocations === undefined ? `${item.nodeId}${iterPart}` :
+      JSON.stringify([item.nodeId, item.meta?.originLoopId ?? null, item.meta?.iterIndex ?? null]);
   }
 
   override enqueue(item: QueueItem): boolean {

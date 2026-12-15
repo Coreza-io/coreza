@@ -346,3 +346,42 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): 
   }
   return version === 4 || protectedStateVersion(sections) === 3 ? sections : null;
 }
+
+/** Cold, single-update-per-owner profiles cannot skip counters, erase owners, or
+ * rewrite an unchanged sample. A later seed or multi-invocation profile needs its
+ * own transition contract rather than relaxing these rules. */
+export function validProtectedSuccessor(prior: readonly ProtectedStateSection[] | undefined,
+  next: readonly ProtectedStateSection[]): boolean {
+  if (prior && prior.length !== next.length) return false;
+  return next.every((section, index) => {
+    const before = prior?.[index];
+    if (before && (before.nodeId !== section.nodeId ||
+        (before.kind === "empty" ? before.ownerKind : before.kind) !==
+        (section.kind === "empty" ? section.ownerKind : section.kind))) return false;
+    if (section.kind === "empty") return !before || before.kind === "empty";
+    if (!before || before.kind === "empty") {
+      if (section.kind === "ema" || section.kind === "indicator") return section.state.observedBars === 1;
+      if (section.kind === "window") return section.bars.length === 1;
+      return true;
+    }
+    if ((section.kind === "ema" || section.kind === "indicator") &&
+        (before.kind === "ema" || before.kind === "indicator")) {
+      const a = before.state, b = section.state;
+      if (a.indicator !== b.indicator || !isDeepStrictEqual(a.params, b.params)) return false;
+      if (b.observedBars === a.observedBars) return isDeepStrictEqual(a, b);
+      return b.observedBars === a.observedBars + 1 && Number(b.lastBarTime) > Number(a.lastBarTime) &&
+        isDeepStrictEqual(b.previousValue, a.currentValue);
+    }
+    if (section.kind === "window" && before.kind === "window") {
+      if (section.size !== before.size) return false;
+      if (isDeepStrictEqual(section.bars, before.bars)) return true;
+      const expected = [...before.bars, section.bars[section.bars.length - 1]].slice(-section.size);
+      return isDeepStrictEqual(section.bars, expected);
+    }
+    if (section.kind === "consolidator" && before.kind === "consolidator") {
+      const a = Date.parse(before.state.lastInput.timestamp), b = Date.parse(section.state.lastInput.timestamp);
+      return b > a || (b === a && isDeepStrictEqual(before.state, section.state));
+    }
+    return false;
+  });
+}

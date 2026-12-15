@@ -296,7 +296,7 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
   if (workflow.loop) return contents?.version === 4 && contents.sections.length === 0 &&
     isDeepStrictEqual(contents.loop, workflow.loop.receipt) ? contents.sections : null;
   if (!workflow.stateNodes.length) return contents ? null : [];
-  if (!contents || contents.version !== workflow.statefulVersion || contents.sections.length !== workflow.stateOwners.length) return null;
+  if (!contents || contents.loop || contents.version !== workflow.statefulVersion || contents.sections.length !== workflow.stateOwners.length) return null;
   for (const [index, node] of workflow.stateOwners.entries()) {
     const section = contents.sections[index];
     if (section.nodeId !== node.nodeId) return null;

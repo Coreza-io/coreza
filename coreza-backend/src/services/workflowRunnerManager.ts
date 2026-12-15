@@ -57,6 +57,10 @@ export class WorkflowRunnerManager {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
       requestMaintenance?(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain">;
     }, reaffirmation?: IsolatedOwnershipOptions) {
+    const requestMaintenance = publisher.requestMaintenance?.bind(publisher);
+    const original = publisher.continuity();
+    if (original && JSON.parse(original.control).version === 3 && !requestMaintenance)
+      throw new Error("Continuous publisher maintenance required");
     publisher.startRenewal((opening, current, publisherSignal, deadline, adopt) => reader.withOutcomeMaintenance(source, async () => {
       // Leave the existing command timeout and clock tolerance for publisher adoption.
       const cutoff = deadline - 3_250;
@@ -123,8 +127,6 @@ export class WorkflowRunnerManager {
         clearTimeout(timer);
       }
     }));
-    const requestMaintenance = publisher.requestMaintenance?.bind(publisher);
-    const original = publisher.continuity();
     if (requestMaintenance && original && JSON.parse(original.control).version === 3) {
       RunSyncService.getInstance().registerContinuousMaintenance(source, {
         live: () => reader.status === "ready" && !!publisher.continuity() && !options.signal?.aborted,
@@ -193,6 +195,25 @@ export class WorkflowRunnerManager {
       }), passSignal);
   }
 
+  /** Diagnose a pending trim with a read-only, independently approved role. */
+  async inspectInterruptedIsolatedRetention(options: IsolatedOwnershipOptions, source: SourceBinding) {
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
+    const binding = copySourceBinding(source);
+    const authority = await openIsolatedRedisOwnershipAuthority({ ...options, authorize: async (identity, signal) => {
+      const approval = await options.authorize(identity, signal, binding, "inspectTrim");
+      const entry = approval?.scopes[0];
+      return approval?.session === "recovery" && approval.scopes.length === 1 && entry &&
+        entry.ordered?.kind === "inspectTrim" && sameSourceBinding(entry.source, binding) ? approval : null;
+    } });
+    const close = () => authority.close();
+    options.signal?.addEventListener("abort", close, { once: true });
+    try {
+      options.signal?.throwIfAborted();
+      return await authority.inspectInterruptedRetention(binding);
+    } finally { options.signal?.removeEventListener("abort", close); close(); }
+  }
+
   /** Independently approved exact recovery after original authority expiry. */
   async recoverInterruptedIsolatedRetention(options: IsolatedOwnershipOptions, source: SourceBinding) {
     const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
@@ -235,7 +256,9 @@ export class WorkflowRunnerManager {
   }
 
   async recoverIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
-    return authority.recoverOutcome(source);
+    const result = await authority.recoverOutcome(source);
+    if (result.kind === "applied" || result.kind === "retained") RunSyncService.getInstance().requestContinuousPass(source);
+    return result;
   }
 
   /** Fence the exact drained publisher before asking Redis to seal its source. */

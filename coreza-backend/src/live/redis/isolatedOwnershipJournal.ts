@@ -270,6 +270,7 @@ export async function enrollIsolatedOwnershipJournal(directory: string, manifest
 export class IsolatedOwnershipJournal {
   private readonly observed = new Map<string, Exclude<JournalState, { kind: "fresh" }>>();
   private readonly observedHeads = new Map<string, number>();
+  private readonly durableReleases = new Map<string, number>();
 
   private constructor(private readonly directory: string, private readonly bytes: Buffer,
     private readonly scopes: Map<string, RegisteredScope>, readonly identity: string,
@@ -476,6 +477,7 @@ export class IsolatedOwnershipJournal {
     const files = await this.rollingFiles(scope, "trim");
     const sequence = files.filter(([, file]) => file.confirmed).at(-1)?.[0] ?? 0;
     this.observeHead(scope, "trim", sequence);
+    if (files.some(([n, file]) => n >= sequence && file.released && !file.confirmed)) throw new Error("Orphaned trim release");
     const pending = files.filter(([n, file]) => n > sequence && file.attempt && !file.confirmed);
     if (pending.length > 1 || (pending.length && pending[0][0] !== sequence + 1))
       throw new Error("Conflicting trim sequence");
@@ -489,9 +491,10 @@ export class IsolatedOwnershipJournal {
       try {
         const slot = `trim_${sequence}` as const;
         const bytes = await readPrivate("/proc/self/fd/" + dir.fd + "/" + basename(this.paths(scope, slot).released),
-          TRIM_RECORD_BYTES, durable);
+          TRIM_RECORD_BYTES, durable || this.durableReleases.get(scope.root) !== sequence);
         if (!bytes?.equals(this.encode(scope, head.attempt, slot))) throw new Error("Changed trim release receipt");
-        if (durable) await dir.sync();
+        if (durable || this.durableReleases.get(scope.root) !== sequence) await dir.sync();
+        this.durableReleases.set(scope.root, sequence);
         released = true;
       } finally { await dir.close(); }
     }

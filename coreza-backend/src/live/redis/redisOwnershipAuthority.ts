@@ -87,6 +87,7 @@ type OrderedApproval =
   | Readonly<{ kind: "activeTrim"; reservationId: string; control: string; publisher: PublisherIdentity;
       readerOwner: string; continuity: () => PublisherIdentity | null }>
   | Readonly<{ kind: "recoverTrim"; reservationId: string; control: string; operation: string; intentSha256: string }>
+  | Readonly<{ kind: "inspectTrim"; reservationId: string; control: string }>
   | Readonly<{ kind: "inspectRenewal"; reservationId: string; control: string }>
   | Readonly<{ kind: "openPublisher"; reservationId: string; control: string; publisher: PublisherIdentity }>
   | Readonly<{ kind: "terminal"; reservationId: string; control: string; activationStateSha256: string;
@@ -168,6 +169,8 @@ function recoverySlot(fence: number): RecoverySlot {
 }
 
 type SourceChangeResult = Readonly<{ kind: "confirmed"; control: string }>;
+export type ActiveRetentionInspection = Readonly<{ kind: "interrupted"; control: string; operation: string; intentSha256: string;
+  sequence: number; physical: "pre" | "post"; confirmed: boolean; notBeforeMs: number }> | typeof uncertain;
 export type ActiveRetentionResult = Readonly<{ kind: "reclaimed"; projection: string }> | Readonly<{ kind: "deferred" }> | typeof uncertain;
 type OutcomeHistoryWork = Readonly<{ kind: "publish" | "clean"; delivery: DeliveryLocator }>;
 type OutcomeHistorySync = "published" | "deferred" | "uncertain" | "conflict" | "ineligible";
@@ -242,6 +245,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   compactOutcomeHistory(source: SourceBinding): Promise<"compacted" | "deferred" | "uncertain">;
   trimSealedOutcome(source: SourceBinding): Promise<"trimmed" | "retained" | "deferred" | "uncertain">;
   reclaimActiveOutcome(source: SourceBinding, deadline: number): Promise<ActiveRetentionResult>;
+  inspectInterruptedRetention(source: SourceBinding): Promise<ActiveRetentionInspection>;
   bootstrap(source: SourceBinding, checkpoint: Checkpoint): Promise<TransitionResult<ActivationState>>;
   reaffirmDurability(owner: OwnerFence, expected: ActivationRevision, target: ActivationTarget):
     Promise<TransitionResult<DurabilityConfirmation<ActivationTarget>>>;
@@ -327,7 +331,7 @@ export type IsolatedOwnershipOptions = Readonly<{
   journalDirectory: string;
   /** An independent fixture owner verifies enrollment, storage history and old-writer isolation on restart. */
   authorize: (identity: ContinuityIdentity, signal?: AbortSignal, source?: SourceBinding,
-    purpose?: "renew" | "recoverRenewal" | "reaffirmRenewal" | "activeTrim" | "recoverTrim" | "compact" | "report") => Promise<RunnerApproval | null>;
+    purpose?: "renew" | "recoverRenewal" | "reaffirmRenewal" | "activeTrim" | "recoverTrim" | "inspectTrim" | "compact" | "report") => Promise<RunnerApproval | null>;
   /** Optional cancellation of authority construction; never grants any permission. */
   signal?: AbortSignal;
 }>;
@@ -446,7 +450,8 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
           (sessionMode === "control" && approved?.kind === "retire") ||
           (sessionMode === "outcomeControl" && (approved?.kind === "grant" || approved?.kind === "renew" || approved?.kind === "recoverRenewal" || approved?.kind === "openPublisher" ||
             approved?.kind === "pause" || approved?.kind === "terminal" || approved?.kind === "retire")) ||
-          (sessionMode === "recovery" && ((approved?.kind === "inspect" && !approved.recovery) || approved?.kind === "inspectRenewal")) ||
+          (sessionMode === "recovery" && ((approved?.kind === "inspect" && !approved.recovery) || approved?.kind === "inspectRenewal" ||
+            (scope.admission.profile === "continuous_v1" && approved?.kind === "inspectTrim"))) ||
           (sessionMode === "outcomeExecution" && approved?.kind === "reader") ||
           (sessionMode === "outcomeAck" && approved?.kind === "inspect" && approved.recovery && !approved.recovery.reclaim) ||
           (sessionMode === "outcomeRetention" && ((approved?.kind === "inspect" && approved.recovery && !approved.recovery.reclaim) ||
@@ -471,7 +476,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
           (ordered.kind === "initialize" ? ordered.reservationId !== null : !isCanonicalUuid(ordered.reservationId)) ||
           (sessionMode === "normal" && ordered.kind !== "reader") ||
           ((sessionMode === "recovery" || sessionMode === "financialRecovery") && ordered.kind !== "inspect" &&
-            !(sessionMode === "recovery" && ordered.kind === "inspectRenewal" && scope.admission.kind === "ordered_synthetic_v2")) ||
+            !(sessionMode === "recovery" && (ordered.kind === "inspectRenewal" || (ordered.kind === "inspectTrim" && scope.admission.profile === "continuous_v1")) && scope.admission.kind === "ordered_synthetic_v2")) ||
           (sessionMode === "initialization" && ordered.kind !== "initialize" &&
             (ordered.kind !== "resumeInitialization" || scope.admission.kind !== "ordered_synthetic_v2")) ||
           (sessionMode === "control" && ordered.kind !== "grant" && ordered.kind !== "pause" && ordered.kind !== "retire" &&
@@ -629,6 +634,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     compactOutcomeHistory: authority.compactOutcomeHistory.bind(authority),
     trimSealedOutcome: authority.trimSealedOutcome.bind(authority),
     reclaimActiveOutcome: authority.reclaimActiveOutcome.bind(authority),
+    inspectInterruptedRetention: authority.inspectInterruptedRetention.bind(authority),
     acquire: authority.acquire.bind(authority),
     renew: authority.renew.bind(authority),
     beginDrain: authority.beginDrain.bind(authority),
@@ -2107,6 +2113,33 @@ class RedisOwnershipAuthority {
     return true;
   }
 
+  /** Read-only diagnosis, never creates a grant or alters Redis/journal evidence. */
+  async inspectInterruptedRetention(source: SourceBinding): Promise<ActiveRetentionInspection> {
+    const scope = this.scope(source);
+    const approval = scope && this.scopes.get(scope.root)?.ordered;
+    if (this.mode !== "recovery" || !scope || !orderedScope(scope) ||
+        scope.admission.profile !== "continuous_v1" || approval?.kind !== "inspectTrim") return uncertain;
+    return this.writer.run<ActiveRetentionInspection>(async () => {
+      const context = await this.outcomeContext(scope, approval.reservationId, true);
+      if (!context || context.source.raw !== approval.control || !context.source.record.retentionBinding) return uncertain;
+      const { snap, ledger, source: control } = context;
+      const head = await this.journal.trimHead(scope, true);
+      const stored = head.pending ?? (!head.released ? head.head : null);
+      const intent = stored?.reclamation && readActiveRetentionIntent(Buffer.from(stored.reclamation, "base64"), control.record.retentionBinding!);
+      if (!stored || !intent || intent.control !== control.raw || intent.bootstrap !== sha256(snap.prior.fields![1])) return uncertain;
+      const inventory = await this.writer.readActiveRetention(control.keys, scope.quotaBytes, control.raw, retentionProjections(intent));
+      if (!inventory || inventoryDigest(inventory.disposed, inventory.rows) !== (inventory.phase === "pre" ? intent.preInventory : intent.postInventory)) return uncertain;
+      const state = snap.prior.fields![2].toString("utf8"), digest = sha256(snap.prior.fields![6]);
+      if (!((digest === intent.oldLedger && (state === intent.oldState || state === intent.preparedState)) ||
+          (digest === intent.newLedger && (state === intent.appliedState || state === intent.finalState)))) return uncertain;
+      await this.writer.checkCurrent(scope.root, scope.quotaBytes, snap.prior);
+      if ((await this.sourceControl(scope, approval.reservationId))?.raw !== control.raw) return uncertain;
+      return { kind: "interrupted", control: control.raw, operation: intent.operation,
+        intentSha256: stored.bootstrapSha256, sequence: intent.sequence, physical: inventory.phase,
+        confirmed: !head.pending, notBeforeMs: Math.max(control.record.expiresAtMs, ledger.state.owner?.expiresAtMs ?? 0) };
+    }, uncertain, uncertain, OUTCOME_FOLLOWUP_MS);
+  }
+
   /** F2: actual bounded active reclamation or exact interrupted-operation recovery.
    * The live caller holds both original participant gates throughout this method. */
   async reclaimActiveOutcome(source: SourceBinding, outerDeadline: number): Promise<ActiveRetentionResult> {
@@ -2142,6 +2175,10 @@ class RedisOwnershipAuthority {
       let candidate: Buffer;
       // No new operation is authorized after original participants are gone.
       if (recovering) {
+        if (!stored && finalImage && last && head.head?.bootstrapSha256 === approval.intentSha256 &&
+            last.operation === approval.operation && last.control === control.raw && head.released &&
+            conservativeAuthorityTime(snap.prior, snap.prior) >= Math.max(control.record.expiresAtMs, ledger.state.owner?.expiresAtMs ?? 0) &&
+            await this.confirmedRetention(scope, ledger)) return { kind: "reclaimed", projection: initialProjection };
         if (!stored || stored.bootstrapSha256 !== approval.intentSha256 ||
             conservativeAuthorityTime(snap.prior, snap.prior) < control.record.expiresAtMs ||
             (ledger.state.owner && conservativeAuthorityTime(snap.prior, snap.prior) < ledger.state.owner.expiresAtMs))
@@ -2158,10 +2195,11 @@ class RedisOwnershipAuthority {
             reader.kind !== "known" || reader.attempt.bootstrapSha256 !== sha256(readerEvidence) ||
             grant.kind !== "known" || grant.attempt.bootstrapSha256 !== sha256(Buffer.from(control.raw)) ||
             (control.record.lease && control.record.lease.binding !== leaseBinding(approval.publisher, approval.readerOwner, binding.consumerId)) ||
-            !pendingLease || pendingLease.kind !== "fresh" || ledger.state.owner?.id !== approval.readerOwner ||
+            !pendingLease || pendingLease.kind !== "fresh" || (ledger.state.owner && ledger.state.owner.id !== approval.readerOwner) ||
             conservativeAuthorityTime(snap.prior, snap.prior) >= control.record.expiresAtMs) return uncertain;
       }
       if (stored) {
+        if (!ledger.state.owner) return uncertain;
         const prepared = stored.reclamation && readActiveRetentionIntent(Buffer.from(stored.reclamation, "base64"), retentionBinding);
         if (!prepared || prepared.control !== control.raw || prepared.bootstrap !== sha256(snap.prior.fields![1]) ||
             (recovering && approval.operation !== prepared.operation) ||

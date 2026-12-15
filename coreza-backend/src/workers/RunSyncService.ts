@@ -126,14 +126,22 @@ export class RunSyncService {
     });
   }
 
-  private runProtectedPass(): void {
+  /** Coalesced wake after a confirmed ACK; no additional queue or worker. */
+  requestContinuousPass(source: SourceBinding): void {
+    const root = activationRootKey(source.provenance.activation);
+    const entry = root && this.continuousMaintenance.get(root);
+    if (root && entry && sameSourceBinding(entry.source, source) && entry.live() && this.protectedRoots.includes(root))
+      this.runProtectedPass(root);
+  }
+
+  private runProtectedPass(preferred?: string): void {
     const options = this.protectedOptions;
     if (!options || options.signal?.aborted || this.protectedPasses.size >= MAX_SCOPES) return;
     // Advance before any I/O. One stuck approval can occupy only its own slot.
     for (let i = 0; i < this.protectedRoots.length; i++) {
-      const root = this.protectedRoots[this.protectedCursor % this.protectedRoots.length];
+      const root = preferred ?? this.protectedRoots[this.protectedCursor % this.protectedRoots.length];
       this.protectedCursor = (this.protectedCursor + 1) % this.protectedRoots.length;
-      if (this.protectedPasses.has(root)) continue;
+      if (this.protectedPasses.has(root)) { if (preferred) return; continue; }
       const controller = new AbortController();
       const abort = () => controller.abort();
       options.signal?.addEventListener("abort", abort, { once: true });
@@ -160,26 +168,41 @@ export class RunSyncService {
     signal.addEventListener("abort", closeAuthority, { once: true });
     try {
       const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
-      const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
       signal.throwIfAborted();
       const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
       signal.throwIfAborted();
       const scope = journal.scopeByRoot(root);
       if (scope?.admission?.kind !== "ordered_synthetic_v2" || (await journal.status(scope, "source")).kind !== "known") return;
       const source = scope.evidence.source;
-      const open = (config: IsolatedOwnershipOptions, session: "outcomeReporting" | "outcomeRetention") =>
+      const open = (config: IsolatedOwnershipOptions, session: "outcomeReporting" | "outcomeRetention", recover = false) =>
         openIsolatedRedisOwnershipAuthority({
           ...config,
           signal: config.signal ? AbortSignal.any([signal, config.signal]) : signal,
           authorize: async (identity, openingSignal) => {
             openingSignal?.throwIfAborted();
             const approval = await config.authorize(identity, openingSignal, copySourceBinding(source),
-              session === "outcomeRetention" ? "compact" : "report");
+              recover ? "recoverTrim" : session === "outcomeRetention" ? "compact" : "report");
             if (openingSignal?.aborted || approval?.session !== session) return null;
             const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
-            return binding ? { ...approval, scopes: [binding] } : null;
+            return binding && (!recover || binding.ordered?.kind === "recoverTrim") ? { ...approval, scopes: [binding] } : null;
           },
         });
+      // An interrupted maintenance intent blocks reporting as well as admission.
+      // Discover it before attempting the ordinary reporting snapshot. Recovery
+      // still requires an exact independent approval and expired participants.
+      if (scope.admission.profile === "continuous_v1") {
+        const head = await journal.trimHead(scope);
+        if (head.pending || !head.released) {
+          const coordinator = this.continuousMaintenance.get(root);
+          if (coordinator?.live() || !retention || retention.signal?.aborted) return;
+          this.continuousMaintenance.delete(root);
+          authority = await open(retention, "outcomeRetention", true);
+          signal.throwIfAborted();
+          const result = await authority.reclaimActiveOutcome(source, performance.now() + 15_000);
+          logger.info({ status: result.kind }, "Protected interrupted reclamation pass");
+          return;
+        }
+      }
       authority = await open(options, "outcomeReporting");
       signal.throwIfAborted();
       const results = await this.syncProtectedRuns(authority, signal);

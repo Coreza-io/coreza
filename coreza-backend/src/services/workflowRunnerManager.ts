@@ -6,7 +6,7 @@ import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
 import type { ProducerRenewal, PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
-import type { Checkpoint, SourceBinding } from "../live/eventLedger";
+import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
 export class WorkflowRunnerManager {
@@ -55,7 +55,7 @@ export class WorkflowRunnerManager {
     reader: IsolatedRedisOwnershipAuthority, publisher: {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
     }) {
-    publisher.startRenewal(async (opening, current, publisherSignal) => {
+    publisher.startRenewal((opening, current, publisherSignal) => reader.withOutcomeMaintenance(source, async () => {
       const signal = options.signal ? AbortSignal.any([publisherSignal, options.signal]) : publisherSignal;
       signal.throwIfAborted();
       const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
@@ -84,11 +84,38 @@ export class WorkflowRunnerManager {
         signal.removeEventListener("abort", close);
         close();
       }
-    });
+    }));
   }
 
   async recoverIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
     return authority.recoverOutcome(source);
+  }
+
+  /** Fence the exact drained publisher before asking Redis to seal its source. */
+  async sealDrainedIsolatedSource(options: IsolatedOwnershipOptions, source: SourceBinding,
+    stop: Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: RedisEntryId | null }>) {
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
+    const { isDeepStrictEqual } = await import("node:util");
+    const binding = copySourceBinding(source);
+    const { control, lastEntryId, publisher } = stop;
+    const authority = await openIsolatedRedisOwnershipAuthority({ ...options, authorize: async (identity, signal) => {
+      const approval = await options.authorize(identity, signal, binding);
+      const entry = approval?.scopes[0];
+      const seal = entry?.ordered;
+      return approval?.session === "outcomeControl" && approval.scopes.length === 1 && entry &&
+        sameSourceBinding(entry.source, binding) && seal?.kind === "retire" && seal.control === control &&
+        isDeepStrictEqual(seal.clean, { publisher, lastEntryId }) ? approval : null;
+    } });
+    const close = () => authority.close();
+    options.signal?.addEventListener("abort", close, { once: true });
+    try {
+      options.signal?.throwIfAborted();
+      return await authority.changeOrderedSource(binding);
+    } finally {
+      options.signal?.removeEventListener("abort", close);
+      close();
+    }
   }
 
   /** Only independently approved, already sealed sources can release the active SQL link. */

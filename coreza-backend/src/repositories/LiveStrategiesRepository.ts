@@ -41,7 +41,7 @@ export class LiveStrategiesRepository {
     const args = protectedHistoryClaimArguments(scope.evidence.source);
     const evidence = Buffer.from(JSON.stringify(args));
     try {
-      const readiness = await supabase.rpc("protected_live_history_ready").abortSignal(AbortSignal.timeout(5_000));
+      const readiness = await supabase.rpc("protected_live_retirement_ready").abortSignal(AbortSignal.timeout(5_000));
       if (readiness.error || readiness.data !== true) return "ineligible";
       const current = await journal.status(scope, "reporting");
       const attempt = current.kind === "fresh" ? await journal.reserve(scope, evidence, "reporting") : current.attempt;
@@ -53,7 +53,10 @@ export class LiveStrategiesRepository {
           return result.error ? null : result.data;
         } catch { return null; }
       };
-      const reply = current.kind === "fresh" ? await claim(false) ?? await claim(true) : await claim(true);
+      let reply = await claim(true);
+      // Only an unfinished exact enrollment can retry after authoritative absence.
+      // A confirmed claim that disappeared is a continuity failure.
+      if (reply === "absent" && current.kind !== "known") reply = await claim(false) ?? await claim(true);
       if (reply === "conflict") return "conflict";
       if (reply === "ineligible") return "ineligible";
       if (reply !== "claimed" && reply !== "verified") return "unconfirmed";

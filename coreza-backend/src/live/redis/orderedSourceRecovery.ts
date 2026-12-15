@@ -2,6 +2,7 @@ import { CONTROL_BYTES, MAX_BYTES, MAX_RENEWALS, controlProof, coverageProof, or
   type OrderedEnrollment, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { compareRedisEntryIds, hasExactFields, parseRedisEntryId } from "../eventIdentity";
 import type { ActivationState, RedisEntryId, SourceRetention } from "../eventLedger";
+import { OUTCOME_STATE_LIMIT } from "./outcomeLedger";
 import type { RegisteredScope } from "./isolatedOwnershipJournal";
 
 export type OrderedScope = RegisteredScope & { admission: OrderedEnrollment };
@@ -57,7 +58,7 @@ export function decodeControl(raw: string, base: SourceControl): SourceControl |
     const initial = (lifecycle === "reserved" && revision === "1") || (lifecycle === "ready" && revision === "2");
     const granted = lifecycle === "publishing" && revision === "3" && producerFence === "1" && expiresAtMs > 0 && gap === null;
     const stopped = (lifecycle === "paused" && revision === "4" && producerFence === "1" && gap !== null) ||
-      (lifecycle === "retired" && ((revision === "5" && producerFence === "1" && gap !== null) ||
+      (lifecycle === "retired" && ((revision === "5" && producerFence === "1" && (gap !== null || base.version === 2)) ||
        ((revision === "2" || revision === "3") && producerFence === "0" && gap === null)));
     if (!(initial && producerFence === "0" && expiresAtMs === 0 && gap === null) && !granted &&
         !(stopped && expiresAtMs === 0)) return null;
@@ -113,12 +114,12 @@ return redis.call('GET', KEYS[3])
 `;
 
 const sourceRoot = `
-local function bootstrapMatches(allowLedger, extraProof)
+local function bootstrapMatches(allowLedger, extraProof, renewing)
   if not (redis.call('TYPE', KEYS[1]).ok == 'hash' and redis.call('PTTL', KEYS[1]) == -1
     and redis.call('HSTRLEN', KEYS[1], 'bootstrap') == #ARGV[3]
     and redis.call('HMGET', KEYS[1], 'bootstrap')[1] == ARGV[3]
-    and redis.call('HSTRLEN', KEYS[1], 'state') == #ARGV[4]
-    and redis.call('HMGET', KEYS[1], 'state')[1] == ARGV[4]) then return false end
+    and (renewing or (redis.call('HSTRLEN', KEYS[1], 'state') == #ARGV[4]
+      and redis.call('HMGET', KEYS[1], 'state')[1] == ARGV[4]))) then return false end
   local schema = redis.call('HMGET', KEYS[1], 'schema')[1]
   if schema ~= '4' then return #ARGV == 4 and (schema == '1' or schema == '2' or schema == '3') end
   local fields = {'schema', 'bootstrap', 'state', 'reaffirm', 'clockMs', 'usedBytes', 'ledger'}
@@ -126,7 +127,22 @@ local function bootstrapMatches(allowLedger, extraProof)
   local ttl = redis.call('HPTTL', KEYS[1], 'FIELDS', #fields, unpack(fields))
   if #ttl ~= #fields then return false end
   for i, value in ipairs(ttl) do
-    if value ~= -1 or redis.call('HSTRLEN', KEYS[1], fields[i]) ~= #ARGV[4+i] then return false end
+    local length = redis.call('HSTRLEN', KEYS[1], fields[i])
+    if value ~= -1 or length < 1 then return false end
+    if renewing then
+      if i == 3 and length > ${OUTCOME_STATE_LIMIT} then return false end
+    elseif length ~= #ARGV[4+i] then return false end
+  end
+  if renewing then
+    local root = redis.call('HMGET', KEYS[1], 'state', 'reaffirm')
+    if root[2] ~= ARGV[8] then return false end
+    local current = cjson.decode(root[1])
+    local prior = cjson.decode(ARGV[4])
+    if current.trim or (current.block and current.block ~= cjson.null) or current.checkpoint ~= prior.checkpoint then return false end
+    local owner, previous = current.owner, prior.owner
+    if owner == nil or owner == cjson.null then return previous == nil or previous == cjson.null end
+    return previous ~= nil and previous ~= cjson.null and owner.id == previous.id and
+      owner.fence == previous.fence and owner.expiresAtMs == previous.expiresAtMs
   end
   local row = redis.call('HMGET', KEYS[1], unpack(fields))
   for i, value in ipairs(row) do if value ~= ARGV[4+i] then return false end end
@@ -170,8 +186,9 @@ local function inventory(control, state, renewing)
 end
 `;
 const inventoryProof = sourceInventory + `
-  if ARGV[5] ~= '4' or not bootstrapMatches(true, true) then return 'conflict' end
-  local proof = inventory(ARGV[1], cjson.decode(ARGV[4]), ARGV[1] ~= ARGV[2])
+  local renewing = ARGV[1] ~= ARGV[2]
+  if ARGV[5] ~= '4' or not bootstrapMatches(true, true, renewing) then return 'conflict' end
+  local proof = inventory(ARGV[1], cjson.decode(ARGV[4]), renewing)
   if not proof or #ARGV ~= 13 + #proof then return 'conflict' end
   for i, value in ipairs(proof) do if value ~= ARGV[13+i] then return 'conflict' end end
   if not withinSourceDeadline() then return 'conflict' end
@@ -197,9 +214,12 @@ export const sourceScripts = {
   ready: controlProof + coverageProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local prior = cjson.decode(ARGV[1])
-    if prior.lifecycle ~= 'reserved' or prior.stream ~= KEYS[2] then return 'conflict' end
+    if (prior.lifecycle ~= 'reserved' and not (prior.version == 2 and prior.lifecycle == 'ready' and ARGV[1] == ARGV[2]))
+      or prior.stream ~= KEYS[2] then return 'conflict' end
     local rows = sourceCoverage(KEYS[2], prior)
-    if not rows or #rows ~= 0 or not withinSourceDeadline() then return 'conflict' end
+    if not rows or #rows ~= 0 or
+      (prior.version == 2 and #redis.call('XINFO', 'CONSUMERS', KEYS[2], prior.group) ~= 0) or
+      not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   grant: controlProof + coverageProof + sourceRoot + `
@@ -248,14 +268,22 @@ export const sourceScripts = {
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   sealOutcome: controlProof + coverageProof + sourceRoot + `
-    if #ARGV ~= 13 or not bootstrapMatches(true) or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
+    if not bootstrapMatches(true, true) or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local prior, next = cjson.decode(ARGV[1]), cjson.decode(ARGV[2])
     local state = cjson.decode(ARGV[4])
     if prior.version ~= 2 or prior.stream ~= KEYS[2] or prior.producerFence ~= '1' or
       (prior.lifecycle ~= 'publishing' and prior.lifecycle ~= 'paused') or
-      next.lifecycle ~= 'retired' or next.revision ~= '5' or next.expiresAtMs ~= 0 or not sourceCoverage(KEYS[2], prior) then
-      return 'conflict'
-    end
+      next.lifecycle ~= 'retired' or next.revision ~= '5' or next.expiresAtMs ~= 0 then return 'conflict' end
+    local rows, pending, disposed = sourceCoverage(KEYS[2], prior)
+    if not rows then return 'conflict' end
+    if next.gap == cjson.null then
+      if prior.lifecycle ~= 'publishing' or prior.gap ~= cjson.null or
+        (state.block and state.block ~= cjson.null) or state.trim or #pending ~= 0 or #rows ~= disposed or
+        #ARGV ~= 13 + disposed * 2 then return 'conflict' end
+      for i, row in ipairs(rows) do
+        if row[1] ~= ARGV[12+2*i] or orderedRaw(row[2]) ~= ARGV[13+2*i] then return 'conflict' end
+      end
+    elseif #ARGV ~= 13 then return 'conflict' end
     local now = sourceTime()
     if prior.expiresAtMs > now or (state.owner and state.owner ~= cjson.null and state.owner.expiresAtMs > now) or
       not withinSourceDeadline() then return 'conflict' end

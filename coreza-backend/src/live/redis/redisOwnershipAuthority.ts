@@ -70,6 +70,7 @@ type Snapshot = {
 type Change<T> = { state: ActivationState; value: () => T; marker?: string; block?: PersistedRecoveryBlock };
 type OrderedApproval =
   | Readonly<{ kind: "initialize"; reservationId: null }>
+  | Readonly<{ kind: "resumeInitialization"; reservationId: string }>
   | Readonly<{ kind: "reader"; reservationId: string; control: string; publisher: PublisherIdentity;
       continuity: () => PublisherIdentity | null }>
   | Readonly<{ kind: "inspect"; reservationId: string;
@@ -79,7 +80,9 @@ type OrderedApproval =
   | Readonly<{ kind: "openPublisher"; reservationId: string; control: string; publisher: PublisherIdentity }>
   | Readonly<{ kind: "terminal"; reservationId: string; control: string; activationStateSha256: string;
       disposition: "cancelled" | "failed" }>
-  | Readonly<{ kind: "grant" | "retire"; reservationId: string; control: string; activationRevision: ActivationRevision }>
+  | Readonly<{ kind: "grant"; reservationId: string; control: string; activationRevision: ActivationRevision }>
+  | Readonly<{ kind: "retire"; reservationId: string; control: string; activationRevision: ActivationRevision;
+      clean?: Readonly<{ publisher: PublisherIdentity; lastEntryId: RedisEntryId | null }> }>
   | Readonly<{ kind: "pause"; reservationId: string; control: string; activationRevision: ActivationRevision;
       evidence: Readonly<{ reason: SourceGap; entryId: string | null; publisher?: PublisherIdentity; openingControl?: string }> }>;
 type RunnerBinding = Readonly<{ scope: RegisteredScope; consumerId: string; admission: boolean; ordered?: OrderedApproval;
@@ -215,6 +218,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   stepOrderedSource(owner: OwnerFence, revision: ActivationRevision): Promise<OrderedStepResult>;
   inspectOrderedSource(source: SourceBinding): Promise<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain>;
   executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>>;
+  withOutcomeMaintenance(source: SourceBinding, work: () => Promise<string | null>): Promise<string | null>;
   recoverOutcome(source: SourceBinding): Promise<OutcomeRecovery>;
   confirmTerminal(source: SourceBinding): Promise<Readonly<{ digest: string; status: "failed" | "cancelled" }> | null>;
   readReportableDelivery(delivery: DeliveryLocator): Promise<Extract<DeliveryRecord, { kind: "committed" }> | null>;
@@ -422,7 +426,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
       sessionMode === "outcomeReporting" || sessionMode === "outcomeRetention";
     if (outcomeSession && scope.admission?.kind !== "ordered_synthetic_v2") throw new Error("Protected outcome scope required");
     if (scope.admission?.kind === "ordered_synthetic_v2" &&
-        (approval.financial || !((sessionMode === "initialization" && approved?.kind === "initialize") ||
+        (approval.financial || !((sessionMode === "initialization" && (approved?.kind === "initialize" || approved?.kind === "resumeInitialization")) ||
           (sessionMode === "control" && approved?.kind === "retire") ||
           (sessionMode === "outcomeControl" && (approved?.kind === "grant" || approved?.kind === "renew" || approved?.kind === "openPublisher" ||
             approved?.kind === "pause" || approved?.kind === "terminal" || approved?.kind === "retire")) ||
@@ -438,6 +442,9 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     const ordered = approved && (approved.kind === "openPublisher" || approved.kind === "renew" || approved.kind === "reader"
       ? { ...approved, publisher: snapshotPublisher(approved.publisher) }
       : approved.kind === "inspect" ? { ...approved, recovery: approved.recovery && { ...approved.recovery } }
+      : approved.kind === "retire" && approved.clean ? { ...approved, clean: {
+        ...approved.clean, publisher: snapshotPublisher(approved.clean.publisher),
+      } }
       : approved.kind === "pause" ? { ...approved, evidence: { ...approved.evidence,
         publisher: approved.evidence.publisher && snapshotPublisher(approved.evidence.publisher) } } : { ...approved });
     let producerExpiresAtMs: number | undefined;
@@ -446,7 +453,8 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
           (ordered.kind === "initialize" ? ordered.reservationId !== null : !isCanonicalUuid(ordered.reservationId)) ||
           (sessionMode === "normal" && ordered.kind !== "reader") ||
           ((sessionMode === "recovery" || sessionMode === "financialRecovery") && ordered.kind !== "inspect") ||
-          (sessionMode === "initialization" && ordered.kind !== "initialize") ||
+          (sessionMode === "initialization" && ordered.kind !== "initialize" &&
+            (ordered.kind !== "resumeInitialization" || scope.admission.kind !== "ordered_synthetic_v2")) ||
           (sessionMode === "control" && ordered.kind !== "grant" && ordered.kind !== "pause" && ordered.kind !== "retire" &&
            ordered.kind !== "openPublisher")) {
         throw new Error("Independent ordered source approval required");
@@ -517,7 +525,8 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     const recorded = await journal.status(scope, "source");
     if (ordered.kind === "initialize" ? recorded.kind !== "fresh" || bindings[0].journal !== "fresh" :
         recorded.kind === "fresh" || recorded.attempt.id !== ordered.reservationId ||
-        (ordered.kind !== "inspect" && ordered.kind !== "retire" && recorded.kind !== "known")) throw new Error("Ordered source journal evidence mismatch");
+        (ordered.kind !== "inspect" && ordered.kind !== "retire" && ordered.kind !== "resumeInitialization" &&
+          recorded.kind !== "known")) throw new Error("Ordered source journal evidence mismatch");
     if ("control" in ordered) {
       const base = controlRecord(scope, manifestSha256, ordered.reservationId);
       if (!decodeControl(ordered.control, base)) throw new Error("Invalid approved source control");
@@ -586,6 +595,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     stepOrderedSource: authority.stepOrderedSource.bind(authority),
     inspectOrderedSource: authority.inspectOrderedSource.bind(authority),
     executeOutcomeEvent: authority.executeOutcomeEvent.bind(authority),
+    withOutcomeMaintenance: authority.withOutcomeMaintenance.bind(authority),
     recoverOutcome: authority.recoverOutcome.bind(authority),
     confirmTerminal: authority.confirmTerminal.bind(authority),
     readReportableDelivery: authority.readReportableDelivery.bind(authority),
@@ -608,6 +618,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
 
 class RedisOwnershipAuthority {
   private workflow: ProtectedOutcomeWorkflow | undefined;
+  private outcomeBusy = false;
   private liveVariables?: { checkpoint: Sha256Digest; restore: NonNullable<Parameters<typeof runOutcomeWorkflow>[3]> };
 
   async approveOutcomeGraph(source: SourceBinding): Promise<void> {
@@ -1567,7 +1578,7 @@ class RedisOwnershipAuthority {
     }, rejected(), uncertain);
   }
 
-  private async writeBootstrap(scope: RegisteredScope, record: Buffer, state: Buffer, initial: ActivationState, deadline = Infinity):
+  private async writeBootstrap(scope: RegisteredScope, record: Buffer, state: Buffer, initial: ActivationState):
     Promise<TransitionResult<ActivationState>> {
     await this.writer.checkPermissions(scope.root);
     let attempt;
@@ -1578,14 +1589,9 @@ class RedisOwnershipAuthority {
     }
     if (!attempt) return rejected("revision_conflict");
     // Take a fresh sample after the journal's fsync. The Lua script still requires atomic absence.
-    let current;
-    if (scope.admission?.kind === "ordered_synthetic_v2") {
-      current = await this.writer.bootstrapOutcome(scope.root, scope.quotaBytes, record, deadline);
-    } else {
-      const reserved = await this.writer.read(scope.root, scope.quotaBytes);
-      if (reserved.fields) throw new OwnershipUncertain("journal");
-      current = await this.writer.mutate("bootstrap", scope.root, scope.quotaBytes, reserved, record, state, "-", this.ownerId);
-    }
+    const reserved = await this.writer.read(scope.root, scope.quotaBytes);
+    if (reserved.fields) throw new OwnershipUncertain("journal");
+    const current = await this.writer.mutate("bootstrap", scope.root, scope.quotaBytes, reserved, record, state, "-", this.ownerId);
     if (typeof current === "string") throw new OwnershipUncertain("journal");
     try {
       await this.journal.confirm(scope, attempt);
@@ -1639,16 +1645,24 @@ class RedisOwnershipAuthority {
   async initializeOutcomeRuntime(source: SourceBinding, checkpoint: Checkpoint):
     Promise<SourceChangeResult | Rejection | typeof uncertain> {
     const scope = this.scope(source);
-    if (this.mode !== "initialization" || scope?.admission?.kind !== "ordered_synthetic_v2") return rejected();
+    if (this.mode !== "initialization" || !scope || !orderedScope(scope) ||
+        scope.admission.kind !== "ordered_synthetic_v2") return rejected();
     const exact = readInlineCheckpoint(checkpoint);
     const proposal = exact && prepareActivationBootstrap({ kind: "new_scope", ...scope.evidence }, exact);
     const bootstrap = proposal && decodeActivationBootstrap(scope.evidence, proposal.record);
-    if (!exact || !bootstrap || !supportsOutcomeBootstrap(bootstrap)) return rejected();
+    if (!exact || !proposal || !bootstrap || !supportsOutcomeBootstrap(bootstrap) ||
+        !fitsOutcomeBootstrapQuota(scope.root, scope.quotaBytes, proposal.record.length)) return rejected();
     try {
       const { LiveStrategiesRepository } = await import("../../repositories/LiveStrategiesRepository");
       const trustedSource = scope.evidence.source;
       const graph = await LiveStrategiesRepository.readOutcomeGraph(trustedSource, false);
       if (!graph || ((graph.nodes.length || graph.edges.length || graph.nodeClusters.length) && !prepareOutcomeWorkflow(graph))) return rejected();
+      const intent = await this.journal.status(scope, "source");
+      if (intent.kind === "fresh" &&
+          (await this.writer.readSource("absent", this.orderedKeys(scope)) !== 0 || (await this.journal.status(scope)).kind !== "fresh"))
+        return rejected("revision_conflict");
+      const enrollment = intent.kind === "fresh" ? await this.journal.reserve(scope, proposal.record, "source") : intent.attempt;
+      if (!enrollment || enrollment.bootstrapSha256 !== sha256(proposal.record)) return uncertain;
       const reporting = await LiveStrategiesRepository.claimProtected(this.journal, trustedSource);
       if (reporting !== "confirmed") return reporting === "unconfirmed" ? uncertain : rejected();
       return this.initializeOrderedSource(trustedSource, exact);
@@ -1671,27 +1685,24 @@ class RedisOwnershipAuthority {
       : fitsBootstrapQuota(scope.root, scope.quotaBytes, proposed.record, state))) {
       return rejected();
     }
+    if (outcome) return this.resumeOutcomeSource(scope, proposed.record);
     const keys = this.orderedKeys(scope);
-    return this.writer.run<SourceChangeResult | Rejection | typeof uncertain>(async (deadline) => {
+    return this.writer.run<SourceChangeResult | Rejection | typeof uncertain>(async () => {
       await this.writer.verify();
       if (await this.writer.readSource("absent", keys) !== 0 || (await this.journal.status(scope)).kind !== "fresh") {
         return rejected("revision_conflict");
       }
-      if (outcome && !await this.hasOutcomeReportingClaim(scope)) return rejected();
       const attempt = await this.journal.reserve(scope, proposed.record, "source");
       if (!attempt) return rejected("revision_conflict");
-      const written = await this.writeBootstrap(scope, proposed.record, state, bootstrap.state, deadline);
+      const written = await this.writeBootstrap(scope, proposed.record, state, bootstrap.state);
       if (written.kind !== "applied") throw new OwnershipUncertain("journal");
-      const prior = outcome ? (await this.snapshot(scope))?.prior : undefined;
-      if (outcome && !prior) throw new OwnershipUncertain("snapshot");
       const record = controlRecord(scope, this.journal.manifestSha256, attempt.id);
       const reserved = JSON.stringify(record);
       const ready = JSON.stringify({ ...record, revision: "2", lifecycle: "ready" });
       for (const [operation, expected, next] of [
         ["reserve", "", reserved], ["initialize", reserved, ""], ["ready", reserved, ready],
       ] as const) {
-        if (!await this.writer.changeSource(operation, keys, expected, next, record.group, proposed.record, state,
-          prior && { prior, quota: scope.quotaBytes, deadline })) {
+        if (!await this.writer.changeSource(operation, keys, expected, next, record.group, proposed.record, state)) {
           throw new OwnershipUncertain("journal");
         }
       }
@@ -1700,6 +1711,56 @@ class RedisOwnershipAuthority {
       if (final?.state.revision !== "1" || (await this.sourceControl(scope, attempt.id))?.raw !== ready) {
         throw new OwnershipUncertain("revalidation");
       }
+      return { kind: "confirmed", control: ready };
+    }, rejected(), uncertain, 30_000);
+  }
+
+  private async resumeOutcomeSource(scope: OrderedScope, bootstrap: Buffer) {
+    const keys = this.orderedKeys(scope);
+    const state = Buffer.from(EMPTY_OUTCOME_STATE);
+    const approval = this.scopes.get(scope.root)?.ordered;
+    return this.writer.run<SourceChangeResult | Rejection | typeof uncertain>(async deadline => {
+      if (!await this.hasOutcomeReportingClaim(scope)) return rejected();
+      const source = await this.journal.status(scope, "source");
+      if (source.kind === "fresh" || source.attempt.bootstrapSha256 !== sha256(bootstrap) ||
+          (approval?.kind === "resumeInitialization" && approval.reservationId !== source.attempt.id)) return rejected();
+      for (const slot of ["producer", "publisher", "reader", "terminal"] as const) {
+        if ((await this.journal.status(scope, slot)).kind !== "fresh") return rejected();
+      }
+      const record = controlRecord(scope, this.journal.manifestSha256, source.attempt.id);
+      const reserved = JSON.stringify(record);
+      const ready = JSON.stringify({ ...record, revision: "2", lifecycle: "ready" });
+      const before = await this.sourceControl(scope, source.attempt.id);
+      if (before && before.raw !== reserved && before.raw !== ready) return rejected("revision_conflict");
+      const root = await this.journal.status(scope);
+      const initial = await this.writer.read(scope.root, scope.quotaBytes, false, undefined, true);
+      const keyCount = await this.writer.readSource("absent", keys);
+      if ((root.kind === "fresh" && (initial.fields || keyCount !== 0)) ||
+          (root.kind !== "fresh" && root.attempt.bootstrapSha256 !== sha256(bootstrap)) ||
+          (!initial.fields && (root.kind === "known" || keyCount !== 0)) ||
+          (source.kind === "known" && before?.raw !== ready) ||
+          (initial.fields && (!initial.fields[1].equals(bootstrap) || !initial.fields[2].equals(state) ||
+            !initial.fields[6].equals(Buffer.from("[]"))))) return rejected("revision_conflict");
+      let prior = initial;
+      if (root.kind !== "known") {
+        const attempt = root.kind === "fresh" ? await this.journal.reserve(scope, bootstrap) : root.attempt;
+        if (!attempt) return rejected("revision_conflict");
+        const confirmed = await this.writer.bootstrapOutcome(scope.root, scope.quotaBytes, bootstrap, deadline, !!initial.fields);
+        if (typeof confirmed === "string") throw new OwnershipUncertain("journal");
+        await this.journal.confirm(scope, attempt);
+        prior = confirmed;
+      }
+      const exactRoot = { prior, quota: scope.quotaBytes, deadline };
+      const change = (operation: "reserve" | "initialize" | "ready", expected: string, next: string) =>
+        this.writer.changeSource(operation, keys, expected, next, record.group, bootstrap, state, exactRoot);
+      if (!before && !await change("reserve", "", reserved)) throw new OwnershipUncertain("mutation");
+      const current = before?.raw ?? reserved;
+      // Only create the group when the stream itself is absent. A retained group
+      // is accepted by the exact empty coverage check in the ready transition.
+      if (current === reserved && await this.writer.readSource("absent", keys) === 2 &&
+          !await change("initialize", reserved, "")) throw new OwnershipUncertain("mutation");
+      if (!await change("ready", current, ready)) throw new OwnershipUncertain("mutation");
+      if (source.kind !== "known") await this.journal.confirm(scope, source.attempt, "source");
       return { kind: "confirmed", control: ready };
     }, rejected(), uncertain, 30_000);
   }
@@ -1750,8 +1811,7 @@ class RedisOwnershipAuthority {
     const live = () => isDeepStrictEqual(continuity(), { ...publisher, control });
     return this.writer.run<SourceChangeResult | Rejection | typeof uncertain>(async deadline => {
       const context = await this.outcomeContext(scope, approval.reservationId);
-      if (!context || context.source.raw !== control || context.snap.state.revision !== approval.activationRevision ||
-          !live()) return rejected("revision_conflict");
+      if (!context || context.source.raw !== control || !live()) return rejected("revision_conflict");
       const { snap, ledger, source: { keys, record } } = context;
       const binding = leaseBinding(publisher, readerOwner, consumer);
       const revision = (record.lease?.revision ?? 0) + 1;
@@ -1822,10 +1882,26 @@ class RedisOwnershipAuthority {
       const { lifecycle } = record;
       const sealOutcome = op === "retire" && scope.admission.kind === "ordered_synthetic_v2" &&
         (lifecycle === "publishing" || lifecycle === "paused");
+      const clean = approval.kind === "retire" ? approval.clean : undefined;
+      let coverage: Buffer[] | undefined;
+      if (clean) {
+        const ledger = snap.outcome;
+        if (!sealOutcome || lifecycle !== "publishing" || !ledger || ledger.state.block || ledger.state.trim ||
+            ledger.deliveries.some(delivery => delivery.kind !== "committed" || !delivery.receipt)) return rejected();
+        const opening = await this.journal.status(scope, "publisher");
+        const grant = await this.journal.status(scope, leaseSlot(record));
+        if (opening.kind !== "known" || opening.attempt.bootstrapSha256 !== sha256(publisherEvidence(clean.publisher)) ||
+            grant.kind !== "known" || grant.attempt.bootstrapSha256 !== sha256(Buffer.from(raw))) return rejected();
+        const disposed = outcomeDisposed(ledger);
+        if ((disposed.at(-1)?.entry ?? null) !== clean.lastEntryId) return rejected();
+        coverage = disposed.flatMap(item => [Buffer.from(item.entry), Buffer.from(item.raw, "base64")]);
+      }
       let next: SourceControl;
       if (sealOutcome) {
         next = { ...record, revision: "5", lifecycle: "retired", expiresAtMs: 0,
-          gap: record.gap ?? { reason: "uncertain", recordedAtMs: snap.prior.now, entryId: snap.state.oldestUnresolved?.entryId ?? null } };
+          gap: clean ? null : record.gap ?? {
+            reason: "uncertain", recordedAtMs: snap.prior.now, entryId: snap.state.oldestUnresolved?.entryId ?? null,
+          } };
       } else if (op === "grant" && lifecycle === "ready" && snap.state.lifecycle === "ready") {
         next = { ...record, revision: "3", lifecycle: "publishing", producerFence: "1", expiresAtMs: snap.prior.now + LEASE_MS };
       } else if (op === "pause" && lifecycle === "publishing") {
@@ -1852,7 +1928,7 @@ class RedisOwnershipAuthority {
       if (op === "grant" && !attempt) return rejected("revision_conflict");
       const fields = snap.prior.fields!;
       if (!await this.writer.changeSource(sealOutcome ? "sealOutcome" : op, keys, raw, bytes, record.group, fields[1], fields[2],
-        fields.length === 7 ? { prior: snap.prior, quota: scope.quotaBytes, deadline } : undefined)) {
+        fields.length === 7 ? { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage } : undefined)) {
         if (attempt) throw new OwnershipUncertain("journal");
         return rejected("revision_conflict");
       }
@@ -1923,7 +1999,27 @@ class RedisOwnershipAuthority {
     return { ...opening, control: raw, publisher: snapshotPublisher({ ...opening.publisher, control: raw }) };
   }
 
+  async withOutcomeMaintenance(source: SourceBinding, work: () => Promise<string | null>): Promise<string | null> {
+    if (this.mode !== "outcomeExecution" || !this.scope(source) || this.status !== "ready" || this.outcomeBusy) return null;
+    this.outcomeBusy = true;
+    try {
+      return await work();
+    } finally {
+      this.outcomeBusy = false;
+    }
+  }
+
   async executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>> {
+    if (this.outcomeBusy) return rejected();
+    this.outcomeBusy = true;
+    try {
+      return await this.runOutcomeEvent(source);
+    } finally {
+      this.outcomeBusy = false;
+    }
+  }
+
+  private async runOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>> {
     const started = performance.now();
     const scope = this.scope(source);
     const binding = scope && this.scopes.get(scope.root);

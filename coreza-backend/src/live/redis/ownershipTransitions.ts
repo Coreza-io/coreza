@@ -316,23 +316,6 @@ local function outcomeSize(row)
 end
 `;
 
-/** Schema 4 initialization is isolated from all legacy ownership mutations. */
-export const outcomeBootstrapScript = initialOutcomeRoot + `
-if #KEYS ~= 1 or #ARGV ~= 4 or not positive(ARGV[2], 16, '9007199254740991')
-  or not positive(ARGV[3], 16, '9007199254740991') then return false end
-local now = clock()
-if now < tonumber(ARGV[2]) or now > 9007199254740991 then return false end
-if now >= tonumber(ARGV[3]) or now - tonumber(ARGV[2]) >= ${OWNERSHIP_SAMPLE_MS}
-  or redis.call('EXISTS', key) ~= 0 then return 'rejected' end
-local clockMs = string.format('%.0f', now)
-local row = {'4', ARGV[4], '${EMPTY_OUTCOME_STATE}', '-', clockMs, '0', '${EMPTY_OUTCOME_LEDGER}'}
-local size = outcomeSize(row)
-if not size then return 'rejected' end
-redis.call('HSET', key, 'schema', row[1], 'bootstrap', row[2], 'state', row[3], 'reaffirm', row[4],
-  'clockMs', row[5], 'usedBytes', size, 'ledger', row[7])
-return clockMs
-`;
-
 const loadOutcome = initialOutcomeRoot + `
 local function loadOutcome(now)
 local kind = redis.call('TYPE', key).ok
@@ -350,6 +333,28 @@ if row[1] ~= '4' or row[4] ~= '-'
   or not positive(row[5], 16, '9007199254740991') or tonumber(row[5]) > now or row[6] ~= outcomeSize(row) then return false end
 return row
 end
+`;
+
+/** Schema 4 initialization is isolated from all legacy ownership mutations. */
+export const outcomeBootstrapScript = loadOutcome + `
+if #KEYS ~= 1 or (#ARGV ~= 4 and #ARGV ~= 11) or not positive(ARGV[2], 16, '9007199254740991')
+  or not positive(ARGV[3], 16, '9007199254740991') then return false end
+local now = clock()
+if now < tonumber(ARGV[2]) or now > 9007199254740991 then return false end
+if now >= tonumber(ARGV[3]) or now - tonumber(ARGV[2]) >= ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
+if #ARGV == 11 then
+  local existing = loadOutcome(now)
+  if not existing or existing[2] ~= ARGV[4] or existing[3] ~= '${EMPTY_OUTCOME_STATE}' or
+    existing[7] ~= '${EMPTY_OUTCOME_LEDGER}' then return 'rejected' end
+  for i, value in ipairs(existing) do if value ~= ARGV[4+i] then return 'rejected' end end
+elseif redis.call('EXISTS', key) ~= 0 then return 'rejected' end
+local clockMs = string.format('%.0f', now)
+local row = {'4', ARGV[4], '${EMPTY_OUTCOME_STATE}', '-', clockMs, '0', '${EMPTY_OUTCOME_LEDGER}'}
+local size = outcomeSize(row)
+if not size then return 'rejected' end
+redis.call('HSET', key, 'schema', row[1], 'bootstrap', row[2], 'state', row[3], 'reaffirm', row[4],
+  'clockMs', row[5], 'usedBytes', size, 'ledger', row[7])
+return clockMs
 `;
 
 export const readOutcomeOwnershipScript = loadOutcome + `

@@ -132,6 +132,7 @@ export async function openOrderedSourcePublisher(options: Options) {
   let attempted = false;
   let authorized = false;
   let entryId: RedisEntryId | null = null;
+  let lastConfirmedEntryId: RedisEntryId | null = null;
   let writingSocket: Socket | undefined;
   let storageIdentity: Readonly<{ dev: bigint; ino: bigint }> | undefined;
   let firstClock: PublisherClock | undefined;
@@ -155,13 +156,13 @@ export async function openOrderedSourcePublisher(options: Options) {
     firstClock.now + performance.now() - firstClock.started + CLOCK_TOLERANCE_MS,
     lastClock.now + performance.now() - lastClock.started + CLOCK_TOLERANCE_MS,
   ) < grantExpiry;
-  const pause = (reason: Pause) => {
+  const pause = (reason: Pause, report = true) => {
     if (stopped) return;
     stopped = reason;
     clearTimeout(wake);
     lifetime.abort();
     client.disconnect();
-    if (attempted) {
+    if (attempted && report) {
       try {
         const durableReason = reason === "inactive" || reason === "invalid" ? "uncertain" : reason;
         void Promise.resolve(requestPause(Object.freeze({ reason: durableReason, localReason: reason, publisher: identity, ...(lease && { openingControl: opening.control }), entryId }))).catch(() => {
@@ -326,6 +327,14 @@ export async function openOrderedSourcePublisher(options: Options) {
       return null;
     },
     close() { pause(pending ? "uncertain" : "inactive"); },
+    /** The caller must have fenced upstream input before requesting a clean stop. */
+    stopAtBoundary() {
+      if (sourceVersion !== 2 || !authorized || stopped || pending || renewal ||
+          socketOf(client) !== writingSocket || !withinGrant()) return null;
+      const evidence = Object.freeze({ publisher: opening, control, lastEntryId: lastConfirmedEntryId });
+      pause("inactive", false);
+      return evidence;
+    },
     async append(raw: Uint8Array): Promise<AppendResult> {
       if (stopped) return stopped === "uncertain" ? UNCONFIRMED : { kind: "paused", reason: stopped };
       // No queue: a concurrent attempt can be the first missed source event.
@@ -394,6 +403,7 @@ export async function openOrderedSourcePublisher(options: Options) {
         if (!withinGrant() || stopped || socketOf(client) !== writingSocket || performance.now() >= deadline) {
           throw new Error("Ordered append unconfirmed");
         }
+        lastConfirmedEntryId = entryId;
         return { kind: "appended", id: entryId };
       } catch {
         pause("uncertain");

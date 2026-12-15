@@ -558,20 +558,21 @@ class DurableOwnershipWriter {
     }
   }
 
-  async bootstrapOutcome(root: string, quota: number, bootstrap: Buffer, deadline: number): Promise<MutationReply> {
+  async bootstrapOutcome(root: string, quota: number, bootstrap: Buffer, deadline: number, reaffirm = false): Promise<MutationReply> {
     await this.verify();
     await this.checkPermissions(root);
     await this.permissions([["HPTTL", root, "FIELDS", 1, "ledger"]]);
     const prior = await this.read(root, quota, true, undefined, true);
-    if (prior.fields) return "conflict";
+    if (reaffirm ? !prior.fields : !!prior.fields) return "conflict";
     const cutoff = outcomeWriteCutoff(prior, deadline);
+    const args = [quota, prior.now, cutoff, bootstrap, ...(prior.fields ?? [])];
     if (!Number.isSafeInteger(cutoff) || cutoff <= prior.now || performance.now() >= deadline ||
-        !argumentsFit([root], [quota, prior.now, cutoff, bootstrap]) || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS) {
+        !argumentsFit([root], args) || performance.now() - prior.started >= OWNERSHIP_SAMPLE_MS) {
       return "rejected";
     }
     this.checkSockets();
     const started = performance.now();
-    const reply: unknown = await this.writer.call("EVAL", outcomeBootstrapScript, 1, root, quota, prior.now, cutoff, bootstrap);
+    const reply: unknown = await this.writer.call("EVAL", outcomeBootstrapScript, 1, root, ...args);
     const ended = performance.now();
     this.checkSockets();
     if (reply === "rejected") return reply;
@@ -976,8 +977,12 @@ class DurableOwnershipWriter {
         throw new OwnershipUncertain("revalidation");
       }
     }
-    if (outcome && !sameSnapshotFields(outcome.prior, await this.read(keys[0], outcome.quota, true, undefined, true))) {
-      throw new OwnershipUncertain("revalidation");
+    if (outcome) {
+      const root = await this.read(keys[0], outcome.quota, true, undefined, true);
+      // Report receipts may advance the root revision during a renewal. The
+      // script independently checked the immutable bootstrap and frontiers.
+      if (operation === "renew" ? !root.fields?.[1].equals(bootstrap) : !sameSnapshotFields(outcome.prior, root))
+        throw new OwnershipUncertain("revalidation");
     }
     if (operation === "terminal" &&
         await this.writer.call("EVAL", sourceScripts.verifyTerminal, keys.length, ...keys, ...args) !== "OK") {
@@ -989,8 +994,13 @@ class DurableOwnershipWriter {
       if (!expectedRows || !Array.isArray(coverage) || coverage.length !== expectedRows.length ||
           coverage.some((raw, i) => !Buffer.isBuffer(raw) || !raw.equals(expectedRows[i]))) throw new OwnershipUncertain("revalidation");
     }
-    if (operation === "sealOutcome" && (!outcome || !await this.readOutcomeSource(keys, outcome.quota, current, true))) {
-      throw new OwnershipUncertain("revalidation");
+    if (operation === "sealOutcome") {
+      if (!outcome || !await this.readOutcomeSource(keys, outcome.quota, current, true)) throw new OwnershipUncertain("revalidation");
+      if (outcome.coverage) {
+        const confirmed: unknown = await this.writer.call("EVAL", sourceScripts.inspect, keys.length, ...keys, current, ...outcome.coverage);
+        if (!Array.isArray(confirmed) || confirmed.length !== 5 || confirmed[4] !== outcome.coverage.length / 2 ||
+            confirmed.slice(0, 4).some(value => value !== "")) throw new OwnershipUncertain("revalidation");
+      }
     }
     this.checkSockets();
     return true;

@@ -140,7 +140,7 @@ export class RunSyncService {
     // Advance before any I/O. One stuck approval can occupy only its own slot.
     for (let i = 0; i < this.protectedRoots.length; i++) {
       const root = preferred ?? this.protectedRoots[this.protectedCursor % this.protectedRoots.length];
-      this.protectedCursor = (this.protectedCursor + 1) % this.protectedRoots.length;
+      if (!preferred) this.protectedCursor = (this.protectedCursor + 1) % this.protectedRoots.length;
       if (this.protectedPasses.has(root)) { if (preferred) return; continue; }
       const controller = new AbortController();
       const abort = () => controller.abort();

@@ -2369,6 +2369,27 @@ class RedisOwnershipAuthority {
     if (current.kind !== "known") await this.journal.confirm(scope, attempt, slot);
   }
 
+  private async verifiedOutcomeWitness(scope: RegisteredScope, ordinal: number,
+    delivery: Extract<DeliveryRecord, { kind: "committed" }>): Promise<Sha256Digest | null> {
+    const witness = await this.journal.status(scope, `outcome_${ordinal}`);
+    if (witness.kind !== "known") return null;
+    const digest = sha256(this.outcomeWitness(delivery)) as Sha256Digest;
+    if (witness.attempt.bootstrapSha256 !== digest) throw new OwnershipUncertain("journal");
+    return digest;
+  }
+
+  private async verifiedDisposedOutcomes(scope: RegisteredScope, ledger: OutcomeLedger): Promise<Sha256Digest[] | null> {
+    const witnesses: Sha256Digest[] = [];
+    const base = outcomeOrdinalBase(ledger);
+    for (const [index, delivery] of ledger.deliveries.entries()) {
+      if (delivery.kind !== "committed" || !delivery.receipt) return null;
+      const digest = await this.verifiedOutcomeWitness(scope, base + index + 1, delivery);
+      if (!digest) return null;
+      witnesses.push(digest);
+    }
+    return witnesses;
+  }
+
   async readReportableDelivery(delivery: DeliveryLocator): Promise<Extract<DeliveryRecord, { kind: "committed" }> | null> {
     const scope = this.scope(delivery.source);
     const id = parseRedisEntryId(delivery.entryId);
@@ -2379,11 +2400,7 @@ class RedisOwnershipAuthority {
       const index = ledger.records.findIndex(record => record.entry === id);
       const record = ledger.deliveries[index];
       if (record?.kind !== "committed") return null;
-      const witness = await this.journal.status(scope, `outcome_${outcomeOrdinalBase(ledger) + index + 1}`);
-      if (witness.kind === "known" && witness.attempt.bootstrapSha256 !== sha256(this.outcomeWitness(record))) {
-        throw new OwnershipUncertain("journal");
-      }
-      return witness.kind === "known" ? record : null;
+      return await this.verifiedOutcomeWitness(scope, outcomeOrdinalBase(ledger) + index + 1, record) ? record : null;
     }, uncertain, uncertain, OUTCOME_FOLLOWUP_MS);
     if (result?.kind === "uncertain") throw new OwnershipUncertain("journal");
     return result;
@@ -2449,14 +2466,7 @@ class RedisOwnershipAuthority {
           ledger.deliveries.some(record => record.kind !== "committed" || !record.receipt)) {
         return rejected();
       }
-      if (workflow?.stateNodes.length && snap.state.checkpoint.appliedThrough) {
-        const predecessor = ledger.deliveries[ledger.deliveries.length - 1];
-        if (predecessor?.kind !== "committed") throw new OwnershipUncertain("revalidation");
-        const ordinal = outcomeOrdinalBase(ledger) + ledger.records.length;
-        const witness = await this.journal.status(scope, `outcome_${ordinal}`);
-        if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== sha256(this.outcomeWitness(predecessor)))
-          throw new OwnershipUncertain("journal");
-      }
+      if (!await this.verifiedDisposedOutcomes(scope, ledger)) throw new OwnershipUncertain("journal");
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       const row = observed?.row;
       if (!observed || observed.pending || !row?.raw || !this.publisherLive(reader)) return rejected();
@@ -2806,6 +2816,9 @@ class RedisOwnershipAuthority {
       const clean = operation === "clean";
       if (!complete || !full || typeof full === "string" || ledger.state.block ||
           (digest === null ? record.publication !== full.digest : record.publication || digest !== full.digest)) return "deferred";
+      const delivery = ledger.deliveries[index];
+      if (delivery?.kind !== "committed" || !delivery.receipt ||
+          !await this.verifiedOutcomeWitness(scope, outcomeOrdinalBase(ledger) + index + 1, delivery)) return "deferred";
       const revision = incrementOwnershipCounter(ledger.state.revision) as ActivationRevision | null;
       if (!revision) return "deferred";
       const records = [...ledger.records];
@@ -2834,17 +2847,10 @@ class RedisOwnershipAuthority {
       if (!context || context.source.raw !== recovery.control ||
         sha256(context.snap.prior.fields![2]) !== recovery.activationStateSha256) return "deferred";
       const { snap, ledger, source: control } = context;
-      const witnesses: Sha256Digest[] = [];
-      if (control.record.version === 3) {
-        for (const [index, delivery] of ledger.deliveries.slice(0, -1).entries()) {
-          if (delivery.kind !== "committed") return "deferred";
-          const witness = sha256(this.outcomeWitness(delivery)) as Sha256Digest;
-          const known = await this.journal.status(scope, `outcome_${outcomeOrdinalBase(ledger) + index + 1}`);
-          if (known.kind !== "known" || known.attempt.bootstrapSha256 !== witness) return "deferred";
-          witnesses.push(witness);
-        }
-      }
-      const prefix = compactOutcomePrefix(ledger, control.record.version === 3 ? witnesses : undefined);
+      if (ledger.records.length < 2) return "deferred";
+      const witnesses = await this.verifiedDisposedOutcomes(scope, ledger);
+      if (!witnesses) return "deferred";
+      const prefix = compactOutcomePrefix(ledger, control.record.version === 3 ? witnesses.slice(0, -1) : undefined);
       const last = ledger.records[ledger.records.length - 1];
       const revision = incrementOwnershipCounter(ledger.state.revision) as ActivationRevision | null;
       if (!prefix || !last || !revision) return "deferred";
@@ -2872,7 +2878,7 @@ class RedisOwnershipAuthority {
       const { snap, ledger, source: control } = context;
       const prefix = ledger.prefix?.entries;
       const survivor = ledger.records[0];
-      if (!prefix?.length || !survivor || ledger.state.block) return "deferred";
+      if (!prefix?.length || !survivor || ledger.state.block || !await this.verifiedDisposedOutcomes(scope, ledger)) return "deferred";
       const proof = { control: control.raw, consumer: binding.consumerId, group: control.record.group,
         row: { id: survivor.entry, raw: Buffer.from(survivor.raw, "base64") }, owner: this.ownerId,
         ledger: encodeOutcomeLedger(ledger.records, ledger.prefix), disposed: outcomeDisposed(ledger).map(item => Buffer.from(item.raw, "base64")) };

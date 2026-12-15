@@ -79,7 +79,7 @@ export class WorkflowRunRepository {
           .abortSignal(controller.signal);
         if (error) continue;
         if (data === "verified" || data === "conflict" || data === "ineligible") return data;
-        if (data === "absent" && verifyOnly) return "absent";
+        if (data === "absent" && verifyOnly) return mode === "verify" ? "absent" : "unconfirmed";
       } catch {
         // Unavailable or ambiguous SQL responses leave the Redis obligation pending.
       } finally {

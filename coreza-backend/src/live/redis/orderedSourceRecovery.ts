@@ -4,6 +4,7 @@ import { CONTROL_BYTES, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, controlPr
 import { compareRedisEntryIds, hasExactFields, parseRedisEntryId } from "../eventIdentity";
 import type { ActivationState, RedisEntryId, SourceRetention } from "../eventLedger";
 import { OUTCOME_STATE_LIMIT } from "./outcomeLedger";
+import { CLOCK_TOLERANCE_MS, FSYNC_MS } from "./ownershipTransitions";
 import type { RegisteredScope } from "./isolatedOwnershipJournal";
 
 export type OrderedScope = RegisteredScope & { admission: OrderedEnrollment };
@@ -154,13 +155,14 @@ local function bootstrapMatches(allowLedger, extraProof, renewing)
   for i, value in ipairs(row) do if value ~= ARGV[4+i] then return false end end
   return true
 end
-local function withinSourceDeadline()
+local function withinSourceDeadline(verifying)
   if #ARGV == 4 then return true end
   local observed, cutoff = tonumber(ARGV[12]), tonumber(ARGV[13])
   if not observed or not cutoff or observed < 1 or cutoff <= observed or cutoff > 9007199254740991 then return false end
   local t = redis.call('TIME')
   local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-  return now >= observed and now < cutoff
+  local margin = verifying and 0 or ${FSYNC_MS + CLOCK_TOLERANCE_MS}
+  return now >= observed and now + margin < cutoff
 end
 `;
 
@@ -198,13 +200,12 @@ const inventoryProof = sourceInventory + `
   local proof = inventory(ARGV[1], cjson.decode(ARGV[4]), renewing)
   if not proof or #ARGV ~= 13 + #proof then return 'conflict' end
   for i, value in ipairs(proof) do if value ~= ARGV[13+i] then return 'conflict' end end
-  if not withinSourceDeadline() then return 'conflict' end
 `;
 
 export const sourceScripts = {
   sourceRows: sourceInventory + "return inventory(ARGV[1], cjson.decode(ARGV[2]), ARGV[3] == 'renew') or false",
-  terminal: inventoryProof + "if ARGV[1] ~= ARGV[2] then return 'conflict' end return redis.call('SET', KEYS[3], ARGV[1], 'XX').ok",
-  verifyTerminal: inventoryProof + "return ARGV[1] == ARGV[2] and 'OK' or 'conflict'",
+  terminal: inventoryProof + "if ARGV[1] ~= ARGV[2] or not withinSourceDeadline() then return 'conflict' end return redis.call('SET', KEYS[3], ARGV[1], 'XX').ok",
+  verifyTerminal: inventoryProof + "return ARGV[1] == ARGV[2] and withinSourceDeadline(true) and 'OK' or 'conflict'",
   absent: "return redis.call('EXISTS', unpack(KEYS))",
   streamExists: "return redis.call('EXISTS', KEYS[2])",
   projectionRead: `if #KEYS ~= 4 or redis.call('TYPE', KEYS[4]).ok ~= 'string' or redis.call('PTTL', KEYS[4]) ~= -1 or redis.call('STRLEN', KEYS[4]) > 4096 then return false end return redis.call('GET', KEYS[4])`,
@@ -280,7 +281,7 @@ export const sourceScripts = {
       candidate.lease.revision > (prior.version == 3 and ${MAX_CONTINUOUS_COUNT} or ${MAX_RENEWALS}) or
       (prior.lease and prior.lease.binding ~= candidate.lease.binding) or
       candidate.expiresAtMs <= prior.expiresAtMs or candidate.expiresAtMs - now > 30000 or
-      now >= prior.expiresAtMs or not withinSourceDeadline() then return 'conflict' end
+      now + ${FSYNC_MS + CLOCK_TOLERANCE_MS} >= prior.expiresAtMs or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   pause: controlProof + sourceRoot + `

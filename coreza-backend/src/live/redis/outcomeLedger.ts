@@ -6,7 +6,7 @@ import { compareRedisEntryIds, deriveEventIdentity, hasExactFields, isCanonicalU
 import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest, SourceBinding } from "../eventLedger";
 import { protectedHistorySourceDigest } from "../protectedDelivery";
 import { isJsonObject, readProtectedEnvelope, readProtectedJson } from "../protectedJson";
-import { protectedStateVersion, readProtectedStateSections, validProtectedSuccessor, type ProtectedStateSection } from "../protectedOutcomeState";
+import { STATEFUL_OUTCOME_WRITE_VERSION, readProtectedStateSections, validProtectedSuccessor, type ProtectedStateSection } from "../protectedOutcomeState";
 import type { DecodedActivationBootstrap } from "./activationBootstrap";
 import { actualEventInput, MAX_ADMISSION_BYTES } from "./admissionClaim";
 import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readVerifiedInlineArtifact } from "./inlineRecords";
@@ -96,7 +96,8 @@ function syntheticCheckpoint(count: number, eventId: string | null, entry: Redis
     state: artifact(CHECKPOINT_ARTIFACT_VERSION, { version: 1, count, eventId }) };
 }
 
-// A nonzero revision requires the matching RAM overlay. Never encode variable values.
+// Reconstruct legacy bytes from their decoded version. A nonzero variable
+// revision requires the matching RAM overlay. Variable values stay out of the wire.
 function eventCheckpoint(source: SourceBinding, count: number, entry: RedisEntryId, graph: Sha256Digest | undefined,
   variableRevision: string, stateful?: { version: 3 | 4; predecessor: Sha256Digest; sections: readonly ProtectedStateSection[] }): Checkpoint & { state: InlineArtifact } {
   const { eventId } = deriveEventIdentity(source.provenance, entry);
@@ -286,7 +287,7 @@ export function completeSyntheticEvent(claim: EventClaim, count: number, complet
 export function completeOutcome(claim: EventClaim, count: number, completedAt: number,
   result: { success: boolean; error?: { message: string }; data?: unknown; nodeResults?: unknown; executionOrder?: unknown },
   graph: { nodes: unknown; edges: unknown; nodeClusters: unknown }, variableRevision = "0",
-  sections?: readonly ProtectedStateSection[], statefulVersion = sections ? protectedStateVersion(sections) : 3) {
+  sections?: readonly ProtectedStateSection[]) {
   if (!time(completedAt) || completedAt < claim.admittedAtMs) return null;
   const { tenantId, workflowId, reportingActivationId, workflowVersionId } = claim.delivery.source.provenance.activation;
   const { eventId, runId } = claim.identity;
@@ -299,11 +300,13 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
   const source = claim.delivery.source;
   const graphDigest = outcomeGraphDigest(graph);
   const priorState = readStatefulOutcomeCheckpoint(claim.predecessor, source, graphDigest);
-  if (sections ? (!result.success || (!priorState && !isOutcomeBootstrapCheckpoint(claim.predecessor)) ||
-      (priorState && priorState.version !== statefulVersion)) : priorState) return null;
-  if (sections && statefulVersion === 4 && !validProtectedSuccessor(priorState?.sections, sections)) return null;
+  if (sections) {
+    if (!result.success ||
+        (priorState ? priorState.version !== STATEFUL_OUTCOME_WRITE_VERSION : !isOutcomeBootstrapCheckpoint(claim.predecessor)) ||
+        !validProtectedSuccessor(priorState?.sections, sections)) return null;
+  } else if (priorState) return null;
   const checkpoint = eventCheckpoint(source, count, entryId, graphDigest, variableRevision,
-    sections && { version: statefulVersion, predecessor: claim.predecessor.state.digest, sections });
+    sections && { version: STATEFUL_OUTCOME_WRITE_VERSION, predecessor: claim.predecessor.state.digest, sections });
   if (sections && !readStatefulOutcomeCheckpoint(checkpoint, source, graphDigest)) return null;
   const payload = artifact(OUTCOME_FULL_VERSION, {
     version: OUTCOME_FULL_VERSION, tenantId, workflowId, activationId: reportingActivationId, workflowVersionId,

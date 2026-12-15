@@ -5,7 +5,8 @@ import { STATE_VERSION, requiredWarmupBars, type IndicatorState } from "../engin
 import { RSI_ALGORITHM } from "../nodes/logic/indicators";
 import { hasExactFields, isBoundedIdentityString } from "./eventIdentity";
 
-export const PROTECTED_WINDOW_LIMIT = 32;
+const LEGACY_WINDOW_LIMIT = 32;
+export const STATEFUL_OUTCOME_WRITE_VERSION = 4;
 export const PROTECTED_WINDOW_V4_LIMIT = 500;
 export const PROTECTED_EMA_PERIOD_LIMIT = 500;
 export const PROTECTED_WORKFLOW_NODE_LIMIT = 9;
@@ -301,13 +302,6 @@ function readExpandedIndicatorState(value: unknown): IndicatorState | null {
   };
 }
 
-/** The v3 profile remains byte-compatible; only new or repeated owners require v4. */
-export function protectedStateVersion(sections: readonly ProtectedStateSection[]): 3 | 4 {
-  return sections.some(section => section.kind === "indicator" || section.kind === "empty" ||
-    (section.kind === "window" && (section.size > PROTECTED_WINDOW_LIMIT || section.bars.some(bar => "timestamp" in bar)))) ||
-    new Set(sections.map(section => section.kind)).size !== sections.length ? 4 : 3;
-}
-
 function isConsolidatorState(value: unknown): value is ConsolidatorState {
   const fields = ["workingBar", "lastInput"] as const;
   if (!hasExactFields(value, fields) &&
@@ -323,7 +317,7 @@ function isConsolidatorState(value: unknown): value is ConsolidatorState {
     Number(workingBar.low) <= Number(lastInput.low) && Number(workingBar.volume) >= Number(lastInput.volume);
 }
 
-export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): readonly ProtectedStateSection[] | null {
+export function readProtectedStateSections(value: unknown, version: 3 | 4): readonly ProtectedStateSection[] | null {
   if (!Array.isArray(value) || value.length < 1 ||
       value.length > (version === 3 ? 3 : PROTECTED_WORKFLOW_NODE_LIMIT - 1)) return null;
   const kinds = new Set<string>();
@@ -354,7 +348,7 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): 
       sections.push({ nodeId, kind, state });
     } else if (kind === "window" && hasExactFields(candidate, ["nodeId", "kind", "size", "bars"]) &&
         finite(candidate.size) && Number.isInteger(candidate.size) && candidate.size >= 1 &&
-        candidate.size <= (version === 3 ? PROTECTED_WINDOW_LIMIT : PROTECTED_WINDOW_V4_LIMIT) &&
+        candidate.size <= (version === 3 ? LEGACY_WINDOW_LIMIT : PROTECTED_WINDOW_V4_LIMIT) &&
         Array.isArray(candidate.bars) && candidate.bars.length > 0 && candidate.bars.length <= candidate.size) {
       const bars: ProtectedWindowBar[] = [];
       for (const bar of candidate.bars as unknown[]) {
@@ -378,7 +372,7 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): 
     kinds.add(kind);
     lastId = nodeId;
   }
-  return version === 4 || protectedStateVersion(sections) === 3 ? sections : null;
+  return sections;
 }
 
 /** Cold, single-update-per-owner profiles cannot skip counters, erase owners, or

@@ -108,3 +108,14 @@ Verification was limited to source and diff inspection. Backend and market-strea
 - OBV now seeds an empty incremental state with the first volume, including zero or negative starting prices, and historical initialization records the previous OBV.
 
 Reviewed the source and diff without running tests. Provider history/live handoff, qualified Store and `$state` persistence, aggregate runtime qualification and the F1/F2 release gates remain open.
+
+
+## Checkpoint writer and result budget
+
+Based on draft PR #1094 at `fcc755a9` and latest `dev` at `e7234e48`. New protected stateful events write v4 for every eligible graph and validate each successor before completion. Stateless outcomes keep v1/v2 and the RAM-only variable overlay. The ledger reconstructs v3 from its original version and canonical bytes. Confirmed v3 outcomes remain readable for recovery, ACK, publication and reclaim. A v3 predecessor cannot start new stateful execution on the v4 writer.
+
+Admission and the isolated executor already use `outcomeResultBudget`. Kept the separate owner-state estimate, preflight reservations for copied windows and variable/output metadata, and the aggregate runtime check before routing. The validator replaces a node's prior contribution when it runs again. Final artifact validation, Redis quota and completion reserve remain in effect. Allocation-time limits and maximum-profile qualification remain open.
+
+The checkout, isolated entry points and GitHub Actions history provided no evidence of deployment from this draft. The available Cloud onboarding record contains no F3 activation inventory. Confirm active isolated scopes before rollout. Keep any active v3 scope on its compatible reader and writer until it is disposed or explicitly reconciled, then use a fresh activation. Reader rollback must retain v4 decoding once a v4 artifact has been committed.
+
+Updated the existing continuation fixture for single-EMA v4 writing and added fixed v3 bytes and digest independent of the writer. Verification was limited to source tracing and Git diff checks. Fixtures, builds, runtime continuation, recovery and reclaim were unverified. Historical handoff, qualified Store and `$state`, and F1/F2/F3 release gates remain open.

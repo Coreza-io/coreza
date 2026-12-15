@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Checkpoint, EventClaim, Fence, Sha256Digest } from "../../src/live/eventLedger";
 import { parseRedisEntryId } from "../../src/live/eventIdentity";
-import { prepareOutcomeWorkflow, runOutcomeWorkflow, type OutcomeGraph } from "../../src/live/protectedOutcomeWorkflow";
+import { outcomeWorkflowPredecessor, prepareOutcomeWorkflow, runOutcomeWorkflow, type OutcomeGraph } from "../../src/live/protectedOutcomeWorkflow";
 import { completeOutcome, outcomeInput, readStatefulOutcomeCheckpoint } from "../../src/live/redis/outcomeLedger";
 import { readProtectedStateSections, validProtectedSuccessor } from "../../src/live/protectedOutcomeState";
 import { requiredWarmupBars } from "../../src/engine/indicatorStateManager";
@@ -39,7 +39,7 @@ async function step(workflow: NonNullable<ReturnType<typeof prepareOutcomeWorkfl
     admittedBy: { source, ownerId: "66666666-6666-4666-8666-666666666666", fence: String(n) as Fence } };
   const result = await runOutcomeWorkflow(workflow, claim, new AbortController().signal);
   if (!result) throw new Error("Expected protected workflow result");
-  const complete = completeOutcome(claim, n, time + 2, result.result, result.graph, result.variableRevision, result.sections, result.statefulVersion);
+  const complete = completeOutcome(claim, n, time + 2, result.result, result.graph, result.variableRevision, result.sections);
   if (!complete) throw new Error("Expected encodable checkpoint");
   return complete.checkpoint;
 }
@@ -63,11 +63,38 @@ test("preserves independent EMA/SMA/RSI/ATR states across isolated event runs", 
   expect(readProtectedStateSections(decoded?.sections, 4)).not.toBeNull();
 });
 
-test("keeps the existing single EMA checkpoint in v3", async () => {
+test("writes and resumes a single EMA checkpoint in v4", async () => {
   const workflow = prepareOutcomeWorkflow(graph(["EMA"]));
   if (!workflow) throw new Error("Expected existing graph");
-  const checkpoint = await step(workflow, bootstrap(), 1, 10);
-  expect(readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.version).toBe(3);
+  const first = await step(workflow, bootstrap(), 1, 10);
+  const second = await step(workflow, first, 2, 12);
+  expect(readStatefulOutcomeCheckpoint(first, source, workflow.digest)?.version).toBe(4);
+  const decoded = readStatefulOutcomeCheckpoint(second, source, workflow.digest);
+  expect(decoded?.version).toBe(4);
+  expect(decoded?.sections[0]).toMatchObject({ kind: "ema", state: { observedBars: 2, previousValue: 10 } });
+});
+
+test("reads exact legacy v3 bytes and gates continuation", () => {
+  const workflow = prepareOutcomeWorkflow(graph(["EMA"]));
+  if (!workflow) throw new Error("Expected existing graph");
+  // Canonical v3 bytes from the pre-change format, independent of completeOutcome.
+  const bytes = Buffer.from(
+    '{"version":3,"count":1,"eventId":"7aea23e5d6f9d7733878f1a8f8500ff70245d103fcb1148cb9900f857ccfb141",' +
+    '"entry":"1700000100000-0","graph":"4423f449d81dbe73522f8acb6dcb497a9bedb5b22633ba79e4a57faebf388fd5",' +
+    '"source":"a6ede5606fcd2c5add90e7a675a2e4429ea22ceeb7e3c774e09eb0ad6314690d",' +
+    '"predecessor":"24efec9b6e3238ab4ad0448dbb349b1dc258e1c660087bf2921f88d261c3b25b","stateRevision":"2","variableRevision":"0",' +
+    '"sections":[{"nodeId":"i0","kind":"ema","state":{"version":4,"indicator":"ema","params":{"period":2},' +
+    '"currentValue":10,"previousValue":0,"lastBarTime":"1700000100000","warmupCompleted":false,"isReady":false,' +
+    '"observedBars":1,"requiredWarmupBars":2,"internalState":{"prevEma":10,"multiplier":0.6666666666666666,"period":2},' +
+    '"lastWarmupTs":1700000100000}}]}',
+  );
+  const checkpoint: Checkpoint = { stateRevision: "2", variableRevision: "0", appliedThrough: parseRedisEntryId("1700000100000-0")!,
+    state: { kind: "inline", version: "live-checkpoint/v1", byteLength: 754, base64: bytes.toString("base64"),
+      digest: "023283a3818e245e4bbb56a790bf90a5437cbb50c298988805405f9d450d1af2" as Sha256Digest } };
+  const decoded = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
+  expect(decoded?.version).toBe(3);
+  expect(decoded?.sections[0]).toMatchObject({ kind: "ema", state: { observedBars: 1, currentValue: 10 } });
+  expect(outcomeWorkflowPredecessor(workflow, checkpoint, source)).toBeNull();
 });
 
 test("rejects invalid state and excessive aggregate snapshot size", async () => {

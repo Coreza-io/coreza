@@ -30,7 +30,7 @@ import { parseTimeframe } from "../utils/timeframe";
 import { resolveNodeIdentity } from "../utils/referenceResolution";
 import { FIELD_VALUE_MODES_KEY, isFixedField, parameterEntries } from "../utils/fieldValueModes";
 import { normalizeCandle } from "../marketData/normalizeCandles";
-import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_LIMIT, PROTECTED_WINDOW_V4_LIMIT, PROTECTED_WORKFLOW_NODE_LIMIT, readProtectedStateSections,
+import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_V4_LIMIT, PROTECTED_WORKFLOW_NODE_LIMIT, STATEFUL_OUTCOME_WRITE_VERSION, readProtectedStateSections,
   type ExpandedIndicator, type ProtectedWindowBar, type ProtectedStateSection } from "./protectedOutcomeState";
 
 export type OutcomeGraph = Readonly<{ nodes: WorkflowNode[]; edges: WorkflowEdge[]; nodeClusters: unknown[] }>;
@@ -301,11 +301,8 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
       graph.nodes.some(node => node !== trigger && !stateNodes.some(state => state.nodeId === node.id) &&
         !(plan.nodeExecutorMap.get(node.id) instanceof ControlFlowExecutor))) return null;
   const downstream = graph.edges.filter(edge => edge.source === trigger.id).map(edge => edge.target);
-  const statefulVersion: 3 | 4 = stateNodes.some(node => node.kind === "indicator" || node.kind === "windowGet" ||
-    node.fromConsolidator || (node.kind === "window" && node.size > PROTECTED_WINDOW_LIMIT)) ||
-    new Set(stateOwners.map(node => node.kind)).size !== stateOwners.length ? 4 : 3;
   stateOwners.sort((a, b) => a.nodeId < b.nodeId ? -1 : 1);
-  return { graph, plan, triggerId: trigger.id, downstream, sourceSeries, stateNodes, stateOwners, optionalStateIds, statefulVersion, hasLoop,
+  return { graph, plan, triggerId: trigger.id, downstream, sourceSeries, stateNodes, stateOwners, optionalStateIds, hasLoop,
     digest: outcomeGraphDigest(graph) };
 }
 
@@ -319,7 +316,7 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
   const contents = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
   if (checkpoint.appliedThrough === null) return isOutcomeBootstrapCheckpoint(checkpoint) ? [] : null;
   if (!workflow.stateNodes.length) return contents ? null : [];
-  if (!contents || contents.version !== workflow.statefulVersion || contents.sections.length !== workflow.stateOwners.length) return null;
+  if (!contents || contents.version !== STATEFUL_OUTCOME_WRITE_VERSION || contents.sections.length !== workflow.stateOwners.length) return null;
   for (const [index, node] of workflow.stateOwners.entries()) {
     const section = contents.sections[index];
     if (section.nodeId !== node.nodeId) return null;
@@ -566,10 +563,10 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     if (states.size !== capturedIndicators) return null;
     // Snapshot the candidate before disposing the working stores. Canonical JSON drops optional undefined fields.
     const captured = candidate.length ? readProtectedStateSections(
-      readProtectedJson(encodeRecord(candidate), { maxBytes: OUTCOME_CHECKPOINT_LIMIT })?.value, workflow.statefulVersion) : undefined;
+      readProtectedJson(encodeRecord(candidate), { maxBytes: OUTCOME_CHECKPOINT_LIMIT })?.value, STATEFUL_OUTCOME_WRITE_VERSION) : undefined;
     if (captured === null) return null;
     return { result: historyResult, graph: workflow.graph,
-      variableRevision, restore: run.stageLiveVariables(), sections: captured, statefulVersion: workflow.statefulVersion };
+      variableRevision, restore: run.stageLiveVariables(), sections: captured };
   } finally {
     run.destroy();
   }

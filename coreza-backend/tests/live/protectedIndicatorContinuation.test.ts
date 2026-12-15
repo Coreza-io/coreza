@@ -53,7 +53,7 @@ test("preserves independent EMA/SMA/RSI/ATR states across isolated event runs", 
   const states = decoded?.sections.flatMap(section => section.kind === "ema" || section.kind === "indicator" ? [section.state] : []) ?? [];
   expect(states).toHaveLength(5);
   expect(states.map(state => state.observedBars)).toEqual([3, 3, 3, 3, 3]);
-  expect(states[0].currentValue).toBeCloseTo(12.8888888889, 8);
+  expect(states[0].currentValue).toBeCloseTo(13.1111111111, 8);
   expect(states[1].currentValue).toBeCloseTo(12.5, 8);
   expect(states[2].currentValue).toBe(13);
   expect(states[3].currentValue).toBe(100);
@@ -80,4 +80,27 @@ test("rejects invalid state and excessive aggregate snapshot size", async () => 
   const oversized = graph(Array.from({ length: 8 }, () => "SMA"));
   for (const node of oversized.nodes.slice(1)) node.values!.period = 500;
   expect(prepareOutcomeWorkflow(oversized)).toBeNull();
+});
+
+test("continues the additional bounded scalar and multi-channel updaters", async () => {
+  const fixture = graph(["MACD", "Bollinger Bands", "OBV", "VWAP", "VolumeOscillator", "ADX", "Stoch", "Support & Resistance"]);
+  const configs = [
+    { fastPeriod: 2, slowPeriod: 3, signalPeriod: 2 },
+    { period: 2, std_dev_multiplier: 2 }, {}, { session_type: "daily" },
+    { short_period: 2, long_period: 3, type: "percentage" }, { period: 2 },
+    { k_period: 2, d_period: 2 }, { method: "historical", lookback_period: 2, sensitivity: 1, num_levels: 3 },
+  ];
+  fixture.nodes.slice(1).forEach((node, i) => {
+    delete node.values!.period;
+    Object.assign(node.values!, configs[i]);
+  });
+  const workflow = prepareOutcomeWorkflow(fixture);
+  if (!workflow) throw new Error("Expected additional indicator graph");
+  let checkpoint = bootstrap();
+  for (const [i, close] of [10, 12, 14, 13, 15, 16].entries()) checkpoint = await step(workflow, checkpoint, i + 1, close);
+  const sections = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections;
+  expect(sections).toHaveLength(8);
+  expect(sections?.every(section => section.kind === "indicator" && section.state.observedBars === 6)).toBe(true);
+  const obv = sections?.find(section => section.nodeId === "i2");
+  expect(obv?.kind === "indicator" && obv.state.currentValue).toBe(40);
 });

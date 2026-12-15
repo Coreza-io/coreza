@@ -10,6 +10,7 @@ import { resultSuccess } from "../../contracts/nodeResult";
  */
 
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
+import { localIndicatorType, readLocalIndicatorParams } from "../../engine/localIndicatorConfig";
 import { IndicatorService, toIndicatorOutput, withIndicatorSeries } from "../../nodes/logic/indicators";
 import { extractPrices, resolveDataRef } from "../../nodes/logic/toolOutputProcessor";
 import { normalizeCandles, candleTimestamp, sameMarketSymbol } from "../../marketData/normalizeCandles";
@@ -101,9 +102,11 @@ export class IndicatorsExecutor implements INodeExecutor {
   ): NodeResult | Promise<NodeResult> {
     this.prepareCaches(context);
 
-    const indicatorType = this.indicatorType(node);
     const localOnly = context?.indicatorStateManager?.localOnly === true;
-    if (localOnly && !["ema", "sma", "rsi", "atr", "rollingwindow"].includes(indicatorType)) {
+    const ordinaryType = this.indicatorType(node);
+    const localType = localOnly ? localIndicatorType(ordinaryType) : null;
+    const indicatorType = localType ?? ordinaryType;
+    if (localOnly && !localType && indicatorType !== "rollingwindow") {
       throw new Error("Unsupported local indicator");
     }
     if (indicatorType === "initializeindicators") {
@@ -175,9 +178,9 @@ export class IndicatorsExecutor implements INodeExecutor {
           const { candle_data, ...params } = processedParams;
           this.validateDirectCandles(barsData, indicatorType, processedParams);
           // Protected warmup consists of ordered candles from the admitted source.
-          const periodKey = params.window === undefined ? "period" : "window";
-          const warmupParams = localOnly ? { [periodKey]: Number(params[periodKey]),
-            ...(indicatorType === "atr" && params.smoothing !== undefined && { smoothing: params.smoothing }) } : params;
+          const { symbol: _symbol, timeframe: _timeframe, ...calculation } = params;
+          const warmupParams = localOnly && localType ? readLocalIndicatorParams(localType, calculation) : params;
+          if (!warmupParams) throw new Error("Invalid local indicator configuration");
           state = stateManager.warmUpSync(key, indicatorType, warmupParams, barsData, !localOnly && !context?.isWarmingUp);
         }
         if (

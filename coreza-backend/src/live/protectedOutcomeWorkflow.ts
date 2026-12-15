@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { localIndicatorType, readLocalIndicatorParams, localIndicatorArraySlots, type LocalIndicatorParams } from "../engine/localIndicatorConfig";
 import type { WorkflowRun } from "../engine/workflowRun";
 import { DataContext } from "../engine/DataContext";
 import { IndicatorStateManager, buildIndicatorKey } from "../engine/indicatorStateManager";
@@ -36,7 +38,7 @@ const IF_OPERATORS = new Set(["===", "!==", ">", ">=", "<", "<=", "exists", "not
   "is_empty", "is_not_empty", "isNull", "is_not_null"]);
 type StateNode = { nodeId: string; symbol: string; timeframe: string } & (
   | { kind: "ema"; period: number; periodKey: "period" | "window"; fromWindow: boolean }
-  | { kind: "indicator"; indicator: ExpandedIndicator; period: number; periodKey: "period" | "window"; fromWindow: boolean; smoothing?: "wilders" | "simple" }
+  | { kind: "indicator"; indicator: ExpandedIndicator; params: LocalIndicatorParams; fromWindow: boolean }
   | { kind: "window"; size: number }
   | { kind: "consolidator"; key: string; consolidator: TimeBarConsolidator });
 
@@ -68,18 +70,14 @@ function stateNode(node: WorkflowNode): StateNode | null {
       if (!binding || period === null) return null;
       return { ...binding, nodeId, kind: "ema", period, periodKey, fromWindow: WINDOW_CANDLE.test(values.candle_data) };
     }
-    const indicator = node.name === "SMA" ? "sma" : node.name === "RSI" ? "rsi" : node.name === "ATR" ? "atr" : null;
-    if (indicator && (hasExactFields(values, [...common, periodKey]) ||
-        (indicator === "atr" && hasExactFields(values, [...common, "period", "smoothing"]) &&
-          (values.smoothing === "wilders" || values.smoothing === "simple"))) &&
-        (indicator !== "atr" || periodKey === "period") && typeof values.candle_data === "string" &&
+    const indicator = localIndicatorType(node.name ?? "");
+    if (indicator && indicator !== "ema" && typeof values.candle_data === "string" &&
         (SOURCE_CANDLE.test(values.candle_data) || WINDOW_CANDLE.test(values.candle_data))) {
-      const binding = series(values.symbol, values.timeframe);
-      const period = boundedInteger(values[periodKey], PROTECTED_EMA_PERIOD_LIMIT);
-      if (!binding || period === null) return null;
-      const smoothing = values.smoothing === "wilders" || values.smoothing === "simple" ? values.smoothing : undefined;
-      return { ...binding, nodeId, kind: "indicator", indicator, period, periodKey,
-        fromWindow: WINDOW_CANDLE.test(values.candle_data), ...(smoothing && { smoothing }) };
+      const { symbol, timeframe, candle_data, ...calculation } = values;
+      const binding = series(symbol, timeframe);
+      const params = readLocalIndicatorParams(indicator, calculation);
+      if (!binding || !params) return null;
+      return { ...binding, nodeId, kind: "indicator", indicator, params, fromWindow: WINDOW_CANDLE.test(candle_data) };
     }
     if (node.name === "RollingWindow" && hasExactFields(values, [...common, "operation", "size"]) &&
         values.operation === "set" && typeof values.candle_data === "string" && SOURCE_CANDLE.test(values.candle_data)) {
@@ -193,7 +191,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   // finite JSON number and comma; 2 KiB per owner includes metadata and its bounded ID.
   const stateBudget = 2048 + stateNodes.reduce((bytes, state) => bytes + 2048 +
     (state.kind === "window" ? state.size * 256 :
-      state.kind === "indicator" && (state.indicator === "sma" || state.smoothing === "simple") ? state.period * 26 : 0), 0);
+      state.kind === "indicator" ? localIndicatorArraySlots(state.indicator, state.params) * 26 : 0), 0);
   if (stateBudget > OUTCOME_CHECKPOINT_LIMIT) return null;
   const plan = WorkflowPlan.compile(graph.nodes, graph.edges, "live");
   if (plan.graph.topoSort().length !== graph.nodes.length) return null;
@@ -235,8 +233,7 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
     if (section.nodeId !== node.nodeId || section.kind !== node.kind ||
         (section.kind === "ema" && node.kind === "ema" && section.state.params[node.periodKey] !== node.period) ||
         (section.kind === "indicator" && node.kind === "indicator" &&
-          (section.state.indicator !== node.indicator || section.state.params[node.periodKey] !== node.period ||
-            section.state.params.smoothing !== node.smoothing)) ||
+          (section.state.indicator !== node.indicator || !isDeepStrictEqual(section.state.params, node.params))) ||
         (section.kind === "window" && node.kind === "window" && section.size !== node.size) ||
         (section.kind === "consolidator" && node.kind === "consolidator" && !node.consolidator.matchesWorkingBucket(section.state))) return null;
   }

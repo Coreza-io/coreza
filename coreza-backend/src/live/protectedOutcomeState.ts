@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { localIndicatorType, readLocalIndicatorParams, type LocalIndicator } from "../engine/localIndicatorConfig";
 import type { ConsolidatorState } from "../engine/consolidation/TimeBarConsolidator";
 import { STATE_VERSION, requiredWarmupBars, type IndicatorState } from "../engine/indicatorStateManager";
 import { hasExactFields, isBoundedIdentityString } from "./eventIdentity";
@@ -10,7 +12,7 @@ export type ProtectedCandle = Readonly<{
   time: number; open: number; high: number; low: number; close: number; volume: number; vwap?: number;
 }>;
 
-export type ExpandedIndicator = "sma" | "rsi" | "atr";
+export type ExpandedIndicator = Exclude<LocalIndicator, "ema">;
 export type ProtectedStateSection =
   | { nodeId: string; kind: "ema"; state: IndicatorState }
   | { nodeId: string; kind: "indicator"; state: IndicatorState }
@@ -66,51 +68,190 @@ function isEmaState(value: unknown): value is IndicatorState {
     value.internalState.prevEma === value.currentValue;
 }
 
-/** New cold incremental variants use the existing updater's exact state, never a generic object snapshot. */
-function isExpandedIndicatorState(value: unknown): value is IndicatorState {
+/** Exact updater-owned fields. Arrays and nested outputs are bounded before copying. */
+function numericRecord(value: unknown, fields: readonly string[]): boolean {
+  return hasExactFields(value, fields) && fields.every(key => finite(value[key]));
+}
+
+function numberArray(value: unknown, length: number): value is number[] {
+  return Array.isArray(value) && value.length === length && value.every(finite);
+}
+
+function levels(value: unknown, max: number, pivot: boolean): boolean {
+  if (!(pivot ? hasExactFields(value, ["pivot", "resistance", "support"]) && finite(value.pivot) :
+      hasExactFields(value, ["resistance", "support"]))) return false;
+  return Array.isArray(value.resistance) && value.resistance.length <= max && value.resistance.every(finite) &&
+    Array.isArray(value.support) && value.support.length <= max && value.support.every(finite);
+}
+
+function expandedOutput(indicator: ExpandedIndicator, value: unknown, params: Record<string, number | string>): boolean {
+  // The existing manager represents a missing value as numeric zero during warmup.
+  if (indicator === "macd" || indicator === "bollinger bands" || indicator === "adx" || indicator === "stochastic" ||
+      indicator === "support-resistance") {
+    if (value === 0) return true;
+    if (indicator === "support-resistance") return levels(value, Number(params.num_levels), params.method === "pivot");
+    const keys = indicator === "macd" ? ["macd", "signal", "histogram"] :
+      indicator === "bollinger bands" ? ["upper", "middle", "lower"] :
+      indicator === "adx" ? ["adx", "pdi", "mdi"] : ["k", "d"];
+    return numericRecord(value, keys);
+  }
+  return finite(value);
+}
+
+/** Reuse the exact shared calculations, validate the specific mutable updater state. */
+function expandedInternal(indicator: ExpandedIndicator, params: Record<string, number | string>, value: Record<string, unknown>): Record<string, unknown> | null {
+  const internal = value.internalState;
+  const n = Number(value.observedBars);
+  const period = Number(params.period ?? params.window);
+  let keys: readonly string[];
+  switch (indicator) {
+    case "sma": {
+      keys = ["window", "period", "runningSum"];
+      if (!hasExactFields(internal, keys) || internal.period !== period ||
+          !numberArray(internal.window, Math.min(period, n)) || !finite(internal.runningSum) ||
+          value.currentValue !== (value.isReady ? internal.runningSum / period : 0)) return null;
+      break;
+    }
+    case "rsi": {
+      keys = ["period", "avgGain", "avgLoss", "prevClose", "count"];
+      if (!hasExactFields(internal, keys) || internal.period !== period || internal.count !== n - 1 ||
+          !finite(internal.prevClose) || !finite(internal.avgGain) || internal.avgGain < 0 ||
+          !finite(internal.avgLoss) || internal.avgLoss < 0) return null;
+      const rs = internal.avgLoss === 0 ? Infinity : internal.avgGain / internal.avgLoss;
+      if (value.currentValue !== (value.isReady ? 100 - 100 / (1 + rs) : 0)) return null;
+      break;
+    }
+    case "atr": {
+      const smoothing = params.smoothing ?? "wilders";
+      keys = ["period", "smoothing", "prevClose", "count", "trSum", "trWindow", "atr", "previousAtr", "trueRange", "lastValue"];
+      if (!hasExactFields(internal, keys) || internal.period !== period || internal.smoothing !== smoothing ||
+          internal.count !== n || !finite(internal.prevClose) || !finite(internal.trSum) ||
+          !numberArray(internal.trWindow, smoothing === "simple" ? Math.min(period, n) : 0) ||
+          internal.trWindow.some(item => item < 0) || !finite(internal.atr) || !finite(internal.previousAtr) ||
+          !finite(internal.trueRange) || internal.trueRange < 0 || internal.lastValue !== internal.atr ||
+          value.currentValue !== internal.atr || value.previousValue !== internal.previousAtr) return null;
+      break;
+    }
+    case "macd": {
+      keys = ["shortEma", "longEma", "signalEma", "shortMult", "longMult", "signalMult"];
+      if (!hasExactFields(internal, keys) || !finite(internal.shortEma) || !finite(internal.longEma) || !finite(internal.signalEma) ||
+          internal.shortMult !== 2 / (Number(params.fastPeriod) + 1) ||
+          internal.longMult !== 2 / (Number(params.slowPeriod) + 1) ||
+          internal.signalMult !== 2 / (Number(params.signalPeriod) + 1)) return null;
+      const macd = internal.shortEma - internal.longEma;
+      if (!isDeepStrictEqual(value.currentValue, { macd, signal: internal.signalEma, histogram: macd - internal.signalEma })) return null;
+      break;
+    }
+    case "bollinger bands": {
+      keys = ["window", "period", "stdDev", "runningSum", "runningSumSquares"];
+      const stdDev = Number(params.stdDev ?? params.std_dev_multiplier);
+      if (!hasExactFields(internal, keys) || internal.period !== period || internal.stdDev !== stdDev ||
+          !numberArray(internal.window, Math.min(period, n)) || !finite(internal.runningSum) ||
+          !finite(internal.runningSumSquares)) return null;
+      const middle = internal.runningSum / period;
+      const stdev = Math.sqrt(Math.max(internal.runningSumSquares / period - middle * middle, 0));
+      if (!isDeepStrictEqual(value.currentValue, n >= period ? { upper: middle + stdev * stdDev, middle, lower: middle - stdev * stdDev } : 0)) return null;
+      break;
+    }
+    case "obv": {
+      keys = ["obv", "prevClose"];
+      if (!hasExactFields(internal, keys) || !finite(internal.obv) || !finite(internal.prevClose) ||
+          value.currentValue !== internal.obv) return null;
+      break;
+    }
+    case "vwap": {
+      keys = ["cumTPV", "cumVol", "prevTime", "sessionType"];
+      if (!hasExactFields(internal, keys) || internal.sessionType !== "daily" || !finite(internal.cumTPV) ||
+          !finite(internal.cumVol) || internal.cumVol < 0 || !isoTimestamp(internal.prevTime) ||
+          Date.parse(String(internal.prevTime)) !== Number(value.lastBarTime) ||
+          (internal.cumVol > 0 && value.currentValue !== internal.cumTPV / internal.cumVol)) return null;
+      break;
+    }
+    case "volume-oscillator": {
+      keys = ["shortEma", "longEma", "shortMult", "longMult", "shortPeriod", "longPeriod", "outputType", "count"];
+      if (!hasExactFields(internal, keys) || internal.shortPeriod !== params.short_period ||
+          internal.longPeriod !== params.long_period || internal.outputType !== params.type || internal.count !== n ||
+          !finite(internal.shortEma) || !finite(internal.longEma) ||
+          internal.shortMult !== 2 / (Number(params.short_period) + 1) ||
+          internal.longMult !== 2 / (Number(params.long_period) + 1)) return null;
+      const diff = internal.shortEma - internal.longEma;
+      const output = n < Number(params.long_period) ? 0 :
+        params.type === "percentage" ? internal.longEma === 0 ? 0 : diff / internal.longEma * 100 : diff;
+      if (value.currentValue !== output) return null;
+      break;
+    }
+    case "adx": {
+      keys = ["period", "prevHigh", "prevLow", "prevClose", "seedCount", "trSeed", "plusDmSeed", "minusDmSeed",
+        "tr14", "plusDm14", "minusDm14", "dxSeedSum", "dxSeedCount", "smoothedReady", "adx", "lastValue"];
+      if (!hasExactFields(internal, keys) || internal.period !== period ||
+          internal.seedCount !== Math.min(period, n - 1) || internal.smoothedReady !== (n - 1 >= period) ||
+          !["prevHigh", "prevLow", "prevClose", "trSeed", "plusDmSeed", "minusDmSeed", "tr14", "plusDm14",
+            "minusDm14", "dxSeedSum"].every(key => finite(internal[key])) ||
+          !finite(internal.dxSeedCount) || !Number.isInteger(internal.dxSeedCount) ||
+          internal.dxSeedCount < 0 || internal.dxSeedCount > Math.min(n - 1, Math.max(2, period)) ||
+          (internal.adx !== null && !finite(internal.adx)) ||
+          (internal.lastValue !== null && (!numericRecord(internal.lastValue, ["adx", "pdi", "mdi"]) ||
+            (internal.lastValue as Record<string, unknown>).adx !== internal.adx)) ||
+          !isDeepStrictEqual(value.currentValue, internal.lastValue ?? 0)) return null;
+      break;
+    }
+    case "stochastic": {
+      keys = ["period", "signalPeriod", "highWindow", "lowWindow", "kValues", "kRunningSum", "lastValue"];
+      const k = Number(params.k_period), d = Number(params.d_period);
+      if (!hasExactFields(internal, keys) || internal.period !== k || internal.signalPeriod !== d ||
+          !numberArray(internal.highWindow, Math.min(k, n)) || !numberArray(internal.lowWindow, Math.min(k, n)) ||
+          !numberArray(internal.kValues, Math.min(d, Math.max(0, n - k + 1))) || !finite(internal.kRunningSum) ||
+          (internal.lastValue !== null && !numericRecord(internal.lastValue, ["k", "d"])) ||
+          !isDeepStrictEqual(value.currentValue, internal.lastValue ?? 0)) return null;
+      break;
+    }
+    case "support-resistance": {
+      keys = ["mode", "numLevels", "lookback", "sensitivity", "highWindow", "lowWindow", "lastHigh", "lastLow", "lastClose",
+        "lastValue", "prevHigh", "prevLow", "prevClose"];
+      const lookback = Number(params.lookback_period);
+      if (!hasExactFields(internal, keys) || internal.mode !== params.method || internal.numLevels !== params.num_levels ||
+          internal.lookback !== lookback || internal.sensitivity !== Number(params.sensitivity) / 100 ||
+          !numberArray(internal.highWindow, Math.min(n, lookback)) || !numberArray(internal.lowWindow, Math.min(n, lookback)) ||
+          !["lastHigh", "lastLow", "lastClose"].every(key => finite(internal[key])) ||
+          !["prevHigh", "prevLow", "prevClose"].every(key => n === 1 ? internal[key] === null : finite(internal[key])) ||
+          (internal.lastValue !== null && !levels(internal.lastValue, Number(params.num_levels), params.method === "pivot")) ||
+          !isDeepStrictEqual(value.currentValue, internal.lastValue ?? 0)) return null;
+      break;
+    }
+    default: return null;
+  }
+  // All fields and nested arrays/objects above have been checked. Preserve updater
+  // field ordering in the immutable wire representation.
+  return Object.fromEntries(keys.map(key => [key, structuredClone((internal as Record<string, unknown>)[key])]));
+}
+
+function readExpandedIndicatorState(value: unknown): IndicatorState | null {
   const fields = ["version", "indicator", "params", "currentValue", "previousValue", "lastBarTime",
     "warmupCompleted", "isReady", "observedBars", "requiredWarmupBars", "internalState"] as const;
   if (!hasExactFields(value, fields) &&
       (!hasExactFields(value, [...fields, "lastWarmupTs"]) || !timestamp(value.lastWarmupTs) ||
-        String(value.lastWarmupTs) !== value.lastBarTime || value.observedBars !== 1)) return false;
-  const params = value.params;
-  const indicator = value.indicator;
-  if (indicator !== "sma" && indicator !== "rsi" && indicator !== "atr") return false;
-  const period = hasExactFields(params, ["period"]) ? params.period :
-    indicator !== "atr" && hasExactFields(params, ["window"]) ? params.window :
-    indicator === "atr" && hasExactFields(params, ["period", "smoothing"]) &&
-      (params.smoothing === "wilders" || params.smoothing === "simple") ? params.period : undefined;
-  if (!finite(period) || !Number.isInteger(period) || period < 1 || period > PROTECTED_EMA_PERIOD_LIMIT ||
-      value.version !== STATE_VERSION || !finite(value.currentValue) || !finite(value.previousValue) ||
+        String(value.lastWarmupTs) !== value.lastBarTime || value.observedBars !== 1)) return null;
+  const indicator = typeof value.indicator === "string" ? localIndicatorType(value.indicator) : null;
+  if (!indicator || indicator === "ema" || indicator !== value.indicator) return null;
+  const params = readLocalIndicatorParams(indicator, value.params);
+  if (!params || !isDeepStrictEqual(params, value.params) || value.version !== STATE_VERSION ||
+      !expandedOutput(indicator, value.currentValue, params) || !expandedOutput(indicator, value.previousValue, params) ||
       typeof value.lastBarTime !== "string" || !timestamp(Number(value.lastBarTime)) ||
       String(Number(value.lastBarTime)) !== value.lastBarTime ||
       !finite(value.observedBars) || !Number.isSafeInteger(value.observedBars) || value.observedBars < 1 ||
-      value.requiredWarmupBars !== requiredWarmupBars(indicator, { period }) ||
+      value.requiredWarmupBars !== requiredWarmupBars(indicator, params) ||
       value.isReady !== (value.observedBars >= value.requiredWarmupBars) ||
-      value.warmupCompleted !== value.isReady) return false;
-  const internal = value.internalState;
-  if (indicator === "sma") {
-    return hasExactFields(internal, ["window", "period", "runningSum"]) &&
-      internal.period === period && Array.isArray(internal.window) &&
-      internal.window.length === Math.min(period, value.observedBars) && internal.window.every(finite) &&
-      finite(internal.runningSum) && value.currentValue === (value.isReady ? internal.runningSum / period : 0);
-  }
-  if (indicator === "rsi") {
-    if (!hasExactFields(internal, ["period", "avgGain", "avgLoss", "prevClose", "count"]) ||
-        internal.period !== period || internal.count !== value.observedBars - 1 ||
-        !finite(internal.prevClose) || !finite(internal.avgGain) || internal.avgGain < 0 ||
-        !finite(internal.avgLoss) || internal.avgLoss < 0) return false;
-    const rs = internal.avgLoss === 0 ? Infinity : internal.avgGain / internal.avgLoss;
-    return value.currentValue === (value.isReady ? 100 - 100 / (1 + rs) : 0);
-  }
-  const smoothing = hasExactFields(params, ["period", "smoothing"]) ? params.smoothing : "wilders";
-  return hasExactFields(internal, ["period", "smoothing", "prevClose", "count", "trSum", "trWindow",
-    "atr", "previousAtr", "trueRange", "lastValue"]) && internal.period === period && internal.smoothing === smoothing &&
-    internal.count === value.observedBars && finite(internal.prevClose) && finite(internal.trSum) &&
-    Array.isArray(internal.trWindow) && internal.trWindow.length === (smoothing === "simple" ? Math.min(period, value.observedBars) : 0) &&
-    internal.trWindow.every(item => finite(item) && item >= 0) &&
-    finite(internal.atr) && finite(internal.previousAtr) && finite(internal.trueRange) && internal.trueRange >= 0 &&
-    internal.lastValue === internal.atr && value.currentValue === internal.atr && value.previousValue === internal.previousAtr;
+      value.warmupCompleted !== value.isReady) return null;
+  const internalState = expandedInternal(indicator, params, value);
+  if (!internalState) return null;
+  return {
+    version: STATE_VERSION, indicator, params,
+    currentValue: structuredClone(value.currentValue) as IndicatorState["currentValue"],
+    previousValue: structuredClone(value.previousValue) as IndicatorState["previousValue"],
+    lastBarTime: value.lastBarTime, warmupCompleted: value.isReady, isReady: value.isReady,
+    observedBars: value.observedBars, requiredWarmupBars: value.requiredWarmupBars, internalState,
+    ...("lastWarmupTs" in value && { lastWarmupTs: Number(value.lastWarmupTs) }),
+  };
 }
 
 /** The v3 profile remains byte-compatible; only new or repeated owners require v4. */
@@ -155,25 +296,10 @@ export function readProtectedStateSections(value: unknown, version: 3 | 4 = 3): 
         internalState: { prevEma: state.internalState.prevEma, multiplier: state.internalState.multiplier, period: state.internalState.period },
         ...(state.lastWarmupTs !== undefined && { lastWarmupTs: state.lastWarmupTs }),
       } });
-    } else if (version === 4 && kind === "indicator" && hasExactFields(candidate, ["nodeId", "kind", "state"]) &&
-        isExpandedIndicatorState(candidate.state)) {
-      const state = candidate.state;
-      // Construct a fresh, ordered snapshot from the explicitly validated fields.
-      const internal = state.internalState;
-      const internalState = state.indicator === "sma"
-        ? { window: [...internal.window], period: internal.period, runningSum: internal.runningSum }
-        : state.indicator === "rsi"
-          ? { period: internal.period, avgGain: internal.avgGain, avgLoss: internal.avgLoss, prevClose: internal.prevClose, count: internal.count }
-          : { period: internal.period, smoothing: internal.smoothing, prevClose: internal.prevClose, count: internal.count,
-              trSum: internal.trSum, trWindow: [...internal.trWindow], atr: internal.atr, previousAtr: internal.previousAtr,
-              trueRange: internal.trueRange, lastValue: internal.lastValue };
-      sections.push({ nodeId, kind, state: {
-        version: state.version, indicator: state.indicator, params: { ...state.params },
-        currentValue: state.currentValue, previousValue: state.previousValue, lastBarTime: state.lastBarTime,
-        warmupCompleted: state.warmupCompleted, isReady: state.isReady,
-        observedBars: state.observedBars, requiredWarmupBars: state.requiredWarmupBars, internalState,
-        ...(state.lastWarmupTs !== undefined && { lastWarmupTs: state.lastWarmupTs }),
-      } });
+    } else if (version === 4 && kind === "indicator" && hasExactFields(candidate, ["nodeId", "kind", "state"])) {
+      const state = readExpandedIndicatorState(candidate.state);
+      if (!state) return null;
+      sections.push({ nodeId, kind, state });
     } else if (kind === "window" && hasExactFields(candidate, ["nodeId", "kind", "size", "bars"]) &&
         finite(candidate.size) && Number.isInteger(candidate.size) && candidate.size >= 1 && candidate.size <= PROTECTED_WINDOW_LIMIT &&
         Array.isArray(candidate.bars) && candidate.bars.length > 0 && candidate.bars.length <= candidate.size &&

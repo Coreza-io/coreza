@@ -43,7 +43,7 @@ export interface WorkflowRunOptions {
     indicatorStateManager: IndicatorStateManager;
     nodeExecutorMap: ReadonlyMap<string, INodeExecutor>;
     maxInvocations: number;
-    protectedLoop?: { loopId: string; feedbackEdgeId: string; bodyIds: readonly string[] };
+    maxResultBytes?: number;
   };
 }
 
@@ -176,7 +176,7 @@ export class WorkflowRun {
       nodeExecutorMap: this.options.isolated?.nodeExecutorMap ?? this.plan.nodeExecutorMap,
       isolatedParameters: !!this.options.isolated,
       maxInvocations: this.options.isolated?.maxInvocations,
-      protectedLoop: this.options.isolated?.protectedLoop,
+      maxResultBytes: this.options.isolated?.maxResultBytes,
       dataContext: this.dataContext,
       indicatorStateManager: this.indicatorStateManager,
       allowedExecutableNodeIds: this.options.allowedExecutableNodeIds,

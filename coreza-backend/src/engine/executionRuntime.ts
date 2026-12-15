@@ -1,4 +1,4 @@
-import { readNodeResult, isFailedResult, NodeResultError, resultFailure, type ResultMeta } from "../contracts/nodeResult";
+import { readNodeResult, isFailedResult, NodeResultError, resultFailure, stringifyNodeResult, type ResultMeta } from "../contracts/nodeResult";
 import { createHash } from "crypto";
 import { isPersistentVariableEdit, type VariableValue } from "../variables/contract";
 import { canContinueNodeError, continuedNodeError } from "../nodes/errorContinuation";
@@ -36,7 +36,7 @@ export type RuntimeOptions = {
   nodeExecutorMap?: ReadonlyMap<string, INodeExecutor>;
   isolatedParameters?: boolean;
   maxInvocations?: number;
-  protectedLoop?: { loopId: string; feedbackEdgeId: string; bodyIds: readonly string[] };
+  maxResultBytes?: number;
   dataContext: DataContext;
   indicatorStateManager: IndicatorStateManager;
   allowedExecutableNodeIds?: readonly string[];
@@ -254,6 +254,8 @@ export abstract class BaseExecutionRuntime {
       this.recordOwnedResults(result);
       throw new NodeResultError(result);
     }
+    if (this.options.maxResultBytes !== undefined && Buffer.byteLength(stringifyNodeResult(result)) > this.options.maxResultBytes)
+      throw new Error("Workflow event result limit exceeded");
     return result;
   }
 
@@ -463,7 +465,7 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
   private readonly edgePayload = new Map<string, any>();
   private readonly enqueuedKeys = new Set<string>();
   private admittedInvocations = 0;
-  private readonly admittedInvocationKeys = new Set<string>();
+  private readonly eventLoopFeedback = new Map<string, { startupMeta?: IterMeta; expected?: number }>();
 
   private keyFor(item: QueueItem): string {
     const iterPart = item.meta?.originLoopId
@@ -477,15 +479,8 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     this.assertNodeAllowed(item.nodeId, "enqueue");
     const key = this.keyFor(item);
     if (this.enqueuedKeys.has(key)) return false;
-    if (this.options.maxInvocations !== undefined) {
-      const loop = this.options.protectedLoop;
-      const repeated = loop && item.meta?.originLoopId === loop.loopId &&
-        (item.nodeId === loop.loopId || loop.bodyIds.includes(item.nodeId));
-      const invocation = JSON.stringify([item.nodeId, repeated ? item.meta?.iterIndex : null]);
-      if (this.admittedInvocationKeys.has(invocation)) throw new Error("Duplicate workflow event invocation");
-      this.admittedInvocationKeys.add(invocation);
-      if (++this.admittedInvocations > this.options.maxInvocations) throw new Error("Workflow event invocation limit exceeded");
-    }
+    if (this.options.maxInvocations !== undefined && ++this.admittedInvocations > this.options.maxInvocations)
+      throw new Error("Workflow event invocation limit exceeded");
     this.enqueuedKeys.add(key);
     this.queue.enqueue(item);
     return true;
@@ -508,11 +503,22 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     if (this.graph.isSubNode(edge.source) || this.graph.isSubNode(edge.target)) return;
     this.assertNodeAllowed(edge.source, "route");
     this.assertNodeAllowed(edge.target, "route");
-    const loop = this.options.protectedLoop;
-    if (loop && edge.id === loop.feedbackEdgeId) {
-      if (edge.target !== loop.loopId || meta?.originLoopId !== loop.loopId || meta.iterIndex === undefined)
-        throw new Error("Invalid protected Loop feedback");
-      this.enqueue({ nodeId: edge.target, input: payload, meta });
+    if (this.options.maxInvocations !== undefined && this.graph.isLoopNode(edge.target)) {
+      const { feedbackEdgeIds, startup } = this.graph.getLoopScheduling(edge.target);
+      const active = this.eventLoopFeedback.get(edge.target);
+      if (feedbackEdgeIds.has(edge.id)) {
+        if (!active || active.expected === undefined || meta?.originLoopId !== edge.target ||
+            meta.iterIndex !== active.expected) throw new Error("Invalid or duplicate Loop feedback");
+        active.expected = undefined;
+        this.enqueue({ nodeId: edge.target, input: payload, meta: active.startupMeta });
+        return;
+      }
+      if (active) throw new Error("Overlapping Loop activation");
+      this.edgePayload.set(edge.id, payload);
+      const ready = startup.requiredCount > 0 && startup.independentEdgeIds.every(id => this.edgePayload.has(id)) &&
+        startup.branchGroups.every(group => group.some(id => this.edgePayload.has(id)));
+      if (ready || this.graph.nodeById.get(edge.target)?.values?.checkDependency)
+        this.enqueue({ nodeId: edge.target, input: payload, meta });
       return;
     }
     if (this.routeOrderedLoopJoin(edge, payload, meta)) return;
@@ -526,6 +532,21 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
       return;
 
     this.enqueue({ nodeId: edge.target, input: payload, meta });
+  }
+
+  protected override routeNodeResult(node: WorkflowNode, result: NodeResult, t0: number, meta?: IterMeta,
+    variableInputs?: ResultMeta["variableInputs"]): void {
+    if (this.options.maxInvocations !== undefined && node.name === "Loop") {
+      const active = this.eventLoopFeedback.get(node.id) ?? { startupMeta: meta };
+      if (result.control?.loopCompleted) {
+        this.eventLoopFeedback.delete(node.id);
+        meta = active.startupMeta;
+      } else if (result.control?.loopIteration && result.control.currentIndex !== undefined && !result.control.parallelDistributed) {
+        active.expected = result.control.currentIndex;
+        this.eventLoopFeedback.set(node.id, active);
+      } else throw new Error("Incomplete sequential Loop result");
+    }
+    super.routeNodeResult(node, result, t0, meta, variableInputs);
   }
 
   areDependenciesSatisfied(nodeId: string): boolean {
@@ -554,7 +575,7 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
 
   resetForNextBar(full = false): void {
     this.admittedInvocations = 0;
-    this.admittedInvocationKeys.clear();
+    this.eventLoopFeedback.clear();
     this.resetVariableInvocations();
     this.failed.clear();
     this.failedNodeErrors.clear();

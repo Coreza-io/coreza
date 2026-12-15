@@ -4,7 +4,6 @@ import { parseRedisEntryId } from "../../src/live/eventIdentity";
 import { prepareOutcomeWorkflow, runOutcomeWorkflow, type OutcomeGraph } from "../../src/live/protectedOutcomeWorkflow";
 import { completeOutcome, outcomeInput, readStatefulOutcomeCheckpoint } from "../../src/live/redis/outcomeLedger";
 import { readProtectedStateSections, validProtectedSuccessor } from "../../src/live/protectedOutcomeState";
-import { prepareProtectedLoop } from "../../src/live/protectedLoopPolicy";
 import { requiredWarmupBars } from "../../src/engine/indicatorStateManager";
 
 const source = {
@@ -160,26 +159,33 @@ function loopGraph(): OutcomeGraph {
   return fixture;
 }
 
-test("completes a sequential Loop, counting each persistent Edit Fields invocation in the checkpoint", async () => {
-  const workflow = prepareOutcomeWorkflow(loopGraph());
-  if (!workflow) throw new Error("Expected bounded Loop graph");
+test("uses the ordinary event checkpoint for a sequential Loop with RAM-only variables", async () => {
+  const fixture = loopGraph();
+  fixture.nodes[1].values!.inputArray = JSON.stringify(Array.from({ length: 12 }, (_, i) => i));
+  const workflow = prepareOutcomeWorkflow(fixture);
+  if (!workflow) throw new Error("Expected sequential Loop graph");
   const first = await step(workflow, bootstrap(), 1, 10);
-  expect(first.variableRevision).toBe("3");
-  const decoded = readStatefulOutcomeCheckpoint(first, source, workflow.digest);
-  expect(decoded?.version).toBe(4);
-  expect(decoded?.sections).toEqual([]);
-  expect(decoded?.loop).toEqual({ invocations: 8, variableWrites: 3 });
+  expect(first.variableRevision).toBe("12");
+  expect(readStatefulOutcomeCheckpoint(first, source, workflow.digest)).toBeFalsy();
+  if (first.state.kind !== "inline") throw new Error("Expected inline checkpoint");
+  const payload = JSON.parse(Buffer.from(first.state.base64, "base64").toString("utf8"));
+  expect(payload.version).toBe(2);
+  expect(payload).not.toHaveProperty("loop");
+  expect(payload).not.toHaveProperty("sections");
 });
 
-test("rejects parallel, unbounded or disconnected Loop feedback", () => {
+test("admits dynamic sequential Loop input and conditional feedback without a fixed order", () => {
   const fixture = loopGraph();
-  expect(prepareProtectedLoop(fixture.nodes, fixture.edges)?.executionOrder).toEqual(["i0","i1","i0","i1","i0","i1","i0","i2"]);
+  fixture.nodes[1].values!.inputArray = "{{ $json.data.BarSeries }}";
+  fixture.nodes[2].name = "If";
+  fixture.nodes[2].values = { conditions: [{ left: "{{ $json.data.CurrentIndex }}", operator: ">=", right: 0 }] };
+  fixture.edges[3].sourceHandle = "true";
+  expect(prepareOutcomeWorkflow(fixture)).not.toBeNull();
   fixture.nodes[1].values!.parallel = true;
   expect(prepareOutcomeWorkflow(fixture)).toBeNull();
-  fixture.nodes[1].values!.parallel = false;
-  fixture.nodes[1].values!.inputArray = Array.from({ length: 9 }, () => 1);
+  fixture.nodes[1].values!.parallel = "{{ $json.data.parallel }}";
   expect(prepareOutcomeWorkflow(fixture)).toBeNull();
-  fixture.nodes[1].values!.inputArray = "[1,2]";
+  fixture.nodes[1].values!.parallel = false;
   fixture.edges[3].target = "i2";
   expect(prepareOutcomeWorkflow(fixture)).toBeNull();
 });
@@ -231,16 +237,27 @@ test("admits a multi-EMA comparison using the canonical named outputs", async ()
   let checkpoint = bootstrap();
   for (let i = 1; i <= 3; i++) checkpoint = await step(workflow, checkpoint, i, i * 2 + 10);
   expect(readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)?.sections).toHaveLength(2);
-  fixture.nodes[3].values!.conditions[0].left = "{{ $('missing').json.data.Current }}";
-  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+  // Missing reference diagnostics remain the shared executor responsibility.
 });
 
-test("admits a bounded Switch with exact output handles and rejects unknown handles", () => {
+test("admits ordinary Switch routing and rejects unsafe synchronous regex work", () => {
   const fixture = graph(["Switch", "Compute"]);
   fixture.nodes[1].values = { cases: [{ left: 2, right: 2, operator: "===", outputName: "case1" }], enableFallback: true };
   fixture.nodes[2].values = { value: 2, operator: "multiply", arg1: 3 };
   fixture.edges[1].source = "i0"; fixture.edges[1].sourceHandle = "case1";
   expect(prepareOutcomeWorkflow(fixture)).not.toBeNull();
-  fixture.edges[1].sourceHandle = "unknown";
+  fixture.nodes[1].values!.cases[0].operator = "matches_regex";
+  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+});
+
+test("admits ordinary array and scalar computation, but not external effects", () => {
+  const fixture = graph(["Compute", "If"]);
+  fixture.nodes[1].values = { operator: "arrayLength", value: "{{ $json.data.BarSeries }}" };
+  fixture.nodes[2].values = { conditions: [{ left: "{{ $json.data }}", operator: ">", right: 0 }], logicalOp: "AND" };
+  fixture.edges[1].source = "i0";
+  expect(prepareOutcomeWorkflow(fixture)).not.toBeNull();
+  fixture.nodes[1].values!.operator = "regexMatchAll";
+  expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+  fixture.nodes[1].name = "Store";
   expect(prepareOutcomeWorkflow(fixture)).toBeNull();
 });

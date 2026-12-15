@@ -2116,6 +2116,9 @@ class RedisOwnershipAuthority {
         (lifecycle === "publishing" || lifecycle === "paused");
       const clean = approval.kind === "retire" ? approval.clean : undefined;
       if (sealOutcome) {
+        // Do not inspect the stop journal before exclusion and then wait into
+        // an expired grant: a clean-stop intent may still be captured.
+        if (Math.max(record.expiresAtMs, snap.outcome?.state.owner?.expiresAtMs ?? 0) > snap.prior.now) return rejected();
         const stop = await this.journal.status(scope, "stop", true);
         if (stop.kind !== "fresh" && (stop.kind !== "known" ||
             !matchesOutcomeStop(stop.attempt.stop, approval.reservationId, raw, clean))) return rejected();
@@ -2625,7 +2628,7 @@ class RedisOwnershipAuthority {
         const disposed = outcomeDisposed(context.ledger);
         if (observed.row) return { kind: "step" as const, entryId: observed.row.id };
         if (observed.count !== disposed.length || (disposed.at(-1)?.entry ?? null) !== frontier) return null;
-        return { kind: "drained" as const, stateSha256 };
+        return { kind: "drained" as const, stateSha256, reader };
       }, null, null, OUTCOME_FOLLOWUP_MS, boundary.deadline);
       // Reclamation is frozen. Only the existing retained record capacity can
       // be consumed, and each step can require one separate ACK.
@@ -2638,9 +2641,11 @@ class RedisOwnershipAuthority {
           // A reserved stop is not a confirmed witness. It prevents an ordinary
           // retirement decision from replacing this clean-stop attempt.
           const attempt = await this.journal.reserveStop(scope, evidence);
-          if (!attempt || this.closed.signal.aborted || performance.now() >= boundary.deadline) return null;
+          if (!attempt || this.closed.signal.aborted || performance.now() >= boundary.deadline ||
+              !this.publisherLive(next.reader)) return null;
           const captured = stop();
-          if (!captured || !stopEvidence(opening.reservationId, captured, next.stateSha256).equals(evidence)) return null;
+          if (!captured || this.publisherLive(next.reader) ||
+              !stopEvidence(opening.reservationId, captured, next.stateSha256).equals(evidence)) return null;
           await this.journal.confirm(scope, attempt, "stop");
           const retained = await this.journal.status(scope, "stop", true);
           if (retained.kind !== "known" || retained.attempt.bootstrapSha256 !== sha256(evidence)) return null;

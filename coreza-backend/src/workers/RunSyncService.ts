@@ -276,7 +276,8 @@ export class RunSyncService {
       }
       const result = await withAuthority(lifecycle.initialization, "initialization", "resumeInitialization",
         ordered => ordered.kind === "resumeInitialization", authority => authority.resumeOutcomeInitialization(source));
-      logger.info({ status: result.kind }, "Protected enrollment recovery pass");
+      logger.info({ status: result.kind, ...(result.kind === "rejected" && { reason: result.reason }) },
+        "Protected enrollment recovery pass");
       return;
     }
 

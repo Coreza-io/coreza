@@ -8,7 +8,7 @@ import type { DecodedActivationBootstrap } from "./activationBootstrap";
 import { actualEventInput, MAX_ADMISSION_BYTES } from "./admissionClaim";
 import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readVerifiedInlineArtifact } from "./inlineRecords";
 import { decodeRecord, encodeRecord } from "./recordBytes";
-import { MAX_ROWS } from "../../../market-stream-service/ordered-source.cjs";
+import { MAX_ROWS, MAX_CONTINUOUS_COUNT } from "../../../market-stream-service/ordered-source.cjs";
 
 export const OUTCOME_RECORD_LIMIT = 4;
 export const OUTCOME_CHECKPOINT_LIMIT = 64 * 1024;
@@ -46,7 +46,11 @@ export type OutcomeRecord = Readonly<{
   publication?: Sha256Digest;
 }>;
 type CompactedOutcome = Readonly<{ entry: RedisEntryId; raw: string; fence: Fence; owner: string; at: number; publication: Sha256Digest }>;
-type OutcomePrefix = Readonly<{ entries: readonly CompactedOutcome[]; checkpoint: Checkpoint }>;
+export type OutcomeAnchor = Readonly<{
+  count: number; lastRemoved: RedisEntryId; fence: Fence; owner: string; at: number;
+  source: Sha256Digest; digest: Sha256Digest; checkpoint: Checkpoint;
+}>;
+type OutcomePrefix = Readonly<{ entries: readonly CompactedOutcome[]; checkpoint: Checkpoint; anchor?: OutcomeAnchor }>;
 export type OutcomeLedger = Readonly<{ state: OutcomeState; records: readonly OutcomeRecord[];
   deliveries: readonly (Extract<DeliveryRecord, { kind: "executing" }> | Committed)[]; prefix?: OutcomePrefix }>;
 
@@ -102,7 +106,7 @@ function readEventCheckpoint(source: SourceBinding, count: number, entry: RedisE
   const data = verified && decodeRecord(verified.bytes, OUTCOME_CHECKPOINT_LIMIT)?.value;
   const revision = hasExactFields(data, ["version", "count", "eventId", "entry", "graph", "source", "variableRevision"])
     ? data.variableRevision : "0";
-  if (revision !== "0" && (!graph || !counter(revision) || BigInt(revision) > BigInt(count * 8))) return null;
+  if (revision !== "0" && (!graph || !counter(revision) || BigInt(revision) > BigInt(count) * 8n)) return null;
   const checkpoint = eventCheckpoint(source, count, entry, graph, revision);
   return isDeepStrictEqual(state, checkpoint.state) ? checkpoint : null;
 }
@@ -111,8 +115,25 @@ export function supportsOutcomeBootstrap(bootstrap: DecodedActivationBootstrap):
   return isDeepStrictEqual(bootstrap.state.checkpoint, syntheticCheckpoint(0, null, null));
 }
 
-function readPrefix(input: unknown, checkpoint: unknown, source: SourceBinding, writtenAt: number, graph?: Sha256Digest): OutcomePrefix | null {
-  if (!Array.isArray(input) || !input.length || input.length >= MAX_ROWS) return null;
+function readAnchor(value: unknown, source: SourceBinding, writtenAt: number, graph?: Sha256Digest): OutcomeAnchor | null {
+  if (!hasExactFields(value, ["count", "lastRemoved", "fence", "owner", "at", "source", "digest", "checkpoint"]) ||
+      typeof value.count !== "number" || !Number.isSafeInteger(value.count) ||
+      value.count < 1 || value.count > MAX_CONTINUOUS_COUNT || !counter(value.fence) ||
+      !isCanonicalUuid(value.owner) || !time(value.at, writtenAt) ||
+      value.source !== protectedHistorySourceDigest(source) || !digest(value.digest)) return null;
+  const entry = parseRedisEntryId(value.lastRemoved);
+  const checkpoint = value.checkpoint;
+  if (!entry || !hasExactFields(checkpoint, ["stateRevision", "variableRevision", "appliedThrough", "state"])) return null;
+  const expected = readEventCheckpoint(source, value.count, entry, graph, checkpoint.state);
+  if (!expected || !isDeepStrictEqual(checkpoint, expected)) return null;
+  return { count: value.count, lastRemoved: entry, fence: value.fence as Fence, owner: value.owner, at: value.at,
+    source: protectedHistorySourceDigest(source), digest: value.digest, checkpoint: expected };
+}
+
+function readPrefix(input: unknown, checkpoint: unknown, source: SourceBinding, writtenAt: number, graph?: Sha256Digest,
+  anchor?: OutcomeAnchor): OutcomePrefix | null {
+  if (!Array.isArray(input) || (!input.length && !anchor) || input.length >= MAX_ROWS ||
+      (anchor?.count ?? 0) + input.length > MAX_CONTINUOUS_COUNT) return null;
   const entries: CompactedOutcome[] = [];
   for (const value of input as unknown[]) {
     if (!hasExactFields(value, ["entry", "raw", "fence", "owner", "at", "publication"]) || typeof value.raw !== "string" ||
@@ -120,16 +141,47 @@ function readPrefix(input: unknown, checkpoint: unknown, source: SourceBinding, 
         !time(value.at, writtenAt) || !digest(value.publication)) return null;
     const entry = parseRedisEntryId(value.entry);
     const previous = entries[entries.length - 1];
-    if (!entry || (previous && (compareRedisEntryIds(previous.entry, entry) >= 0 ||
-      BigInt(value.fence) <= BigInt(previous.fence) || value.at < previous.at))) return null;
+    const last = previous?.entry ?? anchor?.lastRemoved;
+    const fence = previous?.fence ?? anchor?.fence;
+    const at = previous?.at ?? anchor?.at;
+    if (!entry || (last && compareRedisEntryIds(last, entry) >= 0) ||
+      (fence && BigInt(value.fence) <= BigInt(fence)) || (at !== undefined && value.at < at)) return null;
     const raw = Buffer.from(value.raw, "base64");
     if (raw.toString("base64") !== value.raw || !outcomeInput(source, entry, raw, true)) return null;
     entries.push({ entry, raw: value.raw, fence: value.fence as Fence, owner: value.owner, at: value.at, publication: value.publication });
   }
-  const last = entries[entries.length - 1];
-  if (!hasExactFields(checkpoint, ["stateRevision", "variableRevision", "appliedThrough", "state"])) return null;
-  const expected = readEventCheckpoint(source, entries.length, last.entry, graph, checkpoint.state);
-  return expected && isDeepStrictEqual(checkpoint, expected) ? { entries, checkpoint: expected } : null;
+  const last = entries[entries.length - 1]?.entry ?? anchor?.lastRemoved;
+  if (!last || !hasExactFields(checkpoint, ["stateRevision", "variableRevision", "appliedThrough", "state"])) return null;
+  const expected = readEventCheckpoint(source, (anchor?.count ?? 0) + entries.length, last, graph, checkpoint.state);
+  return expected && isDeepStrictEqual(checkpoint, expected) ? { entries, checkpoint: expected, ...(anchor && { anchor }) } : null;
+}
+
+/** Absolute position; retained physical rows and witness ordinals are different. */
+export function outcomeOrdinalBase(ledger: Pick<OutcomeLedger, "prefix">): number {
+  return (ledger.prefix?.anchor?.count ?? 0) + (ledger.prefix?.entries.length ?? 0);
+}
+
+/** Candidate only: no deletion, journal confirmation or execution permission. */
+export function candidateOutcomeAnchor(ledger: OutcomeLedger, source: SourceBinding): OutcomeAnchor | null {
+  const prefix = ledger.prefix;
+  const last = prefix?.entries[prefix.entries.length - 1];
+  if (!prefix || !last || ledger.state.block || ledger.state.trim ||
+      !ledger.records.length || ledger.records.some(record => !record.ack || !record.publication ||
+        typeof record.completion?.full !== "string")) return null;
+  const count = outcomeOrdinalBase(ledger);
+  const binding = protectedHistorySourceDigest(source);
+  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_CONTINUOUS_COUNT ||
+      (prefix.anchor && prefix.anchor.source !== binding) || prefix.checkpoint.appliedThrough !== last.entry) return null;
+  const hash = createHash("sha256").update(encodeRecord({
+    domain: "coreza/live/removed-prefix/v1", source: binding,
+    previous: prefix.anchor?.digest ?? null, previousCount: prefix.anchor?.count ?? 0,
+    entries: prefix.entries.map(row => ({ entry: row.entry, rawDigest: createHash("sha256")
+      .update(Buffer.from(row.raw, "base64")).digest("hex"), fence: row.fence,
+      owner: row.owner, at: row.at, publication: row.publication })),
+    checkpoint: prefix.checkpoint.state.digest,
+  })).digest("hex") as Sha256Digest;
+  return { count, lastRemoved: last.entry, fence: last.fence, owner: last.owner, at: last.at,
+    source: binding, digest: hash, checkpoint: prefix.checkpoint };
 }
 
 export function outcomeDisposed(ledger: OutcomeLedger) {
@@ -149,7 +201,7 @@ export function compactOutcomePrefix(ledger: OutcomeLedger) {
       at: record.ack.at, publication: record.publication });
   }
   if (entries.length >= MAX_ROWS) return null;
-  return { entries, checkpoint: anchor.outcome.checkpoint };
+  return { entries, checkpoint: anchor.outcome.checkpoint, ...(ledger.prefix?.anchor && { anchor: ledger.prefix.anchor }) };
 }
 
 /** Keeps the empty pinned graph diagnostic distinct from a shared-engine result. */
@@ -273,7 +325,7 @@ function readState(bytes: Buffer, writtenAt: number): OutcomeState | null {
 
 /** Reconstructs every retained record from exact input, predecessor and immutable artifacts. */
 export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBytes: Buffer,
-  ledgerBytes: Buffer, writtenAt: number): OutcomeLedger | null {
+  ledgerBytes: Buffer, writtenAt: number, profile: "finite" | "continuous" = "finite"): OutcomeLedger | null {
   if (stateBytes.equals(Buffer.from(EMPTY_OUTCOME_STATE)) && ledgerBytes.equals(Buffer.from(EMPTY_OUTCOME_LEDGER))) {
     return { state: { revision: "1" as ActivationRevision, checkpoint: "bootstrap" }, records: [], deliveries: [] };
   }
@@ -281,14 +333,21 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
   const state = readState(stateBytes, writtenAt);
   const wire = decodeRecord(ledgerBytes, OUTCOME_ROOT_LIMIT)?.value;
   const source = bootstrap.state.source;
-  const versioned = hasExactFields(wire, ["version", "entries", "checkpoint", "records"]);
-  const first: unknown = versioned && Array.isArray(wire.records) ? wire.records[0] : undefined;
+  const finite = hasExactFields(wire, ["version", "entries", "checkpoint", "records"]) ? wire : null;
+  const continuous = hasExactFields(wire, ["version", "anchor", "entries", "checkpoint", "records"]) ? wire : null;
+  if (continuous && (profile !== "continuous" || continuous.version !== 3)) return null;
+  const versioned = continuous ?? finite;
+  const first: unknown = versioned && Array.isArray(versioned.records) ? versioned.records[0] : undefined;
   const graph = first && typeof first === "object" && "graph" in first && digest(first.graph) ? first.graph : undefined;
-  const prefix = versioned && wire.version === 2 ? readPrefix(wire.entries, wire.checkpoint, source, writtenAt, graph) : null;
+  const anchor = continuous ? readAnchor(continuous.anchor, source, writtenAt, graph) : null;
+  if (continuous && !anchor) return null;
+  const prefix = versioned && (continuous || finite?.version === 2)
+    ? readPrefix(versioned.entries, versioned.checkpoint, source, writtenAt, graph, anchor ?? undefined) : null;
   if (versioned && !prefix) return null;
-  const decoded = versioned ? wire.records : wire;
+  const decoded = versioned ? versioned.records : wire;
   if (!state || !Array.isArray(decoded) || decoded.length > OUTCOME_RECORD_LIMIT ||
-      (prefix?.entries.length ?? 0) + decoded.length > MAX_ROWS) return null;
+      (prefix?.entries.length ?? 0) + decoded.length > MAX_ROWS ||
+      (anchor?.count ?? 0) + (prefix?.entries.length ?? 0) + decoded.length > MAX_CONTINUOUS_COUNT) return null;
   if (!decoded.length) return !prefix && ledgerBytes.equals(Buffer.from(EMPTY_OUTCOME_LEDGER)) && state.block?.reason === "source_gap" && !state.owner && state.checkpoint === "bootstrap"
     ? { state, records: [], deliveries: [] } : null;
   if (!state.owner) return null;
@@ -296,7 +355,7 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
   const deliveries: OutcomeLedger["deliveries"][number][] = [];
   let predecessor: Checkpoint = prefix?.checkpoint ?? bootstrap.state.checkpoint;
   let previousEntry = predecessor.appliedThrough;
-  const lastCompacted = prefix?.entries[prefix.entries.length - 1];
+  const lastCompacted = prefix?.entries[prefix.entries.length - 1] ?? prefix?.anchor;
   for (const [index, candidate] of decoded.entries()) {
     const value: unknown = candidate;
     const baseFields = ["entry", "raw", "owner", "fence", "admittedAt", "status", "completion", "ackIntent", "ack", "publication"] as const;
@@ -329,7 +388,7 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     if (value.status !== "committed" || (workflow ? typeof failed !== "boolean" || !hasExactFields(completion, ["at", "checkpoint", "full", "failed"]) :
       !hasExactFields(completion, ["at", "checkpoint", "full"])) ||
         !time(completion.at, writtenAt) || completion.at >= (index === decoded.length - 1 ? state.owner.expiresAtMs : Infinity)) return null;
-    const ordinal = (prefix?.entries.length ?? 0) + index + 1;
+    const ordinal = outcomeOrdinalBase({ prefix: prefix ?? undefined }) + index + 1;
     const complete = digest(workflow) ? readWorkflowCompletion(claim, ordinal, completion.at, workflow, failed === true, completion.full, value.publication, completion.checkpoint) :
       completeSyntheticEvent(claim, ordinal, completion.at);
     if (!complete || !isDeepStrictEqual(completion.checkpoint, complete.checkpoint.state)) return null;
@@ -363,7 +422,7 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
   }
   const last = records[records.length - 1];
   const trim = state.trim;
-  if (trim && (!prefix || state.block || trim.count !== prefix.entries.length || trim.before !== prefix.entries.length + records.length ||
+  if (trim && (!prefix || prefix.anchor || state.block || trim.count !== prefix.entries.length || trim.before !== prefix.entries.length + records.length ||
       trim.lastRemoved !== prefix.entries[prefix.entries.length - 1].entry || trim.boundary !== records[0].entry ||
       records.some(record => !record.ack || !record.publication || typeof record.completion?.full !== "string"))) return null;
   if (last.owner !== state.owner.id || last.fence !== state.owner.fence ||
@@ -378,7 +437,9 @@ export function encodeOutcomeLedger(records: readonly OutcomeRecord[], prefix?: 
   const rows = records.map(({ entry, raw, owner, fence, admittedAt, status, graph, completion, ackIntent, ack, publication }) =>
     ({ entry, raw, owner, fence, admittedAt, status, ...(graph && { graph }), completion: completion ?? null,
       ackIntent: ackIntent ?? null, ack: ack ?? null, publication: publication ?? null }));
-  return encodeRecord(prefix ? { version: 2, entries: prefix.entries, checkpoint: prefix.checkpoint, records: rows } : rows);
+  return encodeRecord(prefix?.anchor ? { version: 3, anchor: prefix.anchor, entries: prefix.entries,
+    checkpoint: prefix.checkpoint, records: rows } :
+    prefix ? { version: 2, entries: prefix.entries, checkpoint: prefix.checkpoint, records: rows } : rows);
 }
 
 export function encodeOutcomeState(state: OutcomeState): Buffer {

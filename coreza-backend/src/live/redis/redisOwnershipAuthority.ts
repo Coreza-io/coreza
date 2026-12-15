@@ -31,7 +31,7 @@ import { controlRecord, decodeControl, decodeCoverage, orderedScope, retention, 
 import { readInlineCheckpoint } from "./inlineRecords";
 import { encodeRecord } from "./recordBytes";
 import { compactOutcomePrefix, completeOutcome, completeSyntheticEvent, encodeOutcomeLedger, encodeOutcomeState, outcomeDisposed, outcomeInput,
-  OUTCOME_RECORD_LIMIT, readOutcomeLedger,
+  OUTCOME_RECORD_LIMIT, readOutcomeLedger, outcomeOrdinalBase,
   supportsOutcomeBootstrap, type OutcomeLedger, type OutcomeRecord, type OutcomeState } from "./outcomeLedger";
 import { prepareOutcomeWorkflow, runOutcomeWorkflow, type ProtectedOutcomeWorkflow } from "../protectedOutcomeWorkflow";
 import { isOrderDigest, orderAccountKey, orderDigest, readOrderAccount, readOrderSlot, resolveOrderRequest,
@@ -2098,7 +2098,7 @@ class RedisOwnershipAuthority {
       const index = ledger.records.findIndex(record => record.entry === id);
       const record = ledger.deliveries[index];
       if (record?.kind !== "committed") return null;
-      const witness = await this.journal.status(scope, `outcome_${(ledger.prefix?.entries.length ?? 0) + index + 1}`);
+      const witness = await this.journal.status(scope, `outcome_${outcomeOrdinalBase(ledger) + index + 1}`);
       if (witness.kind === "known" && witness.attempt.bootstrapSha256 !== sha256(this.outcomeWitness(record))) {
         throw new OwnershipUncertain("journal");
       }
@@ -2200,7 +2200,7 @@ class RedisOwnershipAuthority {
 
     const { reader, snap, ledger, control, acquired, proof, row, record, state, revision, claim } = admission;
     const count = ledger.records.length + 1;
-    const ordinal = (ledger.prefix?.entries.length ?? 0) + count;
+    const ordinal = outcomeOrdinalBase(ledger) + count;
     const engineDeadline = Math.min(completionStartDeadline, performance.now() + reducerMs);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2309,7 +2309,7 @@ class RedisOwnershipAuthority {
       // The barrier also confirms retained FULL obligations. No ACK is inferred.
       for (const [index, delivery] of ledger.deliveries.entries()) {
         if (delivery.kind === "committed")
-          await this.confirmOutcomeWitness(scope, (ledger.prefix?.entries.length ?? 0) + index + 1, delivery);
+          await this.confirmOutcomeWitness(scope, outcomeOrdinalBase(ledger) + index + 1, delivery);
       }
       if (journal.kind !== "known") await this.journal.confirm(scope, attempt, "terminal");
       return { digest, status };
@@ -2330,7 +2330,7 @@ class RedisOwnershipAuthority {
       const { snap, ledger, source: control } = context;
       const last = ledger.records[ledger.records.length - 1];
       const delivery = ledger.deliveries[ledger.deliveries.length - 1];
-      const ordinal = (ledger.prefix?.entries.length ?? 0) + ledger.records.length;
+      const ordinal = outcomeOrdinalBase(ledger) + ledger.records.length;
       const recoveryBlock = snap.state.recoveryBlock;
       if (recoveryBlock) {
         let revision = ledger.state.revision;

@@ -47,7 +47,7 @@ export type OutcomeRecord = Readonly<{
 }>;
 type CompactedOutcome = Readonly<{ entry: RedisEntryId; raw: string; fence: Fence; owner: string; at: number; publication: Sha256Digest }>;
 export type OutcomeAnchor = Readonly<{
-  count: number; lastRemoved: RedisEntryId; fence: Fence; owner: string; at: number;
+  sequence: number; count: number; lastRemoved: RedisEntryId; fence: Fence; owner: string; at: number;
   source: Sha256Digest; digest: Sha256Digest; checkpoint: Checkpoint;
 }>;
 type OutcomePrefix = Readonly<{ entries: readonly CompactedOutcome[]; checkpoint: Checkpoint; anchor?: OutcomeAnchor }>;
@@ -116,8 +116,9 @@ export function supportsOutcomeBootstrap(bootstrap: DecodedActivationBootstrap):
 }
 
 function readAnchor(value: unknown, source: SourceBinding, writtenAt: number, graph?: Sha256Digest): OutcomeAnchor | null {
-  if (!hasExactFields(value, ["count", "lastRemoved", "fence", "owner", "at", "source", "digest", "checkpoint"]) ||
-      typeof value.count !== "number" || !Number.isSafeInteger(value.count) ||
+  if (!hasExactFields(value, ["sequence", "count", "lastRemoved", "fence", "owner", "at", "source", "digest", "checkpoint"]) ||
+      typeof value.sequence !== "number" || !Number.isSafeInteger(value.sequence) || value.sequence < 1 ||
+      typeof value.count !== "number" || !Number.isSafeInteger(value.count) || value.sequence > value.count ||
       value.count < 1 || value.count > MAX_CONTINUOUS_COUNT || !counter(value.fence) ||
       !isCanonicalUuid(value.owner) || !time(value.at, writtenAt) ||
       !digest(value.source) || value.source !== protectedHistorySourceDigest(source) || !digest(value.digest)) return null;
@@ -126,7 +127,7 @@ function readAnchor(value: unknown, source: SourceBinding, writtenAt: number, gr
   if (!entry || !hasExactFields(checkpoint, ["stateRevision", "variableRevision", "appliedThrough", "state"])) return null;
   const expected = readEventCheckpoint(source, value.count, entry, graph, checkpoint.state);
   if (!expected || !isDeepStrictEqual(checkpoint, expected)) return null;
-  return { count: value.count, lastRemoved: entry, fence: value.fence as Fence, owner: value.owner, at: value.at,
+  return { sequence: value.sequence, count: value.count, lastRemoved: entry, fence: value.fence as Fence, owner: value.owner, at: value.at,
     source: value.source, digest: value.digest, checkpoint: expected };
 }
 
@@ -180,7 +181,7 @@ export function candidateOutcomeAnchor(ledger: OutcomeLedger, source: SourceBind
       owner: row.owner, at: row.at, publication: row.publication })),
     checkpoint: prefix.checkpoint.state.digest,
   })).digest("hex") as Sha256Digest;
-  return { count, lastRemoved: last.entry, fence: last.fence, owner: last.owner, at: last.at,
+  return { sequence: (prefix.anchor?.sequence ?? 0) + 1, count, lastRemoved: last.entry, fence: last.fence, owner: last.owner, at: last.at,
     source: binding, digest: hash, checkpoint: prefix.checkpoint };
 }
 

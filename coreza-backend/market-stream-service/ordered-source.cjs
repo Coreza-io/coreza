@@ -71,17 +71,66 @@ end
 local function publishing(control, stream, expected, now, allowVersionTwo)
   if not controlMatches(control, expected) then return nil end
   local record = cjson.decode(expected)
-  if (record.version ~= 1 and (not allowVersionTwo or record.version ~= 2))
+  if (record.version ~= 1 and (not allowVersionTwo or (record.version ~= 2 and record.version ~= 3)))
     or record.stream ~= stream or record.lifecycle ~= 'publishing'
-    or (record.lease and (record.version ~= 2 or type(record.lease) ~= 'table'
+    or (record.lease and ((record.version ~= 2 and record.version ~= 3) or type(record.lease) ~= 'table'
       or type(record.lease.revision) ~= 'number' or record.lease.revision % 1 ~= 0
-      or record.lease.revision < 1 or record.lease.revision > ${MAX_RENEWALS}))
+      or record.lease.revision < 1 or record.lease.revision > (record.version == 3 and ${MAX_CONTINUOUS_COUNT} or ${MAX_RENEWALS})))
     or record.gap ~= cjson.null or record.expiresAtMs <= (now or sourceTime()) then return nil end
   return record
 end
 `;
 
-const coverageProof = `
+// Structural coverage only; root and independent journal confirmation are
+// separate authority requirements. Existing finite scripts never opt in.
+const retentionProof = `
+local function retentionDigest(value)
+  return type(value) == 'string' and #value == 64 and not value:find('[^0-9a-f]')
+end
+local function retentionEntry(value)
+  if type(value) ~= 'string' or #value > 41 then return false end
+  local ms, seq = value:match('^(%d+)%-(%d+)$')
+  if not ms or not seq then return false end
+  for _, part in ipairs({ms, seq}) do
+    if (#part > 1 and part:sub(1,1) == '0') or #part > 20 or
+      (#part == 20 and part > '18446744073709551615') then return false end
+  end
+  return value ~= '0-0'
+end
+local function readRetentionProjection(stream, projection, source)
+  if source.version ~= 3 or projection ~= stream .. ':retention' or
+    not retentionDigest(source.retentionBinding) or redis.call('TYPE', projection).ok ~= 'string' or
+    redis.call('PTTL', projection) ~= -1 or redis.call('STRLEN', projection) > ${RETENTION_BYTES} then return nil end
+  local raw = redis.call('GET', projection)
+  local ok, value = pcall(cjson.decode, raw)
+  if not ok or type(value) ~= 'table' then return nil end
+  local count = 0
+  for name in pairs(value) do
+    if name ~= 'version' and name ~= 'binding' and name ~= 'sequence' and name ~= 'phase' and
+      name ~= 'removed' and name ~= 'lastRemoved' and name ~= 'maxDeletedEntryId' and
+      name ~= 'prefixDigest' and name ~= 'operation' then return nil end
+    count = count + 1
+  end
+  if count ~= 9 or value.version ~= 1 or value.binding ~= source.retentionBinding or
+    not retentionDigest(value.prefixDigest) or type(value.sequence) ~= 'number' or value.sequence % 1 ~= 0 or
+    value.sequence < 0 or value.sequence > ${MAX_CONTINUOUS_COUNT} or
+    type(value.removed) ~= 'number' or value.removed % 1 ~= 0 or
+    value.removed < 0 or value.removed > ${MAX_CONTINUOUS_COUNT} or value.sequence > value.removed or ((value.sequence == 0) ~= (value.removed == 0)) then return nil end
+  if value.phase == 'ready' then
+    if value.operation ~= cjson.null then return nil end
+  elseif value.phase == 'maintenance' then
+    if type(value.operation) ~= 'string' or #value.operation ~= 36 or
+      not value.operation:match('^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$') then return nil end
+  else return nil end
+  if value.removed == 0 then
+    if value.lastRemoved ~= '0-0' or value.maxDeletedEntryId ~= '0-0' then return nil end
+  elseif not retentionEntry(value.lastRemoved) or
+    (value.maxDeletedEntryId ~= '0-0' and value.maxDeletedEntryId ~= value.lastRemoved) then return nil end
+  return value, raw
+end
+`;
+
+const coverageProof = retentionProof + `
 local function orderedMetadata(values)
   local out = {}
   for i = 1, #values, 2 do out[values[i]] = values[i+1] end
@@ -105,6 +154,7 @@ local function sourceCoverage(stream, record, removed, lastRemoved, anchor)
   removed = removed or 0
   local continuous = record.version == 3
   if continuous then
+    anchor = anchor or readRetentionProjection(stream, KEYS[#KEYS], record)
     if not anchor or anchor.phase ~= 'ready' or anchor.binding ~= record.retentionBinding or
       type(anchor.removed) ~= 'number' or anchor.removed % 1 ~= 0 or anchor.removed < 0 or
       anchor.removed > ${MAX_CONTINUOUS_COUNT} then return nil end
@@ -174,6 +224,19 @@ local function sourceCoverage(stream, record, removed, lastRemoved, anchor)
   -- XRANGE response size additionally depends on the exclusive, bounded publisher principal.
   return rows, pending, disposed, delivered
 end
+-- The small projection is never authoritative by itself. Root writers
+-- bind it to the exact cumulative ledger anchor.
+local function rootRetentionMatches(stream, source, ledger)
+  if source.version ~= 3 then return true end
+  local anchor = readRetentionProjection(stream, KEYS[#KEYS], source)
+  if not anchor or anchor.phase ~= 'ready' then return false end
+  local removed = ledger.anchor
+  if not removed then
+    return anchor.sequence == 0 and anchor.removed == 0 and anchor.prefixDigest == source.retentionBinding
+  end
+  return ledger.version == 3 and removed.sequence == anchor.sequence and removed.count == anchor.removed and
+    removed.lastRemoved == anchor.lastRemoved and removed.digest == anchor.prefixDigest
+end
 local function orderedRaw(fields)
   if #fields == 2 and fields[1] == '${FIELD}' and #fields[2] > 0 and #fields[2] <= ${MAX_BYTES} then return fields[2] end
 end
@@ -183,63 +246,11 @@ local function aged(id, now, maxAge)
 end
 `;
 
-// Structural coverage only; root and independent journal confirmation are
-// separate authority requirements. Existing finite scripts never opt in.
-const retentionProof = `
-local function retentionDigest(value)
-  return type(value) == 'string' and #value == 64 and not value:find('[^0-9a-f]')
-end
-local function retentionEntry(value)
-  if type(value) ~= 'string' or #value > 41 then return false end
-  local ms, seq = value:match('^(%d+)%-(%d+)$')
-  if not ms or not seq then return false end
-  for _, part in ipairs({ms, seq}) do
-    if (#part > 1 and part:sub(1,1) == '0') or #part > 20 or
-      (#part == 20 and part > '18446744073709551615') then return false end
-  end
-  return value ~= '0-0'
-end
-local function readRetentionProjection(stream, projection, source)
-  if source.version ~= 3 or projection ~= stream .. ':retention' or
-    not retentionDigest(source.retentionBinding) or redis.call('TYPE', projection).ok ~= 'string' or
-    redis.call('PTTL', projection) ~= -1 or redis.call('STRLEN', projection) > ${RETENTION_BYTES} then return nil end
-  local raw = redis.call('GET', projection)
-  local ok, value = pcall(cjson.decode, raw)
-  if not ok or type(value) ~= 'table' then return nil end
-  local count = 0
-  for name in pairs(value) do
-    if name ~= 'version' and name ~= 'binding' and name ~= 'sequence' and name ~= 'phase' and
-      name ~= 'removed' and name ~= 'lastRemoved' and name ~= 'maxDeletedEntryId' and
-      name ~= 'prefixDigest' and name ~= 'operation' then return nil end
-    count = count + 1
-  end
-  if count ~= 9 or value.version ~= 1 or value.binding ~= source.retentionBinding or
-    not retentionDigest(value.prefixDigest) or type(value.sequence) ~= 'number' or value.sequence % 1 ~= 0 or
-    value.sequence < 0 or value.sequence > ${MAX_CONTINUOUS_COUNT} or
-    type(value.removed) ~= 'number' or value.removed % 1 ~= 0 or
-    value.removed < 0 or value.removed > ${MAX_CONTINUOUS_COUNT} or value.sequence > value.removed or ((value.sequence == 0) ~= (value.removed == 0)) then return nil end
-  if value.phase == 'ready' then
-    if value.operation ~= cjson.null then return nil end
-  elseif value.phase == 'maintenance' then
-    if type(value.operation) ~= 'string' or #value.operation ~= 36 or
-      not value.operation:match('^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$') then return nil end
-  else return nil end
-  if value.removed == 0 then
-    if value.lastRemoved ~= '0-0' or value.maxDeletedEntryId ~= '0-0' then return nil end
-  elseif not retentionEntry(value.lastRemoved) or
-    (value.maxDeletedEntryId ~= '0-0' and value.maxDeletedEntryId ~= value.lastRemoved) then return nil end
-  return value, raw
-end
-local function continuousCoverage(stream, projection, source)
-  local anchor = readRetentionProjection(stream, projection, source)
-  if not anchor or anchor.phase ~= 'ready' then return nil end
-  return sourceCoverage(stream, source, nil, nil, anchor)
-end
-`;
-
-const publisherTimeScript = controlProof + `
+const publisherTimeScript = controlProof + coverageProof + `
 local now = sourceTime()
-if now <= 0 or now > 9007199254740991 or not publishing(KEYS[1], KEYS[2], ARGV[1], now, true) then return false end
+local source = publishing(KEYS[1], KEYS[2], ARGV[1], now, true)
+if now <= 0 or now > 9007199254740991 or not source or
+  (source.version == 3 and not sourceCoverage(KEYS[2], source)) then return false end
 return string.format('%.0f', now)
 `;
 
@@ -251,7 +262,7 @@ if not source then return 'inactive' end
 local rows, _, disposed = sourceCoverage(KEYS[2], source)
 if not rows then return 'gap' end
 if #ARGV[2] == 0 or #ARGV[2] > ${MAX_BYTES} then return 'invalid' end
-if #rows >= source.maxEntries then return 'capacity' end
+if #rows >= source.maxEntries or (source.version == 3 and orderedMetadata(redis.call('XINFO', 'STREAM', KEYS[2]))['entries-added'] >= ${MAX_CONTINUOUS_COUNT}) then return 'capacity' end
 local now = sourceTime()
 if now < started or now > 9007199254740991 then return false end
 if now >= source.expiresAtMs then return 'inactive' end

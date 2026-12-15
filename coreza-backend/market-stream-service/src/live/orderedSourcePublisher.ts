@@ -134,6 +134,7 @@ export async function openOrderedSourcePublisher(options: Options) {
   const client = openRedis(Redis, { REDIS_MARKET_STREAM_URL: marketUrl }, "market_stream");
   let stopped: Pause | undefined;
   let pending = false;
+  let appendSettled: (() => void) | undefined;
   let attempted = false;
   let authorized = false;
   let entryId: RedisEntryId | null = null;
@@ -422,14 +423,30 @@ export async function openOrderedSourcePublisher(options: Options) {
     },
     close() { pause(pending ? "uncertain" : "inactive"); },
     /** Freeze the confirmed frontier without ending the original publisher continuity. */
-    beginDrain() {
-      if (sourceVersion === 1 || !authorized || stopped || draining || pending || renewal ||
+    async beginDrain() {
+      if (sourceVersion === 1 || !authorized || stopped || draining || renewal ||
           socketOf(client) !== writingSocket || !withinGrant()) return null;
       draining = true;
       clearTimeout(wake);
       renewalDue = false;
-      return Object.freeze({ publisher: opening, control, lastEntryId: lastConfirmedEntryId,
-        deadline: performance.now() + remainingGrant() });
+      const deadline = performance.now() + remainingGrant();
+      // No queue or new input: at most the already accepted append may settle.
+      if (pending) {
+        await new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(timer);
+            lifetime.signal.removeEventListener("abort", done);
+            appendSettled = undefined;
+            resolve();
+          };
+          const timer = setTimeout(done, Math.max(0, deadline - performance.now()));
+          appendSettled = done;
+          lifetime.signal.addEventListener("abort", done, { once: true });
+        });
+      }
+      if (pending || stopped || renewal || !withinGrant() || performance.now() >= deadline ||
+          socketOf(client) !== writingSocket) return null;
+      return Object.freeze({ publisher: opening, control, lastEntryId: lastConfirmedEntryId, deadline });
     },
     /** The caller must have fenced upstream input before requesting a clean stop. */
     stopAtBoundary() {
@@ -520,6 +537,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       } finally {
         clearTimeout(timer);
         pending = false;
+        appendSettled?.();
         if (renewalDue) beginRenewal();
         // The ID is useful only for an uncertain or unconfirmed append.
         entryId = null;

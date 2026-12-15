@@ -271,7 +271,7 @@ export class WorkflowRunnerManager {
   /** The caller fences upstream before handing the isolated participants back. */
   async stopIsolatedStrategy(options: IsolatedOwnershipOptions, source: SourceBinding,
     reader: IsolatedRedisOwnershipAuthority, publisher: {
-      beginDrain(): OutcomeDrainBoundary | null;
+      beginDrain(): Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null;
       stopAtBoundary(): Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: string | null }> | null;
       close(): void;
     }, fenceUpstream: () => void) {

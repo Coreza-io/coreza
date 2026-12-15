@@ -236,7 +236,7 @@ function stopEvidence(reservationId: string, boundary: OutcomeStopBoundary, stat
 
 export function matchesOutcomeStop(encoded: string | undefined, reservationId: string, control: string,
   clean: Readonly<{ publisher: PublisherIdentity; lastEntryId: RedisEntryId | null }> | undefined): boolean {
-  if (!encoded || !clean) return false;
+  if (!encoded || encoded.length > 4 * Math.ceil(32 * 1024 / 3) || !clean) return false;
   try {
     const raw = Buffer.from(encoded, "base64");
     if (raw.toString("base64") !== encoded) return false;
@@ -271,7 +271,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   resumeOutcomeInitialization(source: SourceBinding): Promise<OutcomeInitializationResult>;
   executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>>;
   withOutcomeMaintenance(source: SourceBinding, work: () => Promise<string | null>): Promise<string | null>;
-  drainOutcome(source: SourceBinding, begin: () => OutcomeDrainBoundary | null,
+  drainOutcome(source: SourceBinding, begin: () => Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null,
     stop: () => OutcomeStopBoundary | null, ack: (expected: OutcomeDrainAck) => Promise<boolean>): Promise<OutcomeStopBoundary | null>;
   recoverOutcome(source: SourceBinding, drain?: Readonly<{ entryId: RedisEntryId; deadline: number }>): Promise<OutcomeRecovery>;
   confirmTerminal(source: SourceBinding): Promise<Readonly<{ digest: string; status: "failed" | "cancelled" }> | null>;
@@ -372,7 +372,7 @@ export type IsolatedOwnershipOptions = Readonly<{
   journalDirectory: string;
   /** An independent fixture owner verifies enrollment, storage history and old-writer isolation on restart. */
   authorize: (identity: ContinuityIdentity, signal?: AbortSignal, source?: SourceBinding,
-    purpose?: ApprovalPurpose) => Promise<RunnerApproval | null>;
+    purpose?: ApprovalPurpose, evidence?: Readonly<{ stop: string }>) => Promise<RunnerApproval | null>;
   /** Cancels construction and work on an opened protected outcome session. */
   signal?: AbortSignal;
 }>;
@@ -753,8 +753,10 @@ class RedisOwnershipAuthority {
     this.writer.close();
   }
 
-  closeAndDrain(): Promise<void> {
-    return this.writer.closeAndDrain();
+  async closeAndDrain(): Promise<void> {
+    this.close();
+    await this.writer.closeAndDrain();
+    await this.outcomeWork?.catch(() => undefined);
   }
 
   private clearOrderEffects(root?: string): void {
@@ -2583,7 +2585,7 @@ class RedisOwnershipAuthority {
   }
 
   /** Keep the existing reader lane until the frozen frontier is fully disposed. */
-  async drainOutcome(source: SourceBinding, begin: () => OutcomeDrainBoundary | null,
+  async drainOutcome(source: SourceBinding, begin: () => Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null,
     stop: () => OutcomeStopBoundary | null, ack: (expected: OutcomeDrainAck) => Promise<boolean>): Promise<OutcomeStopBoundary | null> {
     const scope = this.scope(source);
     const binding = scope && this.scopes.get(scope.root);
@@ -2592,7 +2594,7 @@ class RedisOwnershipAuthority {
         opening?.kind !== "reader" || this.outcomeStopRequested || this.status !== "ready") return null;
     this.outcomeStopRequested = true;
     try {
-      const boundary = begin();
+      const boundary = await begin();
       if (!boundary || !Number.isFinite(boundary.deadline) || performance.now() >= boundary.deadline) return null;
       const frontier = boundary.lastEntryId === null ? null : parseRedisEntryId(boundary.lastEntryId);
       if (boundary.lastEntryId !== null && !frontier) return null;
@@ -2621,7 +2623,7 @@ class RedisOwnershipAuthority {
         }
         if (!await this.verifiedDisposedOutcomes(scope, context.ledger)) return null;
         const disposed = outcomeDisposed(context.ledger);
-        if (observed.row) return { kind: "step" as const };
+        if (observed.row) return { kind: "step" as const, entryId: observed.row.id };
         if (observed.count !== disposed.length || (disposed.at(-1)?.entry ?? null) !== frontier) return null;
         return { kind: "drained" as const, stateSha256 };
       }, null, null, OUTCOME_FOLLOWUP_MS, boundary.deadline);
@@ -2632,12 +2634,13 @@ class RedisOwnershipAuthority {
         const next = await inspect();
         if (!next) return null;
         if (next.kind === "drained") {
-          const captured = stop();
-          if (!captured || !isDeepStrictEqual(captured.publisher, boundary.publisher) ||
-              captured.control !== boundary.control || captured.lastEntryId !== boundary.lastEntryId) return null;
-          const evidence = stopEvidence(opening.reservationId, captured, next.stateSha256);
+          const evidence = stopEvidence(opening.reservationId, boundary, next.stateSha256);
+          // A reserved stop is not a confirmed witness. It prevents an ordinary
+          // retirement decision from replacing this clean-stop attempt.
           const attempt = await this.journal.reserveStop(scope, evidence);
-          if (!attempt) return null;
+          if (!attempt || this.closed.signal.aborted || performance.now() >= boundary.deadline) return null;
+          const captured = stop();
+          if (!captured || !stopEvidence(opening.reservationId, captured, next.stateSha256).equals(evidence)) return null;
           await this.journal.confirm(scope, attempt, "stop");
           const retained = await this.journal.status(scope, "stop", true);
           if (retained.kind !== "known" || retained.attempt.bootstrapSha256 !== sha256(evidence)) return null;
@@ -2650,7 +2653,7 @@ class RedisOwnershipAuthority {
         } else {
           const budget = OUTCOME_JOB_MS - OUTCOME_REDUCER_MS + (this.workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS);
           if (performance.now() + budget > boundary.deadline) return null;
-          const result = await this.runOutcomeEvent(source, boundary.deadline);
+          const result = await this.runOutcomeEvent(source, boundary.deadline, next.entryId);
           if (result.kind !== "applied") return null;
         }
       }
@@ -2663,7 +2666,8 @@ class RedisOwnershipAuthority {
     }
   }
 
-  private async runOutcomeEvent(source: SourceBinding, stopDeadline = Infinity): Promise<TransitionResult<DeliveryRecord>> {
+  private async runOutcomeEvent(source: SourceBinding, stopDeadline = Infinity,
+    stopEntry?: RedisEntryId): Promise<TransitionResult<DeliveryRecord>> {
     const started = performance.now();
     const scope = this.scope(source);
     const binding = scope && this.scopes.get(scope.root);
@@ -2695,7 +2699,7 @@ class RedisOwnershipAuthority {
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       const row = observed?.row;
       if (!this.publisherLive(reader)) throw new OwnershipUncertain("revalidation");
-      if (!observed || observed.pending || !row?.raw) return rejected();
+      if (!observed || observed.pending || !row?.raw || (stopEntry && row.id !== stopEntry)) return rejected();
       const input = outcomeInput(scope.evidence.source, row.id, row.raw, !!workflow);
       const nextFence = incrementOwnershipCounter(ledger.state.revision);
       const entryMs = Number(row.id.split("-", 1)[0]);

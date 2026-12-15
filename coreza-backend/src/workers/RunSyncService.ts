@@ -244,13 +244,15 @@ export class RunSyncService {
     // scoped session using its own approved principal and current evidence.
     const withAuthority = async <T>(config: IsolatedOwnershipOptions, session: RunnerApproval["session"], purpose: ApprovalPurpose,
       matches: (ordered: OrderedApproval) => boolean,
-      work: (authority: IsolatedRedisOwnershipAuthority, scopedSignal: AbortSignal) => Promise<T>): Promise<T> => {
+      work: (authority: IsolatedRedisOwnershipAuthority, scopedSignal: AbortSignal) => Promise<T>,
+      stopEvidence?: string): Promise<T> => {
       const scopedSignal = config.signal ? AbortSignal.any([signal, config.signal]) : signal;
       scopedSignal.throwIfAborted();
       const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal,
         authorize: async (identity, openingSignal) => {
           openingSignal?.throwIfAborted();
-          const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), purpose);
+          const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), purpose,
+            stopEvidence ? { stop: stopEvidence } : undefined);
           if (openingSignal?.aborted || approval?.session !== session) return null;
           const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
           return binding?.ordered && binding.ordered.reservationId === registration.attempt.id && matches(binding.ordered)
@@ -355,7 +357,7 @@ export class RunSyncService {
           ordered => ordered.kind === "retire" && ordered.control === observation.control &&
             ordered.activationRevision === observation.revision &&
             (stop.kind === "fresh" || matchesOutcomeStop(stop.attempt.stop, registration.attempt.id, ordered.control, ordered.clean)),
-          authority => authority.changeOrderedSource(source));
+          authority => authority.changeOrderedSource(source), stop.kind === "known" ? stop.attempt.stop : undefined);
         logger.info({ status: result.kind }, "Protected source seal pass");
         return;
       }

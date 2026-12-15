@@ -6,7 +6,7 @@ import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, orderedProvenanceDigest, orderedSourceKeys, publisherTimeScript,
-  type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
+  type ProducerRenewal, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
 import type { RedisEntryId, StreamProvenance } from "./eventWire";
@@ -37,8 +37,6 @@ type Options = Readonly<{
   journalId: string;
   journalIdentity: string;
   authorize: (identity: PublisherIdentity) => Promise<Readonly<{ connectionId: string }> | null>;
-  /** Independent control session. Null defers while an admitted event finishes. */
-  renew?: (opening: PublisherIdentity, current: PublisherIdentity, signal: AbortSignal) => Promise<string | null>;
   requestPause: (evidence: Readonly<{
     reason: SourceGap; localReason: Pause; publisher: PublisherIdentity; openingControl?: string; entryId: RedisEntryId | null;
   }>) => void | Promise<void>;
@@ -70,7 +68,7 @@ async function verifyPublisherExecutable(target: PublisherTarget): Promise<void>
 
 /** Inactive synthetic publisher. The authority must consume independent authorization for this connection. */
 export async function openOrderedSourcePublisher(options: Options) {
-  const { marketUrl, manifest, journalId, journalIdentity, authorize, renew, requestPause, principal } = options;
+  const { marketUrl, manifest, journalId, journalIdentity, authorize, requestPause, principal } = options;
   let control = options.control;
   if (!hasExactFields(options.target, ["host", "port", "version", "runId", "processId", "database",
     "executable", "executableSha256", "dataDirectory", "memoryBudgetBytes", "diskReserveBytes"])) {
@@ -124,6 +122,8 @@ export async function openOrderedSourcePublisher(options: Options) {
     manifest, journalIdentity, journalId, control, target, principal });
   let identity = opening;
   let renewal: Promise<void> | undefined;
+  let renew: ProducerRenewal | undefined;
+  let renewalDue = false;
   let wake: ReturnType<typeof setTimeout> | undefined;
   const lifetime = new AbortController();
   const client = openRedis(Redis, { REDIS_MARKET_STREAM_URL: marketUrl }, "market_stream");
@@ -265,49 +265,60 @@ export async function openOrderedSourcePublisher(options: Options) {
   // Keep one connection and at most one waiting append. The old grant remains
   // the cutoff until the independently confirmed successor is read on this socket.
   const schedule = (delay: number): void => {
-    if (!renew || sourceVersion !== 2 || stopped) return;
+    if (stopped) return;
     clearTimeout(wake);
-    wake = setTimeout(() => {
-      if (stopped) return;
-      if (!withinGrant()) return pause("inactive");
-      if (pending) return schedule(250);
-      const timeout = setTimeout(() => pause("uncertain"), 10_000);
-      renewal = (async () => {
-        await verify();
-        if (stopped || !withinGrant()) return pause("inactive");
-        const bytes = await renew(opening, identity, lifetime.signal);
-        if (!withinGrant() || stopped || socketOf(client) !== writingSocket) return pause("uncertain");
-        if (bytes === null) return schedule(250);
-        if (typeof bytes !== "string" || Buffer.byteLength(bytes) > CONTROL_BYTES) return pause("uncertain");
-        const next: unknown = JSON.parse(bytes);
-        if (!hasExactFields(next, [...Object.keys(initial), "lease"]) ||
-            !hasExactFields(next.lease, ["revision", "binding"]) ||
-            typeof next.lease.revision !== "number" || next.lease.revision !== (lease?.revision ?? 0) + 1 || next.lease.revision > MAX_RENEWALS ||
-            typeof next.lease.binding !== "string" || !/^[a-f0-9]{64}$/.test(next.lease.binding) ||
-            (lease && next.lease.binding !== lease.binding) || typeof next.expiresAtMs !== "number" ||
-            !Number.isSafeInteger(next.expiresAtMs) || next.expiresAtMs <= grantExpiry ||
-            JSON.stringify({ ...initial, expiresAtMs: next.expiresAtMs, lease: next.lease }) !== bytes) return pause("uncertain");
-        const started = performance.now();
-        const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, bytes);
-        observeClock(reply, started, performance.now());
-        if (!withinGrant() || stopped || socketOf(client) !== writingSocket ||
-            next.expiresAtMs - Number(reply) > 30_000) return pause("uncertain");
-        lease = { revision: next.lease.revision, binding: next.lease.binding };
-        grantExpiry = next.expiresAtMs;
-        control = bytes;
-        identity = Object.freeze({ ...opening, control });
-        schedule(4_000);
-      })().catch(() => pause("uncertain")).finally(() => {
-        clearTimeout(timeout);
-        renewal = undefined;
-      });
-    }, delay);
+    wake = setTimeout(beginRenewal, delay);
     wake.unref();
   };
-  schedule(4_000);
+  const beginRenewal = (): void => {
+    const request = renew;
+    if (stopped || !request || renewal) return;
+    if (!withinGrant()) return pause("inactive");
+    if (pending) {
+      renewalDue = true;
+      return;
+    }
+    renewalDue = false;
+    if (lease?.revision === MAX_RENEWALS) return pause("capacity");
+    const timeout = setTimeout(() => pause("uncertain"), 10_000);
+    renewal = (async () => {
+      await verify();
+      if (stopped || !withinGrant()) return pause("inactive");
+      const bytes = await request(opening, identity, lifetime.signal);
+      if (!withinGrant() || stopped || socketOf(client) !== writingSocket) return pause("uncertain");
+      if (bytes === null) return schedule(250);
+      if (typeof bytes !== "string" || Buffer.byteLength(bytes) > CONTROL_BYTES) return pause("uncertain");
+      const next: unknown = JSON.parse(bytes);
+      if (!hasExactFields(next, [...Object.keys(initial), "lease"]) ||
+          !hasExactFields(next.lease, ["revision", "binding"]) ||
+          typeof next.lease.revision !== "number" || next.lease.revision !== (lease?.revision ?? 0) + 1 || next.lease.revision > MAX_RENEWALS ||
+          typeof next.lease.binding !== "string" || !/^[a-f0-9]{64}$/.test(next.lease.binding) ||
+          (lease && next.lease.binding !== lease.binding) || typeof next.expiresAtMs !== "number" ||
+          !Number.isSafeInteger(next.expiresAtMs) || next.expiresAtMs <= grantExpiry ||
+          JSON.stringify({ ...initial, expiresAtMs: next.expiresAtMs, lease: next.lease }) !== bytes) return pause("uncertain");
+      const started = performance.now();
+      const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, bytes);
+      observeClock(reply, started, performance.now());
+      if (!withinGrant() || stopped || socketOf(client) !== writingSocket ||
+          next.expiresAtMs - Number(reply) > 30_000) return pause("uncertain");
+      lease = { revision: next.lease.revision, binding: next.lease.binding };
+      grantExpiry = next.expiresAtMs;
+      control = bytes;
+      identity = Object.freeze({ ...opening, control });
+      schedule(4_000);
+    })().catch(() => pause("uncertain")).finally(() => {
+      clearTimeout(timeout);
+      renewal = undefined;
+    });
+  };
 
   return Object.freeze({
     get status() { return stopped ?? "ready"; },
+    startRenewal(request: ProducerRenewal) {
+      if (renew || sourceVersion !== 2 || stopped || !withinGrant()) throw new Error("Producer cannot renew");
+      renew = request;
+      schedule(0);
+    },
     continuity() {
       if (!authorized || stopped || socketOf(client) !== writingSocket) return null;
       if (withinGrant()) return identity;
@@ -390,6 +401,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       } finally {
         clearTimeout(timer);
         pending = false;
+        if (renewalDue) beginRenewal();
         // The ID is useful only for an uncertain or unconfirmed append.
         entryId = null;
       }

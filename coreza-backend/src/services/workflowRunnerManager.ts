@@ -5,7 +5,7 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
-import type { PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
+import type { ProducerRenewal, PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import type { Checkpoint, SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
@@ -50,21 +50,27 @@ export class WorkflowRunnerManager {
     return executeIsolatedOutcomeEvent(authority, source);
   }
 
-  /** Callback for the isolated publisher. Each renewal needs a fresh control approval. */
-  isolatedProducerRenewal(options: IsolatedOwnershipOptions, source: SourceBinding,
-    reader: IsolatedRedisOwnershipAuthority, continuity: () => PublisherIdentity | null) {
-    return async (opening: PublisherIdentity, current: PublisherIdentity, signal: AbortSignal) => {
+  /** Start only after the opening grant and single reader have both been witnessed. */
+  startIsolatedProducerRenewal(options: IsolatedOwnershipOptions, source: SourceBinding,
+    reader: IsolatedRedisOwnershipAuthority, publisher: {
+      continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
+    }) {
+    publisher.startRenewal(async (opening, current, signal) => {
+      options.signal?.throwIfAborted();
       const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
       const { isDeepStrictEqual } = await import("node:util");
       const authority = await openIsolatedRedisOwnershipAuthority({ ...options, signal, authorize: async identity => {
-        const approval = await options.authorize(identity, signal, source);
+        const { copySourceBinding } = await import("../live/protectedDelivery");
+        signal.throwIfAborted();
+        const approval = await options.authorize(identity, signal, copySourceBinding(source));
         const entry = approval?.scopes[0];
         const grant = entry?.ordered;
         if (approval?.session !== "outcomeControl" || approval.scopes.length !== 1 || !entry || grant?.kind !== "renew" ||
             grant.readerOwner !== reader.ownerId || !isDeepStrictEqual(grant.publisher, opening) ||
-            grant.control !== current.control || !isDeepStrictEqual(continuity(), current)) return null;
+            grant.control !== current.control || !isDeepStrictEqual(publisher.continuity(), current)) return null;
         return { ...approval, scopes: [{ ...entry, ordered: { ...grant,
-          continuity: () => !signal.aborted && reader.status === "ready" ? continuity() : null } }] };
+          continuity: () => !signal.aborted && !options.signal?.aborted && reader.status === "ready" &&
+            isDeepStrictEqual(grant.continuity(), current) ? publisher.continuity() : null } }] };
       } });
       const close = () => authority.close();
       signal.addEventListener("abort", close, { once: true });
@@ -77,7 +83,7 @@ export class WorkflowRunnerManager {
         signal.removeEventListener("abort", close);
         close();
       }
-    };
+    });
   }
 
   async recoverIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {

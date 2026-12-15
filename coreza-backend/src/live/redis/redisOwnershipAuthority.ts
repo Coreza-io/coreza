@@ -1766,9 +1766,11 @@ class RedisOwnershipAuthority {
       if (grant.kind !== "known" || grant.attempt.bootstrapSha256 !== sha256(Buffer.from(control)) ||
           opening.kind !== "known" || opening.attempt.bootstrapSha256 !== sha256(publisherEvidence(publisher)) ||
           reader.kind !== "known" || reader.attempt.bootstrapSha256 !== sha256(evidence)) return rejected();
-      const disposed = outcomeDisposed(ledger).flatMap(item => [item.entry, Buffer.from(item.raw, "base64")]);
-      const coverage = decodeCoverage(await this.writer.readSource("inspect", keys, control, disposed));
-      if (!coverage || coverage.oldestPending || coverage.count >= record.maxEntries) return rejected();
+      const disposed = outcomeDisposed(ledger);
+      const coverage = await this.writer.sourceRows(keys, control, snap.prior.fields![2], consumer, "renew");
+      if (!coverage || coverage.pending || coverage.disposed !== disposed.length || coverage.rows.length >= record.maxEntries ||
+          disposed.some((item, i) => coverage.rows[i]?.id !== item.entry || coverage.rows[i].raw.toString("base64") !== item.raw))
+        return rejected();
       const next = { ...record, expiresAtMs: snap.prior.now + LEASE_MS, lease: { revision, binding } };
       const bytes = JSON.stringify(next);
       if (next.expiresAtMs <= record.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES ||
@@ -1778,7 +1780,7 @@ class RedisOwnershipAuthority {
       if (!attempt) return rejected("revision_conflict");
       const fields = snap.prior.fields!;
       if (!live() || !await this.writer.changeSource("renew", keys, control, bytes, record.group, fields[1], fields[2],
-          { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: disposed })) throw new OwnershipUncertain("mutation");
+          { prior: snap.prior, quota: scope.quotaBytes, deadline, coverage: coverage.evidence })) throw new OwnershipUncertain("mutation");
       if (!live()) throw new OwnershipUncertain("revalidation");
       await this.journal.confirm(scope, attempt, slot);
       const clock = await this.writer.readProducerClock(keys, bytes, true, true);
@@ -2056,7 +2058,7 @@ class RedisOwnershipAuthority {
           sha256(context.snap.prior.fields![2]) !== approval.activationStateSha256) return null;
       const { snap, ledger, source: control } = context;
       const fields = snap.prior.fields!;
-      const proof = await this.writer.sealedRows(control.keys, control.raw, fields[2], binding.consumerId);
+      const proof = await this.writer.sourceRows(control.keys, control.raw, fields[2], binding.consumerId, "terminal");
       if (!proof) return null;
       const { block, trim } = ledger.state;
       const retained = [...(ledger.prefix?.entries ?? []), ...ledger.records];

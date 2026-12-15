@@ -922,9 +922,9 @@ class DurableOwnershipWriter {
     return reply;
   }
 
-  async sealedRows(keys: SourceKeys, control: string, state: Buffer, consumer: string) {
+  async sourceRows(keys: SourceKeys, control: string, state: Buffer, consumer: string, operation: "renew" | "terminal") {
     this.checkSockets();
-    const reply: unknown = await this.reader.callBuffer("EVAL", sourceScripts.sealedRows, keys.length, ...keys, control, state);
+    const reply: unknown = await this.reader.callBuffer("EVAL", sourceScripts.sourceRows, keys.length, ...keys, control, state, operation);
     this.checkSockets();
     if (!Array.isArray(reply) || reply.length < 2 || reply.length % 2 || !reply.every(Buffer.isBuffer)) return null;
     const [count, owner, ...values] = reply as Buffer[];
@@ -940,7 +940,7 @@ class DurableOwnershipWriter {
 
   async changeSource(operation: SourceMutation, keys: SourceKeys, expected: string, next: string,
     group: string, bootstrap: Buffer = Buffer.alloc(0), state: Buffer = Buffer.alloc(0),
-    outcome?: Readonly<{ prior: TimedSnapshot; quota: number; deadline: number; coverage?: readonly (string | Buffer)[] }>): Promise<boolean> {
+    outcome?: Readonly<{ prior: TimedSnapshot; quota: number; deadline: number; coverage?: readonly Buffer[] }>): Promise<boolean> {
     await this.verify();
     const [, stream, control] = keys;
     const mutation: Arg[] = operation === "initialize"
@@ -982,8 +982,10 @@ class DurableOwnershipWriter {
       throw new OwnershipUncertain("revalidation");
     }
     if (operation === "renew") {
-      const coverage: unknown = await this.writer.call("EVAL", sourceScripts.inspect, keys.length, ...keys, current, ...(outcome?.coverage ?? []));
-      if (!Array.isArray(coverage) || coverage.length !== 5 || coverage[0] !== "") throw new OwnershipUncertain("revalidation");
+      const expectedRows = outcome?.coverage;
+      const coverage: unknown = await this.writer.callBuffer("EVAL", sourceScripts.sourceRows, keys.length, ...keys, current, state, operation);
+      if (!expectedRows || !Array.isArray(coverage) || coverage.length !== expectedRows.length ||
+          coverage.some((raw, i) => !Buffer.isBuffer(raw) || !raw.equals(expectedRows[i]))) throw new OwnershipUncertain("revalidation");
     }
     if (operation === "sealOutcome" && (!outcome || !await this.readOutcomeSource(keys, outcome.quota, current, true))) {
       throw new OwnershipUncertain("revalidation");

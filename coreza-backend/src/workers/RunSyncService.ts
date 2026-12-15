@@ -22,15 +22,27 @@ import { copySourceBinding, sameSourceBinding } from "../live/protectedDelivery"
 import type { SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, RunnerApproval, OutcomeDrainAck } from "../live/redis/redisOwnershipAuthority";
 
+import { financialAllocation, type OrderEvidence } from "../live/redis/orderIntentState";
+import { MAX_RECOVERY_EVENTS, readRecoveryObservation } from "../live/redis/orderRecovery";
+import { orderDigest } from "../live/orderIdentity";
+import { encodeRecord } from "../live/redis/recordBytes";
+
 export type ProtectedLifecycleOptions = Readonly<{
   initialization?: IsolatedOwnershipOptions;
   inspection?: IsolatedOwnershipOptions;
   recovery?: IsolatedOwnershipOptions;
   control?: IsolatedOwnershipOptions;
+  financial?: Readonly<{
+    inspection: IsolatedOwnershipOptions;
+    recovery: IsolatedOwnershipOptions;
+    /** Trusted isolated fixture evidence only. This callback has no dispatch capability. */
+    observe: (order: OrderEvidence, signal: AbortSignal) => Promise<readonly unknown[]>;
+  }>;
 }>;
 
 type ApprovalPurpose = NonNullable<Parameters<IsolatedOwnershipOptions["authorize"]>[3]>;
 type OrderedApproval = NonNullable<RunnerApproval["scopes"][number]["ordered"]>;
+type ApprovalEvidence = Parameters<IsolatedOwnershipOptions["authorize"]>[4];
 
 /**
  * RunSyncService - Periodically syncs workflow runs from Redis to Supabase
@@ -52,6 +64,8 @@ export class RunSyncService {
   private readonly runRepository = new WorkflowRunRepository();
   private nextHistoryCleanupAt = 0;
   private isRunning = false;
+  private readonly financialPasses = new Set<string>();
+  private readonly lastFinancialOrder = new Map<string, string>();
   private protectedOptions: IsolatedOwnershipOptions | undefined;
   private retentionOptions: IsolatedOwnershipOptions | undefined;
   private protectedLifecycle: ProtectedLifecycleOptions | undefined;
@@ -138,6 +152,7 @@ export class RunSyncService {
     this.protectedLifecycle = undefined;
     this.protectedRoots = [];
     this.protectedHistoryNext.clear();
+    this.lastFinancialOrder.clear();
     const passes = [...this.protectedPasses.values()];
     for (const { controller } of passes) controller.abort();
     // Keep even a non-cooperating callback tracked and fenced across a restart.
@@ -255,15 +270,22 @@ export class RunSyncService {
     const withAuthority = async <T>(config: IsolatedOwnershipOptions, session: RunnerApproval["session"], purpose: ApprovalPurpose,
       matches: (ordered: OrderedApproval) => boolean,
       work: (authority: IsolatedRedisOwnershipAuthority, scopedSignal: AbortSignal) => Promise<T>,
-      stopEvidence?: string): Promise<T> => {
+      evidence?: ApprovalEvidence): Promise<T> => {
       const scopedSignal = config.signal ? AbortSignal.any([signal, config.signal]) : signal;
       scopedSignal.throwIfAborted();
       const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal,
         authorize: async (identity, openingSignal) => {
           openingSignal?.throwIfAborted();
-          const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), purpose,
-            stopEvidence ? { stop: stopEvidence } : undefined);
+          const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), purpose, evidence);
           if (openingSignal?.aborted || approval?.session !== session) return null;
+          if (evidence && "financial" in evidence) {
+            const expected = evidence.financial;
+            const approved = approval.reconciliation;
+            if (!approved || approval.financial?.rootDigest !== expected.rootDigest || approved.actionId !== expected.actionId ||
+                approved.attemptId !== expected.attemptId || approved.generation !== expected.generation ||
+                approved.observations.length !== expected.observations.length ||
+                !expected.observations.every(digest => approved.observations.includes(digest))) return null;
+          }
           const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
           return binding?.ordered && binding.ordered.reservationId === registration.attempt.id && matches(binding.ordered)
             ? { ...approval, scopes: [binding] } : null;
@@ -307,6 +329,58 @@ export class RunSyncService {
     }
 
     const reportingApproval = (ordered: OrderedApproval) => ordered.kind === "inspect" && !ordered.recovery;
+    const allocation = journal.financial && financialAllocation(journal.financial, scope);
+    const financial = lifecycle?.financial;
+    if (allocation && financial && historyFirst && !this.financialPasses.has(allocation.accountKey)) {
+      const key = allocation.accountKey;
+      this.financialPasses.add(key);
+      try {
+        const inventory = await withAuthority(financial.inspection, "financialInspection", "inspectFinancial", reportingApproval,
+          authority => authority.readFinancialInventory(source));
+        const orders = inventory?.orders ?? [];
+        const previous = orders.findIndex(item => item.intent.action.actionId === this.lastFinancialOrder.get(root));
+        const order = orders.length ? orders[(previous + 1) % orders.length] : undefined;
+        if (inventory && order) {
+          this.lastFinancialOrder.set(root, order.intent.action.actionId);
+          const scopedSignal = financial.recovery.signal ? AbortSignal.any([signal, financial.recovery.signal]) : signal;
+          scopedSignal.throwIfAborted();
+          const raw = await financial.observe(order, scopedSignal);
+          scopedSignal.throwIfAborted();
+          if (Array.isArray(raw) && raw.length > 0 && raw.length <= MAX_RECOVERY_EVENTS) {
+            const observations = raw.map(readRecoveryObservation);
+            const evidence = { actionId: order.intent.action.actionId, attemptId: order.attempt?.attemptId ?? null,
+              generation: inventory.generation, rootDigest: inventory.rootDigest,
+              observations: [...new Set(observations.map(item => orderDigest(encodeRecord(item))))] };
+            await withAuthority(financial.recovery, "financialRecovery", "reconcileFinancial", reportingApproval,
+              async (authority, recoverySignal) => {
+                const grant = await authority.beginFinancialRecovery();
+                if (grant.kind !== "granted") return;
+                let recovered = grant.order.recovery;
+                for (const observation of observations) {
+                  recoverySignal.throwIfAborted();
+                  const result = await authority.reconcileOrderObservation(observation);
+                  if (result.kind !== "reconciled" && result.kind !== "observed") return;
+                  recovered = result.order.recovery;
+                  if (recovered?.block) return;
+                }
+                if (!recovered?.terminal) return;
+                if (recovered.fills.length) {
+                  const projected = await authority.projectRecoveredOrder();
+                  if (projected.kind !== "reconciled" && projected.kind !== "observed") return;
+                }
+                recoverySignal.throwIfAborted();
+                await authority.completeFinancialRecovery();
+              }, { financial: evidence });
+          }
+        }
+      } catch {
+        logger.warn("Protected financial recovery deferred");
+      } finally {
+        this.financialPasses.delete(key);
+      }
+      signal.throwIfAborted();
+    }
+
     if (lifecycle && !historyFirst) {
       // Keep inspection in its own session. A failed source read cannot close
       // the session used to publish an independently witnessed FULL.
@@ -370,7 +444,7 @@ export class RunSyncService {
           ordered => ordered.kind === "retire" && ordered.control === observation.control &&
             ordered.activationRevision === observation.revision &&
             (stop.kind === "fresh" || matchesOutcomeStop(stop.attempt.stop, registration.attempt.id, ordered.control, ordered.clean)),
-          authority => authority.changeOrderedSource(source), stop.kind === "known" ? stop.attempt.stop : undefined);
+          authority => authority.changeOrderedSource(source), stop.kind === "known" && stop.attempt.stop ? { stop: stop.attempt.stop } : undefined);
         logger.info({ status: result.kind }, "Protected source seal pass");
         return;
       }

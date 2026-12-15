@@ -1,3 +1,4 @@
+import { isTerminalOrderSlot } from "../orderIdentity";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, opendir, realpath, stat, statfs, unlink } from "node:fs/promises";
@@ -35,7 +36,7 @@ export type RegisteredScope = Readonly<{
 }>;
 
 type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "stop" | "financial" |
-  `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}` | `lease_${number}` | `trim_${number}`;
+  `financial_recovery_${1 | 2 | 3 | 4}` | `financial_attempt_${string}` | `outcome_${number}` | `lease_${number}` | `trim_${number}`;
 type RenewalIntent = Readonly<{ version: 1; previous: string; previousSha256: string; candidate: string; frontier: string }>;
 type Attempt = { id: string; bootstrapSha256: string; renewal?: RenewalIntent; reclamation?: string; stop?: string };
 const TRIM_RECORD_BYTES = 64 * 1024;
@@ -168,9 +169,13 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
   const financial = input.financial === undefined ? undefined : snapshotFinancialEnrollment(input.financial, scopes);
   if (financial) {
     const participants = new Set<string>();
-    for (const { activationRoot } of financial.allocations) {
+    for (const { activationRoot, slots } of financial.allocations) {
       const scope = scopes.get(activationRoot)!;
-      if (scope.admission?.kind !== "ordered_synthetic_v1") throw new Error("Financial enrollment requires ordered admission");
+      if (scope.admission?.kind !== "ordered_synthetic_v1" &&
+          (scope.admission?.kind !== "ordered_synthetic_v2" || financial.version !== 2 ||
+            slots.length !== 1 || !isTerminalOrderSlot(slots[0]))) {
+        throw new Error("Financial enrollment requires an approved ordered profile");
+      }
       participants.add(scope.evidence.source.provenance.activation.tenantId);
     }
     if (allocated + financial.quotaBytes > input.authorityBudgetBytes ||
@@ -366,7 +371,8 @@ export class IsolatedOwnershipJournal {
     const outcomeOrdinal = slot && /^outcome_([1-9][0-9]{0,15})$/.exec(slot);
     const lease = slot && /^lease_([1-9][0-9]{0,15})$/.exec(slot);
     const trim = slot && /^trim_([1-9][0-9]{0,15})$/.exec(slot);
-    const enrolledSlot = !slot || (slot.startsWith("trim_") ? !!trim && continuous && Number(trim[1]) <= MAX_CONTINUOUS_COUNT :
+    const financialSlot = slot === "financial" || /^financial_(?:recovery_[1-4]|attempt_[a-f0-9]{64})$/.test(slot ?? "");
+    const enrolledSlot = !slot || (financialSlot && !!this.financial && scope === this.financialJournalScope) || (slot.startsWith("trim_") ? !!trim && continuous && Number(trim[1]) <= MAX_CONTINUOUS_COUNT :
       slot.startsWith("lease_") ? !!lease && kind === "ordered_synthetic_v2" &&
       Number(lease[1]) <= (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) : outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
       Number(outcomeOrdinal[1]) <= (continuous ? MAX_CONTINUOUS_COUNT : admission.maxEntries) :
@@ -374,7 +380,7 @@ export class IsolatedOwnershipJournal {
       kind === "ordered_synthetic_v1" || (kind === "ordered_synthetic_v2" &&
         (slot === "source" || slot === "producer" || slot === "publisher" || slot === "reader")));
     if (this.scopes.get(scope.root) !== scope || !enrolledSlot ||
-        (slot?.startsWith("financial") && scope !== this.financialJournalScope)) throw new Error("Unenrolled ownership scope");
+        (slot?.startsWith("financial") && (!financialSlot || scope !== this.financialJournalScope))) throw new Error("Unenrolled ownership scope");
     const dir = await this.openEnrollment();
     let attempt: Buffer | null;
     let confirmed: Buffer | null;

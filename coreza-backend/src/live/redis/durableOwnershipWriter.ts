@@ -17,7 +17,7 @@ import {
   OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS, type OutcomeOperation,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
-  readOwnershipScript, readFinancialScript, financialOrderScript, financialRecoveryScript, type OwnershipOperation, type OwnershipSnapshot,
+  readOwnershipScript, readFinancialScript, financialOrderScript, outcomeFinancialOrderScript, financialRecoveryScript, type OwnershipOperation, type OwnershipSnapshot,
 } from "./ownershipTransitions";
 import { encodeRecord } from "./recordBytes";
 
@@ -92,8 +92,7 @@ type ClockSample = Pick<TimedSnapshot, "now" | "started" | "ended">;
 type FinancialFields = readonly [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer];
 export type FinancialSnapshot = ClockSample & { fields: FinancialFields | null };
 export type FinancialRoot = Readonly<{ quota: number; anchor: string; schema: 1 | 2 }>;
-export type FinancialProof = StreamProof & Readonly<{
-  ordered: OrderedProof & Readonly<{ expiresAtMs: number; live: () => boolean }>;
+type FinancialProofBase = Pick<StreamProof, "entry" | "raw" | "group" | "consumer"> & Readonly<{
   root: string;
   quota: number;
   prior: TimedSnapshot;
@@ -103,6 +102,21 @@ export type FinancialProof = StreamProof & Readonly<{
   eventId: string;
   expiresAtMs: number;
 }>;
+export type OutcomeFinancialProof = FinancialProofBase & Readonly<{
+  kind: "outcome";
+  keys: SourceKeys;
+  prior: TimedSnapshot & { fields: [Buffer, Buffer, Buffer, Buffer, Buffer, Buffer, Buffer] };
+  control: string;
+  projection: string;
+  disposed: readonly Buffer[];
+  graph: string;
+  live: () => boolean;
+  deadline: number;
+}>;
+export type FinancialProof = OutcomeFinancialProof | (FinancialProofBase & StreamProof & Readonly<{
+  kind: "ordered";
+  ordered: OrderedProof & Readonly<{ expiresAtMs: number; live: () => boolean }>;
+}>);
 export type FinancialChange = Readonly<{
   operation: "prepare" | "authorize" | "conflict" | "unknown";
   state: FinancialState;
@@ -159,11 +173,15 @@ function sourceWriteDenials(scope: FinancialRecoveryScope): Arg[][] {
 }
 
 function financialSourceDenials(scope: FinancialRecoveryScope): Arg[][] {
-  const { keys: [activation, stream, control], group } = scope;
+  const { keys: [activation, stream, control, projection], group } = scope;
   return [...sourceWriteDenials(scope),
     ["HGET", activation, "state"], ["HMGET", activation, "state"], ["HGETALL", activation],
     ["HSCAN", activation, "0"], ["HLEN", activation], ["HSTRLEN", activation, "state"],
-    ["GET", control], ["MGET", control], ["STRLEN", control], ["XREAD", "STREAMS", stream, "0-0"],
+    ["GET", control], ["MGET", control], ["STRLEN", control],
+    ...(projection ? [["GET", projection], ["MGET", projection], ["STRLEN", projection], ["SET", projection, "probe"],
+      ["MSET", projection, "probe"], ["MSETNX", projection, "probe"], ["SETNX", projection, "probe"],
+      ["SETEX", projection, 1, "probe"], ["PSETEX", projection, 1, "probe"], ["GETSET", projection, "probe"],
+      ["GETDEL", projection], ["GETEX", projection, "PERSIST"], ["APPEND", projection, "probe"], ["SETRANGE", projection, 0, "probe"]] : []), ["XREAD", "STREAMS", stream, "0-0"],
     ["XRANGE", stream, "-", "+", "COUNT", 1], ["XREVRANGE", stream, "+", "-", "COUNT", 1], ["XLEN", stream],
     ["XPENDING", stream, group], ["XINFO", "STREAM", stream], ["XINFO", "GROUPS", stream], ["XINFO", "CONSUMERS", stream, group]];
 }
@@ -775,29 +793,41 @@ class DurableOwnershipWriter {
     return this.decodeFinancialReply(reply, root, started, ended);
   }
 
-  private financialArguments(root: FinancialRoot, prior: FinancialSnapshot, proof?: FinancialProof) {
-    const keys: string[] = proof ? [proof.root, proof.stream, proof.ordered.control, FINANCIAL_ROOT] : [FINANCIAL_ROOT];
+  private financialArguments(root: FinancialRoot, prior: FinancialSnapshot, proof: FinancialProof | undefined,
+    margin: number, state?: Buffer, change?: FinancialChange, deadline = Infinity) {
     const sample = proof?.prior ?? prior;
-    const args: Arg[] = [proof?.quota ?? 0, root.quota, root.anchor, sample.now,
-      ...Array.from({ length: 9 }, (_, index) => proof?.prior.fields?.[index] ?? ""),
-      proof?.group ?? "", proof?.consumer ?? "", proof?.entry ?? "", proof?.raw ?? "", proof?.ordered.bytes ?? "",
-      proof?.ownerId ?? "", proof?.fence ?? "", proof?.revision ?? "", proof?.eventId ?? "",
-      ...Array.from({ length: 4 }, (_, index) => prior.fields?.[index + 2] ?? "")];
-    return { keys, args, sample };
+    const financialFields = prior.fields?.slice(2) ?? ["", "", "", ""];
+    const prefix: Arg[] = [proof?.quota ?? 0, root.quota, root.anchor, sample.now];
+    const operation = change?.operation ?? (state ? "initialize" : "check");
+    const candidate = [operation, state ?? "", change?.state.revision ?? (state ? "1" : ""),
+      change?.actionId ?? "", change?.accountKey ?? ""];
+    if (proof?.kind === "outcome") {
+      const [activation, stream, control, projection] = proof.keys;
+      return { keys: [activation, stream, control, FINANCIAL_ROOT, ...(projection ? [projection] : [])],
+        script: outcomeFinancialOrderScript, sample,
+        args: [...prefix, ...proof.prior.fields, proof.control, proof.group, proof.consumer, proof.entry,
+          proof.raw, proof.raw.toString("base64"), proof.ownerId, proof.fence, proof.revision, proof.eventId, proof.graph,
+          ...financialFields, proof.projection, outcomeWriteCutoff(sample, Math.min(deadline, proof.deadline)), ...candidate, margin, ...proof.disposed, root.schema] };
+    }
+    return { keys: proof ? [proof.root, proof.stream, proof.ordered.control, FINANCIAL_ROOT] : [FINANCIAL_ROOT],
+      script: financialOrderScript, sample,
+      args: [...prefix, ...Array.from({ length: 9 }, (_, index) => proof?.prior.fields?.[index] ?? ""),
+        proof?.group ?? "", proof?.consumer ?? "", proof?.entry ?? "", proof?.raw ?? "", proof?.ordered.bytes ?? "",
+        proof?.ownerId ?? "", proof?.fence ?? "", proof?.revision ?? "", proof?.eventId ?? "", ...financialFields,
+        ...candidate, change && proof ? proof.root : "", change ? sample.now : "", margin, root.schema] };
   }
 
   private financialLive(proof: FinancialProof, now: ClockSample, margin = 0): boolean {
-    return proof.ordered.live() &&
-      conservativeAuthorityTime(proof.prior, now) + margin < proof.expiresAtMs;
+    const live = proof.kind === "outcome" ? proof.live() && performance.now() + margin < proof.deadline : proof.ordered.live();
+    return live && conservativeAuthorityTime(proof.prior, now) + margin < proof.expiresAtMs;
   }
 
   async checkFinancial(root: FinancialRoot, expected: FinancialSnapshot, proof: FinancialProof, margin = 0): Promise<FinancialReply> {
-    const { keys, args } = this.financialArguments(root, expected, proof);
-    args.push("check", "", "", "", "", "", "", margin, root.schema);
+    const { keys, args, script } = this.financialArguments(root, expected, proof, margin);
     if (!argumentsFit(keys, args) || !this.financialLive(proof, proof.prior, margin)) return "rejected";
     this.checkSockets();
     const started = performance.now();
-    const reply: unknown = await this.writer.callBuffer("EVAL", financialOrderScript, keys.length, ...keys, ...args);
+    const reply: unknown = await this.writer.callBuffer("EVAL", script, keys.length, ...keys, ...args);
     const ended = performance.now();
     this.checkSockets();
     if (Buffer.isBuffer(reply) && reply.equals(Buffer.from("conflict"))) return "conflict";
@@ -822,19 +852,18 @@ class DurableOwnershipWriter {
     effect?: { proof: FinancialProof; change: FinancialChange }): Promise<FinancialReply> {
     const { proof, change } = effect ?? {};
     if (effect ? !prior.fields || !proof?.prior.fields : !!prior.fields) throw new OwnershipUncertain("snapshot");
-    const { keys, args, sample } = this.financialArguments(root, prior, proof);
     const state = encodeRecord(next);
     const reserve = change?.operation === "authorize" ? CONSUMPTION_MARGIN_MS : 0;
-    args.push(change?.operation ?? "initialize", state, next.revision, change?.actionId ?? "", change?.accountKey ?? "",
-      proof?.root ?? "", proof ? sample.now : "", proof ? ADMISSION_WORK_MS + reserve : 0, root.schema);
+    const margin = proof ? ADMISSION_WORK_MS + reserve : 0;
+    const { keys, args, sample, script } = this.financialArguments(root, prior, proof, margin, state, change, deadline);
     if (!argumentsFit(keys, args) || (proof && !argumentsFit(keys, args.slice(0, 22), state.length + 160))) return "rejected";
     await this.verify();
-    await this.checkFinancialRole(root, proof && [proof.root, proof.stream, proof.ordered.control], true);
+    await this.checkFinancialRole(root, proof?.kind === "outcome" ? proof.keys : proof && [proof.root, proof.stream, proof.ordered.control], true);
     this.checkSockets();
     if (performance.now() >= deadline || performance.now() - sample.started >= OWNERSHIP_SAMPLE_MS ||
         (proof && !this.financialLive(proof, sample, ADMISSION_WORK_MS + reserve))) return "rejected";
     const started = performance.now();
-    const reply: unknown = await this.writer.call("EVAL", financialOrderScript, keys.length, ...keys, ...args);
+    const reply: unknown = await this.writer.call("EVAL", script, keys.length, ...keys, ...args);
     return this.confirmFinancialWrite(root, reply, sample, started, state, next.revision, deadline, proof, reserve);
   }
 

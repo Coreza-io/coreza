@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { decimal } from "../../portfolio/decimal";
+import type { OpenCost } from "../../portfolio/fillAccounting";
 import { deriveEventIdentity, hasExactFields, isCanonicalUuid, parseRedisEntryId, readIdentityList } from "../eventIdentity";
 import type {
   ActionId, ActionIdentity, ActivationRevision, DispatchAttempt, Fence, OrderIntent, OrderReservation,
@@ -42,6 +43,7 @@ type Allocation = Readonly<{
   accountKey: string;
   owned: readonly AssetQuantity[];
   slots: readonly OrderSlot[];
+  openingBasis?: readonly Readonly<{ asset: string; cost: string; entryFees: string; entryOrderId: string; entryTime: string }>[];
 }>;
 export type FinancialEnrollment = Readonly<{
   version: 1 | 2;
@@ -53,7 +55,8 @@ export type FinancialEnrollment = Readonly<{
   accounts: readonly Account[];
   allocations: readonly Allocation[];
 }>;
-export type FinancialScope = Readonly<{ root: string; evidence: Readonly<{ source: SourceBinding }> }>;
+export type FinancialScope = Readonly<{ root: string; evidence: Readonly<{ source: SourceBinding }>;
+  admission?: Readonly<{ kind: string }> }>;
 type RegisteredAllocation = Allocation & Readonly<{ scope: FinancialScope; account: Account }>;
 type RetainedAttempt = DispatchAttempt & Readonly<{ revision: ActivationRevision; authorizedAtMs: number }>;
 type FinancialBlock = Readonly<{
@@ -146,7 +149,9 @@ export function snapshotFinancialEnrollment(value: unknown, scopes: ReadonlyMap<
   unique(accounts, ({ account }) => orderAccountKey(account));
   unique(accounts.flatMap(({ routes }) => routes), ({ route, version }) => JSON.stringify([route, version]));
   const allocations = list(value.allocations, 4).map((entry) => {
-    requireFinancial(hasExactFields(entry, ["activationRoot", "accountKey", "owned", "slots"]) &&
+    const fields = ["activationRoot", "accountKey", "owned", "slots"] as const;
+    const withBasis = hasExactFields(entry, [...fields, "openingBasis"]);
+    requireFinancial((withBasis || hasExactFields(entry, fields)) &&
       typeof entry.activationRoot === "string" && isOrderDigest(entry.accountKey));
     const account = accounts.find(({ account }) => orderAccountKey(account) === entry.accountKey);
     requireFinancial(scopes.has(entry.activationRoot) && account);
@@ -158,7 +163,18 @@ export function snapshotFinancialEnrollment(value: unknown, scopes: ReadonlyMap<
     const slots = list(entry.slots, 8).map(readOrderSlot);
     unique(owned, ({ asset }) => asset);
     unique(slots, (slot) => JSON.stringify(slot));
-    return { activationRoot: entry.activationRoot, accountKey: entry.accountKey, owned, slots };
+    if (withBasis) requireFinancial(scopes.get(entry.activationRoot)?.admission?.kind === "ordered_synthetic_v2");
+    const openingBasis = withBasis && "openingBasis" in entry ? list(entry.openingBasis, 4, 0).map(raw => {
+      requireFinancial(hasExactFields(raw, ["asset", "cost", "entryFees", "entryOrderId", "entryTime"]) &&
+        isOrderAlias(raw.asset) && account.instruments.some(item => item.base === raw.asset) &&
+        owned.some(item => item.asset === raw.asset && item.quantity !== "0") && isOrderAlias(raw.entryOrderId) &&
+        typeof raw.entryTime === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(raw.entryTime) &&
+        Number.isFinite(Date.parse(raw.entryTime)) && new Date(raw.entryTime).toISOString() === raw.entryTime);
+      return { asset: raw.asset, cost: orderAmount(raw.cost), entryFees: orderAmount(raw.entryFees, true),
+        entryOrderId: raw.entryOrderId, entryTime: raw.entryTime };
+    }) : undefined;
+    if (openingBasis) unique(openingBasis, item => item.asset);
+    return { activationRoot: entry.activationRoot, accountKey: entry.accountKey, owned, slots, ...(openingBasis && { openingBasis }) };
   });
   unique(allocations, ({ activationRoot }) => activationRoot);
   unique(allocations, ({ activationRoot, accountKey }) => {
@@ -208,6 +224,8 @@ export function orderIntent(allocation: RegisteredAllocation, action: ActionIden
       request.feeCap !== instrument.quoteFeeCap || !onScale(request.quantity, instrument.quantityScale) ||
       !onScale(request.limitPrice, instrument.priceScale)) return null;
   const { base, quote } = instrument;
+  if (allocation.scope.admission?.kind === "ordered_synthetic_v2" && quantity(allocation.owned, base) !== "0" &&
+      !allocation.openingBasis?.some(item => item.asset === base)) return null;
   const debit = (asset: string, amount: string) => ({ asset, quantity: amount as OrderReservation["debits"][number]["quantity"] });
   const debits = request.side === "buy"
     ? [debit(quote, decimal(request.quantity).mul(request.limitPrice).add(request.feeCap).toString())]
@@ -242,7 +260,12 @@ export function recoveryTerms(enrollment: FinancialEnrollment, scope: FinancialS
   const accountBase = allocation.account.balances.find(({ asset }) => asset === base)?.spendable;
   const accountQuote = allocation.account.balances.find(({ asset }) => asset === quote)?.spendable;
   if (accountBase === undefined || accountQuote === undefined) return undefined;
-  return { order, request, base, quote, quantityScale, priceScale, ownedBase: quantity(allocation.owned, base),
+  const ownedBase = quantity(allocation.owned, base);
+  const openingBasis = allocation.openingBasis?.find(item => item.asset === base);
+  const opening: OpenCost | null = openingBasis ? { quantity: ownedBase, cost: openingBasis.cost, entryFees: openingBasis.entryFees,
+    entryOrderId: openingBasis.entryOrderId, entryTime: openingBasis.entryTime, realized: "0" } : null;
+  return { order, request, base, quote, quantityScale, priceScale, ownedBase,
+    ...(scope.admission?.kind === "ordered_synthetic_v2" && { settlement: { opening } }),
     ownedQuote: quantity(allocation.owned, quote), accountBase, accountQuote, generation: enrollment.reconciliationGeneration,
     emptyOpening: allocation.owned.every((position) => position.asset === quote || position.quantity === "0") };
 }

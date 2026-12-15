@@ -13,6 +13,8 @@ import { VARIABLE_LIMITS } from "../variables/contract";
 import { GraphRuntime } from "../engine/graphRuntime";
 import { WorkflowPlan } from "../engine/workflowPlan";
 import { resultSuccess, serializeNodeResult, type NodeResult } from "../contracts/nodeResult";
+import { BrokerExecutor } from "../nodes/executors/BrokerExecutor";
+import { isTerminalOrderSlot, type IsolatedSubmission, type OrderSlot } from "./orderIdentity";
 import { ControlFlowExecutor } from "../nodes/executors/ControlFlowExecutor";
 import { IndicatorsExecutor } from "../nodes/executors/IndicatorsExecutor";
 import { ConsolidatorExecutor } from "../nodes/executors/ConsolidatorExecutor";
@@ -193,11 +195,12 @@ function feedbackEdges(plan: WorkflowPlan, stateNodes: readonly StateNode[]): Re
 }
 
 /** Admit only the inspected executor branches, with a fixed candle series for stateful nodes. */
-export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
+export function prepareOutcomeWorkflow(graph: OutcomeGraph, financialSlot?: OrderSlot) {
   if (graph.nodes.length < 2 || graph.nodes.length > PROTECTED_WORKFLOW_NODE_LIMIT || graph.edges.length > 16 ||
       graph.nodeClusters.length || [...graph.nodes, ...graph.edges].some(item => !item || typeof item !== "object" || Array.isArray(item)) ||
       !readProtectedJson(encodeRecord(graph), { maxBytes: 32 * 1024 })) return null;
   const hasLoop = graph.nodes.some(node => node.name === "Loop");
+  if (financialSlot && (!isTerminalOrderSlot(financialSlot) || graph.nodes.length !== 2)) return null;
   const trigger = graph.nodes.find(node => classifyTrigger(node) === "streaming");
   if (!trigger) return null;
   const ids = new Set<string>();
@@ -209,6 +212,14 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     ids.add(node.id);
     if (node === trigger) continue;
     if (classifyTrigger(node)) return null;
+    if (node.id === financialSlot?.nodeId) {
+      const values = node.values;
+      if (!values || !hasExactFields(values, ["operation", "instrument", "venue", "side", "quantity", "limit_price"]) ||
+          values.operation !== "place_order" ||
+          [values.instrument, values.venue, values.side, values.quantity, values.limit_price].some(value => typeof value !== "string"))
+        return null;
+      continue;
+    }
     const state = stateNode(node);
     if (state) {
       // Indicator keys contain the canonical node ID. Windows share a series key and
@@ -243,6 +254,9 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
       state.kind === "indicator" ? localIndicatorArraySlots(state.indicator, state.params) * 26 : 0), 0);
   if (stateBudget > OUTCOME_CHECKPOINT_LIMIT) return null;
   const plan = WorkflowPlan.compile(graph.nodes, graph.edges, "live");
+  if (financialSlot && (!(plan.nodeExecutorMap.get(financialSlot.nodeId) instanceof BrokerExecutor) ||
+      plan.graph.getOutgoingEdges(financialSlot.nodeId).length !== 0 ||
+      plan.graph.getIncomingEdges(financialSlot.nodeId).length !== 1)) return null;
   const feedback = feedbackEdges(plan, stateNodes);
   if (!feedback) return null;
   const topo = hasLoop ? new GraphRuntime(graph.nodes, graph.edges.filter(edge => !feedback.has(edge.id))).topoSort() : plan.graph.topoSort();
@@ -297,12 +311,12 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   }
   if (stateNodes.length && !sourceSeries) return null;
   if (plan.entryNodeIds.length !== 1 || plan.entryNodeIds[0] !== trigger.id ||
-      graph.nodes.some(node => node !== trigger && !stateNodes.some(state => state.nodeId === node.id) &&
+      graph.nodes.some(node => node !== trigger && node.id !== financialSlot?.nodeId && !stateNodes.some(state => state.nodeId === node.id) &&
         !(plan.nodeExecutorMap.get(node.id) instanceof ControlFlowExecutor))) return null;
   const downstream = graph.edges.filter(edge => edge.source === trigger.id).map(edge => edge.target);
   stateOwners.sort((a, b) => a.nodeId < b.nodeId ? -1 : 1);
   return { graph, plan, triggerId: trigger.id, downstream, sourceSeries, stateNodes, stateOwners, optionalStateIds, hasLoop,
-    digest: outcomeGraphDigest(graph) };
+    digest: outcomeGraphDigest(graph), financialSlot };
 }
 
 export type ProtectedOutcomeWorkflow = NonNullable<ReturnType<typeof prepareOutcomeWorkflow>>;
@@ -460,8 +474,9 @@ export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow,
 }
 
 export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, claim: EventClaim, signal: AbortSignal,
-  restore?: ReturnType<WorkflowRun["stageLiveVariables"]>, deadline = Infinity) {
-  if (signal.aborted || performance.now() >= deadline || claim.input.kind !== "inline") return null;
+  restore?: ReturnType<WorkflowRun["stageLiveVariables"]>, deadline = Infinity,
+  submit?: (nodeId: string, params: unknown) => Promise<IsolatedSubmission>) {
+  if (!!workflow.financialSlot !== !!submit || signal.aborted || performance.now() >= deadline || claim.input.kind !== "inline") return null;
   const input = readProtectedEnvelope(Buffer.from(claim.input.base64, "base64"));
   if (input.kind !== "valid") return null;
   const data = input.envelope.payload.data;
@@ -474,6 +489,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
   const dataContext = new DataContext({ executionId: claim.identity.runId, workflowId, userId: tenantId, maxMemoryMB: 1 });
   const indicatorStateManager = new IndicatorStateManager(undefined, false, true);
   const nodeExecutorMap = new Map(workflow.plan.nodeExecutorMap);
+  if (workflow.financialSlot && submit) nodeExecutorMap.set(workflow.financialSlot.nodeId, new BrokerExecutor(submit));
   const stateKey = (node: StateOwner) => {
     if (node.kind === "consolidator") return node.key;
     if (node.kind === "ema" || node.kind === "indicator") return buildIndicatorKey(tenantId, workflowId, reportingActivationId, node.symbol, node.timeframe, node.nodeId);

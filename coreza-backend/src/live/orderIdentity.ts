@@ -5,6 +5,27 @@ import { decimal } from "../portfolio/decimal";
 
 export const MAX_ORDER_REQUEST_BYTES = 8 * 1024;
 export type OrderSlot = Pick<ActionIdentity, "nodeId" | "invocationPath" | "effectSlot">;
+export function isTerminalOrderSlot(slot: OrderSlot): boolean {
+  return slot.effectSlot === 0 && slot.invocationPath.length === 0;
+}
+
+export type IsolatedSubmission = Readonly<{
+  status: "simulated_submission";
+  actionId: ActionId;
+  clientOrderId: string;
+  attemptId: string;
+}>;
+
+export type FinancialOutcomeEffect = Readonly<{
+  nodeId: string;
+  actionId: ActionId;
+  fingerprint: Sha256Digest;
+  attemptId: string;
+  attemptWitness: Sha256Digest;
+  financialRevision: string;
+  financialRootDigest: Sha256Digest;
+}>;
+
 type Selector = Readonly<{ account: PhysicalBrokerAccount; route: string; routeVersion: string }>;
 export type SyntheticOrderRequest = Selector & Readonly<{
   operation: "submit" | "cancel" | "replace";

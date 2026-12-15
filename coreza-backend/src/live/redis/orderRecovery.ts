@@ -1,4 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
+import { calculatePositionFill, normalizeFill, type OpenCost } from "../../portfolio/fillAccounting";
 import { encodeIdentity, hasExactFields, isCanonicalUuid, readIdentityList } from "../eventIdentity";
 import type { ActionId, Sha256Digest } from "../eventLedger";
 import { durableFillId, fillScopeParts, isSyntheticNativeId, readFillIdentity, syntheticFillEconomics } from "../fillIdentity";
@@ -43,6 +44,14 @@ export type RecoveryGrant = Readonly<{
   openedAtMs: number; expiresAtMs: number;
   proof?: Readonly<{ version: 1; priorRootDigest: Sha256Digest; approval: RecoveryApproval }>;
 }>;
+export type AllocationSettlement = Readonly<{
+  generation: string;
+  fillHead: Sha256Digest;
+  cash: string;
+  position: OpenCost | null;
+  fees: string;
+  realized: string;
+}>;
 type ProjectionProof = Readonly<{ digest: Sha256Digest; head: Sha256Digest }>;
 type CompletionReceipt = Readonly<{
   version: 1; terminal: Sha256Digest; fillHead: Sha256Digest | null; projection: ProjectionProof | null; digest: Sha256Digest;
@@ -60,7 +69,7 @@ export type RecoveredOrder = Readonly<{
   totals: Quantities; remaining: readonly Readonly<{ asset: string; quantity: string }>[];
   risk: Readonly<{ base: string; quote: string }>;
   fills: readonly FillReceipt[]; terminal: TerminalObservation | null; block: RecoveryBlock | null;
-  projection: ProjectionProof | null; released: boolean; completion?: CompletionReceipt;
+  projection: ProjectionProof | null; released: boolean; completion?: CompletionReceipt; allocation?: AllocationSettlement;
 }>;
 export type RecoveryBook = Readonly<{
   events: readonly RecoveryEvent[]; grant: RecoveryGrant | null; orders: Readonly<Record<string, RecoveredOrder>>;
@@ -69,6 +78,7 @@ export type RecoveryTerms = Readonly<{
   order: RetainedOrder; request: SyntheticOrderRequest; base: string; quote: string;
   quantityScale: number; priceScale: number; ownedBase: string; ownedQuote: string;
   accountBase: string; accountQuote: string; generation: string; emptyOpening: boolean;
+  settlement?: Readonly<{ opening: OpenCost | null }>;
 }>;
 type LookupTerms = (id: string) => RecoveryTerms | undefined;
 export const EMPTY_RECOVERY_BOOK: RecoveryBook = { events: [], grant: null, orders: {} };
@@ -185,6 +195,25 @@ function terminalEconomics(terms: RecoveryTerms, prior: RecoveredOrder, terminal
     (terms.request.side === "buy" ? limit <= 0 : limit >= 0) ? "waiting" : "conflict";
 }
 
+function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: FillObservation,
+  fillHead: Sha256Digest): AllocationSettlement | undefined {
+  if (!terms.settlement) return undefined;
+  const priorFill = prior.fills.at(-1);
+  // Changing the order of cost-basis applications requires an independently approved disposition.
+  demand(!priorFill || (priorFill.fill.executedAtMs < fill.executedAtMs && prior.allocation?.fillHead === priorFill.obligation));
+  const before = prior.allocation;
+  const position = before ? before.position : terms.settlement.opening;
+  demand(position || before || terms.ownedBase === "0");
+  const { quantity, notional, fee } = normalizeFill({ ...fill.economics, cumulative: false });
+  demand(quantity === fill.economics.quantity && notional === fill.economics.notional && fee === fill.economics.fee);
+  const applied = calculatePositionFill(position ?? undefined, fill.side, quantity, notional, fee, fill.nativeOrderId,
+    new Date(fill.executedAtMs).toISOString());
+  const quote = fill.side === "buy" ? decimal(notional).neg() : decimal(notional);
+  return { generation: terms.generation, fillHead, cash: decimal(before?.cash ?? terms.ownedQuote).add(quote).sub(fee).toString(),
+    position: applied.position ?? null, fees: decimal(before?.fees ?? "0").add(fee).toString(),
+    realized: decimal(before?.realized ?? "0").add(applied.realized).toString() };
+}
+
 function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observation, book: RecoveryBook,
   proofBearing: boolean): RecoveredOrder | "waiting" {
   const { order, request, quote } = terms;
@@ -221,10 +250,20 @@ function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observ
     if (!risk) return block("unsupported_economics");
     const predecessor = prior.fills.at(-1)?.obligation ?? null;
     const obligation = orderDigest(encodeRecord([order.intent.action.actionId, predecessor, id, fingerprint, observation.executedAtMs]));
+    let allocation: AllocationSettlement | undefined;
+    try {
+      allocation = settleAllocation(terms, prior, observation, obligation);
+    } catch {
+      return block("unsupported_economics");
+    }
+    if (allocation && (allocation.cash !== decimal(terms.ownedQuote).add(risk.risk.quote).toString() ||
+        (allocation.position?.quantity ?? "0") !== decimal(terms.ownedBase).add(risk.risk.base).toString()))
+      return block("unsupported_economics");
     // A late execution invalidates completeness and projection evidence. The old
     // terminal observation remains in the retained recovery history.
     return { ...prior, nativeOrderId, lifecycle: terminalStatus(prior.lifecycle) ? prior.lifecycle : "partial", totals, ...risk,
-      fills: [...prior.fills, { id, fingerprint, fill: observation, predecessor, obligation }], terminal: null, projection: null };
+      fills: [...prior.fills, { id, fingerprint, fill: observation, predecessor, obligation }], terminal: null, projection: null,
+      ...(allocation && { allocation }) };
   }
   if (prior.block) return prior;
   if (clientOrderId !== order.intent.clientOrderId ||
@@ -322,6 +361,8 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
       result = { ...prior, block: { reason: "fill_capacity", evidence: event.evidence } };
     } else if (event.kind === "project") {
       demand(prior.fills.length > 0 && !prior.block && event.head === recoveryProjectionHead(prior));
+      if (terms.settlement) demand(prior.allocation &&
+        event.digest === orderDigest(encodeRecord([event.head, prior.allocation])));
       if (prior.projection) {
         demand(prior.projection.digest === event.digest && prior.projection.head === event.head);
         if (!proof || currentGrantEvents(book).some((item) =>

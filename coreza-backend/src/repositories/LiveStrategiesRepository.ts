@@ -34,22 +34,27 @@ export class LiveStrategiesRepository {
   }
 
   /** Inactive startup. An exact registered C source and its independent journal precede SQL. */
-  static async claimProtected(journal: IsolatedOwnershipJournal, source: SourceBinding):
+  static async claimProtected(journal: IsolatedOwnershipJournal, source: SourceBinding, signal: AbortSignal):
     Promise<"confirmed" | "ineligible" | "conflict" | "unconfirmed"> {
     const scope = isSourceBinding(source) ? journal.lookup(source) : undefined;
     if (!scope || scope.admission?.kind !== "ordered_synthetic_v2") return "ineligible";
     const args = protectedHistoryClaimArguments(scope.evidence.source);
     const evidence = Buffer.from(JSON.stringify(args));
     try {
-      const readiness = await supabase.rpc("protected_live_retirement_ready").abortSignal(AbortSignal.timeout(5_000));
+      const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+      signal.throwIfAborted();
+      const readiness = await supabase.rpc("protected_live_retirement_ready").abortSignal(requestSignal());
+      signal.throwIfAborted();
       if (readiness.error || readiness.data !== true) return "ineligible";
       const current = await journal.status(scope, "reporting");
+      signal.throwIfAborted();
       const attempt = current.kind === "fresh" ? await journal.reserve(scope, evidence, "reporting") : current.attempt;
       if (!attempt || attempt.bootstrapSha256 !== createHash("sha256").update(evidence).digest("hex")) return "unconfirmed";
       const claim = async (verifyOnly: boolean) => {
+        signal.throwIfAborted();
         try {
           const result = await supabase.rpc("claim_protected_reporting_activation", { ...args, p_verify_only: verifyOnly })
-            .abortSignal(AbortSignal.timeout(5_000));
+            .abortSignal(requestSignal());
           return result.error ? null : result.data;
         } catch { return null; }
       };
@@ -88,7 +93,7 @@ export class LiveStrategiesRepository {
   }
 
   /** Read the immutable pinned snapshot once for independent capability validation. */
-  static async readOutcomeGraph(source: SourceBinding, requireClaim = true): Promise<OutcomeGraph | null> {
+  static async readOutcomeGraph(source: SourceBinding, requireClaim = true, signal?: AbortSignal): Promise<OutcomeGraph | null> {
     const args = protectedHistoryClaimArguments(source);
     const claimed = () => db.from("live_strategies")
       .select("workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
@@ -99,7 +104,10 @@ export class LiveStrategiesRepository {
     const pinned = () => db.from("workflow_versions")
       .select("nodes,edges,node_clusters,source_workflow_revision,workflows!inner(user_id)")
       .eq("id", args.p_version_id).eq("workflow_id", args.p_workflow_id).eq("workflows.user_id", args.p_user_id);
-    const { data, error } = await (requireClaim ? claimed() : pinned()).abortSignal(AbortSignal.timeout(5_000)).maybeSingle();
+    const timeout = AbortSignal.timeout(5_000);
+    signal?.throwIfAborted();
+    const { data, error } = await (requireClaim ? claimed() : pinned())
+      .abortSignal(signal ? AbortSignal.any([signal, timeout]) : timeout).maybeSingle();
     if (error) throw error;
     const graph = (requireClaim ? data?.workflow_versions : data) as LiveWorkflowSnapshot | null | undefined;
     if (!graph || graph.source_workflow_revision !== args.p_expected_revision || !Array.isArray(graph.nodes) ||

@@ -537,8 +537,10 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
   signal?.throwIfAborted();
   const route = { REDIS_MARKET_STREAM_URL: marketUrl };
   const writer = await openDurableOwnershipWriter(marketUrl, target, () => openRedis(Redis, route, "market_stream"), signal);
+  const initializationSignal =
+    sessionMode === "initialization" && bindings[0]?.scope.admission?.kind === "ordered_synthetic_v2" ? signal : undefined;
   const authority = new RedisOwnershipAuthority(writer, journal, allowed, identity, sessionMode, publisherTarget,
-    manifest.authorityBudgetBytes, financial);
+    manifest.authorityBudgetBytes, financial, initializationSignal);
   const cancelOpening = () => authority.close();
   signal?.addEventListener("abort", cancelOpening, { once: true });
   try {
@@ -617,6 +619,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
 }
 
 class RedisOwnershipAuthority {
+  private readonly closed = new AbortController();
   private workflow: ProtectedOutcomeWorkflow | undefined;
   private outcomeBusy = false;
   private liveVariables?: { checkpoint: Sha256Digest; restore: NonNullable<Parameters<typeof runOutcomeWorkflow>[3]> };
@@ -644,14 +647,20 @@ class RedisOwnershipAuthority {
   constructor(private readonly writer: DurableOwnershipWriter, private readonly journal: IsolatedOwnershipJournal,
     private readonly scopes: ReadonlyMap<string, RunnerBinding>, private readonly identity: ContinuityIdentity,
     private readonly mode: RunnerApproval["session"], private readonly publisherTarget: PublisherTarget,
-    private readonly authorityBudgetBytes: number, private readonly financial?: FinancialSession) {
+    private readonly authorityBudgetBytes: number, private readonly financial?: FinancialSession,
+    initializationSignal?: AbortSignal) {
+    const cancelInitialization = () => this.close();
     writer.onQuarantine = () => {
+      initializationSignal?.removeEventListener("abort", cancelInitialization);
+      this.closed.abort();
       this.liveVariables = undefined;
       this.permits.clear();
       this.scan = undefined;
       this.clearOrderEffects();
       this.recovery = undefined;
     };
+    initializationSignal?.addEventListener("abort", cancelInitialization, { once: true });
+    if (initializationSignal?.aborted) cancelInitialization();
   }
 
   get ownerId(): string {
@@ -1652,18 +1661,26 @@ class RedisOwnershipAuthority {
     const bootstrap = proposal && decodeActivationBootstrap(scope.evidence, proposal.record);
     if (!exact || !proposal || !bootstrap || !supportsOutcomeBootstrap(bootstrap) ||
         !fitsOutcomeBootstrapQuota(scope.root, scope.quotaBytes, proposal.record.length)) return rejected();
+    const signal = this.closed.signal;
     try {
+      signal.throwIfAborted();
       const { LiveStrategiesRepository } = await import("../../repositories/LiveStrategiesRepository");
       const trustedSource = scope.evidence.source;
-      const graph = await LiveStrategiesRepository.readOutcomeGraph(trustedSource, false);
+      const graph = await LiveStrategiesRepository.readOutcomeGraph(trustedSource, false, signal);
+      signal.throwIfAborted();
       if (!graph || ((graph.nodes.length || graph.edges.length || graph.nodeClusters.length) && !prepareOutcomeWorkflow(graph))) return rejected();
       const intent = await this.journal.status(scope, "source");
-      if (intent.kind === "fresh" &&
+      const reportingConfirmed = await this.hasOutcomeReportingClaim(scope);
+      // Redis initialization requires a confirmed SQL witness. With no witness,
+      // an existing root or stream is incompatible with this startup sequence.
+      if ((intent.kind === "fresh" || !reportingConfirmed) &&
           (await this.writer.readSource("absent", this.orderedKeys(scope)) !== 0 || (await this.journal.status(scope)).kind !== "fresh"))
         return rejected("revision_conflict");
+      signal.throwIfAborted();
       const enrollment = intent.kind === "fresh" ? await this.journal.reserve(scope, proposal.record, "source") : intent.attempt;
       if (!enrollment || enrollment.bootstrapSha256 !== sha256(proposal.record)) return uncertain;
-      const reporting = await LiveStrategiesRepository.claimProtected(this.journal, trustedSource);
+      const reporting = await LiveStrategiesRepository.claimProtected(this.journal, trustedSource, signal);
+      signal.throwIfAborted();
       if (reporting !== "confirmed") return reporting === "unconfirmed" ? uncertain : rejected();
       return this.initializeOrderedSource(trustedSource, exact);
     } catch {

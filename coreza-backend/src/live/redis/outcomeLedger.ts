@@ -15,7 +15,7 @@ import { MAX_ROWS, MAX_CONTINUOUS_COUNT } from "../../../market-stream-service/o
 
 export const OUTCOME_RECORD_LIMIT = 4;
 export const OUTCOME_CHECKPOINT_LIMIT = 64 * 1024;
-const OUTCOME_FULL_LIMIT = 128 * 1024;
+export const OUTCOME_FULL_LIMIT = 128 * 1024;
 const OUTCOME_FULL_VERSION = "live-full/v1";
 export const OUTCOME_STATE_LIMIT = 4096;
 export const OUTCOME_ROOT_LIMIT = 2 * 1024 * 1024;

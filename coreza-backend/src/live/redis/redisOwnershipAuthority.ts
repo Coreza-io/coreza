@@ -755,6 +755,13 @@ class RedisOwnershipAuthority {
       const last = ledger.deliveries[ledger.deliveries.length - 1];
       const owner = ledger.state.owner;
       const source = scope.evidence.source;
+      const first = ledger.deliveries[0];
+      const graph = ledger.records[0]?.graph;
+      if (ledger.prefix && graph && readStatefulOutcomeCheckpoint(ledger.prefix.checkpoint, source, graph) &&
+          (first?.kind !== "committed" ||
+            !await this.verifiedOutcomeWitness(scope, outcomeOrdinalBase(ledger) + 1, first))) {
+        throw new OwnershipUncertain("journal");
+      }
       const block = ledger.state.block;
       if (!last && !block) return { prior, bootstrap, state: bootstrap.state, outcome: ledger };
       const lease: OwnerLease | null = owner ? { source, ownerId: owner.id, fence: owner.fence,

@@ -474,8 +474,9 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     this.assertNodeAllowed(item.nodeId, "enqueue");
     const key = this.keyFor(item);
     if (this.enqueuedKeys.has(key)) return false;
-    if (this.options.maxInvocations !== undefined && ++this.admittedInvocations > this.options.maxInvocations) {
-      throw new Error("Workflow event invocation limit exceeded");
+    if (this.options.maxInvocations !== undefined) {
+      if (this.executionOrder.includes(item.nodeId)) throw new Error("Duplicate workflow event invocation");
+      if (++this.admittedInvocations > this.options.maxInvocations) throw new Error("Workflow event invocation limit exceeded");
     }
     this.enqueuedKeys.add(key);
     this.queue.enqueue(item);

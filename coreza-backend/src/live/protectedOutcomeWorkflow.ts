@@ -18,7 +18,7 @@ import type { Checkpoint, EventClaim, SourceBinding } from "./eventLedger";
 import { readProtectedEnvelope, readProtectedJson } from "./protectedJson";
 import { encodeRecord } from "./redis/recordBytes";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
-import { isOutcomeBootstrapCheckpoint, outcomeGraphDigest, readStatefulOutcomeCheckpoint } from "./redis/outcomeLedger";
+import { isOutcomeBootstrapCheckpoint, OUTCOME_FULL_LIMIT, outcomeGraphDigest, readStatefulOutcomeCheckpoint } from "./redis/outcomeLedger";
 import { buildExecutionScopedKey } from "../utils/executionKey";
 import { parseTimeframe } from "../utils/timeframe";
 import { resolveNodeIdentity } from "../utils/referenceResolution";
@@ -193,8 +193,9 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
       graph.nodes.some(node => node !== trigger && !stateNodes.some(state => state.nodeId === node.id) &&
         !(plan.nodeExecutorMap.get(node.id) instanceof ControlFlowExecutor))) return null;
   const downstream = graph.edges.filter(edge => edge.source === trigger.id).map(edge => edge.target);
+  const sourceSeries = stateNodes.find(node => downstream.includes(node.nodeId));
   stateNodes.sort((a, b) => a.nodeId < b.nodeId ? -1 : 1);
-  return { graph, plan, triggerId: trigger.id, downstream, stateNodes, digest: outcomeGraphDigest(graph) };
+  return { graph, plan, triggerId: trigger.id, downstream, sourceSeries, stateNodes, digest: outcomeGraphDigest(graph) };
 }
 
 export type ProtectedOutcomeWorkflow = NonNullable<ReturnType<typeof prepareOutcomeWorkflow>>;
@@ -215,10 +216,14 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
 }
 
 export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow, raw: Buffer): boolean {
-  if (!workflow.stateNodes.length) return true;
   const input = readProtectedEnvelope(raw);
   if (input.kind !== "valid") return false;
   const data = input.envelope.payload.data;
+  // The trigger result is embedded deeper in FULL than in the source envelope.
+  const historyInput = { ...workflow.graph, result: { nodeResults: { [workflow.triggerId]: resultSuccess(data) } } };
+  if (!readProtectedJson(encodeRecord(historyInput), { maxBytes: OUTCOME_FULL_LIMIT })) return false;
+  const seriesBinding = workflow.sourceSeries;
+  if (!seriesBinding) return workflow.stateNodes.length === 0;
   if ("input" in data || "output" in data) return false;
   const { type, BarSeries } = data;
   if (!Array.isArray(BarSeries) || BarSeries.length !== 1) return false;
@@ -230,11 +235,10 @@ export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow,
       !series || typeof series !== "object" || !("symbol" in series) || !("interval" in series) || !("bars" in series) ||
       typeof series.interval !== "string" ||
       !Array.isArray(series.bars) || series.bars.length !== 1 || !isProtectedCandle(series.bars[0])) return false;
-  const [node] = workflow.stateNodes;
   // The publisher uses 1Min/1Day for bars and the case-sensitive provider interval for klines.
   const interval = series.interval === "1Min" && type === "bar" ? "1m" :
     series.interval === "1Day" && type === "daily_bar" ? "1d" : series.interval;
-  if (series.symbol !== node.symbol || interval !== node.timeframe ||
+  if (series.symbol !== seriesBinding.symbol || interval !== seriesBinding.timeframe ||
       (type === "bar" && interval !== "1m") || (type === "daily_bar" && interval !== "1d")) return false;
   try {
     normalizeCandle(series.bars[0]);
@@ -287,11 +291,13 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     run.preloadResults({ [workflow.triggerId]: triggerResult });
     const result = await run.executeFromEntries({ data }, workflow.downstream);
     if (signal.aborted || performance.now() >= deadline || (workflow.stateNodes.length && !result.success)) return null;
+    const historyResult = serializeWorkflowRunResult(result);
     const variableRevision = run.variableRevision ?? "0";
     const states = indicatorStateManager.captureLocalStates();
     const candidate: ProtectedStateSection[] = [];
     let capturedIndicators = 0;
     for (const node of workflow.stateNodes) {
+      if (historyResult.nodeResults?.[node.nodeId]?.status !== "success") return null;
       const key = stateKey(node);
       if (node.kind === "ema") {
         const state = states.get(key);
@@ -312,7 +318,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     // Snapshot the candidate before disposing the working stores. Canonical JSON drops optional undefined fields.
     const captured = candidate.length ? readProtectedStateSections(readProtectedJson(encodeRecord(candidate))?.value) : undefined;
     if (captured === null) return null;
-    return { result: serializeWorkflowRunResult(result), graph: workflow.graph,
+    return { result: historyResult, graph: workflow.graph,
       variableRevision, restore: run.stageLiveVariables(), sections: captured };
   } finally {
     run.destroy();

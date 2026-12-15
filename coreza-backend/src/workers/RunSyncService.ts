@@ -8,17 +8,29 @@
  * See the LICENSE file for details.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { getRedisCache } from "../config/redis";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
 import { IsolatedOwnershipJournal, MAX_SCOPES } from "../live/redis/isolatedOwnershipJournal";
 import { activationRootKey } from "../live/redis/activationBootstrap";
 import { copySourceBinding, sameSourceBinding } from "../live/protectedDelivery";
 import type { SourceBinding } from "../live/eventLedger";
-import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, RunnerApproval } from "../live/redis/redisOwnershipAuthority";
+
+export type ProtectedLifecycleOptions = Readonly<{
+  initialization?: IsolatedOwnershipOptions;
+  inspection?: IsolatedOwnershipOptions;
+  recovery?: IsolatedOwnershipOptions;
+  control?: IsolatedOwnershipOptions;
+}>;
+
+type ApprovalPurpose = NonNullable<Parameters<IsolatedOwnershipOptions["authorize"]>[3]>;
+type OrderedApproval = NonNullable<RunnerApproval["scopes"][number]["ordered"]>;
 
 /**
  * RunSyncService - Periodically syncs workflow runs from Redis to Supabase
@@ -42,6 +54,7 @@ export class RunSyncService {
   private isRunning = false;
   private protectedOptions: IsolatedOwnershipOptions | undefined;
   private retentionOptions: IsolatedOwnershipOptions | undefined;
+  private protectedLifecycle: ProtectedLifecycleOptions | undefined;
   private protectedRoots: readonly string[] = [];
   private readonly protectedPasses = new Map<string, { controller: AbortController; work: Promise<void> }>();
   private protectedCursor = 0;
@@ -72,10 +85,20 @@ export class RunSyncService {
   /**
    * Start the periodic sync service
    */
-  start(protectedOptions?: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions): void {
+  start(protectedOptions?: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions, lifecycle?: ProtectedLifecycleOptions): void {
     if (protectedOptions && !this.protectedOptions) {
       if (retention && (retention.manifestSha256 !== protectedOptions.manifestSha256 ||
           retention.journalDirectory !== protectedOptions.journalDirectory)) throw new Error("Mismatched retention inventory");
+      const { principal, ...target } = protectedOptions.target;
+      const principals = new Set([principal, ...(retention ? [retention.target.principal] : [])]);
+      for (const role of [lifecycle?.initialization, lifecycle?.inspection, lifecycle?.recovery, lifecycle?.control]) {
+        if (!role) continue;
+        const { principal: rolePrincipal, ...roleTarget } = role.target;
+        if (role.manifestSha256 !== protectedOptions.manifestSha256 || role.journalDirectory !== protectedOptions.journalDirectory ||
+            principals.has(rolePrincipal) || !isDeepStrictEqual(target, roleTarget)) throw new Error("Mismatched protected lifecycle role");
+        principals.add(rolePrincipal);
+      }
+      this.protectedLifecycle = lifecycle && { ...lifecycle };
       this.protectedRoots = IsolatedOwnershipJournal.reportingRoots(protectedOptions.manifest, protectedOptions.manifestSha256);
       this.protectedOptions = protectedOptions;
       this.retentionOptions = retention;
@@ -113,6 +136,7 @@ export class RunSyncService {
     }
     this.protectedOptions = undefined;
     this.retentionOptions = undefined;
+    this.protectedLifecycle = undefined;
     this.protectedRoots = [];
     const passes = [...this.protectedPasses.values()];
     for (const { controller } of passes) controller.abort();
@@ -134,9 +158,18 @@ export class RunSyncService {
       this.runProtectedPass(root);
   }
 
+  requestProtectedPass(source: SourceBinding): void {
+    const root = activationRootKey(source.provenance.activation);
+    if (root && this.protectedRoots.includes(root)) this.runProtectedPass(root);
+  }
+
   private runProtectedPass(preferred?: string): void {
     const options = this.protectedOptions;
-    if (!options || options.signal?.aborted || this.protectedPasses.size >= MAX_SCOPES) return;
+    if (!options || options.signal?.aborted) return;
+    if (this.protectedPasses.size >= MAX_SCOPES) {
+      logger.warn({ count: this.protectedPasses.size }, "Protected scope backlog");
+      return;
+    }
     // Advance before any I/O. One stuck approval can occupy only its own slot.
     for (let i = 0; i < this.protectedRoots.length; i++) {
       const root = preferred ?? this.protectedRoots[this.protectedCursor % this.protectedRoots.length];
@@ -149,7 +182,7 @@ export class RunSyncService {
         logger.warn("Protected reporting scope timed out");
         abort();
       }, 30_000);
-      const work = this.syncNextProtectedScope(root, options, controller.signal, this.retentionOptions).catch(() => {
+      const work = this.syncNextProtectedScope(root, options, controller.signal, this.retentionOptions, this.protectedLifecycle).catch(() => {
         logger.warn("Protected run sync deferred");
       }).finally(() => {
         clearTimeout(timer);
@@ -162,79 +195,153 @@ export class RunSyncService {
   }
 
   private async syncNextProtectedScope(root: string, options: IsolatedOwnershipOptions, signal: AbortSignal,
-    retention?: IsolatedOwnershipOptions): Promise<void> {
-    let authority: IsolatedRedisOwnershipAuthority | undefined;
-    const closeAuthority = () => authority?.close();
-    signal.addEventListener("abort", closeAuthority, { once: true });
-    try {
-      const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
-      signal.throwIfAborted();
-      const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
-      signal.throwIfAborted();
-      const scope = journal.scopeByRoot(root);
-      if (scope?.admission?.kind !== "ordered_synthetic_v2" || (await journal.status(scope, "source")).kind !== "known") return;
-      const source = scope.evidence.source;
-      const open = (config: IsolatedOwnershipOptions, session: "outcomeReporting" | "outcomeRetention", recover = false) =>
-        openIsolatedRedisOwnershipAuthority({
-          ...config,
-          signal: config.signal ? AbortSignal.any([signal, config.signal]) : signal,
-          authorize: async (identity, openingSignal) => {
-            openingSignal?.throwIfAborted();
-            const approval = await config.authorize(identity, openingSignal, copySourceBinding(source),
-              recover ? "recoverTrim" : session === "outcomeRetention" ? "compact" : "report");
-            if (openingSignal?.aborted || approval?.session !== session) return null;
-            const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
-            return binding && (!recover || binding.ordered?.kind === "recoverTrim") ? { ...approval, scopes: [binding] } : null;
-          },
-        });
-      // An interrupted maintenance intent blocks reporting as well as admission.
-      // Discover it before attempting the ordinary reporting snapshot. Recovery
-      // still requires an exact independent approval and expired participants.
-      if (scope.admission.profile === "continuous_v1") {
-        const head = await journal.trimHead(scope);
-        if (head.pending || !head.released) {
-          const coordinator = this.continuousMaintenance.get(root);
-          if (coordinator?.live() || !retention || retention.signal?.aborted) return;
-          this.continuousMaintenance.delete(root);
-          authority = await open(retention, "outcomeRetention", true);
-          signal.throwIfAborted();
-          const result = await authority.reclaimActiveOutcome(source, performance.now() + 15_000);
-          logger.info({ status: result.kind }, "Protected interrupted reclamation pass");
+    retention?: IsolatedOwnershipOptions, lifecycle?: ProtectedLifecycleOptions): Promise<void> {
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    signal.throwIfAborted();
+    const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
+    signal.throwIfAborted();
+    const scope = journal.scopeByRoot(root);
+    if (scope?.admission?.kind !== "ordered_synthetic_v2") return;
+    const source = scope.evidence.source;
+    const continuous = scope.admission.profile === "continuous_v1";
+    const registration = await journal.status(scope, "source");
+    if (registration.kind === "fresh") return;
+
+    // The journal supplies scheduling inventory. Each action still opens a fresh
+    // scoped session using its own approved principal and current evidence.
+    const withAuthority = async <T>(config: IsolatedOwnershipOptions, session: RunnerApproval["session"], purpose: ApprovalPurpose,
+      matches: (ordered: OrderedApproval) => boolean,
+      work: (authority: IsolatedRedisOwnershipAuthority, scopedSignal: AbortSignal) => Promise<T>): Promise<T> => {
+      const scopedSignal = config.signal ? AbortSignal.any([signal, config.signal]) : signal;
+      scopedSignal.throwIfAborted();
+      const authority = await openIsolatedRedisOwnershipAuthority({ ...config, signal: scopedSignal,
+        authorize: async (identity, openingSignal) => {
+          openingSignal?.throwIfAborted();
+          const approval = await config.authorize(identity, openingSignal, copySourceBinding(source), purpose);
+          if (openingSignal?.aborted || approval?.session !== session) return null;
+          const binding = approval.scopes.find(entry => sameSourceBinding(entry.source, source));
+          return binding?.ordered && binding.ordered.reservationId === registration.attempt.id && matches(binding.ordered)
+            ? { ...approval, scopes: [binding] } : null;
+        },
+      });
+      try {
+        scopedSignal.throwIfAborted();
+        return await work(authority, scopedSignal);
+      } finally {
+        await authority.closeAndDrain();
+      }
+    };
+
+    if (registration.kind === "attempted") {
+      const reporting = await journal.status(scope, "reporting");
+      if (reporting.kind === "fresh" || !lifecycle?.initialization) {
+        logger.info({ reason: reporting.kind === "fresh" ? "claim_not_started" : "initialization_approval_required" },
+          "Protected enrollment deferred");
+        return;
+      }
+      const result = await withAuthority(lifecycle.initialization, "initialization", "resumeInitialization",
+        ordered => ordered.kind === "resumeInitialization", authority => authority.resumeOutcomeInitialization(source));
+      logger.info({ status: result.kind }, "Protected enrollment recovery pass");
+      return;
+    }
+
+    // An interrupted trim blocks reporting as well as admission. Reuse its
+    // exclusive recovery path; the live coordinator owns its own boundary.
+    if (continuous) {
+      const head = await journal.trimHead(scope);
+      if (head.pending || !head.released) {
+        const coordinator = this.continuousMaintenance.get(root);
+        if (coordinator?.live() || !retention || retention.signal?.aborted) return;
+        this.continuousMaintenance.delete(root);
+        const result = await withAuthority(retention, "outcomeRetention", "recoverTrim", ordered => ordered.kind === "recoverTrim",
+          authority => authority.reclaimActiveOutcome(source, performance.now() + 15_000));
+        logger.info({ status: result.kind }, "Protected interrupted reclamation pass");
+        return;
+      }
+    }
+
+    const { observation, results } = await withAuthority(options, "outcomeReporting", "report",
+      ordered => ordered.kind === "inspect" && !ordered.recovery, async (authority, scopedSignal) => {
+        const observation = lifecycle ? await authority.inspectOutcomeLifecycle(source) : undefined;
+        const results = await this.syncProtectedRuns(authority, scopedSignal);
+        return { observation, results };
+      });
+    if (results.length) logger.info({ statuses: results.map(result => result.status) }, "Protected history pass");
+    signal.throwIfAborted();
+
+    // A receipt or cleanup changed the inspected state. Reinspect next pass.
+    if (observation && !results.some(result => result.status === "published" || result.status === "cleaned")) {
+      if (observation.kind === "uncertain" || observation.kind === "repair_required") {
+        logger.info({ status: observation.kind }, "Protected lifecycle deferred");
+        return;
+      }
+      if (observation.kind === "renewal_pending") {
+        logger.info({ status: observation.kind }, "Protected lifecycle deferred");
+        if (lifecycle?.inspection) {
+          const inspected = await withAuthority(lifecycle.inspection, "recovery", "inspectRenewal",
+            ordered => ordered.kind === "inspectRenewal",
+            authority => authority.inspectInterruptedRenewal(source));
+          logger.info({ status: inspected.kind }, "Protected renewal inspection");
+        }
+        return;
+      }
+      if (observation.kind === "trim_pending") {
+        if (!retention) {
+          logger.info({ reason: "retention_approval_required" }, "Protected trim deferred");
           return;
         }
+        const result = await withAuthority(retention, "outcomeRetention", "compact",
+          ordered => ordered.kind === "inspect" && !!ordered.recovery && ordered.recovery.control === observation.control &&
+            ordered.recovery.activationStateSha256 === observation.stateSha256,
+          authority => authority.trimSealedOutcome(source));
+        logger.info({ status: result }, "Protected sealed trim recovery pass");
+        return;
       }
-      authority = await open(options, "outcomeReporting");
-      signal.throwIfAborted();
-      const results = await this.syncProtectedRuns(authority, signal);
-      if (results.length) logger.info({ statuses: results.map(result => result.status) }, "Protected history pass");
-      if (!retention || retention.signal?.aborted || signal.aborted || authority.status !== "ready" ||
-          results.some(result => result.status !== "cleaned")) return;
-      authority.close();
-      retention.signal?.addEventListener("abort", closeAuthority, { once: true });
-      try {
-        authority = await open(retention, "outcomeRetention");
-        signal.throwIfAborted();
-        retention.signal?.throwIfAborted();
-        const compact = await authority.compactOutcomeHistory(source);
-        // Compaction changes the approved revision. Active trim obtains a new
-        // independently approved authority inside the original participant gate.
-        if (!signal.aborted && !retention.signal?.aborted && compact !== "uncertain") {
-          if (scope.admission.profile === "continuous_v1") {
-            authority.close();
-            const coordinator = this.continuousMaintenance.get(root);
-            if (coordinator && sameSourceBinding(coordinator.source, source) && coordinator.live()) {
-              const result = await coordinator.reclaim(retention, signal, coordinator.source);
-              if (result === "uncertain") this.continuousMaintenance.delete(root);
-              logger.info({ status: result }, "Protected active reclamation pass");
-            } else if (coordinator) this.continuousMaintenance.delete(root);
-          } else if (compact === "deferred") await authority.trimSealedOutcome(source);
+      if (observation.kind === "recover") {
+        if (!lifecycle?.recovery) {
+          logger.info({ reason: "recovery_approval_required" }, "Protected lifecycle deferred");
+          return;
         }
-      } finally {
-        retention.signal?.removeEventListener("abort", closeAuthority);
+        const result = await withAuthority(lifecycle.recovery, "outcomeAck", "recoverOutcome",
+          ordered => ordered.kind === "inspect" && !!ordered.recovery && ordered.recovery.control === observation.control &&
+            ordered.recovery.activationStateSha256 === observation.stateSha256,
+          authority => authority.recoverOutcome(source));
+        logger.info({ status: result.kind }, "Protected outcome recovery pass");
+        return;
       }
-    } finally {
-      signal.removeEventListener("abort", closeAuthority);
-      authority?.close();
+      if ((observation.kind === "blocked" || observation.kind === "idle") && lifecycle?.control) {
+        // The provider supplies an explicit stop decision even for idle sources.
+        const result = await withAuthority(lifecycle.control, "outcomeControl", "sealOutcome",
+          ordered => ordered.kind === "retire" && ordered.control === observation.control &&
+            ordered.activationRevision === observation.revision,
+          authority => authority.changeOrderedSource(source));
+        logger.info({ status: result.kind }, "Protected source seal pass");
+        return;
+      }
+      if (observation.kind === "retired" && lifecycle?.control) {
+        const result = await withAuthority(lifecycle.control, "outcomeControl", "confirmTerminal",
+          ordered => ordered.kind === "terminal" && ordered.control === observation.control &&
+            ordered.activationStateSha256 === observation.stateSha256,
+          (authority, scopedSignal) => LiveStrategiesRepository.retireProtected(authority, source, scopedSignal));
+        logger.info({ status: result }, "Protected retirement pass");
+        if (result !== "confirmed") return;
+      }
+    }
+
+    if (!retention || retention.signal?.aborted || results.some(result => result.status !== "cleaned")) return;
+    const compact = await withAuthority(retention, "outcomeRetention", "compact", ordered => ordered.kind === "inspect",
+      async authority => {
+        const result = await authority.compactOutcomeHistory(source);
+        if (result === "deferred" && !continuous) await authority.trimSealedOutcome(source);
+        return result;
+      });
+    if (continuous && compact !== "uncertain" && !signal.aborted && !retention.signal?.aborted) {
+      const coordinator = this.continuousMaintenance.get(root);
+      if (coordinator && sameSourceBinding(coordinator.source, source) && coordinator.live()) {
+        const result = await coordinator.reclaim(retention, signal, coordinator.source);
+        if (result === "uncertain") this.continuousMaintenance.delete(root);
+        logger.info({ status: result }, "Protected active reclamation pass");
+      } else if (coordinator) this.continuousMaintenance.delete(root);
     }
   }
 

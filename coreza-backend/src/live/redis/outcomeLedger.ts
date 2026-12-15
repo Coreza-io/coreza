@@ -175,8 +175,12 @@ export function readStatefulOutcomeCheckpoint(checkpoint: Checkpoint, source: So
   return readOutcomeCheckpoint(checkpoint, source, graph)?.stateful ?? null;
 }
 
+export function outcomeBootstrapCheckpoint(): Checkpoint {
+  return syntheticCheckpoint(0, null, null);
+}
+
 export function isOutcomeBootstrapCheckpoint(checkpoint: Checkpoint): boolean {
-  return isDeepStrictEqual(checkpoint, syntheticCheckpoint(0, null, null));
+  return isDeepStrictEqual(checkpoint, outcomeBootstrapCheckpoint());
 }
 
 export function supportsOutcomeBootstrap(bootstrap: DecodedActivationBootstrap): boolean {

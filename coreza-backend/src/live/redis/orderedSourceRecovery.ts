@@ -169,14 +169,15 @@ end
 // Bind the entire bounded stream, including any unread suffix, on both
 // sides of a grant change or terminal confirmation. Never advance the group.
 const sourceInventory = controlProof + coverageProof + sourceRoot + `
-local function inventory(control, state, renewing)
+local function inventory(control, state, renewing, sealing)
   if not controlMatches(KEYS[3], control) then return nil end
   local source = cjson.decode(control)
   if (source.version ~= 2 and source.version ~= 3) or source.stream ~= KEYS[2] then return nil end
   if renewing then
     if state.trim or state.maintenance or (state.block and state.block ~= cjson.null) or source.lifecycle ~= 'publishing' or
       source.expiresAtMs <= sourceTime() then return nil end
-  elseif source.lifecycle ~= 'retired' or source.expiresAtMs ~= 0 or
+  elseif (sealing and source.lifecycle ~= 'publishing' and source.lifecycle ~= 'paused') or
+    (not sealing and (source.lifecycle ~= 'retired' or source.expiresAtMs ~= 0)) or source.expiresAtMs > sourceTime() or
     (state.owner and state.owner ~= cjson.null and state.owner.expiresAtMs > sourceTime()) then return nil end
   if state.trim and state.trim.phase ~= 'confirmed' then return nil end
   if source.version == 3 and not rootRetentionMatches(KEYS[2], source, cjson.decode(redis.call('HMGET', KEYS[1], 'ledger')[1])) then return nil end
@@ -203,7 +204,7 @@ const inventoryProof = sourceInventory + `
 `;
 
 export const sourceScripts = {
-  sourceRows: sourceInventory + "return inventory(ARGV[1], cjson.decode(ARGV[2]), ARGV[3] == 'renew') or false",
+  sourceRows: sourceInventory + "return inventory(ARGV[1], cjson.decode(ARGV[2]), ARGV[3] == 'renew', ARGV[3] == 'seal') or false",
   terminal: inventoryProof + "if ARGV[1] ~= ARGV[2] or not withinSourceDeadline() then return 'conflict' end return redis.call('SET', KEYS[3], ARGV[1], 'XX').ok",
   verifyTerminal: inventoryProof + "return ARGV[1] == ARGV[2] and withinSourceDeadline(true) and 'OK' or 'conflict'",
   absent: "return redis.call('EXISTS', unpack(KEYS))",
@@ -240,7 +241,7 @@ export const sourceScripts = {
   ready: controlProof + coverageProof + sourceRoot + `
     if not bootstrapMatches() or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
     local prior = cjson.decode(ARGV[1])
-    if (prior.lifecycle ~= 'reserved' and not (prior.version ~= 1 and prior.lifecycle == 'ready' and ARGV[1] == ARGV[2]))
+    if (prior.lifecycle ~= 'reserved' and not (prior.lifecycle == 'ready' and ARGV[1] == ARGV[2]))
       or prior.stream ~= KEYS[2] then return 'conflict' end
     local rows = sourceCoverage(KEYS[2], prior)
     if not rows or #rows ~= 0 or (prior.version == 3 and not rootRetentionMatches(KEYS[2], prior, {})) or
@@ -304,26 +305,25 @@ export const sourceScripts = {
     if not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
-  sealOutcome: controlProof + coverageProof + sourceRoot + `
-    if not bootstrapMatches(true, true) or not controlMatches(KEYS[3], ARGV[1]) then return 'conflict' end
+  sealOutcome: sourceInventory + `
+    if not bootstrapMatches(true, true) then return 'conflict' end
     local prior, next = cjson.decode(ARGV[1]), cjson.decode(ARGV[2])
     local state = cjson.decode(ARGV[4])
     if (prior.version ~= 2 and prior.version ~= 3) or prior.stream ~= KEYS[2] or prior.producerFence ~= '1' or
       (prior.lifecycle ~= 'publishing' and prior.lifecycle ~= 'paused') or
       next.lifecycle ~= 'retired' or next.revision ~= '5' or next.expiresAtMs ~= 0 then return 'conflict' end
-    local rows, pending, disposed = sourceCoverage(KEYS[2], prior)
-    if not rows or (prior.version == 3 and not rootRetentionMatches(KEYS[2], prior, cjson.decode(redis.call('HMGET', KEYS[1], 'ledger')[1]))) then return 'conflict' end
+    local proof = inventory(ARGV[1], state, false, true)
+    if not proof or #ARGV ~= 13 + #proof or state.trim or state.maintenance then return 'conflict' end
+    for i, value in ipairs(proof) do if value ~= ARGV[13+i] then return 'conflict' end end
+    local wire = cjson.decode(ARGV[11])
+    local records = wire.records or wire
+    local last = records[#records]
+    local block = state.block and state.block ~= cjson.null
     if next.gap == cjson.null then
-      if prior.lifecycle ~= 'publishing' or prior.gap ~= cjson.null or
-        (state.block and state.block ~= cjson.null) or state.trim or #pending ~= 0 or #rows ~= disposed or
-        #ARGV ~= 13 + disposed * 2 then return 'conflict' end
-      for i, row in ipairs(rows) do
-        if row[1] ~= ARGV[12+2*i] or orderedRaw(row[2]) ~= ARGV[13+2*i] then return 'conflict' end
-      end
-    elseif #ARGV ~= 13 then return 'conflict' end
-    local now = sourceTime()
-    if prior.expiresAtMs > now or (state.owner and state.owner ~= cjson.null and state.owner.expiresAtMs > now) or
-      not withinSourceDeadline() then return 'conflict' end
+      if prior.lifecycle ~= 'publishing' or prior.gap ~= cjson.null or block or proof[2] ~= '' or
+        #proof ~= 2 + 2 * tonumber(proof[1]) then return 'conflict' end
+    elseif (proof[2] ~= '' or (last and last.ack == cjson.null)) and not block then return 'conflict' end
+    if not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   inspect: controlProof + coverageProof + `

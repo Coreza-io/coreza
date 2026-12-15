@@ -975,6 +975,21 @@ class DurableOwnershipWriter {
     outcome?: Readonly<{
       prior: TimedSnapshot; quota: number; deadline: number; coverage?: readonly Buffer[]; live?: () => boolean;
     }>): Promise<boolean> {
+    return await this.mutateSource(operation, keys, expected, next, group, bootstrap, state, outcome) === "confirmed";
+  }
+
+  async changeRenewal(keys: SourceKeys, expected: string, next: string, group: string, bootstrap: Buffer,
+    state: Buffer, outcome: Readonly<{
+      prior: TimedSnapshot; quota: number; deadline: number; coverage: readonly Buffer[]; live: () => boolean;
+    }>) {
+    return this.mutateSource("renew", keys, expected, next, group, bootstrap, state, outcome);
+  }
+
+  private async mutateSource(operation: SourceMutation, keys: SourceKeys, expected: string, next: string,
+    group: string, bootstrap: Buffer = Buffer.alloc(0), state: Buffer = Buffer.alloc(0),
+    outcome?: Readonly<{
+      prior: TimedSnapshot; quota: number; deadline: number; coverage?: readonly Buffer[]; live?: () => boolean;
+    }>): Promise<"confirmed" | "pre_send" | "script_conflict"> {
     await this.verify();
     const [, stream, control] = keys;
     const mutation: Arg[] = operation === "initialize"
@@ -983,17 +998,17 @@ class DurableOwnershipWriter {
     const args: Arg[] = [expected, next, bootstrap, state];
     if (outcome) {
       const cutoff = outcomeWriteCutoff(outcome.prior, outcome.deadline);
-      if (outcome.prior.fields?.length !== 7 || !Number.isSafeInteger(cutoff) || cutoff <= outcome.prior.now) return false;
+      if (outcome.prior.fields?.length !== 7 || !Number.isSafeInteger(cutoff) || cutoff <= outcome.prior.now) return "pre_send";
       args.push(...outcome.prior.fields, outcome.prior.now, cutoff, ...(outcome.coverage ?? []));
-      if (!argumentsFit(keys, args)) return false;
+      if (!argumentsFit(keys, args)) return "pre_send";
     }
     await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
       ...(outcome ? [["HPTTL", keys[0], "FIELDS", 1, "ledger"]] : [])]);
-    if (outcome && (performance.now() >= outcome.deadline || (outcome.live && !outcome.live()))) return false;
+    if (outcome && (performance.now() >= outcome.deadline || (outcome.live && !outcome.live()))) return "pre_send";
     this.checkSockets();
     const result: unknown = await this.writer.call("EVAL", sourceScripts[operation], keys.length, ...keys, ...args);
     this.checkSockets();
-    if (result === "conflict") return false;
+    if (result === "conflict") return "script_conflict";
     if (result !== "OK") throw new OwnershipUncertain("mutation");
     await this.confirmWrite();
     await this.verify();
@@ -1034,7 +1049,7 @@ class DurableOwnershipWriter {
       }
     }
     this.checkSockets();
-    return true;
+    return "confirmed";
   }
 
   async orderedStep(operation: "oldest" | "fresh" | "reclaim" | "recoverPending", keys: SourceKeys, quota: number, prior: TimedSnapshot,

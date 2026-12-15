@@ -240,6 +240,16 @@ export const sourceScripts = {
     if not prior or prior.version ~= 2 then return 'conflict' end
     local candidate = cjson.decode(ARGV[2])
     local sequence = prior.lease and prior.lease.revision or 0
+    for name, value in pairs(prior) do
+      if name ~= 'lease' and name ~= 'expiresAtMs' then
+        if type(value) == 'table' then
+          if cjson.encode(value) ~= cjson.encode(candidate[name]) then return 'conflict' end
+        elseif candidate[name] ~= value then return 'conflict' end
+      end
+    end
+    for name in pairs(candidate) do
+      if name ~= 'lease' and prior[name] == nil then return 'conflict' end
+    end
     local now = sourceTime()
     if not candidate.lease or candidate.lease.revision ~= sequence + 1 or
       (prior.lease and prior.lease.binding ~= candidate.lease.binding) or

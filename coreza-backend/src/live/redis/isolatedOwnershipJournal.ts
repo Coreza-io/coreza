@@ -36,12 +36,12 @@ export type RegisteredScope = Readonly<{
 
 type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "financial" |
   `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}` | `lease_${number}`;
-export type RenewalIntent = Readonly<{ version: 1; previous: string; candidate: string; frontier: string }>;
+type RenewalIntent = Readonly<{ version: 1; previous: string; previousSha256: string; candidate: string; frontier: string }>;
 type Attempt = { id: string; bootstrapSha256: string; renewal?: RenewalIntent };
 const LEASE_RECORD_BYTES = 32 * 1024;
 
 function renewalIntent(value: unknown): RenewalIntent | null {
-  if (!hasExactFields(value, ["version", "previous", "candidate", "frontier"]) || value.version !== 1 ||
+  if (!hasExactFields(value, ["version", "previous", "previousSha256", "candidate", "frontier"]) || value.version !== 1 ||
       typeof value.previous !== "string" || typeof value.candidate !== "string" ||
       typeof value.frontier !== "string" || !/^[a-f0-9]{64}$/.test(value.frontier)) return null;
   for (const encoded of [value.previous, value.candidate]) {
@@ -49,7 +49,9 @@ function renewalIntent(value: unknown): RenewalIntent | null {
     const raw = Buffer.from(encoded, "base64");
     if (!raw.length || raw.length > CONTROL_BYTES || raw.toString("base64") !== encoded) return null;
   }
-  return { version: 1, previous: value.previous, candidate: value.candidate, frontier: value.frontier };
+  const previousSha256 = sha256(Buffer.from(value.previous, "base64"));
+  if (value.previousSha256 !== previousSha256) return null;
+  return { version: 1, previous: value.previous, previousSha256, candidate: value.candidate, frontier: value.frontier };
 }
 export type JournalState =
   | { kind: "fresh" }
@@ -378,8 +380,10 @@ export class IsolatedOwnershipJournal {
     const value: unknown = JSON.parse(attempt.toString("utf8"));
     const fields = ["manifest", "root", "evidenceRef", "id", "bootstrapSha256", ...(slot ? ["slot"] as const : [])] as const;
     const versioned = hasExactFields(value, [...fields, "renewal"]);
+    if (!hasExactFields(value, versioned ? [...fields, "renewal"] : fields))
+      throw new Error("Invalid ownership reservation");
     const intent = versioned ? renewalIntent(value.renewal) : null;
-    if ((!versioned && !hasExactFields(value, fields)) || (versioned && (!lease || !intent)) ||
+    if ((versioned && (!lease || !intent)) ||
         !isCanonicalUuid(value.id) || typeof value.bootstrapSha256 !== "string" ||
         !digestPattern.test(value.bootstrapSha256) ||
         (intent && sha256(Buffer.from(intent.candidate, "base64")) !== value.bootstrapSha256))
@@ -405,7 +409,7 @@ export class IsolatedOwnershipJournal {
     frontier: string): Promise<Attempt | null> {
     if ((await this.status(scope, slot)).kind !== "fresh") return null;
     const intent = renewalIntent({ version: 1, previous: Buffer.from(previous).toString("base64"),
-      candidate: Buffer.from(candidate).toString("base64"), frontier });
+      previousSha256: sha256(previous), candidate: Buffer.from(candidate).toString("base64"), frontier });
     if (!intent) return null;
     const attempt = { id: randomUUID(), bootstrapSha256: sha256(candidate), renewal: intent };
     const bytes = this.encode(scope, attempt, slot);
@@ -422,12 +426,14 @@ export class IsolatedOwnershipJournal {
   /** Only exact renewal evidence is idempotent; generic one-use confirmations stay strict. */
   async confirmRenewal(scope: RegisteredScope, slot: `lease_${number}`, attempt: Attempt): Promise<void> {
     const bytes = this.encode(scope, attempt, slot);
-    const current = await this.status(scope, slot, true);
+    const current = await this.status(scope, slot);
     if (current.kind === "fresh" || !this.encode(scope, current.attempt, slot).equals(bytes))
       throw new Error("Changed renewal reservation");
-    if (current.kind === "attempted")
+    // A newly created confirmation is synced by writeExclusive. A retained
+    // confirmation (including a concurrent exact confirmer) needs a new sync.
+    const written = current.kind === "attempted" &&
       await writeExclusive(this.directory, this.paths(scope, slot).confirmed, bytes, this.identity);
-    const final = await this.status(scope, slot, true);
+    const final = await this.status(scope, slot, !written);
     if (final.kind !== "known" || !this.encode(scope, final.attempt, slot).equals(bytes))
       throw new Error("Unconfirmed renewal reservation");
   }

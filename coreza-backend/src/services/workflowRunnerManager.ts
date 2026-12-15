@@ -96,7 +96,7 @@ export class WorkflowRunnerManager {
       };
       try {
         const first = await run("renew", options);
-        if (first.kind === "deferred") return null;
+        if (first.kind === "deferred" && live()) return null;
         if (first.kind === "confirmed" && live()) return first.control;
         // Exactly one re-opened control session; never reserve a new candidate.
         const recovered = first.kind === "reaffirm" ? first : await run("recoverRenewal", options);
@@ -118,6 +118,28 @@ export class WorkflowRunnerManager {
         clearTimeout(timer);
       }
     }));
+  }
+
+  /** Inspect an interrupted lease without reopening its publisher or reader. */
+  async inspectInterruptedIsolatedRenewal(options: IsolatedOwnershipOptions, source: SourceBinding) {
+    const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+    const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
+    const binding = copySourceBinding(source);
+    const authority = await openIsolatedRedisOwnershipAuthority({ ...options, authorize: async (identity, signal) => {
+      const approval = await options.authorize(identity, signal, binding);
+      const entry = approval?.scopes[0];
+      return approval?.session === "recovery" && approval.scopes.length === 1 && entry &&
+        entry.ordered?.kind === "inspectRenewal" && sameSourceBinding(entry.source, binding) ? approval : null;
+    } });
+    const close = () => authority.close();
+    options.signal?.addEventListener("abort", close, { once: true });
+    try {
+      options.signal?.throwIfAborted();
+      return await authority.inspectInterruptedRenewal(binding);
+    } finally {
+      options.signal?.removeEventListener("abort", close);
+      close();
+    }
   }
 
   async recoverIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {

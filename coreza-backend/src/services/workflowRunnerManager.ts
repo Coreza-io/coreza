@@ -97,10 +97,10 @@ export class WorkflowRunnerManager {
       try {
         const first = await run("renew", options);
         if (first.kind === "deferred" && live()) return null;
-        if (first.kind === "confirmed" && live()) return await adopt(first.control);
+        if (first.kind === "confirmed" && live()) return await adopt(first.control, options.signal);
         // Exactly one re-opened control session; never reserve a new candidate.
         const recovered = first.kind === "reaffirm" ? first : await run("recoverRenewal", options);
-        if (recovered.kind === "confirmed" && live()) return await adopt(recovered.control);
+        if (recovered.kind === "confirmed" && live()) return await adopt(recovered.control, options.signal);
         if (!reaffirmation || !live()) throw new Error("Producer renewal needs independent reaffirmation");
         const { principal: oldPrincipal, ...oldTarget } = options.target;
         const { principal: recoveryPrincipal, ...recoveryTarget } = reaffirmation.target;
@@ -108,7 +108,10 @@ export class WorkflowRunnerManager {
             reaffirmation.manifestSha256 !== options.manifestSha256 || reaffirmation.journalDirectory !== options.journalDirectory)
           throw new Error("Producer reaffirmation target mismatch");
         const confirmed = await run("reaffirmRenewal", reaffirmation);
-        if (confirmed.kind === "confirmed" && live()) return await adopt(confirmed.control);
+        if (confirmed.kind === "confirmed" && live()) {
+          const cancellation = [options.signal, reaffirmation.signal].filter((item): item is AbortSignal => !!item);
+          return await adopt(confirmed.control, cancellation.length ? AbortSignal.any(cancellation) : undefined);
+        }
         throw new Error("Producer renewal remains unconfirmed");
       } catch (error) {
         // Close the actual reader before releasing maintenance on any unresolved attempt.

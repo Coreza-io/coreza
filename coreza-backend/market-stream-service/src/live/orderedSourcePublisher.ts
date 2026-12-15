@@ -294,7 +294,8 @@ export async function openOrderedSourcePublisher(options: Options) {
       const original = control;
       // Adoption must occur inside the reader's maintenance callback. A
       // confirmed Redis grant alone must not release that gate.
-      const adopt = async (bytes: string): Promise<string> => {
+      const adopt = async (bytes: string, signal?: AbortSignal): Promise<string> => {
+        signal?.throwIfAborted();
         if (adopting || adopted || control !== original || performance.now() >= deadline ||
             !withinGrant() || stopped || socketOf(client) !== writingSocket) throw new Error("Producer adoption unavailable");
         adopting = true;
@@ -312,6 +313,7 @@ export async function openOrderedSourcePublisher(options: Options) {
         const started = performance.now();
         const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, bytes);
         observeClock(reply, started, performance.now());
+        signal?.throwIfAborted();
         if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
             next.expiresAtMs - Number(reply) > 30_000) throw new Error("Unconfirmed producer adoption");
         lease = { revision: next.lease.revision, binding: next.lease.binding };

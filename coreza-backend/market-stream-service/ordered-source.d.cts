@@ -7,6 +7,11 @@ export const RETENTION_BYTES: number;
 export const MAX_CONTINUOUS_COUNT: number;
 export function orderedRetentionKey(root: string, generation: string): string;
 export const retentionProof: string;
+export type RetentionProjection = Readonly<{
+  version: 1; binding: string; sequence: number; phase: "ready" | "maintenance";
+  removed: number; lastRemoved: string; maxDeletedEntryId: string; prefixDigest: string; operation: string | null;
+}>;
+export function decodeRetentionProjection(raw: string, binding: string): RetentionProjection | null;
 export const FIELD: string;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
 export function orderedProvenanceDigest(provenance: Readonly<{
@@ -81,4 +86,4 @@ export type PublisherIdentity = Readonly<{
 }>;
 
 export type ProducerRenewal = (opening: PublisherIdentity, current: PublisherIdentity,
-  signal: AbortSignal, deadline: number, adopt: (candidate: string) => Promise<string>) => Promise<string | null>;
+  signal: AbortSignal, deadline: number, adopt: (candidate: string, signal?: AbortSignal) => Promise<string>) => Promise<string | null>;

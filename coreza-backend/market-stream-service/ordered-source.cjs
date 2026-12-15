@@ -18,6 +18,38 @@ function orderedRetentionKey(root, generation) {
   return orderedSourceKeys(root, generation).stream + ":retention";
 }
 
+// Canonical projection bytes for the authority. The Lua reader below is
+// structural only: it cannot replace exact independent head verification.
+function decodeRetentionProjection(raw, binding) {
+  if (typeof raw !== "string" || !raw.length || Buffer.byteLength(raw) > RETENTION_BYTES ||
+      typeof binding !== "string" || !/^[0-9a-f]{64}$/.test(binding)) return null;
+  const entry = value => {
+    if (typeof value !== "string" || value.length > 41 || !/^(0|[1-9][0-9]{0,19})-(0|[1-9][0-9]{0,19})$/.test(value) ||
+        value === "0-0") return false;
+    return value.split("-").every(part => BigInt(part) <= 18446744073709551615n);
+  };
+  try {
+    const value = JSON.parse(raw);
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype || Object.keys(value).length !== 9 ||
+        value.version !== 1 || value.binding !== binding ||
+        !Number.isSafeInteger(value.sequence) || !Number.isSafeInteger(value.removed) ||
+        value.sequence < 0 || value.removed < 0 || value.removed > MAX_CONTINUOUS_COUNT ||
+        value.sequence > value.removed || ((value.sequence === 0) !== (value.removed === 0)) ||
+        typeof value.prefixDigest !== "string" || !/^[0-9a-f]{64}$/.test(value.prefixDigest)) return null;
+    if (value.phase === "ready" ? value.operation !== null :
+        value.phase !== "maintenance" || typeof value.operation !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value.operation)) return null;
+    if (value.removed === 0 ? value.lastRemoved !== "0-0" || value.maxDeletedEntryId !== "0-0" :
+        !entry(value.lastRemoved) || (value.maxDeletedEntryId !== "0-0" && value.maxDeletedEntryId !== value.lastRemoved)) return null;
+    const canonical = { version: 1, binding, sequence: value.sequence, phase: value.phase,
+      removed: value.removed, lastRemoved: value.lastRemoved, maxDeletedEntryId: value.maxDeletedEntryId,
+      prefixDigest: value.prefixDigest, operation: value.operation };
+    return JSON.stringify(canonical) === raw ? Object.freeze(canonical) : null;
+  } catch {
+    return null;
+  }
+}
+
 function orderedProvenanceDigest(provenance) {
   const { activation, streamKey, generation, consumerGroup } = provenance;
   const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = activation;
@@ -185,7 +217,7 @@ local function readRetentionProjection(stream, projection, source)
     not retentionDigest(value.prefixDigest) or type(value.sequence) ~= 'number' or value.sequence % 1 ~= 0 or
     value.sequence < 0 or value.sequence > ${MAX_CONTINUOUS_COUNT} or
     type(value.removed) ~= 'number' or value.removed % 1 ~= 0 or
-    value.removed < 0 or value.removed > ${MAX_CONTINUOUS_COUNT} then return nil end
+    value.removed < 0 or value.removed > ${MAX_CONTINUOUS_COUNT} or value.sequence > value.removed or ((value.sequence == 0) ~= (value.removed == 0)) then return nil end
   if value.phase == 'ready' then
     if value.operation ~= cjson.null then return nil end
   elseif value.phase == 'maintenance' then
@@ -240,5 +272,5 @@ if now < started or now >= source.expiresAtMs or now > 9007199254740991 then ret
 return string.format('%.0f', now)
 `;
 
-module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, orderedProvenanceDigest,
+module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, decodeRetentionProjection, orderedProvenanceDigest,
   controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

@@ -5,7 +5,7 @@ import { isAbsolute } from "node:path";
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
-import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, orderedProvenanceDigest, orderedSourceKeys, publisherTimeScript,
+import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
   type ProducerRenewal, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
@@ -87,9 +87,11 @@ export async function openOrderedSourcePublisher(options: Options) {
   } catch {
     throw new Error("Invalid ordered publisher control");
   }
-  if (!hasExactFields(record, ["version", "manifest", "reservation", "registration", "stream", "group", "generation",
+  const continuous = !!record && typeof record === "object" && "version" in record && record.version === 3;
+  if (!hasExactFields(record, ["version", ...(continuous ? ["retentionBinding"] : []), "manifest", "reservation", "registration", "stream", "group", "generation",
       "epoch", "database", "maxEntries", "maxAgeMs", "consumers", "producerSession", "revision", "lifecycle",
-      "producerFence", "expiresAtMs", "gap"]) || (record.version !== 1 && record.version !== 2) ||
+      "producerFence", "expiresAtMs", "gap"]) || (record.version !== 1 && record.version !== 2 && record.version !== 3) ||
+      (continuous && (typeof record.retentionBinding !== "string" || !/^[0-9a-f]{64}$/.test(record.retentionBinding))) ||
       record.manifest !== manifest ||
       record.stream !== keys.stream || keys.stream !== provenance.streamKey || record.group !== provenance.consumerGroup ||
       record.generation !== provenance.generation || record.database !== target.database || record.lifecycle !== "publishing" ||
@@ -102,6 +104,8 @@ export async function openOrderedSourcePublisher(options: Options) {
   let lease: { revision: number; binding: string } | undefined;
   const initial = record;
   const sourceVersion = record.version;
+  const projection = continuous ? orderedRetentionKey(root, provenance.generation) : undefined;
+  const redisKeys = [keys.control, keys.stream, ...(projection ? [projection] : [])];
   const endpoint = new URL(marketUrl);
   if (target.host !== "127.0.0.1" || endpoint.hostname !== target.host || !endpoint.password ||
       !Number.isSafeInteger(target.port) || Number(endpoint.port) !== target.port || target.port < 1024 || target.port === 6379 ||
@@ -198,7 +202,7 @@ export async function openOrderedSourcePublisher(options: Options) {
 
   const readClock = async () => {
     const started = performance.now();
-    const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, control);
+    const reply: unknown = await client.call("EVAL", publisherTimeScript, redisKeys.length, ...redisKeys, control);
     observeClock(reply, started, performance.now());
   };
 
@@ -219,11 +223,16 @@ export async function openOrderedSourcePublisher(options: Options) {
     }
     const permissions = client.pipeline();
     const required = [
-      ["EVAL", "return 1", 2, keys.control, keys.stream], ["GET", keys.control],
+      ["EVAL", "return 1", redisKeys.length, ...redisKeys], ["GET", keys.control],
       ["XADD", keys.stream, "NOMKSTREAM", "*", FIELD, "fixture"], ["WAITAOF", 1, 0, 1500],
+      ...(projection ? [["GET", projection], ["TYPE", projection], ["PTTL", projection], ["STRLEN", projection]] : []),
     ] as const;
     const forbidden = [
       ["SET", keys.control, "fixture"], ["HSET", root, "state", "fixture"], ["DEL", keys.stream],
+      ...(projection ? [["GET", root], ["HMGET", root, "ledger"], ["HGETALL", root], ["HGET", root, "ledger"],
+        ["SET", projection, "probe"], ["DEL", projection], ["PEXPIRE", projection, 1], ["GETSET", projection, "probe"],
+        ["APPEND", projection, "probe"], ["MSET", projection, "probe"], ["SETRANGE", projection, 0, "probe"],
+        ["GETDEL", projection], ["RESTORE", projection, 0, "probe", "REPLACE"], ["RENAME", projection, projection]] : []),
       ["XGROUP", "CREATE", keys.stream, provenance.consumerGroup, "0-0", "MKSTREAM"],
       ["XGROUP", "SETID", keys.stream, provenance.consumerGroup, "0-0"],
       ["XGROUP", "DESTROY", keys.stream, provenance.consumerGroup], ["XSETID", keys.stream, "1-0"],
@@ -280,7 +289,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       return;
     }
     renewalDue = false;
-    if (lease?.revision === MAX_RENEWALS) return pause("capacity");
+    if (lease?.revision === (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS)) return pause("capacity");
     const now = performance.now();
     const conservativeNow = Math.max(firstClock!.now + now - firstClock!.started,
       lastClock!.now + now - lastClock!.started) + CLOCK_TOLERANCE_MS;
@@ -304,14 +313,14 @@ export async function openOrderedSourcePublisher(options: Options) {
         if (!hasExactFields(next, [...Object.keys(initial), "lease"]) ||
             !hasExactFields(next.lease, ["revision", "binding"]) ||
             typeof next.lease.revision !== "number" || next.lease.revision !== (lease?.revision ?? 0) + 1 ||
-            next.lease.revision > MAX_RENEWALS || typeof next.lease.binding !== "string" ||
+            next.lease.revision > (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) || typeof next.lease.binding !== "string" ||
             !/^[a-f0-9]{64}$/.test(next.lease.binding) || (lease && next.lease.binding !== lease.binding) ||
             typeof next.expiresAtMs !== "number" || !Number.isSafeInteger(next.expiresAtMs) ||
             next.expiresAtMs <= grantExpiry ||
             JSON.stringify({ ...initial, expiresAtMs: next.expiresAtMs, lease: next.lease }) !== bytes)
           throw new Error("Invalid producer successor");
         const started = performance.now();
-        const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, bytes);
+        const reply: unknown = await client.call("EVAL", publisherTimeScript, redisKeys.length, ...redisKeys, bytes);
         observeClock(reply, started, performance.now());
         signal?.throwIfAborted();
         if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
@@ -338,7 +347,7 @@ export async function openOrderedSourcePublisher(options: Options) {
   return Object.freeze({
     get status() { return stopped ?? "ready"; },
     startRenewal(request: ProducerRenewal) {
-      if (renew || sourceVersion !== 2 || stopped || !withinGrant()) throw new Error("Producer cannot renew");
+      if (renew || sourceVersion === 1 || stopped || !withinGrant()) throw new Error("Producer cannot renew");
       renew = request;
       schedule(0);
     },
@@ -351,7 +360,7 @@ export async function openOrderedSourcePublisher(options: Options) {
     close() { pause(pending ? "uncertain" : "inactive"); },
     /** The caller must have fenced upstream input before requesting a clean stop. */
     stopAtBoundary() {
-      if (sourceVersion !== 2 || !authorized || stopped || pending || renewal ||
+      if (sourceVersion === 1 || !authorized || stopped || pending || renewal ||
           socketOf(client) !== writingSocket || !withinGrant()) return null;
       const evidence = Object.freeze({ publisher: opening, control, lastEntryId: lastConfirmedEntryId });
       pause("inactive", false);
@@ -404,7 +413,7 @@ export async function openOrderedSourcePublisher(options: Options) {
           return { kind: "paused", reason: "inactive" };
         }
         const started = performance.now();
-        const reply: unknown = await client.call("EVAL", appendScript, 2, keys.control, keys.stream, control, bytes);
+        const reply: unknown = await client.call("EVAL", appendScript, redisKeys.length, ...redisKeys, control, bytes);
         const ended = performance.now();
         const appended = Array.isArray(reply) && reply.length === 3 && reply[0] === "appended" ? reply : null;
         entryId = appended ? parseRedisEntryId(appended[1]) : null;
@@ -420,7 +429,7 @@ export async function openOrderedSourcePublisher(options: Options) {
         requireLocalFsync(await client.call("WAITAOF", 1, 0, 1500));
         await verify();
         const beforeConfirm = performance.now();
-        const confirmed: unknown = await client.call("EVAL", confirmAppendScript, 2, keys.control, keys.stream, control, entryId, bytes);
+        const confirmed: unknown = await client.call("EVAL", confirmAppendScript, redisKeys.length, ...redisKeys, control, entryId, bytes);
         observeClock(confirmed, beforeConfirm, performance.now());
         if (!withinGrant() || stopped || socketOf(client) !== writingSocket || performance.now() >= deadline) {
           throw new Error("Ordered append unconfirmed");

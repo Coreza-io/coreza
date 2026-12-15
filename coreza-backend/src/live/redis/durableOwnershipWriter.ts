@@ -55,14 +55,15 @@ export type IsolatedRedisTarget = Readonly<{
 }>;
 
 export type StreamDelivery = Readonly<{ stream: string; group: string; consumer: string; entry: RedisEntryId; ordered?: OrderedProof }>;
-type SourceKeys = readonly [root: string, stream: string, control: string];
+export type SourceKeys = readonly [root: string, stream: string, control: string] |
+  readonly [root: string, stream: string, control: string, projection: string];
 type OutcomeMutation = Readonly<{
   operation: OutcomeOperation; prior: TimedSnapshot; control: string; row: OrderedRow; consumer: string;
   group: string; owner: string; state: Buffer; ledger: Buffer; disposed: readonly Buffer[]; publicationIndex?: number;
   live?: () => boolean;
 }>;
 export type FinancialRecoveryScope = Readonly<{ keys: SourceKeys; group: string; consumer: string }>;
-type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire" | "sealOutcome" | "renew" | "terminal";
+type SourceMutation = "reserve" | "projection" | "initialize" | "ready" | "grant" | "pause" | "retire" | "sealOutcome" | "renew" | "terminal";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
 type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
   { kind: "oldest"; row: OrderedRow; sample: ClockSample } | { kind: "scanned"; cursor: RedisEntryId | "0-0"; sample: ClockSample } |
@@ -432,8 +433,19 @@ class DurableOwnershipWriter {
 
   async checkOrderedRole(role: "initialization" | "control" | "runner" | "inspection" | "outcomeRunner" | "outcomeAck" | "outcomeReporting" | "outcomeRetention", keys: SourceKeys, group: string,
     consumer = "fixture"): Promise<void> {
-    const [root, stream, control] = keys;
-    const required: Arg[][] = [["EVAL", "return 1", 3, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]];
+    const [root, stream, control, projection] = keys;
+    const required: Arg[][] = [["EVAL", "return 1", keys.length, ...keys], ["GET", control], ["XINFO", "GROUPS", stream]];
+    const projectionDenied: Arg[][] = projection ? [
+      ...destructiveKeyCommands(projection), ["MSET", projection, "probe"], ["MSETNX", projection, "probe"],
+      ["SETNX", projection, "probe"], ["SETEX", projection, 1, "probe"], ["PSETEX", projection, 1, "probe"],
+      ["GETSET", projection, "probe"], ["GETDEL", projection], ["GETEX", projection, "PERSIST"],
+      ["APPEND", projection, "probe"], ["SETRANGE", projection, 0, "probe"],
+      ...(role === "initialization" || role === "outcomeRetention" ? [] : [["SET", projection, "probe"]]),
+    ] : [];
+    if (projection) {
+      required.push(["GET", projection], ["TYPE", projection], ["PTTL", projection], ["STRLEN", projection]);
+      if (role === "initialization" || role === "outcomeRetention") required.push(["SET", projection, "probe"]);
+    }
     if (role === "inspection" || role === "outcomeAck" || role === "outcomeReporting" || role === "outcomeRunner" || role === "outcomeRetention") {
       if (role !== "inspection") required.push(["HSET", root, "state", "probe"], ["WAITAOF", 1, 0, FSYNC_MS]);
       if (role === "outcomeAck") required.push(["XACK", stream, group, "1-0"]);
@@ -446,7 +458,7 @@ class DurableOwnershipWriter {
       const denied = sourceWriteDenials({ keys, group, consumer }).filter(([command]) =>
         (command !== "HSET" || role === "inspection") && (command !== "XACK" || role !== "outcomeAck") &&
         (command !== "XREADGROUP" || role !== "outcomeRunner") && (command !== "XTRIM" || role !== "outcomeRetention"));
-      await this.deniedPermissions([...denied, ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]]);
+      await this.deniedPermissions([...denied, ...projectionDenied, ["FLUSHDB"], ["FLUSHALL"], ["SWAPDB", 0, 1]]);
       return;
     }
     const denied: Arg[][] = [
@@ -462,7 +474,7 @@ class DurableOwnershipWriter {
     if (role !== "runner") denied.push(["XREADGROUP", "GROUP", group, "fixture", "STREAMS", stream, ">"],
       ["XAUTOCLAIM", stream, group, "fixture", 1000, "0-0"]);
     await this.permissions(required);
-    await this.deniedPermissions(denied);
+    await this.deniedPermissions([...denied, ...projectionDenied]);
   }
 
   private async deniedPermissions(denied: Arg[][]): Promise<void> {
@@ -595,7 +607,7 @@ class DurableOwnershipWriter {
     this.checkSockets();
     const started = performance.now();
     const client = writingConnection ? this.writer : this.reader;
-    const reply: unknown = await client.callBuffer("EVAL", readOutcomeSourceScript, 3, ...keys, ...args);
+    const reply: unknown = await client.callBuffer("EVAL", readOutcomeSourceScript, keys.length, ...keys, ...args);
     this.checkSockets();
     if (reply === null) return null;
     if (!Array.isArray(reply) || reply.length !== 5 || !reply.every(Buffer.isBuffer)) throw new OwnershipUncertain("snapshot");
@@ -613,7 +625,7 @@ class DurableOwnershipWriter {
     const [root, stream, control] = keys;
     const { operation, consumer, group } = change;
     await this.verify();
-    const commands: Arg[][] = [["EVAL", "return 1", 3, ...keys], ["HMGET", root, "state"], ["HLEN", root],
+    const commands: Arg[][] = [["EVAL", "return 1", keys.length, ...keys], ["HMGET", root, "state"], ["HLEN", root],
       ["HSTRLEN", root, "ledger"], ["HPTTL", root, "FIELDS", 1, "ledger"], ["HSET", root, "state", "probe"],
       ["WAITAOF", 1, 0, FSYNC_MS], ["TIME"], ["GET", control], ["STRLEN", control],
       ...keys.flatMap(key => [["TYPE", key], ["PTTL", key]]), ["XRANGE", stream, "-", "+", "COUNT", 1],
@@ -644,7 +656,7 @@ class DurableOwnershipWriter {
         performance.now() + margin >= deadline || cutoff <= now + margin) return "rejected";
     this.checkSockets();
     const sentAt = performance.now();
-    const changed: unknown = await this.writer.call("EVAL", changeOutcomeScript, 3, ...keys, ...args);
+    const changed: unknown = await this.writer.call("EVAL", changeOutcomeScript, keys.length, ...keys, ...args);
     this.checkSockets();
     if (changed === "conflict" || changed === "rejected") return changed;
     if (typeof changed !== "string" || changed.length > 16) throw new OwnershipUncertain("mutation");
@@ -915,7 +927,7 @@ class DurableOwnershipWriter {
     return reply[0];
   }
 
-  async readSource(operation: "absent" | "control" | "eligible" | "inspect" | "time", keys: SourceKeys, expected = "",
+  async readSource(operation: "absent" | "streamExists" | "projectionRead" | "control" | "eligible" | "inspect" | "time", keys: SourceKeys, expected = "",
     disposed: readonly (string | Buffer)[] = []): Promise<unknown> {
     this.checkSockets();
     const reply: unknown = await this.reader.call("EVAL", sourceScripts[operation], keys.length, ...keys, expected, ...disposed);
@@ -946,11 +958,11 @@ class DurableOwnershipWriter {
     const cutoff = Math.min(outcomeWriteCutoff(prior, deadline), oldExpiry);
     const args = [quota, prior.now, cutoff, control, oldExpiry, ...prior.fields, ...coverage];
     if (cutoff <= prior.now || !argumentsFit(keys, args)) return false;
-    await this.permissions([["EVAL", "return 1", 3, ...keys], ["HSET", keys[0], "clockMs", "1", "usedBytes", "1"],
+    await this.permissions([["EVAL", "return 1", keys.length, ...keys], ["HSET", keys[0], "clockMs", "1", "usedBytes", "1"],
       ["WAITAOF", 1, 0, FSYNC_MS]]);
     if (!live() || performance.now() >= deadline) return false;
     this.checkSockets();
-    const reply: unknown = await this.writer.call("EVAL", reaffirmRenewalScript, 3, ...keys, ...args);
+    const reply: unknown = await this.writer.call("EVAL", reaffirmRenewalScript, keys.length, ...keys, ...args);
     this.checkSockets();
     if (reply === "conflict") return false;
     if (typeof reply !== "string" || !/^[1-9][0-9]{0,15}$/.test(reply) ||
@@ -962,7 +974,7 @@ class DurableOwnershipWriter {
     if (!current.fields || current.fields[4].toString() !== reply ||
         prior.fields.some((field, i) => i !== 4 && i !== 5 && !current.fields![i].equals(field)))
       throw new OwnershipUncertain("revalidation");
-    const rows: unknown = await this.writer.callBuffer("EVAL", sourceScripts.sourceRows, 3, ...keys, control, current.fields[2], "renew");
+    const rows: unknown = await this.writer.callBuffer("EVAL", sourceScripts.sourceRows, keys.length, ...keys, control, current.fields[2], "renew");
     if (!Array.isArray(rows) || rows.length !== coverage.length ||
         rows.some((value, i) => !Buffer.isBuffer(value) || !value.equals(coverage[i])) ||
         !live() || performance.now() >= deadline) throw new OwnershipUncertain("revalidation");
@@ -994,6 +1006,7 @@ class DurableOwnershipWriter {
     const [, stream, control] = keys;
     const mutation: Arg[] = operation === "initialize"
       ? ["XGROUP", "CREATE", stream, group, "0-0", "MKSTREAM"]
+      : operation === "projection" && keys[3] ? ["SET", keys[3], next, "NX"]
       : ["SET", control, next, operation === "reserve" ? "NX" : "XX"];
     const args: Arg[] = [expected, next, bootstrap, state];
     if (outcome) {
@@ -1002,7 +1015,7 @@ class DurableOwnershipWriter {
       args.push(...outcome.prior.fields, outcome.prior.now, cutoff, ...(outcome.coverage ?? []));
       if (!argumentsFit(keys, args)) return "pre_send";
     }
-    await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
+    await this.permissions([mutation, ["EVAL", "return 1", keys.length, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
       ...(outcome ? [["HPTTL", keys[0], "FIELDS", 1, "ledger"]] : [])]);
     if (outcome && (performance.now() >= outcome.deadline || (outcome.live && !outcome.live()))) return "pre_send";
     this.checkSockets();
@@ -1012,7 +1025,9 @@ class DurableOwnershipWriter {
     if (result !== "OK") throw new OwnershipUncertain("mutation");
     await this.confirmWrite();
     await this.verify();
-    const current = operation === "initialize" ? expected : next;
+    const current = operation === "initialize" || operation === "projection" ? expected : next;
+    if (operation === "projection" && await this.writer.call("EVAL", sourceScripts.projectionRead, keys.length, ...keys) !== next)
+      throw new OwnershipUncertain("revalidation");
     const readback: unknown = await this.writer.call("EVAL", sourceScripts.control, keys.length, ...keys);
     if (readback !== current) throw new OwnershipUncertain("revalidation");
     if (operation === "initialize" || operation === "ready" || operation === "grant" || (operation === "retire" && outcome)) {
@@ -1069,7 +1084,7 @@ class DurableOwnershipWriter {
       const mutation: Arg[] = operation === "fresh"
         ? ["XREADGROUP", "GROUP", group, consumer, "COUNT", 1, "STREAMS", stream, ">"]
         : ["XAUTOCLAIM", stream, group, consumer, 1000, cursor, "COUNT", 10];
-      await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS]]);
+      await this.permissions([mutation, ["EVAL", "return 1", keys.length, ...keys], ["WAITAOF", 1, 0, FSYNC_MS]]);
     }
     this.checkSockets();
     if (proof.live && !proof.live()) return "source_inactive";

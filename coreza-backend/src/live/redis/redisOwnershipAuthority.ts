@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { CONTROL_BYTES, MAX_RENEWALS, orderedProvenanceDigest, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { createHash, randomUUID } from "node:crypto";
 import Redis from "ioredis";
 import { sep } from "node:path";
@@ -23,7 +23,7 @@ import {
   conservativeAuthorityTime, financialSnapshotDigest, openDurableOwnershipWriter, OwnershipUncertain, sameSnapshotFields,
   type DurableOwnershipWriter, type FinancialChange, type FinancialProof, type FinancialRecoveryScope, type FinancialRoot,
   type FinancialSnapshot, type IsolatedRedisTarget,
-  type StreamDelivery, type TimedSnapshot, type Uncertainty,
+  type StreamDelivery, type TimedSnapshot, type Uncertainty, type SourceKeys,
 } from "./durableOwnershipWriter";
 import { IsolatedOwnershipJournal, type IsolatedOwnershipManifest, type RegisteredScope } from "./isolatedOwnershipJournal";
 import { controlRecord, decodeControl, decodeCoverage, orderedScope, retention, sourceKeys,
@@ -558,13 +558,14 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     signal?.throwIfAborted();
     const ordered = bindings[0];
     if (ordered && orderedScope(ordered.scope) && sessionMode !== "financialRecovery") {
-      const { stream, control } = sourceKeys(ordered.scope);
+      const { stream, control, projection } = sourceKeys(ordered.scope);
       const role = sessionMode === "initialization" || sessionMode === "control" || sessionMode === "outcomeAck" ||
         sessionMode === "outcomeReporting" || sessionMode === "outcomeRetention" ? sessionMode :
         sessionMode === "outcomeControl" ? "control" : sessionMode === "outcomeExecution" ? "outcomeRunner" :
         ordered.scope.admission.kind === "ordered_synthetic_v2" ? "inspection" : "runner";
       await writer.checkOrderedRole(role,
-        [ordered.scope.root, stream, control], ordered.scope.evidence.source.provenance.consumerGroup, ordered.consumerId);
+        projection ? [ordered.scope.root, stream, control, projection] : [ordered.scope.root, stream, control],
+        ordered.scope.evidence.source.provenance.consumerGroup, ordered.consumerId);
     }
     if (financial) await authority.approveFinancialSession(bindings[0].scope);
     if (sessionMode === "outcomeExecution") {
@@ -730,7 +731,7 @@ class RedisOwnershipAuthority {
         throw new OwnershipUncertain("snapshot");
       }
       if (!await this.hasOutcomeReportingClaim(scope)) throw new OwnershipUncertain("journal");
-      const ledger = readOutcomeLedger(bootstrap, prior.fields[2], prior.fields[6], readAuthorityTime(prior.fields[4]));
+      const ledger = readOutcomeLedger(bootstrap, prior.fields[2], prior.fields[6], readAuthorityTime(prior.fields[4]), scope.admission?.kind === "ordered_synthetic_v2" && scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
       if (!ledger) throw new OwnershipUncertain("snapshot");
       const last = ledger.deliveries[ledger.deliveries.length - 1];
       const owner = ledger.state.owner;
@@ -1624,9 +1625,9 @@ class RedisOwnershipAuthority {
     return { kind: "applied", value: initial, revision: initial.revision };
   }
 
-  private orderedKeys(scope: OrderedScope): readonly [string, string, string] {
-    const { stream, control } = sourceKeys(scope);
-    return [scope.root, stream, control];
+  private orderedKeys(scope: OrderedScope): SourceKeys {
+    const { stream, control, projection } = sourceKeys(scope);
+    return projection ? [scope.root, stream, control, projection] : [scope.root, stream, control];
   }
 
   private async sourceControl(scope: OrderedScope, reservationId: string) {
@@ -1781,14 +1782,23 @@ class RedisOwnershipAuthority {
         prior = confirmed;
       }
       const exactRoot = { prior, quota: scope.quotaBytes, deadline };
-      const change = (operation: "reserve" | "initialize" | "ready", expected: string, next: string) =>
+      const change = (operation: "reserve" | "projection" | "initialize" | "ready", expected: string, next: string) =>
         this.writer.changeSource(operation, keys, expected, next, record.group, bootstrap, state, exactRoot);
       if (!before && !await change("reserve", "", reserved)) throw new OwnershipUncertain("mutation");
       const current = before?.raw ?? reserved;
       // Only create the group when the stream itself is absent. A retained group
       // is accepted by the exact empty coverage check in the ready transition.
-      if (current === reserved && await this.writer.readSource("absent", keys) === 2 &&
-          !await change("initialize", reserved, "")) throw new OwnershipUncertain("mutation");
+      const streamExists = await this.writer.readSource("streamExists", keys);
+      if (record.version === 3) {
+        const projection = JSON.stringify({ version: 1, binding: record.retentionBinding, sequence: 0,
+          phase: "ready", removed: 0, lastRemoved: "0-0", maxDeletedEntryId: "0-0",
+          prefixDigest: record.retentionBinding, operation: null });
+        if (current === reserved && streamExists === 0 && source.kind !== "known") {
+          if (!await change("projection", reserved, projection)) throw new OwnershipUncertain("mutation");
+        } else if (await this.writer.readSource("projectionRead", keys) !== projection) throw new OwnershipUncertain("journal");
+      }
+      if (current === reserved && streamExists === 0 && !await change("initialize", reserved, ""))
+        throw new OwnershipUncertain("mutation");
       if (!await change("ready", current, ready)) throw new OwnershipUncertain("mutation");
       if (source.kind !== "known") await this.journal.confirm(scope, source.attempt, "source");
       return { kind: "confirmed", control: ready };
@@ -1845,7 +1855,7 @@ class RedisOwnershipAuthority {
       const context = await this.outcomeContext(scope, approval.reservationId);
       if (!old || old.lifecycle !== "publishing" || !context) return uncertain;
       const revision = (old.lease?.revision ?? 0) + 1;
-      if (revision > MAX_RENEWALS) return uncertain;
+      if (revision > (old.version === 3 ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS)) return uncertain;
       const prior = await this.journal.status(scope, leaseSlot(old));
       const pending = await this.journal.status(scope, `lease_${revision}`);
       if (prior.kind !== "known" || prior.attempt.bootstrapSha256 !== sha256(Buffer.from(approval.control)) ||
@@ -1890,11 +1900,11 @@ class RedisOwnershipAuthority {
     return this.writer.run<RenewalResult>(async deadline => {
       const old = decodeControl(control, controlRecord(scope, this.journal.manifestSha256, approval.reservationId));
       const context = await this.outcomeContext(scope, approval.reservationId);
-      if (!old || old.version !== 2 || old.lifecycle !== "publishing" || !context || !live()) return uncertain;
+      if (!old || old.version === 1 || old.lifecycle !== "publishing" || !context || !live()) return uncertain;
       const { snap, ledger, source: current } = context;
       const binding = leaseBinding(publisher, readerOwner, consumer);
       const revision = (old.lease?.revision ?? 0) + 1;
-      if (revision > MAX_RENEWALS || conservativeAuthorityTime(snap.prior, snap.prior) >= old.expiresAtMs ||
+      if (revision > (old.version === 3 ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) || conservativeAuthorityTime(snap.prior, snap.prior) >= old.expiresAtMs ||
           (old.lease ? old.lease.binding !== binding : control !== publisher.control)) return uncertain;
       const grant = await this.journal.status(scope, leaseSlot(old));
       const opening = await this.journal.status(scope, "publisher");
@@ -1913,12 +1923,13 @@ class RedisOwnershipAuthority {
           ledger.deliveries.some(item => item.kind !== "committed" || !item.receipt)) return defer;
       const disposed = outcomeDisposed(ledger);
       const coverage = await this.writer.sourceRows(current.keys, current.raw, snap.prior.fields![2], consumer, "renew");
-      if (!coverage || coverage.pending || coverage.disposed !== disposed.length || coverage.rows.length >= old.maxEntries ||
+      if (!coverage || coverage.pending || coverage.disposed !== disposed.length || (old.version !== 3 && coverage.rows.length >= old.maxEntries) ||
           disposed.some((item, i) => coverage.rows[i]?.id !== item.entry || coverage.rows[i].raw.toString("base64") !== item.raw))
         return defer;
       const frontier = sha256(encodeRecord([approval.reservationId, sha256(snap.prior.fields![1]), binding,
         ledger.state.checkpoint, snap.state.checkpoint.state.digest, ledger.state.owner ?? null, coverage.disposed,
-        coverage.evidence.map(item => item.toString("base64")), opening.attempt.bootstrapSha256, reader.attempt.bootstrapSha256]));
+        coverage.evidence.map(item => item.toString("base64")), opening.attempt.bootstrapSha256, reader.attempt.bootstrapSha256,
+        ...(old.version === 3 ? [ledger.prefix?.anchor ?? null] : [])]));
       let bytes: string;
       let attempt: NonNullable<Awaited<ReturnType<IsolatedOwnershipJournal["reserveRenewal"]>>>;
       if (fresh) {
@@ -1926,6 +1937,8 @@ class RedisOwnershipAuthority {
         const next = { ...old, expiresAtMs: snap.prior.now + LEASE_MS, lease: { revision, binding } };
         bytes = JSON.stringify(next);
         if (next.expiresAtMs <= old.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES || !live()) return defer;
+        if (old.version === 3 && (old.lease?.revision ?? 0) > 2)
+          await this.journal.pruneContinuous(scope, "lease", old.lease!.revision - 2);
         const reserved = await this.journal.reserveRenewal(scope, slot, control, bytes, frontier);
         if (!reserved) return uncertain;
         attempt = reserved;
@@ -2189,7 +2202,7 @@ class RedisOwnershipAuthority {
       if (typeof acquired === "string") return rejected(acquired === "conflict" ? "revision_conflict" : "precondition_failed");
 
       // Only the confirmed admission returns this one-use execution capability.
-      const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now);
+      const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
       const delivery = current ? current.deliveries[current.deliveries.length - 1] : null;
       if (delivery?.kind !== "executing") throw new OwnershipUncertain("revalidation");
       return { kind: "claimed" as const, reader, snap, ledger, control, acquired, proof, row, record, state, revision, claim: delivery.claim };
@@ -2235,7 +2248,7 @@ class RedisOwnershipAuthority {
         if (!snapNow?.outcome || !sameSnapshotFields(acquired, snapNow.prior)) throw new OwnershipUncertain("revalidation");
         const committed = await this.writer.changeOutcome(control.keys, scope.quotaBytes, candidate, deadline);
         if (typeof committed === "string" || !this.publisherLive(reader)) throw new OwnershipUncertain("revalidation");
-        const durable = committed.fields && readOutcomeLedger(snap.bootstrap, committed.fields[2], committed.fields[6], committed.now);
+        const durable = committed.fields && readOutcomeLedger(snap.bootstrap, committed.fields[2], committed.fields[6], committed.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
         const value = durable?.deliveries[count - 1];
         if (value?.kind !== "committed") throw new OwnershipUncertain("revalidation");
         await this.confirmOutcomeWitness(scope, ordinal, value);
@@ -2427,7 +2440,7 @@ class RedisOwnershipAuthority {
         operation: ack ? "ack" : "block", prior, state: encodeOutcomeState(state),
         ledger: encodeOutcomeLedger([...priorRecords, finalRecord], ledger.prefix) }, deadline);
       if (typeof result === "string") return rejected(result === "conflict" ? "revision_conflict" : "precondition_failed");
-      const durable = result.fields && readOutcomeLedger(snap.bootstrap, result.fields[2], result.fields[6], result.now);
+      const durable = result.fields && readOutcomeLedger(snap.bootstrap, result.fields[2], result.fields[6], result.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
       if (!durable) throw new OwnershipUncertain("revalidation");
       if (durable.state.block) {
         if (delivery.kind === "committed") await this.confirmOutcomeWitness(scope, ordinal, delivery);

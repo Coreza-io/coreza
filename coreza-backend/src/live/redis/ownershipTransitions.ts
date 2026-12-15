@@ -387,7 +387,8 @@ const outcomeSource = loadOutcome + controlProof + coverageProof + `
 local function outcomeSource(control, trim)
   if not controlMatches(KEYS[3], control) then return nil end
   local source = cjson.decode(control)
-  if source.version ~= 2 or source.stream ~= KEYS[2] then return nil end
+  if (source.version ~= 2 and source.version ~= 3) or source.stream ~= KEYS[2] then return nil end
+  if source.version == 3 and (trim or not rootRetentionMatches(KEYS[2], source, cjson.decode(redis.call('HMGET', KEYS[1], 'ledger')[1]))) then return nil end
   if trim and source.lifecycle ~= 'retired' then return nil end
   local rows, pending, disposed = sourceCoverage(KEYS[2], source)
   if trim then
@@ -407,7 +408,7 @@ end
 
 /** Reaffirm only the exact retained successor and current execution frontier. */
 export const reaffirmRenewalScript = loadOutcome + controlProof + coverageProof + `
- if #KEYS ~= 3 or #ARGV < 14 then return 'conflict' end
+ if (#KEYS ~= 3 and #KEYS ~= 4) or #ARGV < 14 then return 'conflict' end
  local now = clock()
  local observed, cutoff, oldExpiry = tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[5])
  if not observed or not cutoff or not oldExpiry or now < observed or now >= cutoff or now >= oldExpiry then return 'conflict' end
@@ -415,7 +416,8 @@ export const reaffirmRenewalScript = loadOutcome + controlProof + coverageProof 
  if not root then return 'conflict' end
  for i, value in ipairs(root) do if value ~= ARGV[5+i] then return 'conflict' end end
  local source = publishing(KEYS[3], KEYS[2], ARGV[4], now, true)
- if not source or source.version ~= 2 or not source.lease or source.expiresAtMs <= oldExpiry then return 'conflict' end
+ if not source or (source.version ~= 2 and source.version ~= 3) or not source.lease or source.expiresAtMs <= oldExpiry or
+    not rootRetentionMatches(KEYS[2], source, cjson.decode(root[7])) then return 'conflict' end
  local state = cjson.decode(root[3])
  if state.trim or (state.block and state.block ~= cjson.null) then return 'conflict' end
  local rows, pending, disposed = sourceCoverage(KEYS[2], source)
@@ -462,7 +464,7 @@ export type OutcomeOperation = "admit" | "commit" | "reaffirm" | "ack" | "confir
 
 /** The exact prior root binds the scope, predecessor and revision validated by the authority. */
 export const changeOutcomeScript = outcomeSource + `
-if #ARGV < 20 or #ARGV > 20 + ${MAX_ROWS} or #KEYS ~= 3 then return false end
+if #ARGV < 20 or #ARGV > 20 + ${MAX_ROWS} or (#KEYS ~= 3 and #KEYS ~= 4) then return false end
 local started = clock()
 local prior = loadOutcome(started)
 if prior == false then return false end
@@ -477,6 +479,11 @@ if not source then return 'conflict' end
 disposed = disposed + removed
 local prefix, records = wire.entries or {}, wire.records or wire
 local nextPrefix, nextRecords = nextWire.entries or {}, nextWire.records or nextWire
+if source.version == 3 then
+  if not rootRetentionMatches(KEYS[2], source, nextWire) then return 'conflict' end
+  if (wire.anchor and not nextWire.anchor) or (nextWire.anchor and not wire.anchor) or
+    (wire.anchor and cjson.encode(wire.anchor) ~= cjson.encode(nextWire.anchor)) then return 'conflict' end
+elseif wire.anchor or nextWire.anchor then return 'conflict' end
 local current = records[#records]
 local next = nextRecords[#nextRecords]
 if #records > ${OUTCOME_RECORD_LIMIT} or #nextRecords > ${OUTCOME_RECORD_LIMIT} or (not next and op ~= 'orphan') or

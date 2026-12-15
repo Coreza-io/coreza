@@ -60,6 +60,16 @@ type OutcomePrefix = Readonly<{ entries: readonly CompactedOutcome[]; checkpoint
 export type OutcomeLedger = Readonly<{ state: OutcomeState; records: readonly OutcomeRecord[];
   deliveries: readonly (Extract<DeliveryRecord, { kind: "executing" }> | Committed)[]; prefix?: OutcomePrefix }>;
 
+/** Only a committed outcome with the corresponding durable block can be reaffirmed. */
+export function blockedCommittedOutcome(ledger: OutcomeLedger): Committed | null {
+  const last = ledger.records.at(-1);
+  const delivery = ledger.deliveries.at(-1);
+  const block = ledger.state.block;
+  if (!last || delivery?.kind !== "committed" || !block) return null;
+  return ((block.reason === "ack_unverified" && block.entry === last.entry && !delivery.receipt) ||
+    (block.reason === "source_gap" && !!delivery.receipt)) ? delivery : null;
+}
+
 function counter(value: unknown): value is string {
   return typeof value === "string" && /^[1-9][0-9]{0,31}$/.test(value) && !/[^0-9]/.test(value);
 }

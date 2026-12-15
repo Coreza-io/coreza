@@ -299,19 +299,25 @@ export class RunSyncService {
         logger.info({ status: result }, "Protected sealed trim recovery pass");
         return;
       }
-      if (observation.kind === "recover") {
-        if (!lifecycle?.recovery) {
+      if (observation.kind === "recover" || observation.kind === "recover_blocked") {
+        if (lifecycle.recovery) {
+          const result = await withAuthority(lifecycle.recovery, "outcomeAck", "recoverOutcome",
+            ordered => ordered.kind === "inspect" && !!ordered.recovery && ordered.recovery.control === observation.control &&
+              ordered.recovery.activationStateSha256 === observation.stateSha256,
+            authority => authority.recoverOutcome(source)).catch(() => null);
+          signal.throwIfAborted();
+          logger.info({ status: result?.kind ?? "approval_unavailable" }, "Protected outcome recovery pass");
+          // A successful reaffirmation changes the exact state; inspect again next pass.
+          if (result && (result.kind === "applied" || result.kind === "retained" || result.kind === "recovery_required")) return;
+        } else {
           logger.info({ reason: "recovery_approval_required" }, "Protected lifecycle deferred");
-          return;
         }
-        const result = await withAuthority(lifecycle.recovery, "outcomeAck", "recoverOutcome",
-          ordered => ordered.kind === "inspect" && !!ordered.recovery && ordered.recovery.control === observation.control &&
-            ordered.recovery.activationStateSha256 === observation.stateSha256,
-          authority => authority.recoverOutcome(source));
-        logger.info({ status: result.kind }, "Protected outcome recovery pass");
-        return;
+        // Only an independently approved terminal decision may resolve a blocked
+        // source when recovery is unavailable. Its existing CAS and inventory
+        // guards still apply; never seal an unresolved ordinary claim here.
+        if (observation.kind === "recover") return;
       }
-      if ((observation.kind === "blocked" || observation.kind === "idle") && lifecycle?.control) {
+      if ((observation.kind === "blocked" || observation.kind === "recover_blocked" || observation.kind === "idle") && lifecycle?.control) {
         // The provider supplies an explicit stop decision even for idle sources.
         const result = await withAuthority(lifecycle.control, "outcomeControl", "sealOutcome",
           ordered => ordered.kind === "retire" && ordered.control === observation.control &&

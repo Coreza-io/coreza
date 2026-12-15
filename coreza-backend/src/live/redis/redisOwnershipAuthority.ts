@@ -31,7 +31,7 @@ import { controlRecord, decodeControl, decodeCoverage, orderedScope, retention, 
 import { readInlineCheckpoint } from "./inlineRecords";
 import { encodeRecord } from "./recordBytes";
 import { compactOutcomePrefix, candidateOutcomeAnchor, completeOutcome, completeSyntheticEvent, encodeOutcomeLedger, encodeOutcomeState, outcomeDisposed, outcomeInput,
-  OUTCOME_RECORD_LIMIT, readOutcomeLedger, readStatefulOutcomeCheckpoint, outcomeOrdinalBase, outcomeBootstrapCheckpoint,
+  OUTCOME_RECORD_LIMIT, readOutcomeLedger, readStatefulOutcomeCheckpoint, outcomeOrdinalBase, outcomeBootstrapCheckpoint, blockedCommittedOutcome,
   supportsOutcomeBootstrap, type OutcomeLedger, type OutcomeRecord, type OutcomeState } from "./outcomeLedger";
 import { inventoryDigest, readActiveRetentionIntent, retentionProjections, type ActiveRetentionIntent } from "./activeRetention";
 import { outcomeWorkflowPredecessor, prepareOutcomeWorkflow, runOutcomeWorkflow, supportsOutcomeWorkflowInput,
@@ -170,11 +170,12 @@ function recoverySlot(fence: number): RecoverySlot {
 }
 
 type SourceChangeResult = Readonly<{ kind: "confirmed"; control: string }>;
+type OutcomeInitializationResult = SourceChangeResult | Rejection | typeof uncertain | Readonly<{ kind: "claim_absent" }>;
 export type ActiveRetentionInspection = Readonly<{ kind: "interrupted"; control: string; operation: string; intentSha256: string;
   sequence: number; physical: "pre" | "post"; confirmed: boolean; notBeforeMs: number }> | typeof uncertain;
 export type ActiveRetentionResult = Readonly<{ kind: "reclaimed"; projection: string }> | Readonly<{ kind: "deferred" }> | typeof uncertain;
 export type OutcomeLifecycleInspection = Readonly<{
-  kind: "waiting" | "renewal_pending" | "trim_pending" | "recover" | "idle" | "blocked" | "retired";
+  kind: "waiting" | "renewal_pending" | "trim_pending" | "recover" | "recover_blocked" | "idle" | "blocked" | "retired";
   control: string;
   revision: ActivationRevision;
   stateSha256: string;
@@ -242,7 +243,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   stepOrderedSource(owner: OwnerFence, revision: ActivationRevision): Promise<OrderedStepResult>;
   inspectOrderedSource(source: SourceBinding): Promise<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain>;
   inspectOutcomeLifecycle(source: SourceBinding): Promise<OutcomeLifecycleInspection>;
-  resumeOutcomeInitialization(source: SourceBinding): Promise<SourceChangeResult | Rejection | typeof uncertain>;
+  resumeOutcomeInitialization(source: SourceBinding): Promise<OutcomeInitializationResult>;
   executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>>;
   withOutcomeMaintenance(source: SourceBinding, work: () => Promise<string | null>): Promise<string | null>;
   recoverOutcome(source: SourceBinding): Promise<OutcomeRecovery>;
@@ -1715,11 +1716,17 @@ class RedisOwnershipAuthority {
   async resumeOutcomeInitialization(source: SourceBinding) {
     const scope = this.scope(source);
     if (!scope || this.scopes.get(scope.root)?.ordered?.kind !== "resumeInitialization") return rejected();
-    return this.initializeOutcomeRuntime(source, outcomeBootstrapCheckpoint());
+    return this.initializeOutcomeRuntimeWithStatus(source, outcomeBootstrapCheckpoint());
   }
 
   async initializeOutcomeRuntime(source: SourceBinding, checkpoint: Checkpoint):
     Promise<SourceChangeResult | Rejection | typeof uncertain> {
+    const result = await this.initializeOutcomeRuntimeWithStatus(source, checkpoint);
+    return result.kind === "claim_absent" ? uncertain : result;
+  }
+
+  private async initializeOutcomeRuntimeWithStatus(source: SourceBinding, checkpoint: Checkpoint):
+    Promise<OutcomeInitializationResult> {
     const scope = this.scope(source);
     if (this.mode !== "initialization" || !scope || !orderedScope(scope) ||
         scope.admission.kind !== "ordered_synthetic_v2") return rejected();
@@ -1750,7 +1757,9 @@ class RedisOwnershipAuthority {
       if (!enrollment || enrollment.bootstrapSha256 !== sha256(proposal.record)) return uncertain;
       const reporting = await LiveStrategiesRepository.claimProtected(this.journal, trustedSource, signal, verifyOnly);
       signal.throwIfAborted();
-      if (reporting !== "confirmed") return reporting === "unconfirmed" || reporting === "absent" ? uncertain : rejected();
+      if (reporting === "absent") return { kind: "claim_absent" };
+      if (reporting !== "confirmed") return reporting === "unconfirmed" ? uncertain :
+        rejected(reporting === "conflict" ? "revision_conflict" : "precondition_failed");
       return this.initializeOrderedSource(trustedSource, exact);
     } catch {
       return uncertain;
@@ -2423,7 +2432,13 @@ class RedisOwnershipAuthority {
       if (!await this.settledOutcomeRenewal(scope, control.record, control.raw)) return { ...exact, kind: "renewal_pending" };
       if (Math.max(control.record.expiresAtMs, ledger.state.owner?.expiresAtMs ?? 0) > snap.prior.now)
         return { ...exact, kind: "waiting" };
-      if (ledger.state.block) return { ...exact, kind: "blocked" };
+      if (ledger.state.block) {
+        const committed = blockedCommittedOutcome(ledger);
+        if (committed && !await this.verifiedOutcomeWitness(scope,
+            outcomeOrdinalBase(ledger) + ledger.records.length, committed))
+          return { ...exact, kind: "recover_blocked" };
+        return { ...exact, kind: "blocked" };
+      }
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       if (!observed || (observed.row && !observed.row.raw) || (observed.pending && !observed.row))
         return { kind: "repair_required" };
@@ -2750,8 +2765,7 @@ class RedisOwnershipAuthority {
       if (recoveryBlock) {
         let revision = ledger.state.revision;
         const block = ledger.state.block;
-        if (last && delivery?.kind === "committed" &&
-            (block?.reason === "ack_unverified" || (block?.reason === "source_gap" && delivery.receipt))) {
+        if (last && delivery?.kind === "committed" && block && blockedCommittedOutcome(ledger)) {
           const witness = await this.journal.status(scope, `outcome_${ordinal}`);
           if (witness.kind === "known") {
             if (witness.attempt.bootstrapSha256 !== sha256(this.outcomeWitness(delivery))) throw new OwnershipUncertain("journal");

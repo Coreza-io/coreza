@@ -5,8 +5,8 @@ import { isAbsolute } from "node:path";
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
-import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, orderedProvenanceDigest, orderedSourceKeys, publisherTimeScript,
-  type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
+import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
+  type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
 import type { RedisEntryId, StreamProvenance } from "./eventWire";
@@ -38,7 +38,7 @@ type Options = Readonly<{
   journalIdentity: string;
   authorize: (identity: PublisherIdentity) => Promise<Readonly<{ connectionId: string }> | null>;
   requestPause: (evidence: Readonly<{
-    reason: SourceGap; localReason: Pause; publisher: PublisherIdentity; entryId: RedisEntryId | null;
+    reason: SourceGap; localReason: Pause; publisher: PublisherIdentity; openingControl?: string; entryId: RedisEntryId | null;
   }>) => void | Promise<void>;
 }>;
 
@@ -68,7 +68,8 @@ async function verifyPublisherExecutable(target: PublisherTarget): Promise<void>
 
 /** Inactive synthetic publisher. The authority must consume independent authorization for this connection. */
 export async function openOrderedSourcePublisher(options: Options) {
-  const { marketUrl, control, manifest, journalId, journalIdentity, authorize, requestPause, principal } = options;
+  const { marketUrl, manifest, journalId, journalIdentity, authorize, requestPause, principal } = options;
+  let control = options.control;
   if (!hasExactFields(options.target, ["host", "port", "version", "runId", "processId", "database",
     "executable", "executableSha256", "dataDirectory", "memoryBudgetBytes", "diskReserveBytes"])) {
     throw new Error("Invalid ordered publisher target");
@@ -86,9 +87,12 @@ export async function openOrderedSourcePublisher(options: Options) {
   } catch {
     throw new Error("Invalid ordered publisher control");
   }
-  if (!hasExactFields(record, ["version", "manifest", "reservation", "registration", "stream", "group", "generation",
+  const continuous = !!record && typeof record === "object" && "version" in record && record.version === 3;
+  if (!hasExactFields(record, ["version", ...(continuous ? ["retentionBinding"] : []), "manifest", "reservation", "registration", "stream", "group", "generation",
       "epoch", "database", "maxEntries", "maxAgeMs", "consumers", "producerSession", "revision", "lifecycle",
-      "producerFence", "expiresAtMs", "gap"]) || record.version !== 1 || record.manifest !== manifest ||
+      "producerFence", "expiresAtMs", "gap"]) || (record.version !== 1 && record.version !== 2 && record.version !== 3) ||
+      (continuous && (typeof record.retentionBinding !== "string" || !/^[0-9a-f]{64}$/.test(record.retentionBinding))) ||
+      record.manifest !== manifest ||
       record.stream !== keys.stream || keys.stream !== provenance.streamKey || record.group !== provenance.consumerGroup ||
       record.generation !== provenance.generation || record.database !== target.database || record.lifecycle !== "publishing" ||
       record.revision !== "3" || record.producerFence !== "1" || record.gap !== null || !isCanonicalUuid(record.producerSession) ||
@@ -96,7 +100,12 @@ export async function openOrderedSourcePublisher(options: Options) {
       !isCanonicalUuid(journalId) || !isCanonicalUuid(record.reservation) || !/^[0-9a-f]{64}$/.test(manifest)) {
     throw new Error("Unapproved ordered publisher control");
   }
-  const grantExpiry = record.expiresAtMs;
+  let grantExpiry = record.expiresAtMs;
+  let lease: { revision: number; binding: string } | undefined;
+  const initial = record;
+  const sourceVersion = record.version;
+  const projection = continuous ? orderedRetentionKey(root, provenance.generation) : undefined;
+  const redisKeys = [keys.control, keys.stream, ...(projection ? [projection] : [])];
   const endpoint = new URL(marketUrl);
   if (target.host !== "127.0.0.1" || endpoint.hostname !== target.host || !endpoint.password ||
       !Number.isSafeInteger(target.port) || Number(endpoint.port) !== target.port || target.port < 1024 || target.port === 6379 ||
@@ -113,14 +122,21 @@ export async function openOrderedSourcePublisher(options: Options) {
     throw new Error("Unsafe isolated publisher target");
   }
   const connectionId = randomUUID();
-  const identity = Object.freeze({ connectionId, provenanceSha256: orderedProvenanceDigest(provenance),
+  const opening = Object.freeze({ connectionId, provenanceSha256: orderedProvenanceDigest(provenance),
     manifest, journalIdentity, journalId, control, target, principal });
+  let identity = opening;
+  let renewal: Promise<void> | undefined;
+  let renew: ProducerRenewal | undefined;
+  let renewalDue = false;
+  let wake: ReturnType<typeof setTimeout> | undefined;
+  const lifetime = new AbortController();
   const client = openRedis(Redis, { REDIS_MARKET_STREAM_URL: marketUrl }, "market_stream");
   let stopped: Pause | undefined;
   let pending = false;
   let attempted = false;
   let authorized = false;
   let entryId: RedisEntryId | null = null;
+  let lastConfirmedEntryId: RedisEntryId | null = null;
   let writingSocket: Socket | undefined;
   let storageIdentity: Readonly<{ dev: bigint; ino: bigint }> | undefined;
   let firstClock: PublisherClock | undefined;
@@ -140,18 +156,21 @@ export async function openOrderedSourcePublisher(options: Options) {
     firstClock ??= sample;
     lastClock = sample;
   };
-  const withinGrant = () => !!firstClock && !!lastClock && Math.max(
+  const remainingGrant = () => !firstClock || !lastClock ? 0 : grantExpiry - Math.max(
     firstClock.now + performance.now() - firstClock.started + CLOCK_TOLERANCE_MS,
     lastClock.now + performance.now() - lastClock.started + CLOCK_TOLERANCE_MS,
-  ) < grantExpiry;
-  const pause = (reason: Pause) => {
+  );
+  const withinGrant = () => remainingGrant() > 0;
+  const pause = (reason: Pause, report = true) => {
     if (stopped) return;
     stopped = reason;
+    clearTimeout(wake);
+    lifetime.abort();
     client.disconnect();
-    if (attempted) {
+    if (attempted && report) {
       try {
         const durableReason = reason === "inactive" || reason === "invalid" ? "uncertain" : reason;
-        void Promise.resolve(requestPause(Object.freeze({ reason: durableReason, localReason: reason, publisher: identity, entryId }))).catch(() => {
+        void Promise.resolve(requestPause(Object.freeze({ reason: durableReason, localReason: reason, publisher: identity, ...(lease && { openingControl: opening.control }), entryId }))).catch(() => {
           // A requested pause is never reported as a confirmed control transition.
         });
       } catch {
@@ -184,7 +203,7 @@ export async function openOrderedSourcePublisher(options: Options) {
 
   const readClock = async () => {
     const started = performance.now();
-    const reply: unknown = await client.call("EVAL", publisherTimeScript, 2, keys.control, keys.stream, control);
+    const reply: unknown = await client.call("EVAL", publisherTimeScript, redisKeys.length, ...redisKeys, control);
     observeClock(reply, started, performance.now());
   };
 
@@ -205,11 +224,21 @@ export async function openOrderedSourcePublisher(options: Options) {
     }
     const permissions = client.pipeline();
     const required = [
-      ["EVAL", "return 1", 2, keys.control, keys.stream], ["GET", keys.control],
+      ["EVAL", "return 1", redisKeys.length, ...redisKeys], ["GET", keys.control],
       ["XADD", keys.stream, "NOMKSTREAM", "*", FIELD, "fixture"], ["WAITAOF", 1, 0, 1500],
+      ...(projection ? [["GET", projection], ["TYPE", projection], ["PTTL", projection], ["STRLEN", projection],
+        ["TYPE", keys.stream], ["PTTL", keys.stream], ["XINFO", "STREAM", keys.stream],
+        ["XINFO", "GROUPS", keys.stream], ["XINFO", "CONSUMERS", keys.stream, provenance.consumerGroup],
+        ["XPENDING", keys.stream, provenance.consumerGroup], ["XPENDING", keys.stream, provenance.consumerGroup, "-", "+", 1],
+        ["XRANGE", keys.stream, "-", "+", "COUNT", 1]] : []),
     ] as const;
     const forbidden = [
       ["SET", keys.control, "fixture"], ["HSET", root, "state", "fixture"], ["DEL", keys.stream],
+      ...(projection ? [["GET", root], ["HMGET", root, "ledger"], ["HGETALL", root], ["HGET", root, "ledger"],
+        ["HSCAN", root, 0], ["HSTRLEN", root, "ledger"], ["HLEN", root], ["HKEYS", root], ["HVALS", root],
+        ["SET", projection, "probe"], ["DEL", projection], ["PEXPIRE", projection, 1], ["GETSET", projection, "probe"],
+        ["APPEND", projection, "probe"], ["MSET", projection, "probe"], ["SETRANGE", projection, 0, "probe"],
+        ["GETDEL", projection], ["RESTORE", projection, 0, "probe", "REPLACE"], ["RENAME", projection, projection]] : []),
       ["XGROUP", "CREATE", keys.stream, provenance.consumerGroup, "0-0", "MKSTREAM"],
       ["XGROUP", "SETID", keys.stream, provenance.consumerGroup, "0-0"],
       ["XGROUP", "DESTROY", keys.stream, provenance.consumerGroup], ["XSETID", keys.stream, "1-0"],
@@ -249,8 +278,141 @@ export async function openOrderedSourcePublisher(options: Options) {
     clearTimeout(openTimer);
   }
 
+  // Keep one connection and at most one waiting append. The old grant remains
+  // the cutoff until the independently confirmed successor is read on this socket.
+  const schedule = (delay: number): void => {
+    if (stopped) return;
+    clearTimeout(wake);
+    wake = setTimeout(beginRenewal, delay);
+    wake.unref();
+  };
+  // The real isolated workflow envelope is 23 s; maintain that runway,
+  // rather than spending a lease revision at an arbitrary fixed cadence.
+  const nextRenewalDelay = () => continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
+  const beginRenewal = (): void => {
+    const request = renew;
+    if (stopped || !request || renewal) return;
+    if (!withinGrant()) return pause("inactive");
+    if (pending) {
+      renewalDue = true;
+      return;
+    }
+    renewalDue = false;
+    if (lease?.revision === (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS)) return pause("capacity");
+    const now = performance.now();
+    const conservativeNow = Math.max(firstClock!.now + now - firstClock!.started,
+      lastClock!.now + now - lastClock!.started) + CLOCK_TOLERANCE_MS;
+    const deadline = now + Math.min(10_000, grantExpiry - conservativeNow);
+    const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - now));
+    renewal = (async () => {
+      await verify();
+      if (stopped || !withinGrant()) return pause("inactive");
+      let adopted: string | undefined;
+      let adopting = false;
+      const original = control;
+      // Adoption must occur inside the reader's maintenance callback. A
+      // confirmed Redis grant alone must not release that gate.
+      const adopt = async (bytes: string, signal?: AbortSignal): Promise<string> => {
+        signal?.throwIfAborted();
+        if (adopting || adopted || control !== original || performance.now() >= deadline ||
+            !withinGrant() || stopped || socketOf(client) !== writingSocket) throw new Error("Producer adoption unavailable");
+        adopting = true;
+        if (typeof bytes !== "string" || Buffer.byteLength(bytes) > CONTROL_BYTES) throw new Error("Invalid producer grant");
+        const next: unknown = JSON.parse(bytes);
+        if (!hasExactFields(next, [...Object.keys(initial), "lease"]) ||
+            !hasExactFields(next.lease, ["revision", "binding"]) ||
+            typeof next.lease.revision !== "number" || next.lease.revision !== (lease?.revision ?? 0) + 1 ||
+            next.lease.revision > (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) || typeof next.lease.binding !== "string" ||
+            !/^[a-f0-9]{64}$/.test(next.lease.binding) || (lease && next.lease.binding !== lease.binding) ||
+            typeof next.expiresAtMs !== "number" || !Number.isSafeInteger(next.expiresAtMs) ||
+            next.expiresAtMs <= grantExpiry ||
+            JSON.stringify({ ...initial, expiresAtMs: next.expiresAtMs, lease: next.lease }) !== bytes)
+          throw new Error("Invalid producer successor");
+        const started = performance.now();
+        const reply: unknown = await client.call("EVAL", publisherTimeScript, redisKeys.length, ...redisKeys, bytes);
+        observeClock(reply, started, performance.now());
+        signal?.throwIfAborted();
+        if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
+            next.expiresAtMs - Number(reply) > 30_000) throw new Error("Unconfirmed producer adoption");
+        lease = { revision: next.lease.revision, binding: next.lease.binding };
+        grantExpiry = next.expiresAtMs;
+        control = bytes;
+        identity = Object.freeze({ ...opening, control });
+        adopted = bytes;
+        return bytes;
+      };
+      const bytes = await request(opening, identity, lifetime.signal, deadline, adopt);
+      if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket)
+        return pause("uncertain");
+      if (bytes === null && !adopting && !adopted) return schedule(250);
+      if (!adopted || bytes !== adopted || control !== adopted) return pause("uncertain");
+      schedule(nextRenewalDelay());
+    })().catch(() => pause("uncertain")).finally(() => {
+      clearTimeout(timeout);
+      renewal = undefined;
+    });
+  };
+
   return Object.freeze({
     get status() { return stopped ?? "ready"; },
+    startRenewal(request: ProducerRenewal) {
+      if (renew || sourceVersion === 1 || stopped || !withinGrant()) throw new Error("Producer cannot renew");
+      renew = request;
+      schedule(0);
+    },
+    /** The same lane gates appends, renewal and reclamation. At most one
+     * input may wait in the existing append path; overflow is a source gap. */
+    async requestMaintenance(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain"> {
+      if (!continuous || !projection || !authorized || stopped || !renew || pending || renewal || signal?.aborted)
+        return "deferred";
+      // Reserve the next existing 10 s renewal watchdog, without extending
+      // the current grant. Renew first if the remaining interval is too short.
+      if (remainingGrant() <= 20_000 + CLOCK_TOLERANCE_MS) {
+        schedule(0);
+        return "deferred";
+      }
+      clearTimeout(wake);
+      renewalDue = false;
+      const deadline = performance.now() + Math.min(10_000, remainingGrant() - 10_000 - CLOCK_TOLERANCE_MS);
+      const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+      const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
+      let result: "reclaimed" | "deferred" | "uncertain" = "uncertain";
+      const original = control;
+      renewal = (async () => {
+        await verify();
+        combined.throwIfAborted();
+        let adopted: string | undefined;
+        let adopting = false;
+        const adopt = async (bytes: string, cancellation?: AbortSignal) => {
+          combined.throwIfAborted();
+          cancellation?.throwIfAborted();
+          if (adopting || adopted || control !== original || stopped || !withinGrant() ||
+              socketOf(client) !== writingSocket || performance.now() >= deadline) throw new Error("Retention adoption unavailable");
+          adopting = true;
+          const started = performance.now();
+          const reply: unknown = await client.call("EVAL", publisherTimeScript, redisKeys.length, ...redisKeys, original, bytes);
+          observeClock(reply, started, performance.now());
+          combined.throwIfAborted();
+          cancellation?.throwIfAborted();
+          if (stopped || !withinGrant() || socketOf(client) !== writingSocket || performance.now() >= deadline)
+            throw new Error("Unconfirmed retention adoption");
+          adopted = bytes;
+          return bytes;
+        };
+        const bytes = await request(opening, identity, combined, deadline, adopt);
+        combined.throwIfAborted();
+        if (stopped || !withinGrant() || performance.now() >= deadline) throw new Error("Retention deadline elapsed");
+        if (bytes === null && !adopting && !adopted) result = "deferred";
+        else if (adopted && bytes === adopted) result = "reclaimed";
+        else throw new Error("Unadopted retention projection");
+      })().catch(() => { pause("uncertain"); }).finally(() => {
+        clearTimeout(timeout);
+        renewal = undefined;
+        if (!stopped) schedule(nextRenewalDelay());
+      });
+      await renewal;
+      return result;
+    },
     continuity() {
       if (!authorized || stopped || socketOf(client) !== writingSocket) return null;
       if (withinGrant()) return identity;
@@ -258,6 +420,14 @@ export async function openOrderedSourcePublisher(options: Options) {
       return null;
     },
     close() { pause(pending ? "uncertain" : "inactive"); },
+    /** The caller must have fenced upstream input before requesting a clean stop. */
+    stopAtBoundary() {
+      if (sourceVersion === 1 || !authorized || stopped || pending || renewal ||
+          socketOf(client) !== writingSocket || !withinGrant()) return null;
+      const evidence = Object.freeze({ publisher: opening, control, lastEntryId: lastConfirmedEntryId });
+      pause("inactive", false);
+      return evidence;
+    },
     async append(raw: Uint8Array): Promise<AppendResult> {
       if (stopped) return stopped === "uncertain" ? UNCONFIRMED : { kind: "paused", reason: stopped };
       // No queue: a concurrent attempt can be the first missed source event.
@@ -276,9 +446,9 @@ export async function openOrderedSourcePublisher(options: Options) {
         return { kind: "paused", reason: "invalid" };
       }
       const { payload } = decoded.envelope;
-      if (!(hasExactFields(payload, ["data"]) || hasExactFields(payload, ["data", "_timing"])) ||
+      if (sourceVersion === 1 && (!(hasExactFields(payload, ["data"]) || hasExactFields(payload, ["data", "_timing"])) ||
           !hasExactFields(payload.data, ["kind", "id"]) || payload.data.kind !== "synthetic_admission" ||
-          !isBoundedIdentityString(payload.data.id) || payload.data.id.length > 64) {
+          !isBoundedIdentityString(payload.data.id) || payload.data.id.length > 64)) {
         pause("invalid");
         return { kind: "paused", reason: "invalid" };
       }
@@ -287,6 +457,17 @@ export async function openOrderedSourcePublisher(options: Options) {
       const deadline = performance.now() + 10_000;
       const timer = setTimeout(() => pause("uncertain"), 10_000);
       try {
+        if (renewal) {
+          const waiting = renewal;
+          await new Promise<void>(resolve => {
+            const done = () => {
+              lifetime.signal.removeEventListener("abort", done);
+              resolve();
+            };
+            lifetime.signal.addEventListener("abort", done, { once: true });
+            void waiting.then(done, done);
+          });
+        }
         await verify();
         if (performance.now() >= deadline) throw new Error("Ordered append deadline elapsed");
         if (!withinGrant()) {
@@ -294,7 +475,7 @@ export async function openOrderedSourcePublisher(options: Options) {
           return { kind: "paused", reason: "inactive" };
         }
         const started = performance.now();
-        const reply: unknown = await client.call("EVAL", appendScript, 2, keys.control, keys.stream, control, bytes);
+        const reply: unknown = await client.call("EVAL", appendScript, redisKeys.length, ...redisKeys, control, bytes);
         const ended = performance.now();
         const appended = Array.isArray(reply) && reply.length === 3 && reply[0] === "appended" ? reply : null;
         entryId = appended ? parseRedisEntryId(appended[1]) : null;
@@ -310,11 +491,12 @@ export async function openOrderedSourcePublisher(options: Options) {
         requireLocalFsync(await client.call("WAITAOF", 1, 0, 1500));
         await verify();
         const beforeConfirm = performance.now();
-        const confirmed: unknown = await client.call("EVAL", confirmAppendScript, 2, keys.control, keys.stream, control, entryId, bytes);
+        const confirmed: unknown = await client.call("EVAL", confirmAppendScript, redisKeys.length, ...redisKeys, control, entryId, bytes);
         observeClock(confirmed, beforeConfirm, performance.now());
         if (!withinGrant() || stopped || socketOf(client) !== writingSocket || performance.now() >= deadline) {
           throw new Error("Ordered append unconfirmed");
         }
+        lastConfirmedEntryId = entryId;
         return { kind: "appended", id: entryId };
       } catch {
         pause("uncertain");
@@ -322,6 +504,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       } finally {
         clearTimeout(timer);
         pending = false;
+        if (renewalDue) beginRenewal();
         // The ID is useful only for an uncertain or unconfirmed append.
         entryId = null;
       }

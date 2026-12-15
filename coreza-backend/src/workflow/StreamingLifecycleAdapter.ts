@@ -18,6 +18,7 @@ import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
 import { MAX_LISTENERS_PER_USER } from "../config/streaming";
 import { OrderOwnerRegistry } from "../services/OrderOwnerRegistry";
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 
 const ORDER_UPDATE_MARKERS = new Set([
   "trade_updates",
@@ -105,8 +106,9 @@ export class StreamingLifecycleAdapter {
     triggerNode: WorkflowNode,
     allNodes: WorkflowNode[],
     allEdges: WorkflowEdge[],
-    executionId?: string,
+    requestedId?: string,
   ): Promise<string> {
+    const { executionId } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(userId, workflowId, requestedId);
     await this.clearSessionData(userId, workflowId, true);
     const redis = getRedisCache();
     const nodeValues = ((

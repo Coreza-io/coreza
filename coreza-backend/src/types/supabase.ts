@@ -79,6 +79,8 @@ export interface Database {
       }
       workflow_runs: {
         Row: {
+          protected_live_publication: { version: string; eventId: string; entryId: string; sourceDigest: string; digest: string } | null;
+          variable_revision: string | null;
           workflow_version_id: string | null;
           id: string;
           workflow_id: string;
@@ -106,6 +108,7 @@ export interface Database {
         };
         Insert: {
           workflow_version_id?: string | null;
+          variable_revision?: string | null;
           id?: string;
           workflow_id: string;
           status: string;
@@ -132,6 +135,7 @@ export interface Database {
         };
         Update: {
           workflow_version_id?: string | null;
+          variable_revision?: string | null;
           id?: string;
           workflow_id?: string;
           status?: string;
@@ -256,6 +260,31 @@ export interface Database {
 
     };
     Functions: {
+      protected_live_history_ready: {
+        Args: Record<PropertyKey, never>;
+        Returns: boolean;
+      };
+      claim_protected_reporting_activation: {
+        Args: { p_user_id: string; p_workflow_id: string; p_activation_id: string; p_version_id: string;
+          p_source_digest: string; p_expected_revision: number; p_verify_only: boolean };
+        Returns: string;
+      };
+      protected_live_retirement_ready: {
+        Args: Record<PropertyKey, never>;
+        Returns: boolean;
+      };
+      retire_protected_live_activation: {
+        Args: Database["public"]["Functions"]["claim_protected_reporting_activation"]["Args"] & {
+          p_terminal_digest: string; p_status: "cancelled" | "failed";
+        };
+        Returns: string;
+      };
+      publish_protected_live_history: {
+        Args: Omit<Database["public"]["Functions"]["claim_protected_reporting_activation"]["Args"], "p_expected_revision"> & {
+          p_run_id: string; p_event_id: string; p_digest: string; p_full: string; p_verify_only: boolean;
+        };
+        Returns: string;
+      };
       open_direct_backtest: {
         Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_revision: number; p_name: string; p_nodes: unknown; p_edges: unknown; p_clusters: unknown; p_bar_history: boolean }
         Returns: { barHistory?: boolean } | null

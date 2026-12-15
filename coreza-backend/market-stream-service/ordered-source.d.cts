@@ -1,7 +1,17 @@
+export const MAX_RENEWALS: number;
 export const MAX_ROWS: number;
 export const MAX_BYTES: number;
 export const MAX_CONSUMERS: number;
 export const CONTROL_BYTES: number;
+export const RETENTION_BYTES: number;
+export const MAX_CONTINUOUS_COUNT: number;
+export function orderedRetentionKey(root: string, generation: string): string;
+export const retentionProof: string;
+export type RetentionProjection = Readonly<{
+  version: 1; binding: string; sequence: number; phase: "ready" | "maintenance";
+  removed: number; lastRemoved: string; maxDeletedEntryId: string; prefixDigest: string; operation: string | null;
+}>;
+export function decodeRetentionProjection(raw: string, binding: string): RetentionProjection | null;
 export const FIELD: string;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
 export function orderedProvenanceDigest(provenance: Readonly<{
@@ -16,7 +26,8 @@ export const appendScript: string;
 export const confirmAppendScript: string;
 
 export type OrderedEnrollment = Readonly<{
-  kind: "ordered_synthetic_v1";
+  kind: "ordered_synthetic_v1" | "ordered_synthetic_v2";
+  profile?: "continuous_v1";
   registrationRef: string;
   groupStart: "0-0";
   producerSession: string;
@@ -27,7 +38,8 @@ export type OrderedEnrollment = Readonly<{
 }>;
 
 export type SourceControl = Readonly<{
-  version: 1;
+  version: 1 | 2 | 3;
+  retentionBinding?: string;
   manifest: string;
   reservation: string;
   registration: string;
@@ -42,6 +54,7 @@ export type SourceControl = Readonly<{
   producerSession: string;
   revision: "1" | "2" | "3" | "4" | "5";
   lifecycle: "reserved" | "ready" | "publishing" | "paused" | "retired";
+  lease?: Readonly<{ revision: number; binding: string }>;
   producerFence: "0" | "1";
   expiresAtMs: number;
   gap: Readonly<{ reason: "capacity" | "age" | "gap" | "uncertain"; recordedAtMs: number; entryId: string | null }> | null;
@@ -73,3 +86,9 @@ export type PublisherIdentity = Readonly<{
   target: PublisherTarget;
   principal: string;
 }>;
+
+export type ProducerRenewal = (opening: PublisherIdentity, current: PublisherIdentity,
+  signal: AbortSignal, deadline: number, adopt: (candidate: string, signal?: AbortSignal) => Promise<string>) => Promise<string | null>;
+
+export type ProducerMaintenance = (opening: PublisherIdentity, current: PublisherIdentity,
+  signal: AbortSignal, deadline: number, adopt: (projection: string, signal?: AbortSignal) => Promise<string>) => Promise<string | null>;

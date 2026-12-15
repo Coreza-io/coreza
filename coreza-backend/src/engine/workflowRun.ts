@@ -93,6 +93,19 @@ export class WorkflowRun {
   };
   get variableRevision(): string | undefined { return this.variables?.revision; }
 
+  /** Preserve an immutable overlay in process only. The owner promotes it after event confirmation. */
+  stageLiveVariables() {
+    const { variables, plan } = this;
+    const { userId, workflowId, reportingExecutionId, executionMode } = this.options;
+    if (!variables || this.disposed || this.checkCancellation() || executionMode !== "live" || !reportingExecutionId) return undefined;
+    return (next: WorkflowRun) => {
+      if (next.plan !== plan || next.options.executionMode !== executionMode || next.options.userId !== userId ||
+          next.options.workflowId !== workflowId || next.options.reportingExecutionId !== reportingExecutionId ||
+          next.variables || next.disposed || next.checkCancellation()) throw new Error("Live variable scope changed");
+      next.variables = variables;
+    };
+  }
+
   private readonly store: NodeStoreV2;
   private runtime: BaseExecutionRuntime;
   private readonly dataContext: DataContext;
@@ -475,8 +488,8 @@ export class WorkflowRun {
 
     let outcome = this.indicatorStateManager.dirtyCount === 0 ? "empty" : "success";
     try {
-      await this.indicatorStateManager.flushToRedis();
-      outcome = this.indicatorStateManager.lastFlushOutcome;
+      outcome = await this.indicatorStateManager.flushToRedis();
+      if (outcome === "error") console.warn("[WorkflowRun] Indicator flush left unconfirmed writes");
     } catch (error) {
       outcome = "error";
       console.warn(

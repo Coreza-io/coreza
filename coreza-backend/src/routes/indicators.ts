@@ -81,8 +81,7 @@ async function calculateIndicatorWithState(
       let state = backtestState.getStateSync(key);
       if (candles.length > 0) {
         if (!state || !isIndicatorStateCompatible(state, indicatorType, req.body)) {
-          state = backtestState.warmUpSync(key, indicatorType, req.body, candles);
-          state.warmupCompleted = !session.isWarmingUp;
+          state = backtestState.warmUpSync(key, indicatorType, req.body, candles, !session.isWarmingUp);
         } else {
           for (const bar of candles) state = backtestState.updateSync(key, bar);
         }

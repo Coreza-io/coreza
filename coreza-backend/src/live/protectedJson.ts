@@ -186,24 +186,29 @@ type EnvelopeRead =
 
 const ENVELOPE_FIELDS = ["version", "provenance", "payload"] as const;
 
-export function readProtectedEnvelope(raw: Uint8Array, overrides?: ProtectedJsonLimits): EnvelopeRead {
+export function readProtectedJson(raw: Uint8Array, overrides?: ProtectedJsonLimits): { value: JsonValue; bytes: Buffer } | null {
   const limits = resolveJsonLimits(overrides);
-  if (!types.isUint8Array(raw)) return { kind: "malformed" };
+  if (!types.isUint8Array(raw)) return null;
   const length: number = getByteLength.call(raw);
-  if (length === 0 || length > limits.maxBytes) return { kind: "malformed" };
-  let bytes: Buffer;
-  let value: JsonValue;
+  if (length === 0 || length > limits.maxBytes) return null;
   try {
     // Native typed-array length and copying use the actual bytes of the supplied view.
-    bytes = Buffer.alloc(length);
+    const bytes = Buffer.alloc(length);
     bytes.set(raw);
-    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return { kind: "malformed" };
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return null;
     const text = decoder.decode(bytes);
     checkJson(text, limits);
-    value = JSON.parse(text);
+    const value: JsonValue = JSON.parse(text);
+    return { value, bytes };
   } catch {
-    return { kind: "malformed" };
+    return null;
   }
+}
+
+export function readProtectedEnvelope(raw: Uint8Array, overrides?: ProtectedJsonLimits): EnvelopeRead {
+  const record = readProtectedJson(raw, overrides);
+  if (!record) return { kind: "malformed" };
+  const { value, bytes } = record;
   if (!isJsonObject(value)) return { kind: "unsupported" };
   const { version, provenance, payload } = value;
   if (!hasExactFields(value, ENVELOPE_FIELDS) || version !== 1) return { kind: "unsupported" };

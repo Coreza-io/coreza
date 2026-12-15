@@ -66,12 +66,17 @@ function snapshotEvidence(value: Record<typeof EVIDENCE_FIELDS[number], unknown>
 }
 
 function initialRecord(evidence: BootstrapRegistrationEvidence, checkpoint: unknown): ActivationBootstrapRecord | null {
-  const { source, evidenceRef, initialCheckpoint } = evidence;
+  const { initialCheckpoint } = evidence;
   const snapshot = readInlineCheckpoint(checkpoint);
   if (!snapshot || snapshot.appliedThrough !== initialCheckpoint.appliedThrough
     || snapshot.stateRevision !== initialCheckpoint.stateRevision || snapshot.variableRevision !== initialCheckpoint.variableRevision
     || snapshot.state.version !== initialCheckpoint.state.version || snapshot.state.byteLength !== initialCheckpoint.state.byteLength
     || snapshot.state.digest !== initialCheckpoint.state.digest) return null;
+  return formatInitialRecord(evidence, { ...snapshot, appliedThrough: null });
+}
+
+function formatInitialRecord({ source, evidenceRef }: BootstrapRegistrationEvidence,
+  checkpoint: InitialActivationState["checkpoint"]): ActivationBootstrapRecord {
   return {
     version: 1,
     registrationEvidenceRef: evidenceRef,
@@ -80,12 +85,19 @@ function initialRecord(evidence: BootstrapRegistrationEvidence, checkpoint: unkn
       revision: INITIAL_REVISION,
       lifecycle: "ready",
       ownership: null,
-      checkpoint: { ...snapshot, appliedThrough: null },
+      checkpoint,
       progress: { admittedOrDisposedThrough: null, appliedThrough: null },
       oldestUnresolved: null,
       recoveryBlock: null,
     },
   };
+}
+
+/** Base64 adds a predictable number of ASCII bytes to the empty encoded checkpoint. */
+export function initialBootstrapByteLength(evidence: BootstrapRegistrationEvidence): number {
+  const { initialCheckpoint } = evidence;
+  const checkpoint = { ...initialCheckpoint, state: { ...initialCheckpoint.state, kind: "inline" as const, base64: "" } };
+  return encodeRecord(formatInitialRecord(evidence, checkpoint)).length + 4 * Math.ceil(checkpoint.state.byteLength / 3);
 }
 
 /** Formats a fresh-scope proposal. It grants no ownership and proves no storage continuity. */

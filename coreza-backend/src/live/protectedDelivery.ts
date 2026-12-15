@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { types } from "node:util";
+import { orderedProvenanceDigest } from "../../market-stream-service/ordered-source.cjs";
 import {
   deriveEventIdentity,
+  encodeIdentity,
   hasExactFields,
   isBoundedIdentityString,
   isStreamProvenance,
@@ -150,6 +152,19 @@ export function isSourceBinding(value: unknown): value is SourceBinding {
 export function sameSourceBinding(left: SourceBinding, right: SourceBinding): boolean {
   return left.authority.epoch === right.authority.epoch && left.authority.database === right.authority.database
     && sameStreamProvenance(left.provenance, right.provenance);
+}
+
+/** The reporting marker and immutable FULL artifact bind the same exact authority. */
+export function protectedHistorySourceDigest({ provenance, authority }: SourceBinding): string {
+  const binding = encodeIdentity("coreza.live.history-source", [orderedProvenanceDigest(provenance), authority.epoch, authority.database]);
+  return sha256(binding);
+}
+
+/** Canonical SQL claim arguments and the corresponding independent journal evidence. */
+export function protectedHistoryClaimArguments(source: SourceBinding) {
+  const { tenantId, workflowId, reportingActivationId, workflowVersionId, graphRevision } = source.provenance.activation;
+  return { p_user_id: tenantId, p_workflow_id: workflowId, p_activation_id: reportingActivationId,
+    p_version_id: workflowVersionId, p_source_digest: protectedHistorySourceDigest(source), p_expected_revision: Number(graphRevision) };
 }
 
 export function copySourceBinding({ provenance, authority }: SourceBinding): SourceBinding {

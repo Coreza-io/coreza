@@ -14,6 +14,7 @@ import { getRedisQueue, getRedisCache } from "../config/redis";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
 import { workflowRecoveryCounter, staleRunsGauge } from "../utils/metrics";
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 
 export interface RecoveryStats {
   staleRunsFound: number;
@@ -272,12 +273,15 @@ export class WorkflowRecoveryService {
     // Get workflow details for re-execution
     const { data: workflow, error } = await supabase
       .from("workflows")
-      .select("nodes, edges, user_id")
+      .select("nodes, edges, user_id, active_execution_id")
       .eq("id", workflowId)
       .single();
 
     if (error || !workflow) {
       throw new Error(`Failed to get workflow for requeue: ${error?.message}`);
+    }
+    if (workflow.active_execution_id) {
+      await LiveStrategiesRepository.getLegacyExecutionSnapshot(workflow.user_id, workflowId, workflow.active_execution_id);
     }
 
     // Mark current run as interrupted before creating new one

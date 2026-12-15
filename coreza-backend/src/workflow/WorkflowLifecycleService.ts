@@ -50,6 +50,10 @@ export class WorkflowLifecycleService {
       "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,backtest_execution_history_enabled",
     )) as any;
 
+    if (workflow.is_active && workflow.active_execution_id && input.isActive) {
+      await LiveStrategiesRepository.getLegacyExecutionSnapshot(input.userId, workflow.id, workflow.active_execution_id);
+    }
+
     const activation = workflow.is_active && !input.isActive
       ? (await LiveStrategiesRepository.getExecutionGraph(input.userId, workflow.id, workflow)).workflow
       : workflow;

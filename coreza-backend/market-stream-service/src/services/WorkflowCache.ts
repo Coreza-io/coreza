@@ -45,6 +45,18 @@ export class WorkflowCache {
     return WorkflowCache.instance;
   }
 
+  async hasProtectedActivation(workflowId: string, userId: string, executionIds: readonly string[]): Promise<boolean> {
+    if (!executionIds.length) return false;
+    const { data, error } = await this.getSupabase().from("live_strategies")
+      .select("user_id,workflow_id,execution_mode:metrics_context->>executionMode")
+      .eq("mode", "live").in("id", executionIds);
+    if (error) throw error;
+    if (data.some(row => row.user_id !== userId || row.workflow_id !== workflowId)) {
+      throw new Error("Live activation binding could not be verified");
+    }
+    return data.some(row => row.execution_mode === "protected");
+  }
+
   /**
    * Get workflow definition with caching
    * @param workflowId - Workflow UUID

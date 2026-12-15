@@ -168,8 +168,7 @@ export class IndicatorsExecutor implements INodeExecutor {
         ) {
           const { candle_data, ...params } = processedParams;
           this.validateDirectCandles(barsData, indicatorType, processedParams);
-          state = stateManager.warmUpSync(key, indicatorType, params, barsData);
-          state.warmupCompleted = !context?.isWarmingUp;
+          state = stateManager.warmUpSync(key, indicatorType, params, barsData, !context?.isWarmingUp);
         }
         if (
           !state ||
@@ -286,14 +285,13 @@ export class IndicatorsExecutor implements INodeExecutor {
             }
             if (!state) {
               this.validateDirectCandles(barsData, indicatorType, processedParams);
-              state = await stateManager.warmUp(
+              state = stateManager.warmUpSync(
                 key,
                 indicatorType,
                 processedParams,
                 barsData,
-                true,
+                !context?.isWarmingUp,
               );
-              state.warmupCompleted = !context?.isWarmingUp;
             } else {
               const latestBar = barsData[barsData.length - 1];
               const latestBarTime = String(

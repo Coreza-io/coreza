@@ -101,7 +101,7 @@ function commandCapabilities(reply, names) {
 }
 
 // Read-only and allowlisted. Denied commands and absent fields remain unknown.
-async function inspectRedis(client) {
+async function inspectRedis(client, expectedTarget) {
   const pipeline = client.pipeline().info().call("COMMAND", "INFO", ...commands);
   for (const name of settings) pipeline.config("GET", name);
   pipeline.client("INFO").acl("WHOAMI");
@@ -169,7 +169,8 @@ async function inspectRedis(client) {
     report.rewrite === "ok" && report.eviction === "noeviction" && report.loading === "0" &&
     /^\d+$/.test(report.maxmemory ?? "") && report.usedMemory !== null && report.rewriting === "0" &&
     (report.maxmemory === "0" || BigInt(report.usedMemory) < BigInt(report.maxmemory)) &&
-    (!options.tls || options.tls.rejectUnauthorized !== false) && report.directoryId);
+    (!options.tls || options.tls.rejectUnauthorized !== false) && report.directoryId &&
+    (!expectedTarget || (setting.dir === expectedTarget.dataDirectory && !aclError && username === expectedTarget.principal)));
   report.candidate = report.durabilityCandidate && report.acl === "verified" && Object.values(capabilities).every(Boolean);
   report.protectedReady = false; // Capacity, volume continuity and integrated recovery remain external gates.
   return report;

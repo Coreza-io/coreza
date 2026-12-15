@@ -161,6 +161,47 @@ WITH required_tables(name) AS (
   UNION ALL
   SELECT 'private bucket:backtest-history'
   WHERE NOT EXISTS (SELECT 1 FROM storage.buckets WHERE id = 'backtest-history' AND public = false)
+), protected_functions(signature, service_access) AS (
+  VALUES ('claim_protected_reporting_activation(uuid,uuid,uuid,bigint,uuid,text,boolean)', true),
+    ('publish_protected_live_history(uuid,uuid,uuid,uuid,text,uuid,text,text,text,boolean)', true),
+    ('protected_live_history_ready()', true),
+    ('claim_reporting_activation_internal(uuid,uuid,uuid,bigint,uuid,text,boolean)', false)
+), protected_history_missing(name) AS (
+  SELECT 'column:public.' || r.relation || '.' || r.name FROM (VALUES
+    ('workflow_runs','variable_revision','text'), ('workflow_runs','protected_live_publication','jsonb'),
+    ('live_strategies','protected_live_source','text')) r(relation,name,data_type)
+  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = to_regclass('public.' || r.relation) AND a.attname = r.name
+      AND a.atttypid = to_regtype(r.data_type) AND NOT a.attisdropped AND NOT a.attnotnull
+      AND a.attgenerated = '' AND NOT a.atthasdef)
+  UNION ALL
+  SELECT 'RPC:public.' || r.signature FROM protected_functions r
+  LEFT JOIN pg_catalog.pg_proc p ON p.oid = to_regprocedure('public.' || r.signature)
+  WHERE p.oid IS NULL OR pg_catalog.has_function_privilege('service_role',p.oid,'EXECUTE') IS DISTINCT FROM r.service_access
+    OR pg_catalog.has_function_privilege('authenticated',p.oid,'EXECUTE')
+    OR pg_catalog.has_function_privilege('anon',p.oid,'EXECUTE')
+  UNION ALL
+  SELECT 'trigger:public.' || r.relation || '.' || r.name FROM (VALUES
+    ('workflow_runs','guard_protected_live_run'), ('live_strategies','guard_protected_live_activation'),
+    ('workflow_versions','guard_protected_live_version'), ('workflows','guard_protected_live_workflow_owner')) r(relation,name)
+  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = to_regclass('public.' || r.relation) AND t.tgname = r.name AND t.tgenabled = 'O'
+      AND t.tgfoid = to_regprocedure('public.' || r.name || '()'))
+  UNION ALL
+  SELECT 'constraint:public.' || r.relation || '.' || r.name FROM (VALUES
+    ('workflow_runs','workflow_runs_protected_revision_valid'), ('live_strategies','live_strategies_protected_source_valid')) r(relation,name)
+  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+    WHERE c.conrelid = to_regclass('public.' || r.relation) AND c.conname = r.name AND c.convalidated)
+  UNION ALL
+  SELECT 'index:public.' || r.name FROM (VALUES ('workflow_runs_protected_event_idx'), ('workflow_runs_protected_entry_idx')) r(name)
+  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i
+    WHERE i.indexrelid = to_regclass('public.' || r.name) AND i.indrelid = to_regclass('public.workflow_runs')
+      AND i.indisvalid AND i.indisunique AND pg_catalog.pg_get_expr(i.indpred,i.indrelid) = '(protected_live_publication IS NOT NULL)')
+  UNION ALL
+  SELECT 'TRUNCATE grant:public.' || c.relname FROM pg_catalog.pg_class c
+  WHERE c.oid IN (to_regclass('public.workflow_runs'),to_regclass('public.live_strategies'),to_regclass('public.workflow_versions'))
+    AND (pg_catalog.has_table_privilege('service_role',c.oid,'TRUNCATE') OR
+      pg_catalog.has_table_privilege('authenticated',c.oid,'TRUNCATE') OR pg_catalog.has_table_privilege('anon',c.oid,'TRUNCATE'))
 )
 SELECT (
   (SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -176,4 +217,5 @@ SELECT (
 )::integer AS public_objects,
   pg_catalog.to_regclass('supabase_migrations.schema_migrations') IS NOT NULL AS history_present,
   COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM missing),'[]'::jsonb) AS missing,
-  COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM archive_missing),'[]'::jsonb) AS archive_missing;
+  COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM archive_missing),'[]'::jsonb) AS archive_missing,
+  COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM protected_history_missing),'[]'::jsonb) AS protected_history_missing;

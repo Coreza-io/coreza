@@ -5,14 +5,20 @@ const { createHash } = require("node:crypto");
 const migrations = [
   ["00000000000000_coreza_initial_schema.sql", "setup/database-schema.sql"],
   ["20261209090000_backtest_history_archive.sql", "supabase/migrations/20261209090000_backtest_history_archive.sql"],
+  ["20261214152000_protected_live_history.sql", "supabase/migrations/20261214152000_protected_live_history.sql"],
+  ["20261215045024_protected_live_retirement.sql", "supabase/migrations/20261215045024_protected_live_retirement.sql"],
 ];
 const versions = migrations.map(([file]) => file.split("_", 1)[0]);
 
-function bootstrapManifest(root) {
-  const files = migrations.map(([name, source]) => [name, fs.readFileSync(path.join(root, source), "utf8")]);
+function manifestIdentity(files) {
   const digest = createHash("sha256").update(JSON.stringify(files.map(([name, sql]) =>
     [name, sql.replace(/\r\n/g, "\n")]))).digest("hex");
-  return { files, identity: { versions, digest } };
+  return { versions: files.map(([name]) => name.split("_", 1)[0]), digest };
 }
 
-module.exports = { bootstrapManifest, versions };
+function bootstrapManifest(root) {
+  const files = migrations.map(([name, source]) => [name, fs.readFileSync(path.join(root, source), "utf8")]);
+  return { files, identity: manifestIdentity(files), legacyIdentities: [2, 3].map(count => manifestIdentity(files.slice(0, count))) };
+}
+
+module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2], retirementVersion: versions[3] };

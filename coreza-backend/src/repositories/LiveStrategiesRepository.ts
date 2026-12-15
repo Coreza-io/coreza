@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import { createError } from "../middleware/errorHandler";
 import { supabase } from "../config/supabase";
 import { buildLiveMetrics, liveTradeMetricInput, normalizeLiveEquitySnapshots, LiveTradeAggregate } from "../reporting/liveMetrics";
 import { finiteMetrics, reportingPages } from "../reporting/persistence";
 
 import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
+import type { SourceBinding } from "../live/eventLedger";
+import { copySourceBinding, isSourceBinding, protectedHistoryClaimArguments } from "../live/protectedDelivery";
+import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedOwnershipJournal } from "../live/redis/isolatedOwnershipJournal";
+import type { OutcomeGraph } from "../live/protectedOutcomeWorkflow";
 
 const db = supabase as any;
 
@@ -27,33 +33,138 @@ export class LiveStrategiesRepository {
     if (error) throw createError(error.message, error.code === "40001" ? 409 : 500);
   }
 
-  static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
-    const { data, error } = await db.from("live_strategies")
+  /** Inactive startup. An exact registered C source and its independent journal precede SQL. */
+  static async claimProtected(journal: IsolatedOwnershipJournal, source: SourceBinding, signal: AbortSignal):
+    Promise<"confirmed" | "ineligible" | "conflict" | "unconfirmed"> {
+    const scope = isSourceBinding(source) ? journal.lookup(source) : undefined;
+    if (!scope || scope.admission?.kind !== "ordered_synthetic_v2") return "ineligible";
+    const args = protectedHistoryClaimArguments(scope.evidence.source);
+    const evidence = Buffer.from(JSON.stringify(args));
+    try {
+      const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+      signal.throwIfAborted();
+      const readiness = await supabase.rpc("protected_live_retirement_ready").abortSignal(requestSignal());
+      signal.throwIfAborted();
+      if (readiness.error || readiness.data !== true) return "ineligible";
+      const current = await journal.status(scope, "reporting");
+      signal.throwIfAborted();
+      const attempt = current.kind === "fresh" ? await journal.reserve(scope, evidence, "reporting") : current.attempt;
+      if (!attempt || attempt.bootstrapSha256 !== createHash("sha256").update(evidence).digest("hex")) return "unconfirmed";
+      const claim = async (verifyOnly: boolean) => {
+        signal.throwIfAborted();
+        try {
+          const result = await supabase.rpc("claim_protected_reporting_activation", { ...args, p_verify_only: verifyOnly })
+            .abortSignal(requestSignal());
+          return result.error ? null : result.data;
+        } catch { return null; }
+      };
+      let reply = await claim(true);
+      // Only an unfinished exact enrollment can retry after authoritative absence.
+      // A confirmed claim that disappeared is a continuity failure.
+      if (reply === "absent" && current.kind !== "known") reply = await claim(false) ?? await claim(true);
+      if (reply === "conflict") return "conflict";
+      if (reply === "ineligible") return "ineligible";
+      if (reply !== "claimed" && reply !== "verified") return "unconfirmed";
+      if (current.kind !== "known") await journal.confirm(scope, attempt, "reporting");
+      return "confirmed";
+    } catch { return "unconfirmed"; }
+  }
+
+  static async retireProtected(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding):
+    Promise<"confirmed" | "unconfirmed" | "conflict" | "ineligible"> {
+    if (!isSourceBinding(source)) return "ineligible";
+    const binding = copySourceBinding(source);
+    const { confirmIsolatedTerminal } = await import("../live/redis/redisOwnershipAuthority");
+    const proof = await confirmIsolatedTerminal(authority, binding);
+    if (!proof) return "unconfirmed";
+    const args = { ...protectedHistoryClaimArguments(binding), p_terminal_digest: proof.digest, p_status: proof.status };
+    // Never retry a lost mutation as a different decision. A subsequent call
+    // revalidates the same sealed journal and the RPC accepts exact duplicates.
+    for (const verifyOnly of [false, true]) {
+      try {
+        const { data, error } = await supabase.rpc("retire_protected_live_activation", { ...args, p_verify_only: verifyOnly })
+          .abortSignal(AbortSignal.timeout(5_000));
+        if (error) continue;
+        if (data === "verified") return "confirmed";
+        if (data === "conflict" || data === "ineligible") return data;
+      } catch { /* Verify the unchanged identity after an ambiguous response. */ }
+    }
+    return "unconfirmed";
+  }
+
+  /** Read the immutable pinned snapshot once for independent capability validation. */
+  static async readOutcomeGraph(source: SourceBinding, requireClaim = true, signal?: AbortSignal): Promise<OutcomeGraph | null> {
+    const args = protectedHistoryClaimArguments(source);
+    const claimed = () => db.from("live_strategies")
       .select("workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
-      .eq("id", executionId).eq("mode", "live").eq("user_id", userId).eq("workflow_id", workflowId)
-      .eq("workflow_versions.workflow_id", workflowId).maybeSingle();
+      .eq("id", args.p_activation_id).eq("execution_id", args.p_activation_id).eq("mode", "live")
+      .eq("user_id", args.p_user_id).eq("workflow_id", args.p_workflow_id).eq("workflow_version_id", args.p_version_id)
+      .eq("protected_live_source", args.p_source_digest).is("history_cleared_at", null)
+      .in("status", ["pending", "running"]).eq("workflow_versions.workflow_id", args.p_workflow_id);
+    const pinned = () => db.from("workflow_versions")
+      .select("nodes,edges,node_clusters,source_workflow_revision,workflows!inner(user_id)")
+      .eq("id", args.p_version_id).eq("workflow_id", args.p_workflow_id).eq("workflows.user_id", args.p_user_id);
+    const timeout = AbortSignal.timeout(5_000);
+    signal?.throwIfAborted();
+    const { data, error } = await (requireClaim ? claimed() : pinned())
+      .abortSignal(signal ? AbortSignal.any([signal, timeout]) : timeout).maybeSingle();
     if (error) throw error;
-    return data?.workflow_versions ?? null;
+    const graph = (requireClaim ? data?.workflow_versions : data) as LiveWorkflowSnapshot | null | undefined;
+    if (!graph || graph.source_workflow_revision !== args.p_expected_revision || !Array.isArray(graph.nodes) ||
+        !Array.isArray(graph.edges) || !Array.isArray(graph.node_clusters)) return null;
+    return { nodes: graph.nodes, edges: graph.edges, nodeClusters: graph.node_clusters };
+  }
+
+  static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
+    return (await this.readSnapshot(userId, workflowId, executionId, false)).snapshot;
+  }
+
+  static async getLegacyExecutionSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
+    return (await this.readSnapshot(userId, workflowId, executionId, true)).snapshot;
+  }
+
+  static async resolveLegacyRunnerActivation(userId: string, workflowId: string, requestedId?: string) {
+    const { data, error } = await supabase.from("workflows").select("active_execution_id")
+      .eq("id", workflowId).eq("user_id", userId).single();
+    if (error) throw error;
+    if (data.active_execution_id && requestedId && data.active_execution_id !== requestedId) {
+      throw createError("Live activation changed before runner startup", 409);
+    }
+    const executionId = data.active_execution_id ?? requestedId;
+    const snapshot = executionId ? await this.getLegacyExecutionSnapshot(userId, workflowId, executionId) : null;
+    return { executionId, snapshot };
+  }
+
+  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
+    Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string }> {
+    const lookup = db.from("live_strategies")
+      .select("user_id,workflow_id,workflow_version_id,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .eq("id", executionId).eq("mode", "live").eq("workflow_versions.workflow_id", workflowId);
+    // Execution routing needs to distinguish an unlinked legacy activation from a row owned by another scope.
+    const query = legacy ? lookup : lookup.eq("user_id", userId).eq("workflow_id", workflowId);
+    const { data, error } = await query.maybeSingle();
+    if (error) throw error;
+    if (!data) return { snapshot: null };
+    if (legacy) {
+      if (data.user_id !== userId || data.workflow_id !== workflowId || (data.workflow_version_id && !data.workflow_versions)) {
+        throw createError("Live activation binding could not be verified", 409);
+      }
+      if (data.execution_mode === "protected") throw createError("Protected activation requires isolated execution", 409);
+    }
+    return { snapshot: data.workflow_versions ?? null, reportingExecutionId: executionId };
   }
 
   static async getExecutionGraph<T extends { active_execution_id?: string | null; revision?: number | null; nodes?: unknown }>(
     userId: string, workflowId: string, current: T,
   ) {
     const activationId = current.active_execution_id ?? undefined;
-    const snapshot = activationId ? await this.getSnapshot(userId, workflowId, activationId) : null;
+    const activation = activationId ? await this.readSnapshot(userId, workflowId, activationId, true) : null;
+    const snapshot = activation?.snapshot;
     const workflow = snapshot ? {
       ...current, nodes: snapshot.nodes, edges: snapshot.edges, node_clusters: snapshot.node_clusters,
       revision: snapshot.source_workflow_revision,
     } : current;
-    if (snapshot || !activationId) return { workflow, reportingExecutionId: activationId };
-
-    // Existing activations may predate snapshots. Check the owned Live record
-    // before assigning its ID to scheduled or webhook history.
-    const { data: activation, error } = await db.from("live_strategies").select("id")
-      .eq("id", activationId).eq("mode", "live")
-      .eq("user_id", userId).eq("workflow_id", workflowId).maybeSingle();
-    if (error) throw error;
-    return { workflow, reportingExecutionId: activation ? activationId : undefined };
+    return { workflow, reportingExecutionId: activation?.reportingExecutionId };
   }
 
   static async status(id: string): Promise<string | null> {

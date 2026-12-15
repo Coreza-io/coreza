@@ -230,6 +230,10 @@ export class MarketDataSubscriber {
         if (!workflow || workflow.user_id !== userId || (requireActive && !workflow.is_active)) {
           throw new Error("Live workflow unavailable for registering user");
         }
+        const executionIds = [workflow.active_execution_id, activationId].filter((id): id is string => typeof id === "string");
+        if (await cache.hasProtectedActivation(workflowId, userId, executionIds)) {
+          throw new Error("Protected activation requires an isolated publisher");
+        }
       }
 
       const normalizedSymbols = filterSymbols.map((symbol) =>

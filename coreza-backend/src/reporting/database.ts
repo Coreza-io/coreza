@@ -6,6 +6,7 @@ export type ReportingHeaderRow = MetricColumns & {
   mode: "backtest" | "live"; user_id: string; workflow_id: string; name: string;
   source_workflow_revision: number | null;
   history_cleared_at: string | null;
+  protected_live_source: string | null;
   workflow_version_id: string | null;
   status: "pending" | "running" | "completed" | "failed" | "cancelled";
   started_at: string | null; completed_at: string | null; updated_at: string; created_at: string;

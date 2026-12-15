@@ -31,7 +31,7 @@ import { controlRecord, decodeControl, decodeCoverage, orderedScope, retention, 
 import { readInlineCheckpoint } from "./inlineRecords";
 import { encodeRecord } from "./recordBytes";
 import { compactOutcomePrefix, candidateOutcomeAnchor, completeOutcome, completeSyntheticEvent, encodeOutcomeLedger, encodeOutcomeState, outcomeDisposed, outcomeInput,
-  OUTCOME_RECORD_LIMIT, readOutcomeLedger, outcomeOrdinalBase,
+  OUTCOME_RECORD_LIMIT, readOutcomeLedger, readStatefulOutcomeCheckpoint, outcomeOrdinalBase,
   supportsOutcomeBootstrap, type OutcomeLedger, type OutcomeRecord, type OutcomeState } from "./outcomeLedger";
 import { inventoryDigest, readActiveRetentionIntent, retentionProjections, type ActiveRetentionIntent } from "./activeRetention";
 import { outcomeWorkflowPredecessor, prepareOutcomeWorkflow, runOutcomeWorkflow, supportsOutcomeWorkflowInput,
@@ -2113,6 +2113,9 @@ class RedisOwnershipAuthority {
     if (!head.head) return head.sequence === 0;
     const intent = head.head.reclamation && readActiveRetentionIntent(Buffer.from(head.head.reclamation, "base64"), record.retentionBinding);
     if (!intent || intent.sequence !== head.sequence || intent.nextProjection !== raw) return false;
+    const graph = ledger.records[0]?.graph;
+    const stateful = anchor && graph && readStatefulOutcomeCheckpoint(anchor.checkpoint, scope.evidence.source, graph);
+    if ((stateful ? anchor?.checkpoint.state.digest : undefined) !== intent.anchorCheckpoint) return false;
     this.journal.forgetContinuous(scope, "outcome", projection.removed);
     this.journal.forgetContinuous(scope, "trim", projection.sequence - 1);
     return true;
@@ -2265,7 +2268,9 @@ class RedisOwnershipAuthority {
           lastRemoved: anchor.lastRemoved, prefixDigest: anchor.digest });
         const maintenanceProjection = JSON.stringify({ ...projection, phase: "maintenance", operation });
         candidate = encodeOutcomeLedger(ledger.records, { entries: [], checkpoint: anchor.checkpoint, anchor });
-        intent = { version: 1, operation, control: control.raw, bootstrap: sha256(snap.prior.fields![1]),
+        const version = survivor.graph && readStatefulOutcomeCheckpoint(anchor.checkpoint, scope.evidence.source, survivor.graph)
+          ? { version: 2 as const, anchorCheckpoint: anchor.checkpoint.state.digest } : { version: 1 as const };
+        intent = { ...version, operation, control: control.raw, bootstrap: sha256(snap.prior.fields![1]),
           oldProjection: initialProjection, maintenanceProjection, nextProjection, removed: anchor.count, sequence: anchor.sequence,
           batch: prefix.length, boundary: survivor.entry,
           cutoffMs: Math.min(control.record.expiresAtMs, Math.floor(snap.prior.now + deadline - snap.prior.ended - CLOCK_TOLERANCE_MS)),
@@ -2443,6 +2448,14 @@ class RedisOwnershipAuthority {
           ledger.records.length >= OUTCOME_RECORD_LIMIT || ledger.records.some(record => record.graph !== workflow?.digest) ||
           ledger.deliveries.some(record => record.kind !== "committed" || !record.receipt)) {
         return rejected();
+      }
+      if (workflow?.stateNodes.length && snap.state.checkpoint.appliedThrough) {
+        const predecessor = ledger.deliveries[ledger.deliveries.length - 1];
+        if (predecessor?.kind !== "committed") throw new OwnershipUncertain("revalidation");
+        const ordinal = outcomeOrdinalBase(ledger) + ledger.records.length;
+        const witness = await this.journal.status(scope, `outcome_${ordinal}`);
+        if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== sha256(this.outcomeWitness(predecessor)))
+          throw new OwnershipUncertain("journal");
       }
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       const row = observed?.row;

@@ -24,7 +24,7 @@ import { parseTimeframe } from "../utils/timeframe";
 import { resolveNodeIdentity } from "../utils/referenceResolution";
 import { FIELD_VALUE_MODES_KEY } from "../utils/fieldValueModes";
 import { normalizeCandle } from "../marketData/normalizeCandles";
-import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_LIMIT, readProtectedStateSections,
+import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_LIMIT, PROTECTED_WORKFLOW_NODE_LIMIT, readProtectedStateSections,
   type ProtectedCandle, type ProtectedStateSection } from "./protectedOutcomeState";
 
 export type OutcomeGraph = Readonly<{ nodes: WorkflowNode[]; edges: WorkflowEdge[]; nodeClusters: unknown[] }>;
@@ -37,7 +37,7 @@ const IF_OPERATORS = new Set(["===", "!==", ">", ">=", "<", "<=", "exists", "not
 type StateNode = { nodeId: string; symbol: string; timeframe: string } & (
   | { kind: "ema"; period: number; periodKey: "period" | "window"; fromWindow: boolean }
   | { kind: "window"; size: number }
-  | { kind: "consolidator"; key: string });
+  | { kind: "consolidator"; key: string; consolidator: TimeBarConsolidator });
 
 function stateNode(node: WorkflowNode): StateNode | null {
   const configured = node.values;
@@ -85,8 +85,9 @@ function stateNode(node: WorkflowNode): StateNode | null {
       if (typeof anchorTime !== "string" || anchorTime.length > 5) return null;
       const options = { sourceTimeframe: binding.timeframe, targetTimeframe: values.target_timeframe,
         timezone: values.timezone, anchorTime };
-      new TimeBarConsolidator(options);
-      return { ...binding, nodeId, kind: "consolidator", key: buildConsolidatorStateKey({ ...options, symbol: binding.symbol }) };
+      const consolidator = new TimeBarConsolidator(options);
+      return { ...binding, nodeId, kind: "consolidator", consolidator,
+        key: buildConsolidatorStateKey({ ...options, symbol: binding.symbol }) };
     }
   } catch {
     return null;
@@ -125,7 +126,7 @@ function boundedFields(values: unknown, nodes: readonly WorkflowNode[]) {
 
 /** Admit only the inspected executor branches, with a fixed candle series for stateful nodes. */
 export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
-  if (graph.nodes.length < 2 || graph.nodes.length > 9 || graph.edges.length > 16 ||
+  if (graph.nodes.length < 2 || graph.nodes.length > PROTECTED_WORKFLOW_NODE_LIMIT || graph.edges.length > 16 ||
       graph.nodeClusters.length || [...graph.nodes, ...graph.edges].some(item => !item || typeof item !== "object" || Array.isArray(item)) ||
       !readProtectedJson(encodeRecord(graph), { maxBytes: 32 * 1024 })) return null;
   const trigger = graph.nodes.find(node => classifyTrigger(node) === "streaming");
@@ -160,10 +161,13 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   }
   const edgeIds = new Set<string>();
   for (const edge of graph.edges) {
+    const source = graph.nodes.find(node => node.id === edge.source);
+    const validSourceHandle = source !== trigger && source?.name === "If"
+      ? edge.sourceHandle === "true" || edge.sourceHandle === "false"
+      : edge.sourceHandle == null || edge.sourceHandle === "" || edge.sourceHandle === "output";
     if (!isBoundedIdentityString(edge.id) || edgeIds.has(edge.id) || !ids.has(edge.source) || !ids.has(edge.target) ||
-        edge.target === trigger.id ||
-        (edge.source !== trigger.id && (graph.nodes.find(node => node.id === edge.source)?.name === "If"
-          ? edge.sourceHandle !== "true" && edge.sourceHandle !== "false" : !!edge.sourceHandle))) return null;
+        edge.target === trigger.id || !validSourceHandle ||
+        (edge.targetHandle != null && edge.targetHandle !== "" && edge.targetHandle !== "input")) return null;
     edgeIds.add(edge.id);
   }
   const plan = WorkflowPlan.compile(graph.nodes, graph.edges, "live");
@@ -182,7 +186,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     const [edge, extra] = plan.graph.getIncomingEdges(state.nodeId);
     const windowInput = state.kind === "ema" && state.fromWindow;
     const requiredParent = windowInput ? stateNodes.find(node => node.kind === "window")?.nodeId : trigger.id;
-    if (!requiredParent || extra || edge?.source !== requiredParent || edge.sourceHandle || edge.targetHandle ||
+    if (!requiredParent || extra || edge?.source !== requiredParent ||
         !(plan.nodeExecutorMap.get(state.nodeId) instanceof (state.kind === "consolidator" ? ConsolidatorExecutor : IndicatorsExecutor))) return null;
   }
   if (plan.entryNodeIds.length !== 1 || plan.entryNodeIds[0] !== trigger.id ||
@@ -204,7 +208,8 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
     const section = contents.sections[index];
     if (section.nodeId !== node.nodeId || section.kind !== node.kind ||
         (section.kind === "ema" && node.kind === "ema" && section.state.params[node.periodKey] !== node.period) ||
-        (section.kind === "window" && node.kind === "window" && section.size !== node.size)) return null;
+        (section.kind === "window" && node.kind === "window" && section.size !== node.size) ||
+        (section.kind === "consolidator" && node.kind === "consolidator" && !node.consolidator.matchesWorkingBucket(section.state))) return null;
   }
   return contents.sections;
 }
@@ -223,12 +228,17 @@ export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow,
   const plain = (type === "bar" || type === "daily_bar") && hasExactFields(series, fields);
   if ((!plain && (!closed || (type !== "bar" && type !== "daily_bar" && type !== "kline"))) ||
       !series || typeof series !== "object" || !("symbol" in series) || !("interval" in series) || !("bars" in series) ||
-      typeof series.interval !== "string" || series.interval.length > 12 ||
+      typeof series.interval !== "string" ||
       !Array.isArray(series.bars) || series.bars.length !== 1 || !isProtectedCandle(series.bars[0])) return false;
+  const [node] = workflow.stateNodes;
+  // The publisher uses 1Min/1Day for bars and the case-sensitive provider interval for klines.
+  const interval = series.interval === "1Min" && type === "bar" ? "1m" :
+    series.interval === "1Day" && type === "daily_bar" ? "1d" : series.interval;
+  if (series.symbol !== node.symbol || interval !== node.timeframe ||
+      (type === "bar" && interval !== "1m") || (type === "daily_bar" && interval !== "1d")) return false;
   try {
-    const [node] = workflow.stateNodes;
     normalizeCandle(series.bars[0]);
-    return series.symbol === node.symbol && parseTimeframe(series.interval).normalized === node.timeframe;
+    return true;
   } catch {
     return false;
   }
@@ -278,11 +288,6 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     const result = await run.executeFromEntries({ data }, workflow.downstream);
     if (signal.aborted || performance.now() >= deadline || (workflow.stateNodes.length && !result.success)) return null;
     const variableRevision = run.variableRevision ?? "0";
-    if (workflow.stateNodes.length) {
-      const writes = workflow.graph.nodes.filter(node => node.name === "Edit Fields" && node.values?.persistent === true &&
-        result.nodeResults?.[node.id]?.status === "success").length;
-      if (BigInt(variableRevision) - BigInt(claim.predecessor.variableRevision) !== BigInt(writes)) return null;
-    }
     const states = indicatorStateManager.captureLocalStates();
     const candidate: ProtectedStateSection[] = [];
     let capturedIndicators = 0;
@@ -299,7 +304,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
         candidate.push({ nodeId: node.nodeId, kind: node.kind, size: window.size, bars: window.values() });
       } else {
         const state: Extract<ProtectedStateSection, { kind: "consolidator" }>["state"] | undefined = dataContext.getDataByKey(key);
-        if (!state) return null;
+        if (!state || !node.consolidator.matchesWorkingBucket(state)) return null;
         candidate.push({ nodeId: node.nodeId, kind: node.kind, state });
       }
     }

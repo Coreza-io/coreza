@@ -7,13 +7,13 @@ import { OUTCOME_STATE_LIMIT } from "./outcomeLedger";
 import { encodeRecord } from "./recordBytes";
 
 export type ActiveRetentionIntent = Readonly<{
-  version: 1; operation: string; control: string; bootstrap: string;
+  operation: string; control: string; bootstrap: string;
   oldProjection: string; maintenanceProjection: string; nextProjection: string;
   removed: number; sequence: number; batch: number; boundary: RedisEntryId;
   cutoffMs: number; preDisposed: number; preInventory: string; postInventory: string;
   oldState: string; preparedState: string; appliedState: string; finalState: string;
   oldLedger: string; newLedger: string;
-}>;
+}> & (Readonly<{ version: 1; anchorCheckpoint?: never }> | Readonly<{ version: 2; anchorCheckpoint: string }>);
 export const retentionHash = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
 const digest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const bounded = (value: unknown, limit: number): value is string =>
@@ -29,10 +29,14 @@ export function readActiveRetentionIntent(bytes: Buffer, binding: string): Activ
   if (bytes.length < 1 || bytes.length > 32 * 1024) return null;
   try {
     const value: unknown = JSON.parse(bytes.toString("utf8"));
-    if (!hasExactFields(value, ["version", "operation", "control", "bootstrap", "oldProjection", "maintenanceProjection",
+    const fields = ["version", "operation", "control", "bootstrap", "oldProjection", "maintenanceProjection",
       "nextProjection", "removed", "sequence", "batch", "boundary", "cutoffMs", "preDisposed", "preInventory", "postInventory",
-      "oldState", "preparedState", "appliedState", "finalState", "oldLedger", "newLedger"]) ||
-      value.version !== 1 || !isCanonicalUuid(value.operation) || !bounded(value.control, CONTROL_BYTES) ||
+      "oldState", "preparedState", "appliedState", "finalState", "oldLedger", "newLedger"] as const;
+    if (!hasExactFields(value, fields) && !hasExactFields(value, [...fields, "anchorCheckpoint"])) return null;
+    const version = value.version === 1 && !("anchorCheckpoint" in value) ? { version: 1 as const } :
+      value.version === 2 && "anchorCheckpoint" in value && digest(value.anchorCheckpoint)
+        ? { version: 2 as const, anchorCheckpoint: value.anchorCheckpoint } : null;
+    if (!version || !isCanonicalUuid(value.operation) || !bounded(value.control, CONTROL_BYTES) ||
       !digest(value.bootstrap) || !bounded(value.oldProjection, RETENTION_BYTES) ||
       !bounded(value.maintenanceProjection, RETENTION_BYTES) || !bounded(value.nextProjection, RETENTION_BYTES) ||
       !count(value.removed, 1, MAX_CONTINUOUS_COUNT) || !count(value.sequence, 1, value.removed) ||
@@ -50,7 +54,7 @@ export function readActiveRetentionIntent(bytes: Buffer, binding: string): Activ
       JSON.stringify({ ...old, phase: "maintenance", operation: value.operation }) !== value.maintenanceProjection ||
       next.sequence !== old.sequence + 1 || next.sequence !== value.sequence || next.removed !== value.removed ||
       next.removed !== old.removed + value.batch || next.maxDeletedEntryId !== old.maxDeletedEntryId) return null;
-    const canonical: ActiveRetentionIntent = { version: 1, operation: value.operation, control: value.control,
+    const canonical: ActiveRetentionIntent = { ...version, operation: value.operation, control: value.control,
       bootstrap: value.bootstrap, oldProjection: value.oldProjection, maintenanceProjection: value.maintenanceProjection,
       nextProjection: value.nextProjection, removed: value.removed, sequence: value.sequence, batch: value.batch,
       boundary, cutoffMs: value.cutoffMs, preDisposed: value.preDisposed, preInventory: value.preInventory,

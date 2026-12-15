@@ -4,6 +4,7 @@ import { hasExactFields, isBoundedIdentityString } from "./eventIdentity";
 
 export const PROTECTED_WINDOW_LIMIT = 32;
 export const PROTECTED_EMA_PERIOD_LIMIT = 500;
+export const PROTECTED_WORKFLOW_NODE_LIMIT = 9;
 
 export type ProtectedCandle = Readonly<{
   time: number; open: number; high: number; low: number; close: number; volume: number; vwap?: number;
@@ -73,9 +74,9 @@ function isConsolidatorState(value: unknown): value is ConsolidatorState {
   if (!hasExactFields(workingBar, [...barFields, "endTimestamp"]) || !hasExactFields(lastInput, barFields) ||
       !isoTimestamp(workingBar.timestamp) || !isoTimestamp(workingBar.endTimestamp) || !isoTimestamp(lastInput.timestamp) ||
       !OHLCV.every(key => finite(workingBar[key]) && finite(lastInput[key]))) return false;
-  return workingBar.timestamp <= lastInput.timestamp && lastInput.timestamp < workingBar.endTimestamp &&
-    (!("lastEmittedEndTimestamp" in value) ||
-      (typeof value.lastEmittedEndTimestamp === "string" && value.lastEmittedEndTimestamp <= workingBar.endTimestamp));
+  // The graph-bound check validates bucket endpoints using the configured local timezone.
+  return workingBar.close === lastInput.close && Number(workingBar.high) >= Number(lastInput.high) &&
+    Number(workingBar.low) <= Number(lastInput.low) && Number(workingBar.volume) >= Number(lastInput.volume);
 }
 
 export function readProtectedStateSections(value: unknown): readonly ProtectedStateSection[] | null {

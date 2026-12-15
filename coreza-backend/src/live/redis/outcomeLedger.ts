@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { isNodeResult } from "../../contracts/nodeResult";
+import { isPersistentVariableEdit } from "../../variables/contract";
 import { compareRedisEntryIds, deriveEventIdentity, hasExactFields, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
 import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest, SourceBinding } from "../eventLedger";
 import { protectedHistorySourceDigest } from "../protectedDelivery";
 import { isJsonObject, readProtectedEnvelope, readProtectedJson } from "../protectedJson";
-import { readProtectedStateSections, type ProtectedStateSection } from "../protectedOutcomeState";
+import { PROTECTED_WORKFLOW_NODE_LIMIT, readProtectedStateSections, type ProtectedStateSection } from "../protectedOutcomeState";
 import type { DecodedActivationBootstrap } from "./activationBootstrap";
 import { actualEventInput, MAX_ADMISSION_BYTES } from "./admissionClaim";
 import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readVerifiedInlineArtifact } from "./inlineRecords";
@@ -116,6 +118,21 @@ function statefulContents(data: unknown) {
   return sections && { predecessor: data.predecessor, sections };
 }
 
+function variableWriteLimit(sections?: readonly ProtectedStateSection[]): bigint {
+  // Keep the v1/v2 wire bound. In v3 each state owner occupies an invocation slot.
+  return sections ? BigInt(PROTECTED_WORKFLOW_NODE_LIMIT - 1 - sections.length) : 8n;
+}
+
+function matchesVariableWrites(nodes: unknown, nodeResults: unknown, advance: bigint): boolean {
+  if (!Array.isArray(nodes) || !nodeResults || typeof nodeResults !== "object" || Array.isArray(nodeResults)) return false;
+  const writes = nodes.filter(node => {
+    if (node?.name !== "Edit Fields" || typeof node.id !== "string" || !isPersistentVariableEdit(node)) return false;
+    const result: unknown = Object.getOwnPropertyDescriptor(nodeResults, node.id)?.value;
+    return isNodeResult(result) && result.status === "success";
+  }).length;
+  return advance === BigInt(writes);
+}
+
 function readEventCheckpoint(source: SourceBinding, count: number, entry: RedisEntryId, graph: Sha256Digest | undefined,
   state: unknown) {
   const verified = readVerifiedInlineArtifact(state, CHECKPOINT_ARTIFACT_VERSION, OUTCOME_CHECKPOINT_LIMIT);
@@ -125,7 +142,7 @@ function readEventCheckpoint(source: SourceBinding, count: number, entry: RedisE
       stateful.sections.some(section => (section.kind === "ema" && section.state.observedBars > count) ||
         (section.kind === "window" && section.bars.length > count)))) return null;
   const revision = data && typeof data === "object" && "variableRevision" in data ? data.variableRevision : "0";
-  if (revision !== "0" && (!graph || !counter(revision) || BigInt(revision) > BigInt(count) * 8n)) return null;
+  if (revision !== "0" && (!graph || !counter(revision) || BigInt(revision) > BigInt(count) * variableWriteLimit(stateful?.sections))) return null;
   const checkpoint = eventCheckpoint(source, count, entry, graph, revision, stateful ?? undefined);
   return isDeepStrictEqual(state, checkpoint.state) ? { checkpoint, stateful } : null;
 }
@@ -267,7 +284,8 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
   const entryId = claim.delivery.entryId;
   if (variableRevision !== "0" && !counter(variableRevision)) return null;
   const advance = BigInt(variableRevision) - BigInt(claim.predecessor.variableRevision);
-  if (advance < 0n || advance > 8n) return null;
+  if (advance < 0n || advance > variableWriteLimit(sections) ||
+      (sections && !matchesVariableWrites(graph.nodes, result.nodeResults, advance))) return null;
   const source = claim.delivery.source;
   const graphDigest = outcomeGraphDigest(graph);
   const priorState = readStatefulOutcomeCheckpoint(claim.predecessor, source, graphDigest);
@@ -300,7 +318,7 @@ function readWorkflowCompletion(claim: EventClaim, count: number, at: number, gr
   if (stateful ? (failed || stateful.predecessor !== claim.predecessor.state.digest ||
       (!priorState && !isOutcomeBootstrapCheckpoint(claim.predecessor))) : priorState) return null;
   const advance = BigInt(checkpoint.variableRevision) - BigInt(claim.predecessor.variableRevision);
-  if (advance < 0n || advance > 8n) return null;
+  if (advance < 0n || advance > variableWriteLimit(stateful?.sections)) return null;
   const history = { tenantId: claim.delivery.source.provenance.activation.tenantId,
     runId: claim.identity.runId, version: OUTCOME_FULL_VERSION };
   const base = { version: "live-outcome/v1", status: failed ? "failed" as const : "succeeded" as const, checkpoint, actionIds: [],
@@ -325,6 +343,7 @@ function readWorkflowCompletion(claim: EventClaim, count: number, at: number, gr
       content.startedAt !== new Date(claim.admittedAtMs).toISOString() || content.completedAt !== new Date(at).toISOString() ||
       at < claim.admittedAtMs || content.status !== (failed ? "failed" : "success") ||
       !isJsonObject(result) || result.success !== !failed ||
+      (stateful && !matchesVariableWrites(content.nodes, result.nodeResults, advance)) ||
       (failed ? typeof content.errorMessage !== "string" : content.errorMessage !== null) ||
       outcomeGraphDigest({ nodes: content.nodes, edges: content.edges, nodeClusters: content.nodeClusters }) !== graph) return null;
   const payload = { ...verified.artifact, kind: "inline" as const };

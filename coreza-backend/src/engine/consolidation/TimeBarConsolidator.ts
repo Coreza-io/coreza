@@ -112,6 +112,15 @@ export class TimeBarConsolidator {
     };
   }
 
+  matchesWorkingBucket(state: ConsolidatorState): boolean {
+    try {
+      const [start, end] = this.bucket(state.lastInput.timestamp);
+      return state.workingBar.timestamp === start && state.workingBar.endTimestamp === end;
+    } catch {
+      return false;
+    }
+  }
+
   private bucket(timestamp: string | number): [string, string] {
     const instant = new Date(timestamp);
     if (Number.isNaN(instant.getTime())) throw new Error(`Invalid bar timestamp: ${timestamp}`);

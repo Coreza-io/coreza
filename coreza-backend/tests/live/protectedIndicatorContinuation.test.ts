@@ -70,7 +70,9 @@ test("keeps the existing single EMA checkpoint in v3", async () => {
 });
 
 test("rejects invalid state and excessive aggregate snapshot size", async () => {
-  const workflow = prepareOutcomeWorkflow(graph(["SMA"]));
+  const fixture = graph(["SMA"]);
+  fixture.nodes[1].values!.period = "2.0";
+  const workflow = prepareOutcomeWorkflow(fixture);
   if (!workflow) throw new Error("Expected SMA graph");
   const checkpoint = await step(workflow, bootstrap(), 1, 10);
   const decoded = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest)!;
@@ -86,7 +88,7 @@ test("continues the additional bounded scalar and multi-channel updaters", async
   const fixture = graph(["MACD", "Bollinger Bands", "OBV", "VWAP", "VolumeOscillator", "ADX", "Stoch", "Support & Resistance"]);
   const configs = [
     { fastPeriod: 2, slowPeriod: 3, signalPeriod: 2 },
-    { period: 2, std_dev_multiplier: 2 }, {}, { session_type: "daily" },
+    { period: "2.0", std_dev_multiplier: "2.0" }, {}, { session_type: "daily" },
     { short_period: 2, long_period: 3, type: "percentage" }, { period: 2 },
     { k_period: 2, d_period: 2 }, { method: "historical", lookback_period: 2, sensitivity: 1, num_levels: 3 },
   ];

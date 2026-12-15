@@ -168,24 +168,29 @@ export class IndicatorsExecutor implements INodeExecutor {
           this.indicatorKeyCache.set(cacheKey, key);
         }
 
+        let compatibilityParams = processedParams;
+        if (localOnly && localType) {
+          const { candle_data: _bars, symbol: _symbol, timeframe: _timeframe, ...calculation } = processedParams;
+          const canonical = readLocalIndicatorParams(localType, calculation);
+          if (!canonical) throw new Error("Invalid local indicator configuration");
+          compatibilityParams = canonical;
+        }
         let state = stateManager.getStateSync(key);
         // Registration holds raw workflow parameters. The first invocation can
         // resolve different parameters in either phase.
         if (
           (context?.executionMode === "backtest" || (localOnly && !state)) &&
-          (!state || !isIndicatorStateCompatible(state, indicatorType, processedParams))
+          (!state || !isIndicatorStateCompatible(state, indicatorType, compatibilityParams))
         ) {
           const { candle_data, ...params } = processedParams;
           this.validateDirectCandles(barsData, indicatorType, processedParams);
           // Protected warmup consists of ordered candles from the admitted source.
-          const { symbol: _symbol, timeframe: _timeframe, ...calculation } = params;
-          const warmupParams = localOnly && localType ? readLocalIndicatorParams(localType, calculation) : params;
-          if (!warmupParams) throw new Error("Invalid local indicator configuration");
+          const warmupParams = localOnly ? compatibilityParams : params;
           state = stateManager.warmUpSync(key, indicatorType, warmupParams, barsData, !localOnly && !context?.isWarmingUp);
         }
         if (
           !state ||
-          !isIndicatorStateCompatible(state, indicatorType, processedParams)
+          !isIndicatorStateCompatible(state, indicatorType, compatibilityParams)
         ) {
           if (localOnly) throw new Error("Incompatible local indicator state");
           return this.executeAsync(node, input, context, processedParams);

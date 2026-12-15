@@ -103,7 +103,7 @@ export class IndicatorsExecutor implements INodeExecutor {
 
     const indicatorType = this.indicatorType(node);
     const localOnly = context?.indicatorStateManager?.localOnly === true;
-    if (localOnly && indicatorType !== "ema" && indicatorType !== "rollingwindow") {
+    if (localOnly && !["ema", "sma", "rsi", "atr", "rollingwindow"].includes(indicatorType)) {
       throw new Error("Unsupported local indicator");
     }
     if (indicatorType === "initializeindicators") {
@@ -176,7 +176,8 @@ export class IndicatorsExecutor implements INodeExecutor {
           this.validateDirectCandles(barsData, indicatorType, processedParams);
           // Protected warmup consists of ordered candles from the admitted source.
           const periodKey = params.window === undefined ? "period" : "window";
-          const warmupParams = localOnly ? { [periodKey]: Number(params[periodKey]) } : params;
+          const warmupParams = localOnly ? { [periodKey]: Number(params[periodKey]),
+            ...(indicatorType === "atr" && params.smoothing !== undefined && { smoothing: params.smoothing }) } : params;
           state = stateManager.warmUpSync(key, indicatorType, warmupParams, barsData, !localOnly && !context?.isWarmingUp);
         }
         if (

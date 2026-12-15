@@ -18,14 +18,14 @@ import type { Checkpoint, EventClaim, SourceBinding } from "./eventLedger";
 import { readProtectedEnvelope, readProtectedJson } from "./protectedJson";
 import { encodeRecord } from "./redis/recordBytes";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
-import { isOutcomeBootstrapCheckpoint, OUTCOME_FULL_LIMIT, outcomeGraphDigest, readStatefulOutcomeCheckpoint } from "./redis/outcomeLedger";
+import { isOutcomeBootstrapCheckpoint, OUTCOME_CHECKPOINT_LIMIT, OUTCOME_FULL_LIMIT, outcomeGraphDigest, readStatefulOutcomeCheckpoint } from "./redis/outcomeLedger";
 import { buildExecutionScopedKey } from "../utils/executionKey";
 import { parseTimeframe } from "../utils/timeframe";
 import { resolveNodeIdentity } from "../utils/referenceResolution";
 import { FIELD_VALUE_MODES_KEY } from "../utils/fieldValueModes";
 import { normalizeCandle } from "../marketData/normalizeCandles";
-import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_LIMIT, PROTECTED_WORKFLOW_NODE_LIMIT, readProtectedStateSections,
-  type ProtectedCandle, type ProtectedStateSection } from "./protectedOutcomeState";
+import { isProtectedCandle, PROTECTED_EMA_PERIOD_LIMIT, PROTECTED_WINDOW_LIMIT, PROTECTED_WORKFLOW_NODE_LIMIT, protectedStateVersion, readProtectedStateSections,
+  type ExpandedIndicator, type ProtectedCandle, type ProtectedStateSection } from "./protectedOutcomeState";
 
 export type OutcomeGraph = Readonly<{ nodes: WorkflowNode[]; edges: WorkflowEdge[]; nodeClusters: unknown[] }>;
 
@@ -36,6 +36,7 @@ const IF_OPERATORS = new Set(["===", "!==", ">", ">=", "<", "<=", "exists", "not
   "is_empty", "is_not_empty", "isNull", "is_not_null"]);
 type StateNode = { nodeId: string; symbol: string; timeframe: string } & (
   | { kind: "ema"; period: number; periodKey: "period" | "window"; fromWindow: boolean }
+  | { kind: "indicator"; indicator: ExpandedIndicator; period: number; periodKey: "period" | "window"; fromWindow: boolean; smoothing?: "wilders" | "simple" }
   | { kind: "window"; size: number }
   | { kind: "consolidator"; key: string; consolidator: TimeBarConsolidator });
 
@@ -66,6 +67,19 @@ function stateNode(node: WorkflowNode): StateNode | null {
       const period = boundedInteger(values[periodKey], PROTECTED_EMA_PERIOD_LIMIT);
       if (!binding || period === null) return null;
       return { ...binding, nodeId, kind: "ema", period, periodKey, fromWindow: WINDOW_CANDLE.test(values.candle_data) };
+    }
+    const indicator = node.name === "SMA" ? "sma" : node.name === "RSI" ? "rsi" : node.name === "ATR" ? "atr" : null;
+    if (indicator && (hasExactFields(values, [...common, periodKey]) ||
+        (indicator === "atr" && hasExactFields(values, [...common, "period", "smoothing"]) &&
+          (values.smoothing === "wilders" || values.smoothing === "simple"))) &&
+        (indicator !== "atr" || periodKey === "period") && typeof values.candle_data === "string" &&
+        (SOURCE_CANDLE.test(values.candle_data) || WINDOW_CANDLE.test(values.candle_data))) {
+      const binding = series(values.symbol, values.timeframe);
+      const period = boundedInteger(values[periodKey], PROTECTED_EMA_PERIOD_LIMIT);
+      if (!binding || period === null) return null;
+      const smoothing = values.smoothing === "wilders" || values.smoothing === "simple" ? values.smoothing : undefined;
+      return { ...binding, nodeId, kind: "indicator", indicator, period, periodKey,
+        fromWindow: WINDOW_CANDLE.test(values.candle_data), ...(smoothing && { smoothing }) };
     }
     if (node.name === "RollingWindow" && hasExactFields(values, [...common, "operation", "size"]) &&
         values.operation === "set" && typeof values.candle_data === "string" && SOURCE_CANDLE.test(values.candle_data)) {
@@ -142,7 +156,11 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     if (classifyTrigger(node)) return null;
     const state = stateNode(node);
     if (state) {
-      if (stateNodes.some(other => other.kind === state.kind || other.symbol !== state.symbol || other.timeframe !== state.timeframe)) return null;
+      // Indicator keys contain the canonical node ID. Windows share a series key and
+      // consolidators share a configuration key; do not create two writers of either key.
+      if (stateNodes.some(other => other.symbol !== state.symbol || other.timeframe !== state.timeframe ||
+          (other.kind === "window" && state.kind === "window") ||
+          (other.kind === "consolidator" && state.kind === "consolidator" && other.key === state.key))) return null;
       stateNodes.push(state);
       continue;
     }
@@ -170,6 +188,13 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
         (edge.targetHandle != null && edge.targetHandle !== "" && edge.targetHandle !== "input")) return null;
     edgeIds.add(edge.id);
   }
+  // Keep the existing root/record reserve. Bound aggregate typed state before admitting
+  // any graph; numeric arrays can grow to their configured capacity. 26 bytes covers a
+  // finite JSON number and comma; 2 KiB per owner includes metadata and its bounded ID.
+  const stateBudget = 2048 + stateNodes.reduce((bytes, state) => bytes + 2048 +
+    (state.kind === "window" ? state.size * 256 :
+      state.kind === "indicator" && (state.indicator === "sma" || state.smoothing === "simple") ? state.period * 26 : 0), 0);
+  if (stateBudget > OUTCOME_CHECKPOINT_LIMIT) return null;
   const plan = WorkflowPlan.compile(graph.nodes, graph.edges, "live");
   if (plan.graph.topoSort().length !== graph.nodes.length) return null;
   for (const node of graph.nodes) {
@@ -184,7 +209,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
   }
   for (const state of stateNodes) {
     const [edge, extra] = plan.graph.getIncomingEdges(state.nodeId);
-    const windowInput = state.kind === "ema" && state.fromWindow;
+    const windowInput = (state.kind === "ema" || state.kind === "indicator") && state.fromWindow;
     const requiredParent = windowInput ? stateNodes.find(node => node.kind === "window")?.nodeId : trigger.id;
     if (!requiredParent || extra || edge?.source !== requiredParent ||
         !(plan.nodeExecutorMap.get(state.nodeId) instanceof (state.kind === "consolidator" ? ConsolidatorExecutor : IndicatorsExecutor))) return null;
@@ -209,6 +234,9 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
     const section = contents.sections[index];
     if (section.nodeId !== node.nodeId || section.kind !== node.kind ||
         (section.kind === "ema" && node.kind === "ema" && section.state.params[node.periodKey] !== node.period) ||
+        (section.kind === "indicator" && node.kind === "indicator" &&
+          (section.state.indicator !== node.indicator || section.state.params[node.periodKey] !== node.period ||
+            section.state.params.smoothing !== node.smoothing)) ||
         (section.kind === "window" && node.kind === "window" && section.size !== node.size) ||
         (section.kind === "consolidator" && node.kind === "consolidator" && !node.consolidator.matchesWorkingBucket(section.state))) return null;
   }
@@ -261,7 +289,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
   const nodeExecutorMap = new Map(workflow.plan.nodeExecutorMap);
   const stateKey = (node: StateNode) => {
     if (node.kind === "consolidator") return node.key;
-    if (node.kind === "ema") return buildIndicatorKey(tenantId, workflowId, reportingActivationId, node.symbol, node.timeframe, node.nodeId);
+    if (node.kind === "ema" || node.kind === "indicator") return buildIndicatorKey(tenantId, workflowId, reportingActivationId, node.symbol, node.timeframe, node.nodeId);
     return buildExecutionScopedKey({ userId: tenantId, workflowId, executionId: reportingActivationId,
       scope: "rolling_window", parts: [node.symbol, node.timeframe] });
   };
@@ -275,7 +303,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
   try {
     for (const [index, section] of sections.entries()) {
       const key = stateKey(workflow.stateNodes[index]);
-      if (section.kind === "ema") indicatorStateManager.restoreLocalState(key, section.state);
+      if (section.kind === "ema" || section.kind === "indicator") indicatorStateManager.restoreLocalState(key, section.state);
       else if (section.kind === "consolidator") dataContext.setData(key, section.state);
       else {
         const window = new RollingWindow<ProtectedCandle>(section.size);
@@ -299,7 +327,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     for (const node of workflow.stateNodes) {
       if (historyResult.nodeResults?.[node.nodeId]?.status !== "success") return null;
       const key = stateKey(node);
-      if (node.kind === "ema") {
+      if (node.kind === "ema" || node.kind === "indicator") {
         const state = states.get(key);
         if (!state) return null;
         candidate.push({ nodeId: node.nodeId, kind: node.kind, state });
@@ -316,7 +344,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     }
     if (states.size !== capturedIndicators) return null;
     // Snapshot the candidate before disposing the working stores. Canonical JSON drops optional undefined fields.
-    const captured = candidate.length ? readProtectedStateSections(readProtectedJson(encodeRecord(candidate))?.value) : undefined;
+    const captured = candidate.length ? readProtectedStateSections(readProtectedJson(encodeRecord(candidate))?.value, protectedStateVersion(candidate)) : undefined;
     if (captured === null) return null;
     return { result: historyResult, graph: workflow.graph,
       variableRevision, restore: run.stageLiveVariables(), sections: captured };

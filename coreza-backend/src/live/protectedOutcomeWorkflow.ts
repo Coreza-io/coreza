@@ -6,11 +6,12 @@ import { IndicatorStateManager, buildIndicatorKey } from "../engine/indicatorSta
 import { RollingWindow } from "../engine/RollingWindow";
 import { buildConsolidatorStateKey } from "../engine/consolidation/consolidatorShared";
 import { TimeBarConsolidator } from "../engine/consolidation/TimeBarConsolidator";
+import { RSI_ALGORITHM } from "../nodes/logic/indicators";
 import { isTypedEditFieldRow } from "../nodes/logic/typedEditFieldRow";
 import { VARIABLE_LIMITS } from "../variables/contract";
 import { GraphRuntime } from "../engine/graphRuntime";
 import { WorkflowPlan } from "../engine/workflowPlan";
-import { resultSuccess } from "../contracts/nodeResult";
+import { resultSuccess, serializeNodeResult, type NodeResult } from "../contracts/nodeResult";
 import { ControlFlowExecutor } from "../nodes/executors/ControlFlowExecutor";
 import { IndicatorsExecutor } from "../nodes/executors/IndicatorsExecutor";
 import { ConsolidatorExecutor } from "../nodes/executors/ConsolidatorExecutor";
@@ -18,7 +19,7 @@ import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { classifyTrigger } from "../workflow/triggerClassifier";
 import { hasExactFields, isBoundedIdentityString } from "./eventIdentity";
 import type { Checkpoint, EventClaim, SourceBinding } from "./eventLedger";
-import { readProtectedEnvelope, readProtectedJson } from "./protectedJson";
+import { readProtectedEnvelope, readProtectedJson, resolveJsonLimits, type JsonObject, type JsonValue } from "./protectedJson";
 import { encodeRecord } from "./redis/recordBytes";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
 import { isOutcomeBootstrapCheckpoint, OUTCOME_CHECKPOINT_LIMIT, OUTCOME_FULL_LIMIT, OUTCOME_INVOCATION_LIMIT, outcomeGraphDigest, readStatefulOutcomeCheckpoint } from "./redis/outcomeLedger";
@@ -248,7 +249,7 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
     if (state.kind === "windowGet") {
       // One canonical writer for each shared window; use a real dependency so
       // readers see its current event update, not an arbitrary scheduling order.
-      if (parent?.kind !== "window" || !sameSeries(parent, state)) return null;
+      if (!parent || (parent.kind !== "window" && parent.kind !== "windowGet") || !sameSeries(parent, state)) return null;
       if (optionalStateIds.has(parent.nodeId)) optionalStateIds.add(state.nodeId);
     } else if ((state.kind === "ema" || state.kind === "indicator") && state.fromWindow) {
       if (!parent || (parent.kind !== "window" && parent.kind !== "windowGet") || !sameSeries(parent, state)) return null;
@@ -288,6 +289,10 @@ export function prepareOutcomeWorkflow(graph: OutcomeGraph) {
 
 export type ProtectedOutcomeWorkflow = NonNullable<ReturnType<typeof prepareOutcomeWorkflow>>;
 
+function windowBarTime(bar: ProtectedWindowBar): number {
+  return "time" in bar ? bar.time : Date.parse(bar.timestamp);
+}
+
 export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, checkpoint: Checkpoint, source: SourceBinding) {
   const contents = readStatefulOutcomeCheckpoint(checkpoint, source, workflow.digest);
   if (checkpoint.appliedThrough === null) return isOutcomeBootstrapCheckpoint(checkpoint) ? [] : null;
@@ -303,52 +308,95 @@ export function outcomeWorkflowPredecessor(workflow: ProtectedOutcomeWorkflow, c
     if (section.kind !== node.kind ||
         (section.kind === "ema" && node.kind === "ema" && section.state.params[node.periodKey] !== node.period) ||
         (section.kind === "indicator" && node.kind === "indicator" &&
-          (section.state.indicator !== node.indicator || !isDeepStrictEqual(section.state.params, node.params))) ||
+          (section.state.indicator !== node.indicator || !isDeepStrictEqual(section.state.params, node.params) ||
+            (node.indicator === "rsi" && section.state.internalState.algorithm !== RSI_ALGORITHM))) ||
         (section.kind === "window" && node.kind === "window" && (section.size !== node.size ||
-          section.bars.some(bar => node.fromConsolidator ? !("timestamp" in bar) : !("time" in bar)))) ||
+          section.bars.some((bar, index) =>
+            (node.fromConsolidator ? !("timestamp" in bar) : !("time" in bar)) ||
+            (index > 0 && windowBarTime(bar) <= windowBarTime(section.bars[index - 1]))))) ||
         (section.kind === "consolidator" && node.kind === "consolidator" && !node.consolidator.matchesWorkingBucket(section.state))) return null;
   }
   return contents.sections;
+}
+
+function jsonNodes(value: JsonValue): number {
+  return value !== null && typeof value === "object"
+    ? 1 + Object.values(value).reduce((sum: number, child: JsonValue) => sum + jsonNodes(child), 0)
+    : 1;
+}
+
+function outcomeResultBudget(workflow: ProtectedOutcomeWorkflow, data: JsonObject) {
+  const limits = resolveJsonLimits({ maxBytes: OUTCOME_FULL_LIMIT });
+  // Embed the trigger at its actual FULL depth and keep room for the outcome
+  // envelope, graph metadata, diagnostics, execution order and timing maps.
+  const historyInput = { ...workflow.graph, result: { nodeResults: { [workflow.triggerId]: resultSuccess(data) } } };
+  const base = readProtectedJson(encodeRecord(historyInput), limits);
+  if (!base) return null;
+  const maxIdBytes = Math.max(...workflow.graph.nodes.map(node => Buffer.byteLength(JSON.stringify(node.id))));
+  const bytes = limits.maxBytes - base.bytes.length - 4096 -
+    OUTCOME_INVOCATION_LIMIT * (maxIdBytes + 32) - workflow.graph.nodes.length * (2 * maxIdBytes + 256);
+  const nodes = limits.maxNodes - jsonNodes(base.value) - 128 - OUTCOME_INVOCATION_LIMIT - workflow.graph.nodes.length * 8;
+  return bytes > 0 && nodes > 0 ? { bytes, nodes, depth: limits.maxDepth - 3 } : null;
+}
+
+function checkOutcomeResults(budget: NonNullable<ReturnType<typeof outcomeResultBudget>>) {
+  const sizes = new Map<string, { bytes: number; nodes: number }>();
+  let bytes = 0;
+  let nodes = 0;
+  let overflow = false;
+  const fail = () => {
+    overflow = true;
+    throw new Error("Workflow event result limit exceeded");
+  };
+  return {
+    overflowed: () => overflow,
+    check(nodeId: string, result: NodeResult) {
+      if (overflow) return fail();
+      const publicResult = serializeNodeResult(result);
+      if (result.status !== publicResult.status) return fail();
+      const prior = sizes.get(nodeId);
+      const availableBytes = budget.bytes - bytes + (prior?.bytes ?? 0);
+      const availableNodes = budget.nodes - nodes + (prior?.nodes ?? 0);
+      const encoded = encodeRecord(publicResult);
+      const entryBytes = encoded.length + Buffer.byteLength(JSON.stringify(nodeId)) + 2;
+      if (entryBytes > availableBytes || availableNodes < 1) return fail();
+      const valid = readProtectedJson(encoded, { maxBytes: availableBytes, maxNodes: availableNodes, maxDepth: budget.depth });
+      if (!valid) return fail();
+      const entryNodes = jsonNodes(valid.value);
+      sizes.set(nodeId, { bytes: entryBytes, nodes: entryNodes });
+      bytes += entryBytes - (prior?.bytes ?? 0);
+      nodes += entryNodes - (prior?.nodes ?? 0);
+    },
+  };
 }
 
 export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow, raw: Buffer): boolean {
   const input = readProtectedEnvelope(raw);
   if (input.kind !== "valid") return false;
   const data = input.envelope.payload.data;
-  // The trigger result is embedded deeper in FULL than in the source envelope.
-  const historyInput = { ...workflow.graph, result: { nodeResults: { [workflow.triggerId]: resultSuccess(data) } } };
-  const baseBytes = encodeRecord(historyInput);
-  if (!readProtectedJson(baseBytes, { maxBytes: OUTCOME_FULL_LIMIT })) return false;
-  {
-    // Expanded profiles reserve the known worst-case window outputs (including
-    // each separate reader), scalar Edit Fields copies, and result bookkeeping.
-    let bytes = baseBytes.length + 4096;
-    // The protected JSON parser also bounds values, independent of encoded bytes.
-    const jsonNodes = (value: unknown): number => value !== null && typeof value === "object" ?
-      1 + Object.values(value).reduce((sum: number, child: unknown) => sum + jsonNodes(child), 0) : 1;
-    let nodes = jsonNodes(historyInput) + 128;
-    for (const node of workflow.graph.nodes) {
-      if (node.id === workflow.triggerId) continue;
-      bytes += 2048 + 6 * Buffer.byteLength(JSON.stringify(node.id));
-      nodes += 128;
-      const state = workflow.stateNodes.find(owner => owner.nodeId === node.id);
-      if (state?.kind === "window" || state?.kind === "windowGet") {
-        const writer = state.kind === "window" ? state : workflow.stateOwners.find(owner => owner.kind === "window" && sameSeries(owner, state));
-        if (writer?.kind !== "window") return false;
-        bytes += (writer.size + 1) * 384;
-        nodes += (writer.size + 1) * 10;
-      }
-      if (node.name === "Edit Fields") for (const row of node.values?.fields ?? []) {
-        if (row.dataType === "string") bytes += row.valueMode === "fixed" ?
-          Buffer.byteLength(JSON.stringify(row.value)) : Math.max(raw.length, VARIABLE_LIMITS.valueBytes);
-        if (typeof row.value === "string" && row.valueMode === "expression" && row.value.includes("$vars.")) bytes += VARIABLE_LIMITS.valueBytes;
-      }
+  const budget = outcomeResultBudget(workflow, data);
+  if (!budget) return false;
+  let knownBytes = 0;
+  let knownNodes = 0;
+  for (const node of workflow.graph.nodes) {
+    if (node.id === workflow.triggerId) continue;
+    knownBytes += 2048 + Buffer.byteLength(JSON.stringify(node.id));
+    knownNodes += 128;
+    const state = workflow.stateNodes.find(owner => owner.nodeId === node.id);
+    if (state?.kind === "window" || state?.kind === "windowGet") {
+      const writer = state.kind === "window" ? state : workflow.stateOwners.find(owner => owner.kind === "window" && sameSeries(owner, state));
+      if (writer?.kind !== "window") return false;
+      // A result includes the window and an additional copy of latest.
+      knownBytes += (writer.size + 1) * 384;
+      knownNodes += (writer.size + 1) * 10;
     }
-    // Reserve the event-wide invocation budget, not a precomputed Loop order.
-    bytes += OUTCOME_INVOCATION_LIMIT * (Math.max(...workflow.graph.nodes.map(node => Buffer.byteLength(JSON.stringify(node.id)))) + 32);
-    nodes += OUTCOME_INVOCATION_LIMIT;
-    if (bytes > OUTCOME_FULL_LIMIT || nodes > 20_000) return false;
+    if (node.name === "Edit Fields") for (const row of node.values?.fields ?? []) {
+      if (row.dataType === "string") knownBytes += row.valueMode === "fixed" ?
+        Buffer.byteLength(JSON.stringify(row.value) ?? "") : Math.max(raw.length, VARIABLE_LIMITS.valueBytes);
+      if (typeof row.value === "string" && row.valueMode === "expression" && row.value.includes("$vars.")) knownBytes += VARIABLE_LIMITS.valueBytes;
+    }
   }
+  if (knownBytes > budget.bytes || knownNodes > budget.nodes) return false;
   const seriesBinding = workflow.sourceSeries;
   if (!seriesBinding) return workflow.stateNodes.length === 0;
   if ("input" in data || "output" in data) return false;
@@ -380,6 +428,10 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
   if (signal.aborted || performance.now() >= deadline || claim.input.kind !== "inline") return null;
   const input = readProtectedEnvelope(Buffer.from(claim.input.base64, "base64"));
   if (input.kind !== "valid") return null;
+  const data = input.envelope.payload.data;
+  const budget = outcomeResultBudget(workflow, data);
+  if (!budget) return null;
+  const results = checkOutcomeResults(budget);
   const sections = outcomeWorkflowPredecessor(workflow, claim.predecessor, claim.delivery.source);
   if (!sections) return null;
   const { tenantId, workflowId, reportingActivationId } = claim.delivery.source.provenance.activation;
@@ -398,7 +450,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
   const run = workflow.plan.createRun({ executionId: claim.identity.runId, workflowId, userId: tenantId,
     executionMode: "live", reportingExecutionId: reportingActivationId, abortSignal: signal, flushPolicy: "never",
     ...(workflow.hasLoop && { mode: "fail-fast" as const }),
-    isolated: { dataContext, indicatorStateManager, nodeExecutorMap, maxInvocations: OUTCOME_INVOCATION_LIMIT, maxResultBytes: OUTCOME_FULL_LIMIT },
+    isolated: { dataContext, indicatorStateManager, nodeExecutorMap, maxInvocations: OUTCOME_INVOCATION_LIMIT, checkNodeResult: results.check },
     allowedExecutableNodeIds: workflow.graph.nodes.filter(node => node.id !== workflow.triggerId).map(node => node.id) });
   try {
     const priorSections = new Map(sections.map(section => [section.nodeId, encodeRecord(section)]));
@@ -415,12 +467,11 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     }
     restore?.(run);
     if ((run.variableRevision ?? "0") !== claim.predecessor.variableRevision || signal.aborted) return null;
-    const data = input.envelope.payload.data;
     run.setRunId(claim.identity.runId);
     const triggerResult = resultSuccess(data);
     run.preloadResults({ [workflow.triggerId]: triggerResult });
     const result = await run.executeFromEntries({ data }, workflow.downstream);
-    if (signal.aborted || performance.now() >= deadline || (workflow.stateNodes.length && !result.success)) return null;
+    if (results.overflowed() || signal.aborted || performance.now() >= deadline || (workflow.stateNodes.length && !result.success)) return null;
     if (workflow.hasLoop && (!result.success || workflow.graph.nodes.some(node => node.name === "Loop" &&
         result.executionOrder?.includes(node.id) && result.nodeResults?.[node.id]?.control?.loopCompleted !== true))) return null;
     // Only actual durable owners are subject to single-update validation.
@@ -432,7 +483,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     const states = indicatorStateManager.captureLocalStates();
     const candidate: ProtectedStateSection[] = [];
     let capturedIndicators = 0;
-    for (const node of workflow.stateOwners) {
+    for (const [index, node] of workflow.stateOwners.entries()) {
       const status = historyResult.nodeResults?.[node.nodeId]?.status;
       const skipped = status === undefined && workflow.optionalStateIds.has(node.nodeId) &&
         historyResult.nodeOutcomes?.[node.nodeId] === "skipped";
@@ -449,7 +500,12 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
         const window: unknown = dataContext.getDataByKey(key);
         if (window !== undefined) {
           if (!(window instanceof RollingWindow) || window.size !== node.size) return null;
-          section = { nodeId: node.nodeId, kind: node.kind, size: window.size, bars: window.values() };
+          const bars = window.values();
+          const before = sections[index];
+          if (before?.kind === "window" && (bars.length === 0 ||
+              (windowBarTime(bars[bars.length - 1]) <= windowBarTime(before.bars[before.bars.length - 1]) &&
+                !isDeepStrictEqual(bars, before.bars)))) return null;
+          section = { nodeId: node.nodeId, kind: node.kind, size: window.size, bars };
         }
       } else {
         const state: Extract<ProtectedStateSection, { kind: "consolidator" }>["state"] | undefined = dataContext.getDataByKey(key);
@@ -475,7 +531,8 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     }
     if (states.size !== capturedIndicators) return null;
     // Snapshot the candidate before disposing the working stores. Canonical JSON drops optional undefined fields.
-    const captured = candidate.length ? readProtectedStateSections(readProtectedJson(encodeRecord(candidate))?.value, workflow.statefulVersion) : undefined;
+    const captured = candidate.length ? readProtectedStateSections(
+      readProtectedJson(encodeRecord(candidate), { maxBytes: OUTCOME_CHECKPOINT_LIMIT })?.value, workflow.statefulVersion) : undefined;
     if (captured === null) return null;
     return { result: historyResult, graph: workflow.graph,
       variableRevision, restore: run.stageLiveVariables(), sections: captured, statefulVersion: workflow.statefulVersion };

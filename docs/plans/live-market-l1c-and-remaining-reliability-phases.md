@@ -777,4 +777,4 @@ A6/qualification: static inspection of source paths, role gates, shared codecs, 
 
 ### F3 protected stateful execution follow-up
 
-The [F3 implementation record](live-market-l1c-f3-stateful-workflow-execution.md) covers isolated EMA, RollingWindow and Consolidator execution, v3 checkpoint continuity, and bounded acyclic routing. Sequential Loop and shared Store/`$state` remain gated. Qualification and normal live/paper readiness remain open.
+The F3 implementation record covers bounded isolated indicator, RollingWindow and Consolidator execution, v3/v4 checkpoint continuity, sequential RAM-only Loop feedback, and the final review fixes for shared calculations and aggregate result limits. Provider-backed historical enrollment, qualified Store/`$state`, broader stateful profiles and F1/F2/F3 qualification remain open. [F3 final review follow-up](live-market-l1c-f3-stateful-workflow-execution.md#f1f2f3-final-review-follow-up)

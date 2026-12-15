@@ -1,4 +1,4 @@
-import { readNodeResult, isFailedResult, NodeResultError, resultFailure, stringifyNodeResult, type ResultMeta } from "../contracts/nodeResult";
+import { readNodeResult, isFailedResult, NodeResultError, resultFailure, type ResultMeta } from "../contracts/nodeResult";
 import { createHash } from "crypto";
 import { isPersistentVariableEdit, type VariableValue } from "../variables/contract";
 import { canContinueNodeError, continuedNodeError } from "../nodes/errorContinuation";
@@ -36,7 +36,7 @@ export type RuntimeOptions = {
   nodeExecutorMap?: ReadonlyMap<string, INodeExecutor>;
   isolatedParameters?: boolean;
   maxInvocations?: number;
-  maxResultBytes?: number;
+  checkNodeResult?: (nodeId: string, result: NodeResult) => void;
   dataContext: DataContext;
   indicatorStateManager: IndicatorStateManager;
   allowedExecutableNodeIds?: readonly string[];
@@ -254,8 +254,6 @@ export abstract class BaseExecutionRuntime {
       this.recordOwnedResults(result);
       throw new NodeResultError(result);
     }
-    if (this.options.maxResultBytes !== undefined && Buffer.byteLength(stringifyNodeResult(result)) > this.options.maxResultBytes)
-      throw new Error("Workflow event result limit exceeded");
     return result;
   }
 
@@ -265,6 +263,7 @@ export abstract class BaseExecutionRuntime {
     const order = result.control?.ownedExecutionOrder ?? Object.keys(owned);
     for (const nodeId of order) {
       if (nodeId === ownerId || owned[nodeId] == null) continue;
+      this.options.checkNodeResult?.(nodeId, owned[nodeId]);
       this.store.setNodeResult(nodeId, owned[nodeId]);
       if (!this.executionOrder.includes(nodeId)) this.executionOrder.push(nodeId);
     }
@@ -330,6 +329,7 @@ export abstract class BaseExecutionRuntime {
     const result = continuation ? readNodeResult(continuation)
       : error instanceof NodeResultError ? error.result : resultFailure(errorMessage);
     const recorded = withVariableInputs(result, variableInputs);
+    this.options.checkNodeResult?.(nodeId, recorded);
     this.store.setNodeResult(nodeId, recorded);
     this.nodeResultObserver?.(nodeId, recorded, startedAt === undefined ? 0 : performance.now() - startedAt);
     if (continuation) {
@@ -430,8 +430,10 @@ export abstract class BaseExecutionRuntime {
     prev.count += 1;
     this.nodeTiming.set(node.id, prev);
 
+    const recorded = withVariableInputs(result, variableInputs);
+    this.options.checkNodeResult?.(node.id, recorded);
     this.executionOrder.push(node.id);
-    this.store.setNodeResult(node.id, withVariableInputs(result, variableInputs));
+    this.store.setNodeResult(node.id, recorded);
 
     this.recordOwnedResults(result, node.id);
     if (result.control?.suppressRouting) return;
@@ -640,8 +642,9 @@ export class BacktestExecutionRuntime extends BaseExecutionRuntime {
       this.nodeTiming.set(node.id, prev);
     }
 
-    this.executionOrder.push(node.id);
     const recorded = withVariableInputs(result, variableInputs);
+    this.options.checkNodeResult?.(node.id, recorded);
+    this.executionOrder.push(node.id);
     this.store.setNodeResult(node.id, recorded);
     this.nodeResultObserver?.(node.id, recorded, elapsed);
 

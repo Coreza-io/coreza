@@ -15,6 +15,8 @@ export { buildIndicatorKey } from "../utils/executionKey";
 import {
   IndicatorService,
   IncrementalUpdater,
+  normalizeIndicatorTimestamp,
+  RSI_ALGORITHM,
 } from "../nodes/logic/indicators";
 
 export interface IndicatorState {
@@ -32,13 +34,12 @@ export interface IndicatorState {
   lastWarmupTs?: number | null;
 }
 
-export function normalizeIndicatorTimestamp(value: unknown): number | null {
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value !== "string" || value.trim() === "") return null;
-  const numeric = Number(value);
-  if (Number.isFinite(numeric)) return numeric;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
+export { normalizeIndicatorTimestamp };
+
+function validateCachedRsi(state: IndicatorState): void {
+  if (normalizeIndicatorType(state.indicator) === "rsi" && state.internalState?.algorithm !== RSI_ALGORITHM) {
+    throw new Error("RSI state requires a fresh historical warmup");
+  }
 }
 
 export function normalizeIndicatorType(value: string): string {
@@ -213,6 +214,7 @@ export class IndicatorStateManager {
 
   async getState(key: string): Promise<IndicatorState | null> {
     const fromL1 = this.l1Cache.get(key);
+    if (fromL1) validateCachedRsi(fromL1);
     if (fromL1 || this.localOnly) return fromL1 ?? null;
     const pending = this.redisReads.get(key);
     if (pending) return pending;
@@ -226,6 +228,11 @@ export class IndicatorStateManager {
       if (!raw || this.redisReads.get(key) !== read) return null;
       const state = JSON.parse(raw) as IndicatorState;
       if (state.version !== STATE_VERSION) return null;
+      validateCachedRsi(state);
+      if (normalizeIndicatorType(state.indicator) === "ichimoku") {
+        state.requiredWarmupBars = requiredWarmupBars(state.indicator, state.params);
+        state.isReady = state.observedBars >= state.requiredWarmupBars;
+      }
       this.l1Cache.set(key, state);
       return state;
     });
@@ -239,7 +246,9 @@ export class IndicatorStateManager {
 
   getStateSync(key: string): IndicatorState | null {
     const state = this.l1Cache.get(key);
-    return state?.version === STATE_VERSION ? state : null;
+    if (state?.version !== STATE_VERSION) return null;
+    validateCachedRsi(state);
+    return state;
   }
 
   /** Reports the captured generation at its Redis confirmation boundary. */
@@ -452,14 +461,7 @@ export class IndicatorStateManager {
       internalState: warmup.internalState,
       observedBars: warmup.acceptedCount ?? bars.length,
       requiredWarmupBars: minimumBars,
-      lastWarmupTs:
-        bars.length > 0
-          ? normalizeIndicatorTimestamp(
-              bars[bars.length - 1]?.time ??
-                bars[bars.length - 1]?.t ??
-                bars[bars.length - 1]?.timestamp,
-            )
-          : null,
+      lastWarmupTs: normalizeIndicatorTimestamp(warmup.lastBarTime),
     };
 
     return state;

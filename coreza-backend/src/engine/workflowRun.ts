@@ -7,6 +7,7 @@ import {
   BacktestExecutionRuntime,
   BaseExecutionRuntime,
   StandardExecutionRuntime,
+  type RuntimeOptions,
 } from "./executionRuntime";
 import { IndicatorStateManager } from "./indicatorStateManager";
 import { NodeStoreV2 } from "./nodeStoreV2";
@@ -43,7 +44,7 @@ export interface WorkflowRunOptions {
     indicatorStateManager: IndicatorStateManager;
     nodeExecutorMap: ReadonlyMap<string, INodeExecutor>;
     maxInvocations: number;
-    maxResultBytes?: number;
+    checkNodeResult?: RuntimeOptions["checkNodeResult"];
   };
 }
 
@@ -176,7 +177,7 @@ export class WorkflowRun {
       nodeExecutorMap: this.options.isolated?.nodeExecutorMap ?? this.plan.nodeExecutorMap,
       isolatedParameters: !!this.options.isolated,
       maxInvocations: this.options.isolated?.maxInvocations,
-      maxResultBytes: this.options.isolated?.maxResultBytes,
+      checkNodeResult: this.options.isolated?.checkNodeResult,
       dataContext: this.dataContext,
       indicatorStateManager: this.indicatorStateManager,
       allowedExecutableNodeIds: this.options.allowedExecutableNodeIds,

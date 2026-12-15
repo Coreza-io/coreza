@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { localIndicatorType, readLocalIndicatorParams, type LocalIndicator } from "../engine/localIndicatorConfig";
 import type { ConsolidatedBar, ConsolidatorState } from "../engine/consolidation/TimeBarConsolidator";
 import { STATE_VERSION, requiredWarmupBars, type IndicatorState } from "../engine/indicatorStateManager";
+import { RSI_ALGORITHM } from "../nodes/logic/indicators";
 import { hasExactFields, isBoundedIdentityString } from "./eventIdentity";
 
 export const PROTECTED_WINDOW_LIMIT = 32;
@@ -131,9 +132,13 @@ function expandedInternal(indicator: ExpandedIndicator, params: Record<string, n
     }
     case "rsi": {
       keys = ["period", "avgGain", "avgLoss", "prevClose", "count"];
+      const currentAlgorithm = hasExactFields(internal, [...keys, "algorithm"]) && internal.algorithm === RSI_ALGORITHM;
+      if (currentAlgorithm) keys = [...keys, "algorithm"];
       if (!hasExactFields(internal, keys) || internal.period !== period || internal.count !== n - 1 ||
           !finite(internal.prevClose) || !finite(internal.avgGain) || internal.avgGain < 0 ||
-          !finite(internal.avgLoss) || internal.avgLoss < 0) return null;
+          !finite(internal.avgLoss) || internal.avgLoss < 0 ||
+          (currentAlgorithm && ((n === 1 && (internal.avgGain !== 0 || internal.avgLoss !== 0)) ||
+            (n <= period + 1 && value.previousValue !== 0)))) return null;
       const rs = internal.avgLoss === 0 ? Infinity : internal.avgGain / internal.avgLoss;
       if (value.currentValue !== (value.isReady ? 100 - 100 / (1 + rs) : 0)) return null;
       break;
@@ -396,7 +401,8 @@ export function validProtectedSuccessor(prior: readonly ProtectedStateSection[] 
     if ((section.kind === "ema" || section.kind === "indicator") &&
         (before.kind === "ema" || before.kind === "indicator")) {
       const a = before.state, b = section.state;
-      if (a.indicator !== b.indicator || !isDeepStrictEqual(a.params, b.params)) return false;
+      if (a.indicator !== b.indicator || !isDeepStrictEqual(a.params, b.params) ||
+          (a.indicator === "rsi" && a.internalState.algorithm !== b.internalState.algorithm)) return false;
       if (b.observedBars === a.observedBars) return isDeepStrictEqual(a, b);
       return b.observedBars === a.observedBars + 1 && Number(b.lastBarTime) > Number(a.lastBarTime) &&
         isDeepStrictEqual(b.previousValue, a.currentValue);

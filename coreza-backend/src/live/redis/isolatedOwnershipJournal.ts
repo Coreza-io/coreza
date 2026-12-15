@@ -269,6 +269,7 @@ export async function enrollIsolatedOwnershipJournal(directory: string, manifest
 
 export class IsolatedOwnershipJournal {
   private readonly observed = new Map<string, Exclude<JournalState, { kind: "fresh" }>>();
+  private readonly observedHeads = new Map<string, number>();
 
   private constructor(private readonly directory: string, private readonly bytes: Buffer,
     private readonly scopes: Map<string, RegisteredScope>, readonly identity: string,
@@ -343,6 +344,7 @@ export class IsolatedOwnershipJournal {
     return {
       attempt: join(this.directory, name + ".attempt"),
       confirmed: join(this.directory, name + ".confirmed"),
+      released: join(this.directory, name + ".released"),
     };
   }
 
@@ -426,7 +428,7 @@ export class IsolatedOwnershipJournal {
         scope.admission.profile !== "continuous_v1") throw new Error("Continuous journal scope required");
     const dir = await this.openEnrollment();
     const prefix = sha256(scope.root) + "." + family + "_";
-    const records = new Map<number, { attempt: boolean; confirmed: boolean }>();
+    const records = new Map<number, { attempt: boolean; confirmed: boolean; released: boolean }>();
     let scanned = 0;
     try {
       const listing = await opendir("/proc/self/fd/" + dir.fd);
@@ -434,13 +436,14 @@ export class IsolatedOwnershipJournal {
         if (++scanned > MAX_SCOPES * (2 * MAX_ROWS + 2 * MAX_RENEWALS + 40) + 1)
           throw new Error("Journal inventory exceeds enrolled bound");
         if (!entry.name.startsWith(prefix)) continue;
-        const match = /^([1-9][0-9]{0,15})\.(attempt|confirmed)$/.exec(entry.name.slice(prefix.length));
-        if (!match || !entry.isFile() || Number(match[1]) > MAX_CONTINUOUS_COUNT)
+        const match = /^([1-9][0-9]{0,15})\.(attempt|confirmed|released)$/.exec(entry.name.slice(prefix.length));
+        if (!match || !entry.isFile() || Number(match[1]) > MAX_CONTINUOUS_COUNT || (match[2] === "released" && family !== "trim"))
           throw new Error("Invalid continuous journal filename");
         const ordinal = Number(match[1]);
-        const value = records.get(ordinal) ?? { attempt: false, confirmed: false };
+        const value = records.get(ordinal) ?? { attempt: false, confirmed: false, released: false };
         if (match[2] === "attempt") value.attempt = true;
-        else value.confirmed = true;
+        else if (match[2] === "confirmed") value.confirmed = true;
+        else value.released = true;
         records.set(ordinal, value);
       }
       if (records.size > (family === "outcome" ? MAX_ROWS + 1 : 4))
@@ -451,9 +454,28 @@ export class IsolatedOwnershipJournal {
     }
   }
 
+  private observeHead(scope: RegisteredScope, family: "trim" | "lease", sequence: number) {
+    const key = scope.root + ":" + family;
+    if (sequence < (this.observedHeads.get(key) ?? 0)) throw new Error("Continuous journal head moved backwards");
+    this.observedHeads.set(key, sequence);
+  }
+
+  async leaseHead(scope: RegisteredScope) {
+    const files = await this.rollingFiles(scope, "lease");
+    const revision = files.filter(([, file]) => file.confirmed).at(-1)?.[0] ?? 0;
+    this.observeHead(scope, "lease", revision);
+    const pending = files.filter(([n, file]) => n > revision && file.attempt && !file.confirmed);
+    if (pending.length > 1 || (pending.length && pending[0][0] !== revision + 1))
+      throw new Error("Conflicting renewal sequence");
+    if (revision && (await this.readSlot(scope, `lease_${revision}`)).kind !== "known")
+      throw new Error("Missing lease head");
+    return { revision, pending: pending.length > 0 };
+  }
+
   async trimHead(scope: RegisteredScope, durable = false) {
     const files = await this.rollingFiles(scope, "trim");
     const sequence = files.filter(([, file]) => file.confirmed).at(-1)?.[0] ?? 0;
+    this.observeHead(scope, "trim", sequence);
     const pending = files.filter(([n, file]) => n > sequence && file.attempt && !file.confirmed);
     if (pending.length > 1 || (pending.length && pending[0][0] !== sequence + 1))
       throw new Error("Conflicting trim sequence");
@@ -461,7 +483,20 @@ export class IsolatedOwnershipJournal {
     if (head && head.kind !== "known") throw new Error("Missing confirmed trim head");
     const next = pending.length ? await this.readSlot(scope, `trim_${sequence + 1}`, durable) : null;
     if (next && next.kind === "fresh") throw new Error("Missing prepared trim");
-    return { sequence, head: head?.kind === "known" ? head.attempt : null,
+    let released = sequence === 0;
+    if (head?.kind === "known" && files.find(([n]) => n === sequence)?.[1].released) {
+      const dir = await this.openEnrollment();
+      try {
+        const slot = `trim_${sequence}` as const;
+        const bytes = await readPrivate("/proc/self/fd/" + dir.fd + "/" + basename(this.paths(scope, slot).released),
+          TRIM_RECORD_BYTES, durable);
+        if (!bytes?.equals(this.encode(scope, head.attempt, slot))) throw new Error("Changed trim release receipt");
+        if (durable) await dir.sync();
+        released = true;
+      } finally { await dir.close(); }
+    }
+    if (pending.length && !released) throw new Error("Prepared trim follows unreleased head");
+    return { sequence, head: head?.kind === "known" ? head.attempt : null, released,
       pending: next && next.kind !== "fresh" ? next.attempt : null };
   }
 
@@ -471,8 +506,7 @@ export class IsolatedOwnershipJournal {
     const result = await this.readSlot(scope, slot, durable);
     if (scope.admission?.kind !== "ordered_synthetic_v2" || scope.admission.profile !== "continuous_v1" || !slot) return result;
     if (slot.startsWith("lease_") && result.kind === "fresh") {
-      const files = await this.rollingFiles(scope, "lease");
-      const latest = files.filter(([, file]) => file.confirmed).at(-1)?.[0] ?? 0;
+      const { revision: latest } = await this.leaseHead(scope);
       if (Number(slot.slice(6)) !== latest + 1) throw new Error("Renewal sequence moved backwards or skipped");
     }
     if (slot.startsWith("outcome_") && result.kind === "fresh") {
@@ -487,7 +521,7 @@ export class IsolatedOwnershipJournal {
 
   async reserveTrim(scope: RegisteredScope, sequence: number, evidence: Buffer): Promise<Attempt | null> {
     const head = await this.trimHead(scope, true);
-    if (sequence !== head.sequence + 1 || head.pending || evidence.length < 1 || evidence.length > TRIM_INTENT_BYTES)
+    if (sequence !== head.sequence + 1 || !head.released || head.pending || evidence.length < 1 || evidence.length > TRIM_INTENT_BYTES)
       return null;
     const slot = `trim_${sequence}` as const;
     if ((await this.readSlot(scope, slot)).kind !== "fresh") return null;
@@ -514,6 +548,31 @@ export class IsolatedOwnershipJournal {
       throw new Error("Unconfirmed trim reservation");
   }
 
+  async confirmTrimRelease(scope: RegisteredScope, sequence: number, attempt: Attempt): Promise<void> {
+    const head = await this.trimHead(scope, true);
+    const slot = `trim_${sequence}` as const;
+    const bytes = this.encode(scope, attempt, slot);
+    if (head.sequence !== sequence || !head.head || !this.encode(scope, head.head, slot).equals(bytes) || head.pending)
+      throw new Error("Unconfirmed trim release");
+    if (!head.released) await writeExclusive(this.directory, this.paths(scope, slot).released, bytes, this.identity);
+    const final = await this.trimHead(scope, true);
+    if (final.sequence !== sequence || !final.released || !final.head ||
+        !this.encode(scope, final.head, slot).equals(bytes)) throw new Error("Unconfirmed trim release receipt");
+  }
+
+  /** Bound this authority's cache only after a newer independent head is
+   * verified. The underlying immutable evidence is not changed here. */
+  forgetContinuous(scope: RegisteredScope, family: "trim" | "lease" | "outcome", through: number): void {
+    if (through < 1) return;
+    const prefix = sha256(scope.root) + "." + family + "_";
+    for (const key of this.observed.keys()) {
+      const name = basename(key);
+      if (!name.startsWith(prefix)) continue;
+      const match = /^([1-9][0-9]{0,15})\.attempt$/.exec(name.slice(prefix.length));
+      if (match && Number(match[1]) <= through) this.observed.delete(key);
+    }
+  }
+
   /** Only called after confirmed Redis ready projection. Delete obsolete exact
    * files, never the latest head or a pending successor. Directory sync makes
    * interrupted cleanup repeatable; missing older halves cannot authorize work. */
@@ -526,8 +585,9 @@ export class IsolatedOwnershipJournal {
     if (family === "outcome") {
       const head = await this.trimHead(scope, true);
       const proof = head.head?.reclamation && JSON.parse(Buffer.from(head.head.reclamation, "base64").toString("utf8"));
-      if (!proof || !Number.isSafeInteger(proof.removed) || through > proof.removed) throw new Error("Unconfirmed outcome prune");
+      if (!head.released || !proof || !Number.isSafeInteger(proof.removed) || through > proof.removed) throw new Error("Unconfirmed outcome prune");
     }
+    if (family === "trim" && !(await this.trimHead(scope, true)).released) throw new Error("Unreleased trim head");
     const dir = await this.openEnrollment();
     try {
       for (const [n] of files) {
@@ -536,18 +596,14 @@ export class IsolatedOwnershipJournal {
         const paths = this.paths(scope, slot);
         // Delete confirmation first: an interrupted obsolete deletion cannot
         // look confirmed. Never remove a retained/pending current operation.
-        for (const path of [paths.confirmed, paths.attempt]) {
+        for (const path of family === "trim" ? [paths.released, paths.confirmed, paths.attempt] : [paths.confirmed, paths.attempt]) {
           await unlink("/proc/self/fd/" + dir.fd + "/" + basename(path)).catch(error => { if (!isMissing(error)) throw error; });
         }
         this.observed.delete(paths.attempt);
       }
       await dir.sync();
     } finally { await dir.close(); }
-    // Keep a long-lived reader's in-memory witness cache bounded too.
-    for (const key of this.observed.keys()) {
-      const match = new RegExp("^" + sha256(scope.root) + "\\." + family + "_([1-9][0-9]{0,15})\\.attempt$").exec(basename(key));
-      if (match && Number(match[1]) <= through) this.observed.delete(key);
-    }
+    this.forgetContinuous(scope, family, through);
   }
 
   async reserve(scope: RegisteredScope, bootstrap: Buffer, slot?: JournalSlot): Promise<Attempt | null> {

@@ -128,11 +128,13 @@ export async function openOrderedSourcePublisher(options: Options) {
   let renewal: Promise<void> | undefined;
   let renew: ProducerRenewal | undefined;
   let renewalDue = false;
+  let draining = false;
   let wake: ReturnType<typeof setTimeout> | undefined;
   const lifetime = new AbortController();
   const client = openRedis(Redis, { REDIS_MARKET_STREAM_URL: marketUrl }, "market_stream");
   let stopped: Pause | undefined;
   let pending = false;
+  let appendSettled: (() => void) | undefined;
   let attempted = false;
   let authorized = false;
   let entryId: RedisEntryId | null = null;
@@ -281,7 +283,7 @@ export async function openOrderedSourcePublisher(options: Options) {
   // Keep one connection and at most one waiting append. The old grant remains
   // the cutoff until the independently confirmed successor is read on this socket.
   const schedule = (delay: number): void => {
-    if (stopped) return;
+    if (stopped || draining) return;
     clearTimeout(wake);
     wake = setTimeout(beginRenewal, delay);
     wake.unref();
@@ -291,7 +293,7 @@ export async function openOrderedSourcePublisher(options: Options) {
   const nextRenewalDelay = () => continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
   const beginRenewal = (): void => {
     const request = renew;
-    if (stopped || !request || renewal) return;
+    if (stopped || draining || !request || renewal) return;
     if (!withinGrant()) return pause("inactive");
     if (pending) {
       renewalDue = true;
@@ -356,14 +358,14 @@ export async function openOrderedSourcePublisher(options: Options) {
   return Object.freeze({
     get status() { return stopped ?? "ready"; },
     startRenewal(request: ProducerRenewal) {
-      if (renew || sourceVersion === 1 || stopped || !withinGrant()) throw new Error("Producer cannot renew");
+      if (renew || sourceVersion === 1 || stopped || draining || !withinGrant()) throw new Error("Producer cannot renew");
       renew = request;
       schedule(0);
     },
     /** The same lane gates appends, renewal and reclamation. At most one
      * input may wait in the existing append path; overflow is a source gap. */
     async requestMaintenance(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain"> {
-      if (!continuous || !projection || !authorized || stopped || !renew || pending || renewal || signal?.aborted)
+      if (!continuous || !projection || !authorized || stopped || draining || !renew || pending || renewal || signal?.aborted)
         return "deferred";
       // Reserve the next existing 10 s renewal watchdog, without extending
       // the current grant. Renew first if the remaining interval is too short.
@@ -420,6 +422,32 @@ export async function openOrderedSourcePublisher(options: Options) {
       return null;
     },
     close() { pause(pending ? "uncertain" : "inactive"); },
+    /** Freeze the confirmed frontier without ending the original publisher continuity. */
+    async beginDrain() {
+      if (sourceVersion === 1 || !authorized || stopped || draining || renewal ||
+          socketOf(client) !== writingSocket || !withinGrant()) return null;
+      draining = true;
+      clearTimeout(wake);
+      renewalDue = false;
+      const deadline = performance.now() + remainingGrant();
+      // No queue or new input: at most the already accepted append may settle.
+      if (pending) {
+        await new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(timer);
+            lifetime.signal.removeEventListener("abort", done);
+            appendSettled = undefined;
+            resolve();
+          };
+          const timer = setTimeout(done, Math.max(0, deadline - performance.now()));
+          appendSettled = done;
+          lifetime.signal.addEventListener("abort", done, { once: true });
+        });
+      }
+      if (pending || stopped || renewal || !withinGrant() || performance.now() >= deadline ||
+          socketOf(client) !== writingSocket) return null;
+      return Object.freeze({ publisher: opening, control, lastEntryId: lastConfirmedEntryId, deadline });
+    },
     /** The caller must have fenced upstream input before requesting a clean stop. */
     stopAtBoundary() {
       if (sourceVersion === 1 || !authorized || stopped || pending || renewal ||
@@ -430,6 +458,11 @@ export async function openOrderedSourcePublisher(options: Options) {
     },
     async append(raw: Uint8Array): Promise<AppendResult> {
       if (stopped) return stopped === "uncertain" ? UNCONFIRMED : { kind: "paused", reason: stopped };
+      if (draining) {
+        // Unexpected input invalidates the frozen frontier rather than being silently dropped.
+        pause("uncertain");
+        return UNCONFIRMED;
+      }
       // No queue: a concurrent attempt can be the first missed source event.
       if (pending) {
         pause("uncertain");
@@ -504,6 +537,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       } finally {
         clearTimeout(timer);
         pending = false;
+        appendSettled?.();
         if (renewalDue) beginRenewal();
         // The ID is useful only for an uncertain or unconfirmed append.
         entryId = null;

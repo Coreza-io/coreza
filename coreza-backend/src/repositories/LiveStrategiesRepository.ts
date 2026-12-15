@@ -34,8 +34,8 @@ export class LiveStrategiesRepository {
   }
 
   /** Inactive startup. An exact registered C source and its independent journal precede SQL. */
-  static async claimProtected(journal: IsolatedOwnershipJournal, source: SourceBinding, signal: AbortSignal):
-    Promise<"confirmed" | "ineligible" | "conflict" | "unconfirmed"> {
+  static async claimProtected(journal: IsolatedOwnershipJournal, source: SourceBinding, signal: AbortSignal, verifyOnly = false):
+    Promise<"confirmed" | "absent" | "ineligible" | "conflict" | "unconfirmed"> {
     const scope = isSourceBinding(source) ? journal.lookup(source) : undefined;
     if (!scope || scope.admission?.kind !== "ordered_synthetic_v2") return "ineligible";
     const args = protectedHistoryClaimArguments(scope.evidence.source);
@@ -48,6 +48,7 @@ export class LiveStrategiesRepository {
       if (readiness.error || readiness.data !== true) return "ineligible";
       const current = await journal.status(scope, "reporting");
       signal.throwIfAborted();
+      if (verifyOnly && current.kind === "fresh") return "unconfirmed";
       const attempt = current.kind === "fresh" ? await journal.reserve(scope, evidence, "reporting") : current.attempt;
       if (!attempt || attempt.bootstrapSha256 !== createHash("sha256").update(evidence).digest("hex")) return "unconfirmed";
       const claim = async (verifyOnly: boolean) => {
@@ -61,7 +62,9 @@ export class LiveStrategiesRepository {
       let reply = await claim(true);
       // Only an unfinished exact enrollment can retry after authoritative absence.
       // A confirmed claim that disappeared is a continuity failure.
-      if (reply === "absent" && current.kind !== "known") reply = await claim(false) ?? await claim(true);
+      if (reply === "absent" && !verifyOnly && current.kind !== "known") reply = await claim(false) ?? await claim(true);
+      signal.throwIfAborted();
+      if (reply === "absent" && verifyOnly && current.kind === "attempted") return "absent";
       if (reply === "conflict") return "conflict";
       if (reply === "ineligible") return "ineligible";
       if (reply !== "claimed" && reply !== "verified") return "unconfirmed";
@@ -70,26 +73,40 @@ export class LiveStrategiesRepository {
     } catch { return "unconfirmed"; }
   }
 
-  static async retireProtected(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding):
+  static async retireProtected(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding, signal?: AbortSignal):
     Promise<"confirmed" | "unconfirmed" | "conflict" | "ineligible"> {
     if (!isSourceBinding(source)) return "ineligible";
+    if (signal?.aborted) return "unconfirmed";
     const binding = copySourceBinding(source);
     const { confirmIsolatedTerminal } = await import("../live/redis/redisOwnershipAuthority");
-    const proof = await confirmIsolatedTerminal(authority, binding);
-    if (!proof) return "unconfirmed";
+    if (signal?.aborted) return "unconfirmed";
+    const close = () => authority.close();
+    signal?.addEventListener("abort", close, { once: true });
+    let proof;
+    try {
+      proof = await confirmIsolatedTerminal(authority, binding);
+    } finally {
+      signal?.removeEventListener("abort", close);
+    }
+    if (!proof || signal?.aborted) return "unconfirmed";
     const args = { ...protectedHistoryClaimArguments(binding), p_terminal_digest: proof.digest, p_status: proof.status };
-    // Never retry a lost mutation as a different decision. A subsequent call
-    // revalidates the same sealed journal and the RPC accepts exact duplicates.
-    for (const verifyOnly of [false, true]) {
+    const request = async (verifyOnly: boolean) => {
+      if (signal?.aborted) return null;
+      const timeout = AbortSignal.timeout(5_000);
       try {
         const { data, error } = await supabase.rpc("retire_protected_live_activation", { ...args, p_verify_only: verifyOnly })
-          .abortSignal(AbortSignal.timeout(5_000));
-        if (error) continue;
-        if (data === "verified") return "confirmed";
-        if (data === "conflict" || data === "ineligible") return data;
-      } catch { /* Verify the unchanged identity after an ambiguous response. */ }
+          .abortSignal(signal ? AbortSignal.any([signal, timeout]) : timeout);
+        return error || signal?.aborted ? null : data;
+      } catch { return null; }
+    };
+    let result = await request(true);
+    if (result === "absent") {
+      // The transaction accepts only this immutable proof and matching active link.
+      const mutation = await request(false);
+      if (mutation === "conflict" || mutation === "ineligible") return mutation;
+      result = await request(true);
     }
-    return "unconfirmed";
+    return result === "verified" ? "confirmed" : result === "conflict" || result === "ineligible" ? result : "unconfirmed";
   }
 
   /** Read the immutable pinned snapshot once for independent capability validation. */

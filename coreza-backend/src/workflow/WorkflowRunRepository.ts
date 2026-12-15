@@ -34,6 +34,7 @@ export class WorkflowRunRepository {
   /** Reads committed evidence before SQL. Publication does not mutate the Redis ledger. */
   async publishProtectedLiveHistory(authority: IsolatedRedisOwnershipAuthority, delivery: DeliveryLocator,
     mode: "publish" | "verify" = "publish", signal?: AbortSignal): Promise<ProtectedPublication> {
+    if (signal?.aborted) return "unconfirmed";
     const entryId = parseRedisEntryId(delivery.entryId);
     if (!entryId || !isSourceBinding(delivery.source)) return "ineligible";
     const source = copySourceBinding(delivery.source);
@@ -44,6 +45,7 @@ export class WorkflowRunRepository {
     let record;
     try {
       const { readIsolatedCommittedDelivery } = await import("../live/redis/redisOwnershipAuthority");
+      if (signal?.aborted) return "unconfirmed";
       record = await readIsolatedCommittedDelivery(authority, { source, entryId });
     } catch { return "unconfirmed"; }
     const obligation = record?.outcome.fullHistory;
@@ -70,21 +72,16 @@ export class WorkflowRunRepository {
     // Recovery can compare the exact existing row without issuing an insert.
     for (const verifyOnly of mode === "verify" ? [true] : [false, true]) {
       if (signal?.aborted) return "unconfirmed";
-      const controller = new AbortController();
-      const abort = () => controller.abort();
-      const timeout = setTimeout(abort, 5_000);
-      signal?.addEventListener("abort", abort, { once: true });
+      const timeout = AbortSignal.timeout(5_000);
       try {
         const { data, error } = await supabase.rpc("publish_protected_live_history", { ...args, p_verify_only: verifyOnly })
-          .abortSignal(controller.signal);
+          .abortSignal(signal ? AbortSignal.any([signal, timeout]) : timeout);
+        if (signal?.aborted) return "unconfirmed";
         if (error) continue;
         if (data === "verified" || data === "conflict" || data === "ineligible") return data;
         if (data === "absent" && verifyOnly) return mode === "verify" ? "absent" : "unconfirmed";
       } catch {
         // Unavailable or ambiguous SQL responses leave the Redis obligation pending.
-      } finally {
-        clearTimeout(timeout);
-        signal?.removeEventListener("abort", abort);
       }
     }
     return "unconfirmed";

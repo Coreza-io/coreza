@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import type { Checkpoint, EventClaim, Fence, Sha256Digest } from "../../src/live/eventLedger";
+import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, Fence, Sha256Digest } from "../../src/live/eventLedger";
 import { parseRedisEntryId } from "../../src/live/eventIdentity";
 import { outcomeWorkflowPredecessor, prepareOutcomeWorkflow, runOutcomeWorkflow, type OutcomeGraph } from "../../src/live/protectedOutcomeWorkflow";
-import { completeOutcome, outcomeInput, readStatefulOutcomeCheckpoint } from "../../src/live/redis/outcomeLedger";
+import { blockedCommittedOutcome, completeOutcome, outcomeInput, readStatefulOutcomeCheckpoint, type OutcomeLedger, type OutcomeRecord } from "../../src/live/redis/outcomeLedger";
 import { readProtectedStateSections, validProtectedSuccessor } from "../../src/live/protectedOutcomeState";
 import { requiredWarmupBars } from "../../src/engine/indicatorStateManager";
 
@@ -286,4 +286,43 @@ test("admits ordinary array and scalar computation, but not external effects", (
   expect(prepareOutcomeWorkflow(fixture)).toBeNull();
   fixture.nodes[1].name = "Store";
   expect(prepareOutcomeWorkflow(fixture)).toBeNull();
+});
+
+test("selects only the original committed outcome for blocked-witness recovery", () => {
+  const claim = candleClaim(bootstrap(), 1, 10);
+  const complete = completeOutcome(claim, 1, claim.admittedAtMs + 1, { success: true },
+    { nodes: [], edges: [], nodeClusters: [] });
+  if (!complete || claim.input.kind !== "inline" || complete.checkpoint.state.kind !== "inline")
+    throw new Error("Expected exact committed fixture");
+  const entry = claim.delivery.entryId;
+  const record: OutcomeRecord = { entry, raw: claim.input.base64, owner: claim.admittedBy.ownerId,
+    fence: claim.admittedBy.fence, admittedAt: claim.admittedAtMs, status: "committed",
+    completion: { at: claim.admittedAtMs + 1, checkpoint: complete.checkpoint.state, full: complete.payload },
+    ackIntent: { owner: claim.admittedBy.ownerId, at: claim.admittedAtMs + 2 } };
+  const delivery: Extract<DeliveryRecord, { kind: "committed" }> = {
+    kind: "committed", claim, outcome: complete.outcome, receipt: null,
+  };
+  const ledger: OutcomeLedger = { state: { revision: "3" as ActivationRevision, checkpoint: entry },
+    records: [record], deliveries: [delivery] };
+  const at = claim.admittedAtMs + 4;
+  expect(blockedCommittedOutcome(ledger)).toBeNull();
+  expect(blockedCommittedOutcome({ ...ledger, state: { ...ledger.state,
+    block: { reason: "ack_unverified", entry, at } } })).toBe(delivery);
+  expect(blockedCommittedOutcome({ ...ledger, state: { ...ledger.state,
+    block: { reason: "interrupted_execution", entry, at } } })).toBeNull();
+
+  const acknowledged: typeof delivery = { ...delivery, receipt: {
+    owner: claim.admittedBy, recordedAtMs: at - 1, evidence: { kind: "xack", acknowledged: 1 },
+    target: { kind: "committed", delivery: claim.delivery, identity: claim.identity,
+      outcomeVersion: complete.outcome.version, history: complete.history },
+  } };
+  const orphan = parseRedisEntryId(String(claim.admittedAtMs + 5) + "-0")!;
+  const block = { reason: "source_gap" as const, entry: orphan, at,
+    rawDigest: createHash("sha256").update("orphan").digest("hex") as Sha256Digest, byteLength: 6 };
+  expect(blockedCommittedOutcome({ ...ledger, state: { ...ledger.state, block } })).toBeNull();
+  expect(blockedCommittedOutcome({ ...ledger, state: { ...ledger.state, block },
+    records: [{ ...record, ack: { owner: claim.admittedBy.ownerId, at: at - 1 } }],
+    deliveries: [acknowledged] })).toBe(acknowledged);
+  expect(blockedCommittedOutcome({ ...ledger, state: { ...ledger.state,
+    block: { reason: "ack_unverified", entry: orphan, at } } })).toBeNull();
 });

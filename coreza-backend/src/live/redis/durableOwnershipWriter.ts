@@ -228,7 +228,7 @@ async function verifyLocalTarget(target: IsolatedRedisTarget): Promise<void> {
 
 class DurableOwnershipWriter {
   private readonly jobs: Job[] = [];
-  private inFlight = false;
+  private inFlight: Promise<void> | undefined;
   private failure: Uncertainty | null = null;
   private firstClock?: ClockSample;
   private lastClock?: ClockSample;
@@ -361,11 +361,15 @@ class DurableOwnershipWriter {
     if (this.inFlight || this.failure) return;
     const job = this.jobs.shift();
     if (!job) return;
-    this.inFlight = true;
-    void job.run().finally(() => {
-      this.inFlight = false;
+    this.inFlight = job.run().finally(() => {
+      this.inFlight = undefined;
       this.advance();
     });
+  }
+
+  async closeAndDrain(): Promise<void> {
+    this.close();
+    await this.inFlight;
   }
 
   private checkSockets(): void {
@@ -620,7 +624,7 @@ class DurableOwnershipWriter {
         !/^\d{1,3}$/.test(rows.toString("ascii"))) return null;
     const sample = { now: orderedAuthorityTime(clock), started, ended: performance.now() };
     this.checkClock(sample);
-    return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw]) : null, count: Number(rows.toString("ascii")) };
+    return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw.length ? raw : null]) : null, count: Number(rows.toString("ascii")) };
   }
 
   async readActiveRetention(keys: SourceKeys, quota: number, control: string, projections: readonly [string, string, string],
@@ -998,7 +1002,7 @@ class DurableOwnershipWriter {
     return reply;
   }
 
-  async sourceRows(keys: SourceKeys, control: string, state: Buffer, consumer: string, operation: "renew" | "terminal") {
+  async sourceRows(keys: SourceKeys, control: string, state: Buffer, consumer: string, operation: "renew" | "seal" | "terminal") {
     this.checkSockets();
     const reply: unknown = await this.reader.callBuffer("EVAL", sourceScripts.sourceRows, keys.length, ...keys, control, state, operation);
     this.checkSockets();
@@ -1109,8 +1113,8 @@ class DurableOwnershipWriter {
       if (operation === "renew" ? !root.fields?.[1].equals(bootstrap) : !sameSnapshotFields(outcome.prior, root))
         throw new OwnershipUncertain("revalidation");
     }
-    if (operation === "terminal" &&
-        await this.writer.call("EVAL", sourceScripts.verifyTerminal, keys.length, ...keys, ...args) !== "OK") {
+    if ((operation === "terminal" || operation === "sealOutcome") &&
+        await this.writer.call("EVAL", sourceScripts.verifyTerminal, keys.length, ...keys, current, ...args.slice(1)) !== "OK") {
       throw new OwnershipUncertain("revalidation");
     }
     if (operation === "renew") {
@@ -1118,14 +1122,6 @@ class DurableOwnershipWriter {
       const coverage: unknown = await this.writer.callBuffer("EVAL", sourceScripts.sourceRows, keys.length, ...keys, current, state, operation);
       if (!expectedRows || !Array.isArray(coverage) || coverage.length !== expectedRows.length ||
           coverage.some((raw, i) => !Buffer.isBuffer(raw) || !raw.equals(expectedRows[i]))) throw new OwnershipUncertain("revalidation");
-    }
-    if (operation === "sealOutcome") {
-      if (!outcome || !await this.readOutcomeSource(keys, outcome.quota, current, true)) throw new OwnershipUncertain("revalidation");
-      if (outcome.coverage) {
-        const confirmed: unknown = await this.writer.call("EVAL", sourceScripts.inspect, keys.length, ...keys, current, ...outcome.coverage);
-        if (!Array.isArray(confirmed) || confirmed.length !== 5 || confirmed[4] !== outcome.coverage.length / 2 ||
-            confirmed.slice(0, 4).some(value => value !== "")) throw new OwnershipUncertain("revalidation");
-      }
     }
     if (outcome && (performance.now() >= outcome.deadline || (outcome.live && !outcome.live())))
       throw new OwnershipUncertain("revalidation");

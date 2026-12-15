@@ -477,6 +477,11 @@ local nextState, nextWire = cjson.decode(ARGV[15]), cjson.decode(ARGV[16])
 if state.trim and op ~= 'trim' and (op ~= 'trimIntent' or state.trim.phase ~= 'intent') then return 'conflict' end
 local source, rows, pending, disposed, removed = outcomeSource(control, state.trim)
 if not source then return 'conflict' end
+-- Once sealed, no recovery action may change the terminal row/disposition evidence.
+if source.lifecycle == 'retired' and (op == 'admit' or op == 'commit' or op == 'reaffirm' or op == 'ack' or
+   op == 'confirmReceipt' or op == 'orphan' or op == 'block' or op == 'confirmBlockedOutcome' or op == 'confirmOrphanOutcome') then
+  return 'conflict'
+end
 disposed = disposed + removed
 local prefix, records = wire.entries or {}, wire.records or wire
 local nextPrefix, nextRecords = nextWire.entries or {}, nextWire.records or nextWire
@@ -634,7 +639,7 @@ if op == 'admit' or op == 'commit' then
      now + margin >= nextState.owner.expiresAtMs then return 'rejected' end
 end
 if op == 'block' or op == 'orphan' then
-  if source.lifecycle == 'publishing' and source.expiresAtMs > now then return 'rejected' end
+  if source.expiresAtMs > now or (owner and owner ~= cjson.null and owner.expiresAtMs > now) then return 'rejected' end
 end
 local row = {prior[1], prior[2], ARGV[15], prior[4], string.format('%.0f', now), '0', ARGV[16]}
 local used = outcomeSize(row)

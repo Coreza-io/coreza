@@ -3,12 +3,15 @@ import { RedisKeys } from "../infra/redisKeys";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { RunSyncService } from "../workers/RunSyncService";
+import { RunSyncService, type ProtectedLifecycleOptions } from "../workers/RunSyncService";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
 import type { ProducerRenewal, ProducerMaintenance, PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
+import { parseRedisEntryId } from "../live/eventIdentity";
 import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
-import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, OutcomeDrainBoundary } from "../live/redis/redisOwnershipAuthority";
+
+type IsolatedPublisherStop = Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: RedisEntryId | null }>;
 
 export class WorkflowRunnerManager {
   private static instance: WorkflowRunnerManager;
@@ -179,7 +182,10 @@ export class WorkflowRunnerManager {
           try {
             signal.throwIfAborted();
             return await authority.reclaimActiveOutcome(binding, cutoff);
-          } finally { signal.removeEventListener("abort", close); close(); }
+          } finally {
+            signal.removeEventListener("abort", close);
+            await authority.closeAndDrain();
+          }
         };
         try {
           const first = await run();
@@ -257,20 +263,52 @@ export class WorkflowRunnerManager {
 
   async recoverIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
     const result = await authority.recoverOutcome(source);
-    if (result.kind === "applied" || result.kind === "retained") RunSyncService.getInstance().requestContinuousPass(source);
+    if (result.kind === "applied" || result.kind === "retained" || result.kind === "recovery_required")
+      RunSyncService.getInstance().requestProtectedPass(source);
     return result;
   }
 
+  /** The caller fences upstream before handing the isolated participants back. */
+  async stopIsolatedStrategy(options: IsolatedOwnershipOptions, source: SourceBinding,
+    reader: IsolatedRedisOwnershipAuthority, publisher: {
+      beginDrain(): Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null;
+      stopAtBoundary(): Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: string | null }> | null;
+      close(): void;
+    }, fenceUpstream: () => void) {
+    options.signal?.throwIfAborted();
+    let stopped: IsolatedPublisherStop | undefined;
+    const close = () => { publisher.close(); reader.close(); };
+    options.signal?.addEventListener("abort", close, { once: true });
+    try {
+      fenceUpstream();
+      const boundary = await reader.drainOutcome(source, () => publisher.beginDrain(),
+        () => publisher.stopAtBoundary(), expected =>
+          RunSyncService.getInstance().acknowledgeProtectedDrain(source, expected, options.signal));
+      if (boundary) {
+        const lastEntryId = parseRedisEntryId(boundary.lastEntryId);
+        if (boundary.lastEntryId === null || lastEntryId) stopped = { ...boundary, lastEntryId };
+      }
+    } finally {
+      options.signal?.removeEventListener("abort", close);
+      if (!stopped) publisher.close();
+      await reader.closeAndDrain();
+      RunSyncService.getInstance().requestProtectedPass(source);
+    }
+    if (!stopped) return { kind: "deferred" as const };
+    // The confirmed journal record also supplies the exact retry after grant expiry/restart.
+    const result = await this.sealDrainedIsolatedSource(options, source, stopped).catch(() => null);
+    return { kind: result?.kind === "confirmed" ? "sealed" as const : "deferred" as const, stop: stopped };
+  }
+
   /** Fence the exact drained publisher before asking Redis to seal its source. */
-  async sealDrainedIsolatedSource(options: IsolatedOwnershipOptions, source: SourceBinding,
-    stop: Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: RedisEntryId | null }>) {
+  async sealDrainedIsolatedSource(options: IsolatedOwnershipOptions, source: SourceBinding, stop: IsolatedPublisherStop) {
     const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
     const { copySourceBinding, sameSourceBinding } = await import("../live/protectedDelivery");
     const { isDeepStrictEqual } = await import("node:util");
     const binding = copySourceBinding(source);
     const { control, lastEntryId, publisher } = stop;
     const authority = await openIsolatedRedisOwnershipAuthority({ ...options, authorize: async (identity, signal) => {
-      const approval = await options.authorize(identity, signal, binding);
+      const approval = await options.authorize(identity, signal, binding, "sealOutcome");
       const entry = approval?.scopes[0];
       const seal = entry?.ordered;
       return approval?.session === "outcomeControl" && approval.scopes.length === 1 && entry &&
@@ -281,21 +319,24 @@ export class WorkflowRunnerManager {
     options.signal?.addEventListener("abort", close, { once: true });
     try {
       options.signal?.throwIfAborted();
-      return await authority.changeOrderedSource(binding);
+      const result = await authority.changeOrderedSource(binding);
+      if (result.kind === "confirmed") RunSyncService.getInstance().requestProtectedPass(binding);
+      return result;
     } finally {
       options.signal?.removeEventListener("abort", close);
-      close();
+      await authority.closeAndDrain();
     }
   }
 
   /** Only independently approved, already sealed sources can release the active SQL link. */
-  async retireIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
-    return LiveStrategiesRepository.retireProtected(authority, source);
+  async retireIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding, signal?: AbortSignal) {
+    return LiveStrategiesRepository.retireProtected(authority, source, signal);
   }
 
-  async startIsolatedReporting(options: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions): Promise<void> {
+  async startIsolatedReporting(options: IsolatedOwnershipOptions, retention?: IsolatedOwnershipOptions,
+    lifecycle?: ProtectedLifecycleOptions): Promise<void> {
     const { default: runSync } = await import("../workers/RunSyncService");
-    runSync.start(options, retention);
+    runSync.start(options, retention, lifecycle);
   }
 
   private async startRunner(

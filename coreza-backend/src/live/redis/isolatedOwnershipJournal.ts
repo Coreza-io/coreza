@@ -34,10 +34,10 @@ export type RegisteredScope = Readonly<{
   admission?: AdmissionRegistration;
 }>;
 
-type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "financial" |
+type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "stop" | "financial" |
   `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}` | `lease_${number}` | `trim_${number}`;
 type RenewalIntent = Readonly<{ version: 1; previous: string; previousSha256: string; candidate: string; frontier: string }>;
-type Attempt = { id: string; bootstrapSha256: string; renewal?: RenewalIntent; reclamation?: string };
+type Attempt = { id: string; bootstrapSha256: string; renewal?: RenewalIntent; reclamation?: string; stop?: string };
 const TRIM_RECORD_BYTES = 64 * 1024;
 const TRIM_INTENT_BYTES = 32 * 1024;
 const LEASE_RECORD_BYTES = 32 * 1024;
@@ -354,6 +354,7 @@ export class IsolatedOwnershipJournal {
       manifest: this.manifestSha256, root: scope.root, evidenceRef: scope.evidence.evidenceRef,
       id: attempt.id, bootstrapSha256: attempt.bootstrapSha256, ...(slot && { slot }),
       ...(attempt.renewal && { renewal: attempt.renewal }), ...(attempt.reclamation && { reclamation: attempt.reclamation }),
+      ...(attempt.stop && { stop: attempt.stop }),
     }));
   }
 
@@ -369,7 +370,7 @@ export class IsolatedOwnershipJournal {
       slot.startsWith("lease_") ? !!lease && kind === "ordered_synthetic_v2" &&
       Number(lease[1]) <= (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) : outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
       Number(outcomeOrdinal[1]) <= (continuous ? MAX_CONTINUOUS_COUNT : admission.maxEntries) :
-      slot === "reporting" || slot === "terminal" ? kind === "ordered_synthetic_v2" :
+      slot === "reporting" || slot === "terminal" || slot === "stop" ? kind === "ordered_synthetic_v2" :
       kind === "ordered_synthetic_v1" || (kind === "ordered_synthetic_v2" &&
         (slot === "source" || slot === "producer" || slot === "publisher" || slot === "reader")));
     if (this.scopes.get(scope.root) !== scope || !enrolledSlot ||
@@ -380,7 +381,7 @@ export class IsolatedOwnershipJournal {
     try {
       const paths = this.paths(scope, slot);
       const root = "/proc/self/fd/" + dir.fd + "/";
-      const limit = trim ? TRIM_RECORD_BYTES : lease ? LEASE_RECORD_BYTES : 8192;
+      const limit = trim || slot === "stop" ? TRIM_RECORD_BYTES : lease ? LEASE_RECORD_BYTES : 8192;
       attempt = await readPrivate(root + basename(paths.attempt), limit, durable);
       confirmed = await readPrivate(root + basename(paths.confirmed), limit, durable);
       if (durable) await dir.sync();
@@ -398,8 +399,16 @@ export class IsolatedOwnershipJournal {
     const fields = ["manifest", "root", "evidenceRef", "id", "bootstrapSha256", ...(slot ? ["slot"] as const : [])] as const;
     const versioned = hasExactFields(value, [...fields, "renewal"]);
     const reclaim = hasExactFields(value, [...fields, "reclamation"]);
-    if (!hasExactFields(value, versioned ? [...fields, "renewal"] : reclaim ? [...fields, "reclamation"] : fields))
+    const stopping = hasExactFields(value, [...fields, "stop"]);
+    if (!hasExactFields(value, versioned ? [...fields, "renewal"] : reclaim ? [...fields, "reclamation"] :
+        stopping ? [...fields, "stop"] : fields))
       throw new Error("Invalid ownership reservation");
+    const stop = stopping ? value.stop : null;
+    const stopRaw = typeof stop === "string" && stop.length <= 4 * Math.ceil(TRIM_INTENT_BYTES / 3)
+      ? Buffer.from(stop, "base64") : null;
+    if ((slot === "stop") !== stopping || (stopping && (!stopRaw || !stopRaw.length ||
+        stopRaw.length > TRIM_INTENT_BYTES || stopRaw.toString("base64") !== stop ||
+        sha256(stopRaw) !== value.bootstrapSha256))) throw new Error("Invalid stop reservation");
     const intent = versioned ? renewalIntent(value.renewal) : null;
     const encoded = reclaim ? value.reclamation : null;
     const raw = typeof encoded === "string" && encoded.length <= 4 * Math.ceil(TRIM_INTENT_BYTES / 3)
@@ -411,7 +420,7 @@ export class IsolatedOwnershipJournal {
         (intent && sha256(Buffer.from(intent.candidate, "base64")) !== value.bootstrapSha256))
       throw new Error("Invalid ownership reservation");
     const parsed: Attempt = { id: value.id, bootstrapSha256: value.bootstrapSha256, ...(intent && { renewal: intent }),
-      ...(typeof encoded === "string" && { reclamation: encoded }) };
+      ...(typeof encoded === "string" && { reclamation: encoded }), ...(typeof stop === "string" && { stop }) };
     if (!attempt.equals(this.encode(scope, parsed, slot))) throw new Error("Ownership reservation binding changed");
     if (previous && (!this.encode(scope, previous.attempt, slot).equals(this.encode(scope, parsed, slot)) ||
         (previous.kind === "known" && !confirmed))) throw new Error("Ownership journal history moved backwards");
@@ -611,10 +620,24 @@ export class IsolatedOwnershipJournal {
   }
 
   async reserve(scope: RegisteredScope, bootstrap: Buffer, slot?: JournalSlot): Promise<Attempt | null> {
-    if ((await this.status(scope, slot)).kind !== "fresh") return null;
+    if (slot === "stop" || (await this.status(scope, slot)).kind !== "fresh") return null;
     const attempt = { id: randomUUID(), bootstrapSha256: sha256(bootstrap) };
     if (!await writeExclusive(this.directory, this.paths(scope, slot).attempt, this.encode(scope, attempt, slot), this.identity)) return null;
     this.observed.set(this.paths(scope, slot).attempt, { kind: "attempted", attempt });
+    return attempt;
+  }
+
+  /** One immutable post-drain witness per enrolled activation; never an execution permit. */
+  async reserveStop(scope: RegisteredScope, evidence: Buffer): Promise<Attempt | null> {
+    if (!evidence.length || evidence.length > TRIM_INTENT_BYTES ||
+        (await this.status(scope, "stop")).kind !== "fresh") return null;
+    const attempt = { id: randomUUID(), bootstrapSha256: sha256(evidence), stop: evidence.toString("base64") };
+    const bytes = this.encode(scope, attempt, "stop");
+    const space = await statfs(this.directory, { bigint: true });
+    const required = BigInt(this.roots.length * 2) * (BigInt(TRIM_RECORD_BYTES) + 2n * space.bsize);
+    if (bytes.length > TRIM_RECORD_BYTES || space.bavail * space.bsize < required ||
+        !await writeExclusive(this.directory, this.paths(scope, "stop").attempt, bytes, this.identity)) return null;
+    this.observed.set(this.paths(scope, "stop").attempt, { kind: "attempted", attempt });
     return attempt;
   }
 

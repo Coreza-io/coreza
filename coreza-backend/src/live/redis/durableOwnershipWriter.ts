@@ -13,7 +13,7 @@ import { FINANCIAL_ROOT, isFinancialCounter, type FinancialState } from "./order
 import type { RecoveryGrant } from "./orderRecovery";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS, decodeOwnershipSnapshot, FSYNC_MS,
-  changeOutcomeScript, decodeOutcomeSnapshot, outcomeBootstrapScript, readOutcomeOwnershipScript, readOutcomeSourceScript, reaffirmRenewalScript,
+  changeOutcomeScript, decodeOutcomeSnapshot, outcomeBootstrapScript, readOutcomeOwnershipScript, readOutcomeSourceScript, reaffirmRenewalScript, readActiveRetentionScript, changeActiveRetentionScript,
   OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS, type OutcomeOperation,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
@@ -65,6 +65,7 @@ type OutcomeMutation = Readonly<{
 export type FinancialRecoveryScope = Readonly<{ keys: SourceKeys; group: string; consumer: string }>;
 type SourceMutation = "reserve" | "projection" | "initialize" | "ready" | "grant" | "pause" | "retire" | "sealOutcome" | "renew" | "terminal";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
+export type RetentionRows = Readonly<{ phase: "pre" | "post"; disposed: number; rows: readonly Readonly<{ id: RedisEntryId; raw: Buffer }>[] }>;
 type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
   { kind: "oldest"; row: OrderedRow; sample: ClockSample } | { kind: "scanned"; cursor: RedisEntryId | "0-0"; sample: ClockSample } |
   { kind: "delivered"; row: OrderedRow; sample: ClockSample };
@@ -617,6 +618,65 @@ class DurableOwnershipWriter {
     const sample = { now: orderedAuthorityTime(clock), started, ended: performance.now() };
     this.checkClock(sample);
     return { sample, pending: count[0] === 49, row: id.length ? orderedRow([id, raw]) : null, count: Number(rows.toString("ascii")) };
+  }
+
+  async readActiveRetention(keys: SourceKeys, quota: number, control: string, projections: readonly [string, string, string],
+    writingConnection = false): Promise<RetentionRows | null> {
+    if (keys.length !== 4 || !argumentsFit(keys, [quota, control, ...projections])) return null;
+    this.checkSockets();
+    const client = writingConnection ? this.writer : this.reader;
+    const reply: unknown = await client.callBuffer("EVAL", readActiveRetentionScript, keys.length, ...keys, quota, control, ...projections);
+    this.checkSockets();
+    if (!Array.isArray(reply) || reply.length < 4 || reply.length > 258 || reply.length % 2 || !reply.every(Buffer.isBuffer)) return null;
+    const phase = reply[0].toString(), count = reply[1].toString();
+    if ((phase !== "pre" && phase !== "post") || !/^(0|[1-9][0-9]{0,2})$/.test(count)) return null;
+    const rows = [];
+    for (let i = 2; i < reply.length; i += 2) {
+      const row = orderedRow([reply[i], reply[i+1]]);
+      if (!row.raw || (rows.length && compareRedisEntryIds(rows[rows.length - 1].id, row.id) >= 0)) return null;
+      rows.push({ id: row.id, raw: row.raw });
+    }
+    const disposed = Number(count);
+    return disposed <= rows.length ? { phase, disposed, rows } : null;
+  }
+
+  async changeActiveRetention(keys: SourceKeys, quota: number, prior: TimedSnapshot, operation: "prepare" | "apply" | "release",
+    control: string, projections: readonly [string, string, string], state: Buffer, ledger: Buffer,
+    batch: number, boundary: RedisEntryId, inventory: RetentionRows, deadline: number, live: () => boolean,
+    recovery = false): Promise<TimedSnapshot | null> {
+    if (keys.length !== 4 || prior.fields?.length !== 7) return null;
+    await this.verify();
+    const cutoff = outcomeWriteCutoff(prior, deadline);
+    const args: Arg[] = [quota, ...prior.fields, operation, control, ...projections, state, ledger, cutoff, prior.now,
+      batch, boundary, inventory.phase, inventory.disposed, recovery ? "recovery" : "live",
+      ...inventory.rows.flatMap(row => [row.id, row.raw])];
+    if (cutoff <= prior.now || !argumentsFit(keys, args)) return null;
+    await this.permissions([["EVAL", "return 1", keys.length, ...keys],
+      ["HSET", keys[0], "state", "probe", "ledger", "probe", "clockMs", "1", "usedBytes", "1"],
+      ["SET", keys[3], operation === "release" ? projections[2] : projections[1], "XX"],
+      ["XTRIM", keys[1], "MINID", "=", boundary], ["WAITAOF", 1, 0, FSYNC_MS]]);
+    if (!live() || performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return null;
+    this.checkSockets();
+    const reply: unknown = await this.writer.call("EVAL", changeActiveRetentionScript, keys.length, ...keys, ...args);
+    this.checkSockets();
+    if (reply === "conflict") return null;
+    if (typeof reply !== "string" || !/^[1-9][0-9]{0,15}$/.test(reply) || Number(reply) <= Number(prior.fields[4].toString()))
+      throw new OwnershipUncertain("mutation");
+    await this.confirmWrite();
+    await this.verify();
+    const current = await this.read(keys[0], quota, true, undefined, true);
+    const actual = await this.writer.call("EVAL", sourceScripts.projectionRead, keys.length, ...keys);
+    const rows = await this.readActiveRetention(keys, quota, control, projections, true);
+    const drop = operation === "apply" && inventory.phase === "pre" ? batch : 0;
+    const expected = inventory.rows.slice(drop);
+    if (!current.fields || current.fields[4].toString() !== reply || !current.fields[1].equals(prior.fields[1]) ||
+        !current.fields[2].equals(state) || !current.fields[6].equals(ledger) ||
+        actual !== (operation === "release" ? projections[2] : projections[1]) || !rows ||
+        rows.phase !== (operation === "prepare" ? "pre" : "post") || rows.disposed !== inventory.disposed - drop ||
+        rows.rows.length !== expected.length || rows.rows.some((row, i) => row.id !== expected[i].id || !row.raw.equals(expected[i].raw)) ||
+        !live() || performance.now() >= deadline) throw new OwnershipUncertain("revalidation");
+    this.checkSockets();
+    return current;
   }
 
   async changeOutcome(keys: SourceKeys, quota: number, change: OutcomeMutation, deadline: number,

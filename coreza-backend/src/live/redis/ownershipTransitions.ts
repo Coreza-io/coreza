@@ -388,7 +388,7 @@ local function outcomeSource(control, trim)
   if not controlMatches(KEYS[3], control) then return nil end
   local source = cjson.decode(control)
   if (source.version ~= 2 and source.version ~= 3) or source.stream ~= KEYS[2] then return nil end
-  if source.version == 3 and (trim or not rootRetentionMatches(KEYS[2], source, cjson.decode(redis.call('HMGET', KEYS[1], 'ledger')[1]))) then return nil end
+  if source.version == 3 and (trim or cjson.decode(redis.call('HMGET', KEYS[1], 'state')[1]).maintenance or not rootRetentionMatches(KEYS[2], source, cjson.decode(redis.call('HMGET', KEYS[1], 'ledger')[1]))) then return nil end
   if trim and source.lifecycle ~= 'retired' then return nil end
   local rows, pending, disposed = sourceCoverage(KEYS[2], source)
   if trim then
@@ -419,7 +419,7 @@ export const reaffirmRenewalScript = loadOutcome + controlProof + coverageProof 
  if not source or (source.version ~= 2 and source.version ~= 3) or not source.lease or source.expiresAtMs <= oldExpiry or
     not rootRetentionMatches(KEYS[2], source, cjson.decode(root[7])) then return 'conflict' end
  local state = cjson.decode(root[3])
- if state.trim or (state.block and state.block ~= cjson.null) then return 'conflict' end
+ if state.trim or state.maintenance or (state.block and state.block ~= cjson.null) then return 'conflict' end
  local rows, pending, disposed = sourceCoverage(KEYS[2], source)
  if not rows or #pending ~= 0 or tostring(disposed) ~= ARGV[13] or ARGV[14] ~= '' or
    #ARGV ~= 14 + 2 * #rows or (rows[disposed+1] and aged(rows[disposed+1][1], now, source.maxAgeMs)) then return 'conflict' end
@@ -497,7 +497,8 @@ for i, compacted in ipairs(prefix) do
   local physical = rows[i-removed]
   if (i > removed and (not physical or physical[1] ~= compacted.entry or orderedRaw(physical[2]) ~= ARGV[20+i])) or not candidate or
     candidate.entry ~= compacted.entry or candidate.raw ~= compacted.raw or candidate.fence ~= compacted.fence or
-    candidate.at ~= compacted.at or candidate.owner ~= compacted.owner or candidate.publication ~= compacted.publication then return 'conflict' end
+    candidate.at ~= compacted.at or candidate.owner ~= compacted.owner or candidate.publication ~= compacted.publication or
+    candidate.witness ~= compacted.witness then return 'conflict' end
 end
 if op ~= 'compact' and (#prefix ~= #nextPrefix or (#prefix > 0 and
    (nextWire.checkpoint.appliedThrough ~= wire.checkpoint.appliedThrough or
@@ -587,7 +588,8 @@ elseif op == 'compact' then
     local record, tombstone = records[i], nextPrefix[#prefix+i]
     if type(record.completion.full) ~= 'string' or record.publication ~= record.completion.full or
        tombstone.entry ~= record.entry or tombstone.raw ~= record.raw or tombstone.fence ~= record.fence or
-       tombstone.owner ~= record.ack.owner or tombstone.at ~= record.ack.at or tombstone.publication ~= record.publication then return 'conflict' end
+       tombstone.owner ~= record.ack.owner or tombstone.at ~= record.ack.at or tombstone.publication ~= record.publication or
+       (source.version == 3 and (type(tombstone.witness) ~= 'string' or #tombstone.witness ~= 64 or tombstone.witness:find('[^0-9a-f]'))) then return 'conflict' end
   end
   local anchor = records[#records-1]
   if not nextWire.checkpoint or nextWire.checkpoint.appliedThrough ~= anchor.entry or
@@ -660,6 +662,159 @@ end
 redis.call(unpack(write))
 return row[5]
 `;
+// Active trim is the only transition allowed to change the cumulative anchor.
+// The independent journal binds the exact arguments before this script runs.
+const activeRetention = loadOutcome + controlProof + coverageProof + `
+local function sameValue(a, b)
+  if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
+  for k, v in pairs(a) do if not sameValue(v, b[k]) then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+local function anchorMatches(wire, projection, source)
+  if not wire.anchor then return projection.sequence == 0 and projection.removed == 0 and projection.prefixDigest == source.retentionBinding end
+  return wire.version == 3 and wire.anchor.sequence == projection.sequence and wire.anchor.count == projection.removed and
+    wire.anchor.lastRemoved == projection.lastRemoved and wire.anchor.digest == projection.prefixDigest
+end
+local function retentionContext(control, oldRaw, maintenanceRaw, nextRaw)
+  if #KEYS ~= 4 or not controlMatches(KEYS[3], control) then return nil end
+  local source = cjson.decode(control)
+  if source.version ~= 3 or source.stream ~= KEYS[2] then return nil end
+  local projection, actual = readRetentionProjection(KEYS[2], KEYS[4], source)
+  if not projection or (actual ~= oldRaw and actual ~= maintenanceRaw and actual ~= nextRaw) then return nil end
+  local old, maintenance, next = cjson.decode(oldRaw), cjson.decode(maintenanceRaw), cjson.decode(nextRaw)
+  if old.version ~= 1 or next.version ~= 1 or maintenance.version ~= 1 or old.binding ~= source.retentionBinding or
+    next.binding ~= old.binding or maintenance.binding ~= old.binding or old.phase ~= 'ready' or
+    maintenance.phase ~= 'maintenance' or next.phase ~= 'ready' or old.operation ~= cjson.null or next.operation ~= cjson.null or
+    type(maintenance.operation) ~= 'string' or #maintenance.operation ~= 36 or
+    next.sequence ~= old.sequence + 1 or next.removed <= old.removed or next.removed - old.removed >= ${MAX_ROWS} or
+    next.maxDeletedEntryId ~= old.maxDeletedEntryId or not retentionIdBefore(old.lastRemoved, next.lastRemoved) then return nil end
+  for k, v in pairs(old) do
+    if k ~= 'phase' and k ~= 'operation' and not sameValue(v, maintenance[k]) then return nil end
+  end
+  local rows, pending, disposed = sourceCoverage(KEYS[2], source, nil, nil, old)
+  local phase = 'pre'
+  if not rows then rows, pending, disposed = sourceCoverage(KEYS[2], source, nil, nil, next); phase = 'post' end
+  if not rows or #pending ~= 0 or #rows < 1 then return nil end
+  return {source=source, actual=actual, old=old, maintenance=maintenance, next=next, rows=rows, disposed=disposed, phase=phase}
+end
+`;
+
+export const readActiveRetentionScript = activeRetention + `
+if #ARGV ~= 5 then return false end
+local now = clock()
+if not loadOutcome(now) then return false end
+local proof = retentionContext(ARGV[2], ARGV[3], ARGV[4], ARGV[5])
+if not proof then return false end
+local result = {proof.phase, tostring(proof.disposed)}
+for _, row in ipairs(proof.rows) do
+  local raw = orderedRaw(row[2])
+  if not raw then return false end
+  table.insert(result, row[1]); table.insert(result, raw)
+end
+return result
+`;
+
+// ARGV: quota, exact 7 root fields, operation, control, old/frozen/new
+// projections, desired state/ledger, deadline/observed, removed batch,
+// survivor boundary, physical phase, disposed count, recovery flag, row pairs.
+export const changeActiveRetentionScript = activeRetention + `
+if #ARGV < 24 or #ARGV > 22 + 2 * ${MAX_ROWS} then return 'conflict' end
+local now = clock()
+local prior = loadOutcome(now)
+if not prior then return 'conflict' end
+for i, value in ipairs(prior) do if value ~= ARGV[i+1] then return 'conflict' end end
+local op, control, oldRaw, frozenRaw, nextRaw = ARGV[9], ARGV[10], ARGV[11], ARGV[12], ARGV[13]
+local proof = retentionContext(control, oldRaw, frozenRaw, nextRaw)
+if not proof or proof.phase ~= ARGV[20] or tostring(proof.disposed) ~= ARGV[21] or #ARGV ~= 22 + 2 * #proof.rows then return 'conflict' end
+for i, row in ipairs(proof.rows) do
+  if row[1] ~= ARGV[21+2*i] or orderedRaw(row[2]) ~= ARGV[22+2*i] then return 'conflict' end
+end
+local state, wire = cjson.decode(prior[3]), cjson.decode(prior[7])
+local desired, candidate = cjson.decode(ARGV[14]), cjson.decode(ARGV[15])
+local batch, boundary = tonumber(ARGV[18]), ARGV[19]
+local old, next, source = proof.old, proof.next, proof.source
+local marker = proof.maintenance.operation
+local wasOld, wasNew = anchorMatches(wire, old, source), anchorMatches(wire, next, source)
+local prefix, records = wire.entries or {}, wire.records or wire
+if not batch or batch ~= next.removed - old.removed or batch < 1 or not state.owner or state.block ~= cjson.null or
+  state.trim or #records < 1 or #records > ${OUTCOME_RECORD_LIMIT} or (not wasOld and not wasNew) or
+  not sameValue(state.owner, desired.owner) or state.checkpoint ~= desired.checkpoint or desired.block ~= cjson.null or desired.trim then return 'conflict' end
+local function matchingMarker(value)
+  return type(value) == 'table' and value.operation == marker and value.sequence == next.sequence
+end
+local function laterRevision()
+  return positive(desired.revision, 32) and positive(state.revision, 32) and
+    (#desired.revision > #state.revision or (#desired.revision == #state.revision and desired.revision >= state.revision))
+end
+if not laterRevision() then return 'conflict' end
+for _, record in ipairs(records) do
+  if record.status ~= 'committed' or record.ack == cjson.null or record.publication == cjson.null or
+    type(record.completion.full) ~= 'string' or record.completion.full ~= record.publication then return 'conflict' end
+end
+if wasOld then
+  if #prefix ~= batch or prefix[#prefix].entry ~= next.lastRemoved or records[1].entry ~= boundary then return 'conflict' end
+  for _, row in ipairs(prefix) do
+    if type(row.witness) ~= 'string' or #row.witness ~= 64 or row.witness:find('[^0-9a-f]') then return 'conflict' end
+  end
+elseif #prefix ~= 0 or records[1].entry ~= boundary or proof.phase ~= 'post' then return 'conflict' end
+local offset = proof.phase == 'pre' and batch or 0
+if proof.disposed ~= offset + #records then return 'conflict' end
+if proof.phase == 'pre' then
+  for i, row in ipairs(prefix) do if proof.rows[i][1] ~= row.entry then return 'conflict' end end
+end
+for i, record in ipairs(records) do if proof.rows[offset+i][1] ~= record.entry then return 'conflict' end end
+if op == 'prepare' then
+  if not wasOld or proof.phase ~= 'pre' or proof.actual == nextRaw or
+    (state.maintenance and not matchingMarker(state.maintenance)) or not matchingMarker(desired.maintenance) or ARGV[15] ~= prior[7] then return 'conflict' end
+elseif op == 'apply' then
+  if proof.actual ~= frozenRaw or not matchingMarker(state.maintenance) or not matchingMarker(desired.maintenance) or
+    not anchorMatches(candidate, next, source) or candidate.version ~= 3 or #(candidate.entries or {}) ~= 0 or
+    not sameValue(candidate.records, records) then return 'conflict' end
+  if wasOld then
+    local last = prefix[#prefix]
+    if not sameValue(candidate.checkpoint, wire.checkpoint) or not sameValue(candidate.anchor.checkpoint, wire.checkpoint) or
+      candidate.anchor.fence ~= last.fence or candidate.anchor.owner ~= last.owner or candidate.anchor.at ~= last.at then return 'conflict' end
+  elseif ARGV[15] ~= prior[7] then return 'conflict' end
+elseif op == 'release' then
+  if not wasNew or proof.phase ~= 'post' or proof.actual == oldRaw or
+    (state.maintenance and not matchingMarker(state.maintenance)) or desired.maintenance or ARGV[15] ~= prior[7] then return 'conflict' end
+else return 'conflict' end
+local cutoff, observed = tonumber(ARGV[16]), tonumber(ARGV[17])
+local function allowed(t)
+  if not cutoff or not observed or t < observed or t >= cutoff then return false end
+  if ARGV[22] == 'recovery' then
+    return (source.lifecycle == 'retired' or source.expiresAtMs <= t) and state.owner.expiresAtMs <= t
+  end
+  return ARGV[22] == 'live' and source.lifecycle == 'publishing' and source.gap == cjson.null and t < source.expiresAtMs
+end
+local final = clock()
+if final < now or final <= tonumber(prior[5]) or not allowed(final) then return 'conflict' end
+local row = {prior[1], prior[2], ARGV[14], prior[4], string.format('%.0f', final), '0', ARGV[15]}
+local size = outcomeSize(row)
+local write = {'HSET', KEYS[1], 'state', row[3], 'clockMs', row[5], 'usedBytes', size or '', 'ledger', row[7]}
+local projection = op == 'release' and nextRaw or frozenRaw
+if not size or not redis.acl_check_cmd(unpack(write)) or not redis.acl_check_cmd('SET', KEYS[4], projection, 'XX') or
+   (op == 'apply' and proof.phase == 'pre' and not redis.acl_check_cmd('XTRIM', KEYS[2], 'MINID', '=', boundary)) then return 'conflict' end
+if op == 'prepare' then
+  -- Gate first. A partial script cannot leave append enabled with an intent.
+  redis.call('SET', KEYS[4], frozenRaw, 'XX')
+elseif op == 'apply' and proof.phase == 'pre' then
+  if redis.call('XTRIM', KEYS[2], 'MINID', '=', boundary) ~= batch then return false end
+  local survivors, pending, disposed = sourceCoverage(KEYS[2], source, nil, nil, next)
+  if not survivors or #pending ~= 0 or disposed ~= proof.disposed - batch or #survivors ~= #proof.rows - batch then return false end
+  for i, survivor in ipairs(survivors) do
+    local original = proof.rows[batch+i]
+    if survivor[1] ~= original[1] or orderedRaw(survivor[2]) ~= orderedRaw(original[2]) then return false end
+  end
+  if not allowed(clock()) then return false end
+end
+redis.call(unpack(write))
+-- Clear the root intent first; projection stays frozen until this final SET.
+if op == 'release' then redis.call('SET', KEYS[4], nextRaw, 'XX') end
+return row[5]
+`;
+
 export const readConfirmedAdmissionScript = common + streamProof + `
 local raw = firstPending(KEYS[2], ARGV[2], ARGV[3], ARGV[4])
 if not raw or raw ~= ARGV[5] then return false end

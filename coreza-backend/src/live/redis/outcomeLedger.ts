@@ -169,7 +169,7 @@ export function outcomeOrdinalBase(ledger: Pick<OutcomeLedger, "prefix">): numbe
 export function candidateOutcomeAnchor(ledger: OutcomeLedger, source: SourceBinding): OutcomeAnchor | null {
   const prefix = ledger.prefix;
   const last = prefix?.entries[prefix.entries.length - 1];
-  if (!prefix || !last || ledger.state.block || ledger.state.trim ||
+  if (!prefix || !last || ledger.state.block || ledger.state.trim || ledger.state.maintenance ||
       !ledger.records.length || ledger.records.some(record => !record.ack || !record.publication ||
         typeof record.completion?.full !== "string")) return null;
   const count = outcomeOrdinalBase(ledger);

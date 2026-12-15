@@ -144,7 +144,7 @@ local function bootstrapMatches(allowLedger, extraProof, renewing)
     if root[2] ~= ARGV[8] then return false end
     local current = cjson.decode(root[1])
     local prior = cjson.decode(ARGV[4])
-    if current.trim or (current.block and current.block ~= cjson.null) or current.checkpoint ~= prior.checkpoint then return false end
+    if current.trim or current.maintenance or (current.block and current.block ~= cjson.null) or current.checkpoint ~= prior.checkpoint then return false end
     local owner, previous = current.owner, prior.owner
     if owner == nil or owner == cjson.null then return previous == nil or previous == cjson.null end
     return previous ~= nil and previous ~= cjson.null and owner.id == previous.id and
@@ -172,7 +172,7 @@ local function inventory(control, state, renewing)
   local source = cjson.decode(control)
   if (source.version ~= 2 and source.version ~= 3) or source.stream ~= KEYS[2] then return nil end
   if renewing then
-    if state.trim or (state.block and state.block ~= cjson.null) or source.lifecycle ~= 'publishing' or
+    if state.trim or state.maintenance or (state.block and state.block ~= cjson.null) or source.lifecycle ~= 'publishing' or
       source.expiresAtMs <= sourceTime() then return nil end
   elseif source.lifecycle ~= 'retired' or source.expiresAtMs ~= 0 or
     (state.owner and state.owner ~= cjson.null and state.owner.expiresAtMs > sourceTime()) then return nil end

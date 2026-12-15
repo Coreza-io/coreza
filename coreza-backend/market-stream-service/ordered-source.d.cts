@@ -27,6 +27,7 @@ export const confirmAppendScript: string;
 
 export type OrderedEnrollment = Readonly<{
   kind: "ordered_synthetic_v1" | "ordered_synthetic_v2";
+  profile?: "continuous_v1";
   registrationRef: string;
   groupStart: "0-0";
   producerSession: string;
@@ -37,7 +38,8 @@ export type OrderedEnrollment = Readonly<{
 }>;
 
 export type SourceControl = Readonly<{
-  version: 1 | 2;
+  version: 1 | 2 | 3;
+  retentionBinding?: string;
   manifest: string;
   reservation: string;
   registration: string;

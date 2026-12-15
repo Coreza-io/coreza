@@ -7,7 +7,7 @@ import type { SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
 import { activationRootKey, initialBootstrapByteLength, type BootstrapRegistrationEvidence } from "./activationBootstrap";
 import { readInitialCheckpointBinding } from "./inlineRecords";
-import { MAX_BYTES, MAX_CONSUMERS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
+import { MAX_BYTES, MAX_CONSUMERS, MAX_RENEWALS, MAX_ROWS, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
 import { ROOT_LIMIT, RECOVERY_RESERVE, OUTCOME_CHECKPOINT_LIMIT, fitsOutcomeBootstrapQuota } from "./ownershipTransitions";
 import { FINANCIAL_ROOT, snapshotFinancialEnrollment, type FinancialEnrollment } from "./orderIntentState";
 
@@ -35,7 +35,7 @@ export type RegisteredScope = Readonly<{
 }>;
 
 type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "financial" |
-  `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}`;
+  `financial_recovery_${1 | 2 | 3 | 4}` | `outcome_${number}` | `lease_${number}`;
 type Attempt = { id: string; bootstrapSha256: string };
 export type JournalState =
   | { kind: "fresh" }
@@ -323,7 +323,9 @@ export class IsolatedOwnershipJournal {
     const kind = admission?.kind;
     const outcomeSlot = slot?.startsWith("outcome_");
     const outcomeOrdinal = slot && /^outcome_([1-9][0-9]{0,2})$/.exec(slot);
-    const enrolledSlot = !slot || (outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
+    const lease = slot && /^lease_([1-9][0-9]?)$/.exec(slot);
+    const enrolledSlot = !slot || (slot.startsWith("lease_") ? !!lease && kind === "ordered_synthetic_v2" &&
+      Number(lease[1]) <= MAX_RENEWALS : outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
       Number(outcomeOrdinal[1]) <= admission.maxEntries :
       slot === "reporting" ? kind === "ordered_synthetic_v2" :
       kind === "ordered_synthetic_v1" || (kind === "ordered_synthetic_v2" &&

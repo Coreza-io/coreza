@@ -62,7 +62,7 @@ type OutcomeMutation = Readonly<{
   live?: () => boolean;
 }>;
 export type FinancialRecoveryScope = Readonly<{ keys: SourceKeys; group: string; consumer: string }>;
-type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire" | "sealOutcome";
+type SourceMutation = "reserve" | "initialize" | "ready" | "grant" | "pause" | "retire" | "sealOutcome" | "renew";
 type OrderedRow = Readonly<{ id: RedisEntryId; raw: Buffer | null }>;
 type ReaderResult = "conflict" | "inactive" | "source_inactive" | "waiting" | "gap" | "age" |
   { kind: "oldest"; row: OrderedRow; sample: ClockSample } | { kind: "scanned"; cursor: RedisEntryId | "0-0"; sample: ClockSample } |
@@ -247,7 +247,7 @@ class DurableOwnershipWriter {
   }
 
   static async open(url: string, approved: IsolatedRedisTarget,
-    createClient: () => Redis): Promise<DurableOwnershipWriter> {
+    createClient: () => Redis, signal?: AbortSignal): Promise<DurableOwnershipWriter> {
     const target = { ...approved };
     try {
       const endpoint = new URL(url);
@@ -257,9 +257,16 @@ class DurableOwnershipWriter {
           !target.principal.length || target.principal.length > 128) {
         throw new OwnershipUncertain("session");
       }
+      signal?.throwIfAborted();
       await verifyLocalTarget(target);
+      signal?.throwIfAborted();
       const writer = createClient();
       let reader: Redis | undefined;
+      const cancel = () => {
+        writer.disconnect();
+        reader?.disconnect();
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
       writer.on("error", () => {});
       try {
         reader = createClient();
@@ -269,15 +276,18 @@ class DurableOwnershipWriter {
         const readerSocket = physicalSocket(reader);
         const session = new DurableOwnershipWriter(writer, reader, writerSocket, readerSocket, target);
         await session.verify();
+        signal?.throwIfAborted();
         if (await verifyAuthenticationRequired(Redis, {
           address: "127.0.0.1", port: Number(endpoint.port), socket: writerSocket,
         }, writer.options.tls) !== "verified") throw new OwnershipUncertain("session");
+        signal?.throwIfAborted();
         session.checkSockets();
         return session;
       } catch {
-        writer.disconnect();
-        reader?.disconnect();
+        cancel();
         throw new OwnershipUncertain("session");
+      } finally {
+        signal?.removeEventListener("abort", cancel);
       }
     } catch {
       throw new OwnershipUncertain("session");
@@ -914,7 +924,7 @@ class DurableOwnershipWriter {
 
   async changeSource(operation: SourceMutation, keys: SourceKeys, expected: string, next: string,
     group: string, bootstrap: Buffer = Buffer.alloc(0), state: Buffer = Buffer.alloc(0),
-    outcome?: Readonly<{ prior: TimedSnapshot; quota: number; deadline: number }>): Promise<boolean> {
+    outcome?: Readonly<{ prior: TimedSnapshot; quota: number; deadline: number; disposed?: readonly (string | Buffer)[] }>): Promise<boolean> {
     await this.verify();
     const [, stream, control] = keys;
     const mutation: Arg[] = operation === "initialize"
@@ -924,7 +934,7 @@ class DurableOwnershipWriter {
     if (outcome) {
       const cutoff = outcomeWriteCutoff(outcome.prior, outcome.deadline);
       if (outcome.prior.fields?.length !== 7 || !Number.isSafeInteger(cutoff) || cutoff <= outcome.prior.now) return false;
-      args.push(...outcome.prior.fields, outcome.prior.now, cutoff);
+      args.push(...outcome.prior.fields, outcome.prior.now, cutoff, ...(outcome.disposed ?? []));
       if (!argumentsFit(keys, args)) return false;
     }
     await this.permissions([mutation, ["EVAL", "return 1", 3, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
@@ -950,6 +960,10 @@ class DurableOwnershipWriter {
     }
     if (outcome && !sameSnapshotFields(outcome.prior, await this.read(keys[0], outcome.quota, true, undefined, true))) {
       throw new OwnershipUncertain("revalidation");
+    }
+    if (operation === "renew") {
+      const coverage: unknown = await this.writer.call("EVAL", sourceScripts.inspect, keys.length, ...keys, current, ...(outcome?.disposed ?? []));
+      if (!Array.isArray(coverage) || coverage.length !== 5 || coverage[0] !== "") throw new OwnershipUncertain("revalidation");
     }
     if (operation === "sealOutcome" && (!outcome || !await this.readOutcomeSource(keys, outcome.quota, current, true))) {
       throw new OwnershipUncertain("revalidation");
@@ -1073,6 +1087,6 @@ export type { DurableOwnershipWriter };
 
 /** Internal entry point. The authority supplies the credentialed client factory after approval. */
 export function openDurableOwnershipWriter(url: string, target: IsolatedRedisTarget,
-  createClient: () => Redis): Promise<DurableOwnershipWriter> {
-  return DurableOwnershipWriter.open(url, target, createClient);
+  createClient: () => Redis, signal?: AbortSignal): Promise<DurableOwnershipWriter> {
+  return DurableOwnershipWriter.open(url, target, createClient, signal);
 }

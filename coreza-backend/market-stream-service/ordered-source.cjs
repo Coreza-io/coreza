@@ -1,6 +1,7 @@
 // Shared by the two CommonJS packages. All Redis keys used by these scripts are supplied in KEYS.
 const { createHash } = require("node:crypto");
 const MAX_ROWS = 128;
+const MAX_RENEWALS = 32;
 const MAX_BYTES = 8192;
 const MAX_CONSUMERS = 4;
 const CONTROL_BYTES = 8192;
@@ -34,6 +35,9 @@ local function publishing(control, stream, expected, now, allowVersionTwo)
   local record = cjson.decode(expected)
   if (record.version ~= 1 and (not allowVersionTwo or record.version ~= 2))
     or record.stream ~= stream or record.lifecycle ~= 'publishing'
+    or (record.lease and (record.version ~= 2 or type(record.lease) ~= 'table'
+      or type(record.lease.revision) ~= 'number' or record.lease.revision % 1 ~= 0
+      or record.lease.revision < 1 or record.lease.revision > ${MAX_RENEWALS}))
     or record.gap ~= cjson.null or record.expiresAtMs <= (now or sourceTime()) then return nil end
   return record
 end
@@ -147,5 +151,5 @@ if now < started or now >= source.expiresAtMs or now > 9007199254740991 then ret
 return string.format('%.0f', now)
 `;
 
-module.exports = { MAX_ROWS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, FIELD, orderedSourceKeys, orderedProvenanceDigest,
+module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, FIELD, orderedSourceKeys, orderedProvenanceDigest,
   controlProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

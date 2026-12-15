@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { orderedProvenanceDigest, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_RENEWALS, orderedProvenanceDigest, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { createHash, randomUUID } from "node:crypto";
 import Redis from "ioredis";
 import { sep } from "node:path";
@@ -74,10 +74,12 @@ type OrderedApproval =
       continuity: () => PublisherIdentity | null }>
   | Readonly<{ kind: "inspect"; reservationId: string;
       recovery?: Readonly<{ control: string; activationStateSha256: string; reclaim?: "verified_pel_only" }> }>
+  | Readonly<{ kind: "renew"; reservationId: string; control: string; activationRevision: ActivationRevision;
+      publisher: PublisherIdentity; readerOwner: string; continuity: () => PublisherIdentity | null }>
   | Readonly<{ kind: "openPublisher"; reservationId: string; control: string; publisher: PublisherIdentity }>
   | Readonly<{ kind: "grant" | "retire"; reservationId: string; control: string; activationRevision: ActivationRevision }>
   | Readonly<{ kind: "pause"; reservationId: string; control: string; activationRevision: ActivationRevision;
-      evidence: Readonly<{ reason: SourceGap; entryId: string | null; publisher?: PublisherIdentity }> }>;
+      evidence: Readonly<{ reason: SourceGap; entryId: string | null; publisher?: PublisherIdentity; openingControl?: string }> }>;
 type RunnerBinding = Readonly<{ scope: RegisteredScope; consumerId: string; admission: boolean; ordered?: OrderedApproval;
   producerExpiresAtMs?: number }>;
 type Issuance = { permit: ExecutionPermit; revision: ActivationRevision; digest: string; consuming: boolean; ordered?: OrderedProof; consumerId?: string };
@@ -173,6 +175,14 @@ type SourceInspection = ReturnType<typeof retention> & Readonly<{
 
 function snapshotPublisher(identity: PublisherIdentity): PublisherIdentity {
   return Object.freeze({ ...identity, target: Object.freeze({ ...identity.target }) });
+}
+
+function leaseSlot(record: SourceControl): "producer" | `lease_${number}` {
+  return record.lease ? `lease_${record.lease.revision}` : "producer";
+}
+
+function leaseBinding(opening: PublisherIdentity, owner: string, consumer: string) {
+  return sha256(encodeRecord([sha256(publisherEvidence(opening)), owner, consumer]));
 }
 
 function publisherEvidence(identity: PublisherIdentity): Buffer {
@@ -290,7 +300,7 @@ export type IsolatedOwnershipOptions = Readonly<{
   manifestSha256: string;
   journalDirectory: string;
   /** An independent fixture owner verifies enrollment, storage history and old-writer isolation on restart. */
-  authorize: (identity: ContinuityIdentity) => Promise<RunnerApproval | null>;
+  authorize: (identity: ContinuityIdentity, signal?: AbortSignal, source?: SourceBinding) => Promise<RunnerApproval | null>;
   /** Optional cancellation of authority construction; never grants any permission. */
   signal?: AbortSignal;
 }>;
@@ -377,7 +387,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     authorityEpoch: manifest.authorityEpoch, runId: target.runId, processId: target.processId, database: target.database,
     port, principal: target.principal,
   });
-  const approval = await authorize(identity);
+  const approval = await authorize(identity, signal);
   signal?.throwIfAborted();
   if (!approval || !isDeepStrictEqual(approval.identity, identity) ||
       !["normal", "recovery", "initialization", "control", "financialRecovery", "outcomeControl", "outcomeExecution", "outcomeAck", "outcomeReporting", "outcomeRetention"].includes(approval.session) ||
@@ -407,7 +417,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     if (scope.admission?.kind === "ordered_synthetic_v2" &&
         (approval.financial || !((sessionMode === "initialization" && approved?.kind === "initialize") ||
           (sessionMode === "control" && approved?.kind === "retire") ||
-          (sessionMode === "outcomeControl" && (approved?.kind === "grant" || approved?.kind === "openPublisher" ||
+          (sessionMode === "outcomeControl" && (approved?.kind === "grant" || approved?.kind === "renew" || approved?.kind === "openPublisher" ||
             approved?.kind === "pause" || approved?.kind === "retire")) ||
           (sessionMode === "recovery" && approved?.kind === "inspect" && !approved.recovery) ||
           (sessionMode === "outcomeExecution" && approved?.kind === "reader") ||
@@ -418,7 +428,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
         `Schema 4 financial execution is unavailable (existing allowance ${outcomeBudgetMs(true)} ms)` :
         "Protected outcome mode requires independent isolated approval");
     }
-    const ordered = approved && (approved.kind === "openPublisher" || approved.kind === "reader"
+    const ordered = approved && (approved.kind === "openPublisher" || approved.kind === "renew" || approved.kind === "reader"
       ? { ...approved, publisher: snapshotPublisher(approved.publisher) }
       : approved.kind === "inspect" ? { ...approved, recovery: approved.recovery && { ...approved.recovery } }
       : approved.kind === "pause" ? { ...approved, evidence: { ...approved.evidence,
@@ -510,7 +520,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
   // Keep the credentialed client factory behind the journal and independent approval checks.
   signal?.throwIfAborted();
   const route = { REDIS_MARKET_STREAM_URL: marketUrl };
-  const writer = await openDurableOwnershipWriter(marketUrl, target, () => openRedis(Redis, route, "market_stream"));
+  const writer = await openDurableOwnershipWriter(marketUrl, target, () => openRedis(Redis, route, "market_stream"), signal);
   const authority = new RedisOwnershipAuthority(writer, journal, allowed, identity, sessionMode, publisherTarget,
     manifest.authorityBudgetBytes, financial);
   const cancelOpening = () => authority.close();
@@ -1723,12 +1733,59 @@ class RedisOwnershipAuthority {
     }, null, null, ADMISSION_WORK_MS);
   }
 
+  private async renewProducer(scope: OrderedScope, approval: Extract<OrderedApproval, { kind: "renew" }>) {
+    const consumer = this.scopes.get(scope.root)?.consumerId;
+    if (!consumer || this.mode !== "outcomeControl" || !isCanonicalUuid(approval.readerOwner)) return rejected();
+    const { publisher, readerOwner, control, continuity } = approval;
+    const live = () => isDeepStrictEqual(continuity(), { ...publisher, control });
+    return this.writer.run<SourceChangeResult | Rejection | typeof uncertain>(async deadline => {
+      const context = await this.outcomeContext(scope, approval.reservationId);
+      if (!context || context.source.raw !== control || context.snap.state.revision !== approval.activationRevision ||
+          !live()) return rejected("revision_conflict");
+      const { snap, ledger, source: { keys, record } } = context;
+      const binding = leaseBinding(publisher, readerOwner, consumer);
+      const revision = (record.lease?.revision ?? 0) + 1;
+      if (record.version !== 2 || record.lifecycle !== "publishing" || record.expiresAtMs <= snap.prior.now ||
+          revision > MAX_RENEWALS || (record.lease ? record.lease.binding !== binding : control !== publisher.control) ||
+          ledger.state.block || ledger.state.trim || (ledger.state.owner && ledger.state.owner.id !== readerOwner) ||
+          ledger.deliveries.some(item => item.kind !== "committed" || !item.receipt)) return rejected();
+      const grant = await this.journal.status(scope, leaseSlot(record));
+      const opening = await this.journal.status(scope, "publisher");
+      const reader = await this.journal.status(scope, "reader");
+      const evidence = Buffer.from(JSON.stringify({ control: publisher.control, owner: readerOwner, consumer }));
+      if (grant.kind !== "known" || grant.attempt.bootstrapSha256 !== sha256(Buffer.from(control)) ||
+          opening.kind !== "known" || opening.attempt.bootstrapSha256 !== sha256(publisherEvidence(publisher)) ||
+          reader.kind !== "known" || reader.attempt.bootstrapSha256 !== sha256(evidence)) return rejected();
+      const disposed = outcomeDisposed(ledger).flatMap(item => [item.entry, Buffer.from(item.raw, "base64")]);
+      const coverage = decodeCoverage(await this.writer.readSource("inspect", keys, control, disposed));
+      if (!coverage || coverage.oldestPending || coverage.count >= record.maxEntries) return rejected();
+      const next = { ...record, expiresAtMs: snap.prior.now + LEASE_MS, lease: { revision, binding } };
+      const bytes = JSON.stringify(next);
+      if (next.expiresAtMs <= record.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES ||
+          conservativeAuthorityTime(snap.prior, snap.prior) >= record.expiresAtMs || !live()) return rejected();
+      const slot = leaseSlot(next);
+      const attempt = await this.journal.reserve(scope, Buffer.from(bytes), slot);
+      if (!attempt) return rejected("revision_conflict");
+      const fields = snap.prior.fields!;
+      if (!live() || !await this.writer.changeSource("renew", keys, control, bytes, record.group, fields[1], fields[2],
+          { prior: snap.prior, quota: scope.quotaBytes, deadline, disposed })) throw new OwnershipUncertain("mutation");
+      if (!live()) throw new OwnershipUncertain("revalidation");
+      await this.journal.confirm(scope, attempt, slot);
+      const clock = await this.writer.readProducerClock(keys, bytes, true, true);
+      if (!clock || !live() || conservativeAuthorityTime(snap.prior, clock) >= record.expiresAtMs)
+        throw new OwnershipUncertain("revalidation");
+      return { kind: "confirmed", control: bytes };
+    }, rejected(), uncertain, ADMISSION_WORK_MS);
+  }
+
   async changeOrderedSource(source: SourceBinding, reason?: SourceGap, possibleEntryId?: string | null):
     Promise<SourceChangeResult | Rejection | typeof uncertain> {
     const scope = this.scope(source);
     const approval = scope && this.scopes.get(scope.root)?.ordered;
     if (!scope || !orderedScope(scope) || (this.mode !== "control" && this.mode !== "outcomeControl") ||
-        !approval || (approval.kind !== "grant" && approval.kind !== "pause" && approval.kind !== "retire")) return rejected();
+        !approval) return rejected();
+    if (approval.kind === "renew") return this.renewProducer(scope, approval);
+    if (approval.kind !== "grant" && approval.kind !== "pause" && approval.kind !== "retire") return rejected();
     const op = approval.kind;
     const outcome = scope.admission.kind === "ordered_synthetic_v2";
     if (outcome && this.mode !== "outcomeControl" && op !== "retire") return rejected();
@@ -1763,8 +1820,10 @@ class RedisOwnershipAuthority {
         const publisher = approval.evidence.publisher;
         if (publisher) {
           const opening = await this.journal.status(scope, "publisher");
-          if (publisher.control !== raw || opening.kind === "fresh" ||
-              sha256(publisherEvidence(publisher)) !== opening.attempt.bootstrapSha256) return rejected();
+          // A renewed grant retains the opening connection and its immutable journal evidence.
+          const initial = record.lease ? approval.evidence.openingControl : raw;
+          if (!initial || publisher.control !== raw || opening.kind === "fresh" ||
+              sha256(publisherEvidence({ ...publisher, control: initial })) !== opening.attempt.bootstrapSha256) return rejected();
         } else if (gapReason !== "uncertain" || entryId) {
           return rejected();
         }
@@ -1842,23 +1901,34 @@ class RedisOwnershipAuthority {
     return result;
   }
 
+  private async currentReader(scope: OrderedScope, opening: Extract<OrderedApproval, { kind: "reader" }>,
+    consumer: string, current: { record: SourceControl; raw: string }) {
+    const { record, raw } = current;
+    if (!record.lease) return raw === opening.control ? opening : null;
+    if (record.lease.binding !== leaseBinding(opening.publisher, this.ownerId, consumer)) return null;
+    const grant = await this.journal.status(scope, leaseSlot(record));
+    if (grant.kind !== "known" || grant.attempt.bootstrapSha256 !== sha256(Buffer.from(raw))) return null;
+    return { ...opening, control: raw, publisher: snapshotPublisher({ ...opening.publisher, control: raw }) };
+  }
+
   async executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>> {
     const started = performance.now();
     const scope = this.scope(source);
     const binding = scope && this.scopes.get(scope.root);
-    const reader = binding?.ordered;
+    const opening = binding?.ordered;
     if (!scope || !binding || !orderedScope(scope) || this.mode !== "outcomeExecution" ||
-        reader?.kind !== "reader" || !this.publisherLive(reader)) return rejected();
+        opening?.kind !== "reader") return rejected();
     const workflow = this.workflow;
     const reducerMs = workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS;
     const outerDeadline = started + OUTCOME_JOB_MS - OUTCOME_REDUCER_MS + reducerMs;
     const admissionDeadline = outerDeadline - reducerMs - OUTCOME_COMPLETION_MS;
     const completionStartDeadline = outerDeadline - OUTCOME_COMPLETION_MS;
     const admit = async (deadline: number) => {
-      const context = await this.outcomeContext(scope, reader.reservationId);
+      const context = await this.outcomeContext(scope, opening.reservationId);
       if (!context || !supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
       const { snap, ledger, source: control } = context;
-      if (control.raw !== reader.control || control.record.lifecycle !== "publishing" || ledger.state.block ||
+      const reader = await this.currentReader(scope, opening, binding.consumerId, control);
+      if (!reader || !this.publisherLive(reader) || control.record.lifecycle !== "publishing" || ledger.state.block ||
           ledger.records.length >= OUTCOME_RECORD_LIMIT || ledger.records.some(record => record.graph !== workflow?.digest) ||
           ledger.deliveries.some(record => record.kind !== "committed" || !record.receipt)) {
         return rejected();
@@ -1893,13 +1963,13 @@ class RedisOwnershipAuthority {
       const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now);
       const delivery = current ? current.deliveries[current.deliveries.length - 1] : null;
       if (delivery?.kind !== "executing") throw new OwnershipUncertain("revalidation");
-      return { kind: "claimed" as const, snap, ledger, control, acquired, proof, row, record, state, revision, claim: delivery.claim };
+      return { kind: "claimed" as const, reader, snap, ledger, control, acquired, proof, row, record, state, revision, claim: delivery.claim };
     };
     const admission = await this.writer.run<Awaited<ReturnType<typeof admit>> | typeof uncertain>(
       admit, rejected(), uncertain, ADMISSION_WORK_MS, admissionDeadline);
     if (admission.kind !== "claimed") return admission;
 
-    const { snap, ledger, control, acquired, proof, row, record, state, revision, claim } = admission;
+    const { reader, snap, ledger, control, acquired, proof, row, record, state, revision, claim } = admission;
     const count = ledger.records.length + 1;
     const ordinal = (ledger.prefix?.entries.length ?? 0) + count;
     const engineDeadline = Math.min(completionStartDeadline, performance.now() + reducerMs);
@@ -2250,8 +2320,10 @@ class RedisOwnershipAuthority {
       if (scope.admission.kind === "ordered_synthetic_v2" && (registration.kind === "fresh" ||
           registration.attempt.id !== approval.reservationId ||
           registration.attempt.bootstrapSha256 !== sha256(snap.prior.fields![1]))) throw new OwnershipUncertain("journal");
-      const producer = await this.journal.status(scope, "producer");
+      const producer = await this.journal.status(scope, leaseSlot(current.record));
       const publisher = await this.journal.status(scope, "publisher");
+      const reader = approval.kind === "reader" ?
+        await this.currentReader(scope, approval, this.scopes.get(scope.root)!.consumerId, current) : null;
       const now = await this.writer.readSource("time", current.keys);
       const live = current.record.lifecycle === "publishing" && typeof now === "number" && now >= snap.prior.now &&
         now < current.record.expiresAtMs && registration.kind === "known" && publisher?.kind === "known" && producer?.kind === "known" && producer.attempt.bootstrapSha256 === sha256(Buffer.from(current.raw));
@@ -2260,7 +2332,7 @@ class RedisOwnershipAuthority {
         kind: "verified", lifecycle: current.record.lifecycle,
         registration: registration.kind === "known" ? "confirmed" : "attempted",
         producer: live ? "authorized" : "inactive",
-        reader: approval.kind === "reader" && live && approval.control === current.raw && this.publisherLive(approval) ? "approved" : "inspection_only",
+        reader: reader && live && this.publisherLive(reader) ? "approved" : "inspection_only",
         pauseReason: current.record.gap?.reason ?? null, possibleGapEntryId,
         block: snap.state.recoveryBlock, oldestUnresolved: snap.state.oldestUnresolved?.entryId ?? null,
         scanStatus: !this.scan ? "idle" : performance.now() < this.scan.nextAt ? "backoff" : "scanning",

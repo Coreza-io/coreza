@@ -5,6 +5,7 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
+import type { PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import type { Checkpoint, SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 
@@ -47,6 +48,36 @@ export class WorkflowRunnerManager {
   async stepIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
     const { executeIsolatedOutcomeEvent } = await import("../live/redis/redisOwnershipAuthority");
     return executeIsolatedOutcomeEvent(authority, source);
+  }
+
+  /** Callback for the isolated publisher. Each renewal needs a fresh control approval. */
+  isolatedProducerRenewal(options: IsolatedOwnershipOptions, source: SourceBinding,
+    reader: IsolatedRedisOwnershipAuthority, continuity: () => PublisherIdentity | null) {
+    return async (opening: PublisherIdentity, current: PublisherIdentity, signal: AbortSignal) => {
+      const { openIsolatedRedisOwnershipAuthority } = await import("../live/redis/redisOwnershipAuthority");
+      const { isDeepStrictEqual } = await import("node:util");
+      const authority = await openIsolatedRedisOwnershipAuthority({ ...options, signal, authorize: async identity => {
+        const approval = await options.authorize(identity, signal, source);
+        const entry = approval?.scopes[0];
+        const grant = entry?.ordered;
+        if (approval?.session !== "outcomeControl" || approval.scopes.length !== 1 || !entry || grant?.kind !== "renew" ||
+            grant.readerOwner !== reader.ownerId || !isDeepStrictEqual(grant.publisher, opening) ||
+            grant.control !== current.control || !isDeepStrictEqual(continuity(), current)) return null;
+        return { ...approval, scopes: [{ ...entry, ordered: { ...grant,
+          continuity: () => !signal.aborted && reader.status === "ready" ? continuity() : null } }] };
+      } });
+      const close = () => authority.close();
+      signal.addEventListener("abort", close, { once: true });
+      try {
+        signal.throwIfAborted();
+        const result = await authority.changeOrderedSource(source);
+        if (result.kind === "uncertain") throw new Error("Producer renewal unconfirmed");
+        return result.kind === "confirmed" ? result.control : null;
+      } finally {
+        signal.removeEventListener("abort", close);
+        close();
+      }
+    };
   }
 
   async startIsolatedReporting(options: IsolatedOwnershipOptions): Promise<void> {

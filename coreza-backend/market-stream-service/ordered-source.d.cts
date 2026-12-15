@@ -1,3 +1,4 @@
+export const MAX_RENEWALS: number;
 export const MAX_ROWS: number;
 export const MAX_BYTES: number;
 export const MAX_CONSUMERS: number;
@@ -42,6 +43,7 @@ export type SourceControl = Readonly<{
   producerSession: string;
   revision: "1" | "2" | "3" | "4" | "5";
   lifecycle: "reserved" | "ready" | "publishing" | "paused" | "retired";
+  lease?: Readonly<{ revision: number; binding: string }>;
   producerFence: "0" | "1";
   expiresAtMs: number;
   gap: Readonly<{ reason: "capacity" | "age" | "gap" | "uncertain"; recordedAtMs: number; entryId: string | null }> | null;

@@ -1023,7 +1023,7 @@ class DurableOwnershipWriter {
     if (cutoff <= prior.now || !argumentsFit(keys, args)) return false;
     await this.permissions([["EVAL", "return 1", keys.length, ...keys], ["HSET", keys[0], "clockMs", "1", "usedBytes", "1"],
       ["WAITAOF", 1, 0, FSYNC_MS]]);
-    if (!live() || performance.now() >= deadline) return false;
+    if (!live() || performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return false;
     this.checkSockets();
     const reply: unknown = await this.writer.call("EVAL", reaffirmRenewalScript, keys.length, ...keys, ...args);
     this.checkSockets();
@@ -1080,7 +1080,8 @@ class DurableOwnershipWriter {
     }
     await this.permissions([mutation, ["EVAL", "return 1", keys.length, ...keys], ["WAITAOF", 1, 0, FSYNC_MS],
       ...(outcome ? [["HPTTL", keys[0], "FIELDS", 1, "ledger"]] : [])]);
-    if (outcome && (performance.now() >= outcome.deadline || (outcome.live && !outcome.live()))) return "pre_send";
+    if (outcome && (performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS >= outcome.deadline ||
+        (outcome.live && !outcome.live()))) return "pre_send";
     this.checkSockets();
     const result: unknown = await this.writer.call("EVAL", sourceScripts[operation], keys.length, ...keys, ...args);
     this.checkSockets();
@@ -1126,6 +1127,8 @@ class DurableOwnershipWriter {
             confirmed.slice(0, 4).some(value => value !== "")) throw new OwnershipUncertain("revalidation");
       }
     }
+    if (outcome && (performance.now() >= outcome.deadline || (outcome.live && !outcome.live())))
+      throw new OwnershipUncertain("revalidation");
     this.checkSockets();
     return "confirmed";
   }

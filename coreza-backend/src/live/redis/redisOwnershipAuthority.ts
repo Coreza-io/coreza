@@ -31,10 +31,11 @@ import { controlRecord, decodeControl, decodeCoverage, orderedScope, retention, 
 import { readInlineCheckpoint } from "./inlineRecords";
 import { encodeRecord } from "./recordBytes";
 import { compactOutcomePrefix, candidateOutcomeAnchor, completeOutcome, completeSyntheticEvent, encodeOutcomeLedger, encodeOutcomeState, outcomeDisposed, outcomeInput,
-  OUTCOME_RECORD_LIMIT, readOutcomeLedger, outcomeOrdinalBase,
+  OUTCOME_RECORD_LIMIT, readOutcomeLedger, readStatefulOutcomeCheckpoint, outcomeOrdinalBase,
   supportsOutcomeBootstrap, type OutcomeLedger, type OutcomeRecord, type OutcomeState } from "./outcomeLedger";
 import { inventoryDigest, readActiveRetentionIntent, retentionProjections, type ActiveRetentionIntent } from "./activeRetention";
-import { prepareOutcomeWorkflow, runOutcomeWorkflow, type ProtectedOutcomeWorkflow } from "../protectedOutcomeWorkflow";
+import { outcomeWorkflowPredecessor, prepareOutcomeWorkflow, runOutcomeWorkflow, supportsOutcomeWorkflowInput,
+  type ProtectedOutcomeWorkflow } from "../protectedOutcomeWorkflow";
 import { isOrderDigest, orderAccountKey, orderDigest, readOrderAccount, readOrderSlot, resolveOrderRequest,
   type OrderSlot, type ResolvedOrder } from "../orderIdentity";
 import {
@@ -754,6 +755,13 @@ class RedisOwnershipAuthority {
       const last = ledger.deliveries[ledger.deliveries.length - 1];
       const owner = ledger.state.owner;
       const source = scope.evidence.source;
+      const first = ledger.deliveries[0];
+      const graph = ledger.records[0]?.graph;
+      if (ledger.prefix && graph && readStatefulOutcomeCheckpoint(ledger.prefix.checkpoint, source, graph) &&
+          (first?.kind !== "committed" ||
+            !await this.verifiedOutcomeWitness(scope, outcomeOrdinalBase(ledger) + 1, first))) {
+        throw new OwnershipUncertain("journal");
+      }
       const block = ledger.state.block;
       if (!last && !block) return { prior, bootstrap, state: bootstrap.state, outcome: ledger };
       const lease: OwnerLease | null = owner ? { source, ownerId: owner.id, fence: owner.fence,
@@ -2112,6 +2120,9 @@ class RedisOwnershipAuthority {
     if (!head.head) return head.sequence === 0;
     const intent = head.head.reclamation && readActiveRetentionIntent(Buffer.from(head.head.reclamation, "base64"), record.retentionBinding);
     if (!intent || intent.sequence !== head.sequence || intent.nextProjection !== raw) return false;
+    const graph = ledger.records[0]?.graph;
+    const stateful = anchor && graph && readStatefulOutcomeCheckpoint(anchor.checkpoint, scope.evidence.source, graph);
+    if ((stateful ? anchor?.checkpoint.state.digest : undefined) !== intent.anchorCheckpoint) return false;
     this.journal.forgetContinuous(scope, "outcome", projection.removed);
     this.journal.forgetContinuous(scope, "trim", projection.sequence - 1);
     return true;
@@ -2264,7 +2275,9 @@ class RedisOwnershipAuthority {
           lastRemoved: anchor.lastRemoved, prefixDigest: anchor.digest });
         const maintenanceProjection = JSON.stringify({ ...projection, phase: "maintenance", operation });
         candidate = encodeOutcomeLedger(ledger.records, { entries: [], checkpoint: anchor.checkpoint, anchor });
-        intent = { version: 1, operation, control: control.raw, bootstrap: sha256(snap.prior.fields![1]),
+        const version = survivor.graph && readStatefulOutcomeCheckpoint(anchor.checkpoint, scope.evidence.source, survivor.graph)
+          ? { version: 2 as const, anchorCheckpoint: anchor.checkpoint.state.digest } : { version: 1 as const };
+        intent = { ...version, operation, control: control.raw, bootstrap: sha256(snap.prior.fields![1]),
           oldProjection: initialProjection, maintenanceProjection, nextProjection, removed: anchor.count, sequence: anchor.sequence,
           batch: prefix.length, boundary: survivor.entry,
           cutoffMs: Math.min(control.record.expiresAtMs, Math.floor(snap.prior.now + deadline - snap.prior.ended - CLOCK_TOLERANCE_MS)),
@@ -2363,6 +2376,27 @@ class RedisOwnershipAuthority {
     if (current.kind !== "known") await this.journal.confirm(scope, attempt, slot);
   }
 
+  private async verifiedOutcomeWitness(scope: RegisteredScope, ordinal: number,
+    delivery: Extract<DeliveryRecord, { kind: "committed" }>): Promise<Sha256Digest | null> {
+    const witness = await this.journal.status(scope, `outcome_${ordinal}`);
+    if (witness.kind !== "known") return null;
+    const digest = sha256(this.outcomeWitness(delivery)) as Sha256Digest;
+    if (witness.attempt.bootstrapSha256 !== digest) throw new OwnershipUncertain("journal");
+    return digest;
+  }
+
+  private async verifiedDisposedOutcomes(scope: RegisteredScope, ledger: OutcomeLedger): Promise<Sha256Digest[] | null> {
+    const witnesses: Sha256Digest[] = [];
+    const base = outcomeOrdinalBase(ledger);
+    for (const [index, delivery] of ledger.deliveries.entries()) {
+      if (delivery.kind !== "committed" || !delivery.receipt) return null;
+      const digest = await this.verifiedOutcomeWitness(scope, base + index + 1, delivery);
+      if (!digest) return null;
+      witnesses.push(digest);
+    }
+    return witnesses;
+  }
+
   async readReportableDelivery(delivery: DeliveryLocator): Promise<Extract<DeliveryRecord, { kind: "committed" }> | null> {
     const scope = this.scope(delivery.source);
     const id = parseRedisEntryId(delivery.entryId);
@@ -2373,11 +2407,7 @@ class RedisOwnershipAuthority {
       const index = ledger.records.findIndex(record => record.entry === id);
       const record = ledger.deliveries[index];
       if (record?.kind !== "committed") return null;
-      const witness = await this.journal.status(scope, `outcome_${outcomeOrdinalBase(ledger) + index + 1}`);
-      if (witness.kind === "known" && witness.attempt.bootstrapSha256 !== sha256(this.outcomeWitness(record))) {
-        throw new OwnershipUncertain("journal");
-      }
-      return witness.kind === "known" ? record : null;
+      return await this.verifiedOutcomeWitness(scope, outcomeOrdinalBase(ledger) + index + 1, record) ? record : null;
     }, uncertain, uncertain, OUTCOME_FOLLOWUP_MS);
     if (result?.kind === "uncertain") throw new OwnershipUncertain("journal");
     return result;
@@ -2434,6 +2464,7 @@ class RedisOwnershipAuthority {
       const context = await this.outcomeContext(scope, opening.reservationId);
       if (!context || !supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
       const { snap, ledger, source: control } = context;
+      if (workflow && !outcomeWorkflowPredecessor(workflow, snap.state.checkpoint, scope.evidence.source)) return rejected();
       if (snap.state.checkpoint.variableRevision !== "0" && this.liveVariables?.checkpoint !== snap.state.checkpoint.state.digest)
         throw new OwnershipUncertain("revalidation");
       const reader = await this.currentReader(scope, opening, binding.consumerId, control);
@@ -2442,13 +2473,16 @@ class RedisOwnershipAuthority {
           ledger.deliveries.some(record => record.kind !== "committed" || !record.receipt)) {
         return rejected();
       }
+      if (!await this.verifiedDisposedOutcomes(scope, ledger)) throw new OwnershipUncertain("journal");
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       const row = observed?.row;
       if (!observed || observed.pending || !row?.raw || !this.publisherLive(reader)) return rejected();
       const input = outcomeInput(scope.evidence.source, row.id, row.raw, !!workflow);
       const nextFence = incrementOwnershipCounter(ledger.state.revision);
       const entryMs = Number(row.id.split("-", 1)[0]);
-      if (!input || !nextFence || !Number.isSafeInteger(entryMs) || entryMs > observed.sample.now) return rejected();
+      const previous = workflow?.sourceSeries && ledger.records.at(-1);
+      if (!input || !nextFence || !Number.isSafeInteger(entryMs) || entryMs > observed.sample.now ||
+          (workflow && !supportsOutcomeWorkflowInput(workflow, row.raw, previous ? Buffer.from(previous.raw, "base64") : undefined))) return rejected();
       const revision = nextFence as ActivationRevision;
       const ageDeadline = entryMs + control.record.maxAgeMs;
       if (!Number.isSafeInteger(ageDeadline)) return rejected();
@@ -2483,6 +2517,9 @@ class RedisOwnershipAuthority {
     const ordinal = outcomeOrdinalBase(ledger) + count;
     const engineDeadline = Math.min(completionStartDeadline, performance.now() + reducerMs);
     const controller = new AbortController();
+    const abortExecution = () => controller.abort();
+    this.closed.signal.addEventListener("abort", abortExecution, { once: true });
+    if (this.closed.signal.aborted) abortExecution();
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Abort requests cooperative cancellation; the race also bounds our wait for a
     // non-cooperating async node. Late results have no path to the commit below.
@@ -2493,10 +2530,13 @@ class RedisOwnershipAuthority {
       }, Math.max(0, engineDeadline - performance.now()));
     });
     try {
-      if (!this.publisherLive(reader) || performance.now() >= engineDeadline) throw new OwnershipUncertain("revalidation");
-      const result = workflow && await Promise.race([runOutcomeWorkflow(workflow, claim, controller.signal, this.liveVariables?.restore), expired]);
+      if (controller.signal.aborted || !this.publisherLive(reader) || performance.now() >= engineDeadline) throw new OwnershipUncertain("revalidation");
+      const result = workflow && await Promise.race([
+        runOutcomeWorkflow(workflow, claim, controller.signal, this.liveVariables?.restore, engineDeadline), expired,
+      ]);
       const completedAt = acquired.now + Math.max(0, Math.floor(performance.now() - acquired.ended));
-      const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph, result.variableRevision) :
+      const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph,
+        result.variableRevision, result.sections) :
         completeSyntheticEvent(claim, ordinal, completedAt);
       const nextRevision = incrementOwnershipCounter(revision) as ActivationRevision | null;
       if (!complete || !nextRevision || controller.signal.aborted || performance.now() >= engineDeadline)
@@ -2536,6 +2576,7 @@ class RedisOwnershipAuthority {
       return uncertain;
     } finally {
       clearTimeout(timer);
+      this.closed.signal.removeEventListener("abort", abortExecution);
       controller.abort();
     }
   }
@@ -2783,6 +2824,9 @@ class RedisOwnershipAuthority {
       const clean = operation === "clean";
       if (!complete || !full || typeof full === "string" || ledger.state.block ||
           (digest === null ? record.publication !== full.digest : record.publication || digest !== full.digest)) return "deferred";
+      const delivery = ledger.deliveries[index];
+      if (delivery?.kind !== "committed" || !delivery.receipt ||
+          !await this.verifiedOutcomeWitness(scope, outcomeOrdinalBase(ledger) + index + 1, delivery)) return "deferred";
       const revision = incrementOwnershipCounter(ledger.state.revision) as ActivationRevision | null;
       if (!revision) return "deferred";
       const records = [...ledger.records];
@@ -2811,17 +2855,10 @@ class RedisOwnershipAuthority {
       if (!context || context.source.raw !== recovery.control ||
         sha256(context.snap.prior.fields![2]) !== recovery.activationStateSha256) return "deferred";
       const { snap, ledger, source: control } = context;
-      const witnesses: Sha256Digest[] = [];
-      if (control.record.version === 3) {
-        for (const [index, delivery] of ledger.deliveries.slice(0, -1).entries()) {
-          if (delivery.kind !== "committed") return "deferred";
-          const witness = sha256(this.outcomeWitness(delivery)) as Sha256Digest;
-          const known = await this.journal.status(scope, `outcome_${outcomeOrdinalBase(ledger) + index + 1}`);
-          if (known.kind !== "known" || known.attempt.bootstrapSha256 !== witness) return "deferred";
-          witnesses.push(witness);
-        }
-      }
-      const prefix = compactOutcomePrefix(ledger, control.record.version === 3 ? witnesses : undefined);
+      if (ledger.records.length < 2) return "deferred";
+      const witnesses = await this.verifiedDisposedOutcomes(scope, ledger);
+      if (!witnesses) return "deferred";
+      const prefix = compactOutcomePrefix(ledger, control.record.version === 3 ? witnesses.slice(0, -1) : undefined);
       const last = ledger.records[ledger.records.length - 1];
       const revision = incrementOwnershipCounter(ledger.state.revision) as ActivationRevision | null;
       if (!prefix || !last || !revision) return "deferred";
@@ -2849,7 +2886,7 @@ class RedisOwnershipAuthority {
       const { snap, ledger, source: control } = context;
       const prefix = ledger.prefix?.entries;
       const survivor = ledger.records[0];
-      if (!prefix?.length || !survivor || ledger.state.block) return "deferred";
+      if (!prefix?.length || !survivor || ledger.state.block || !await this.verifiedDisposedOutcomes(scope, ledger)) return "deferred";
       const proof = { control: control.raw, consumer: binding.consumerId, group: control.record.group,
         row: { id: survivor.entry, raw: Buffer.from(survivor.raw, "base64") }, owner: this.ownerId,
         ledger: encodeOutcomeLedger(ledger.records, ledger.prefix), disposed: outcomeDisposed(ledger).map(item => Buffer.from(item.raw, "base64")) };

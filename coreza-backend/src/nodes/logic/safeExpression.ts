@@ -43,6 +43,7 @@ export interface CompiledExpression {
   readonly features: Readonly<ExpressionFeatures>;
   readonly hasComputedSlices: boolean;
   readonly hasVariables: boolean;
+  readonly hasSharedState: boolean;
   evaluate(context: ExpressionContext, budget?: ExpressionBudget): unknown;
 }
 
@@ -790,9 +791,13 @@ export function compileExpression(text: string, options: ExpressionFeatures = {}
   const ast = new Parser(tokenize(source), features).parse();
   let hasComputedSlices = false;
   let hasVariables = false;
+  let hasSharedState = false;
   const nodeReferences = new Set<string>();
   const visit = (node: Ast): void => {
-    if (node.kind === "root" && node.name === "$vars") hasVariables = true;
+    if (node.kind === "root") {
+      hasVariables ||= node.name === "$vars";
+      hasSharedState ||= node.name === "$state";
+    }
     if (node.kind === "node") nodeReferences.add(node.name);
     if (node.kind === "member" && node.object.kind === "root" && node.object.name === "$nodes") nodeReferences.add(String(node.key));
     if (node.kind === "slice") {
@@ -818,6 +823,7 @@ export function compileExpression(text: string, options: ExpressionFeatures = {}
     features,
     hasComputedSlices,
     hasVariables,
+    hasSharedState,
     evaluate: (context: ExpressionContext, budget?: ExpressionBudget) => evaluate(ast, context, budget ?? (hasComputedSlices || hasVariables ? new ExpressionBudget() : undefined)),
   });
 }

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { resultSuccess } from "../../contracts/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -10,6 +11,7 @@ import { resultSuccess } from "../../contracts/nodeResult";
  */
 
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
+import { localIndicatorType, readLocalIndicatorParams } from "../../engine/localIndicatorConfig";
 import { IndicatorService, toIndicatorOutput, withIndicatorSeries } from "../../nodes/logic/indicators";
 import { extractPrices, resolveDataRef } from "../../nodes/logic/toolOutputProcessor";
 import { normalizeCandles, candleTimestamp, sameMarketSymbol } from "../../marketData/normalizeCandles";
@@ -45,6 +47,7 @@ export class IndicatorsExecutor implements INodeExecutor {
   private cachedRunId: string | null = null;
 
   private stateScopeId(context: any): string | undefined {
+    if (context?.indicatorStateManager?.localOnly) return context.reportingExecutionId;
     // Live state belongs to the activation; runId still identifies each event/order.
     return context?.executionMode === "live" ? context.executionId : context?.runId;
   }
@@ -100,7 +103,13 @@ export class IndicatorsExecutor implements INodeExecutor {
   ): NodeResult | Promise<NodeResult> {
     this.prepareCaches(context);
 
-    const indicatorType = this.indicatorType(node);
+    const localOnly = context?.indicatorStateManager?.localOnly === true;
+    const ordinaryType = this.indicatorType(node);
+    const localType = localOnly ? localIndicatorType(ordinaryType) : null;
+    const indicatorType = localType ?? ordinaryType;
+    if (localOnly && !localType && indicatorType !== "rollingwindow") {
+      throw new Error("Unsupported local indicator");
+    }
     if (indicatorType === "initializeindicators") {
       return this.executeAsync(node, input, context);
     }
@@ -113,6 +122,7 @@ export class IndicatorsExecutor implements INodeExecutor {
     }
 
     if (!context?.dataContext || !context?.indicatorStateManager) {
+      if (localOnly) throw new Error("Local indicator requires an isolated data context");
       return this.executeAsync(node, input, context);
     }
 
@@ -159,21 +169,31 @@ export class IndicatorsExecutor implements INodeExecutor {
           this.indicatorKeyCache.set(cacheKey, key);
         }
 
+        let compatibilityParams = processedParams;
+        if (localOnly && localType) {
+          const { candle_data: _bars, symbol: _symbol, timeframe: _timeframe, ...calculation } = processedParams;
+          const canonical = readLocalIndicatorParams(localType, calculation);
+          if (!canonical) throw new Error("Invalid local indicator configuration");
+          compatibilityParams = canonical;
+        }
         let state = stateManager.getStateSync(key);
         // Registration holds raw workflow parameters. The first invocation can
         // resolve different parameters in either phase.
         if (
-          context?.executionMode === "backtest" &&
-          (!state || !isIndicatorStateCompatible(state, indicatorType, processedParams))
+          (context?.executionMode === "backtest" || (localOnly && !state)) &&
+          (!state || !isIndicatorStateCompatible(state, indicatorType, compatibilityParams))
         ) {
           const { candle_data, ...params } = processedParams;
           this.validateDirectCandles(barsData, indicatorType, processedParams);
-          state = stateManager.warmUpSync(key, indicatorType, params, barsData, !context?.isWarmingUp);
+          // Protected warmup consists of ordered candles from the admitted source.
+          const warmupParams = localOnly ? compatibilityParams : params;
+          state = stateManager.warmUpSync(key, indicatorType, warmupParams, barsData, !localOnly && !context?.isWarmingUp);
         }
         if (
           !state ||
-          !isIndicatorStateCompatible(state, indicatorType, processedParams)
+          !isIndicatorStateCompatible(state, indicatorType, compatibilityParams)
         ) {
+          if (localOnly) throw new Error("Incompatible local indicator state");
           return this.executeAsync(node, input, context, processedParams);
         }
 
@@ -186,11 +206,13 @@ export class IndicatorsExecutor implements INodeExecutor {
           this.validateDirectCandles(newBars, indicatorType, processedParams);
           for (const bar of newBars) state = stateManager.updateSync(key, bar);
         }
+        if (localOnly && state.isReady && !state.warmupCompleted) stateManager.markWarmupCompleted(key);
 
         return withIndicatorSeries(this.getCachedIndicatorResult(indicatorType, state, context, stateStart), processedParams);
       }
     }
 
+    if (localOnly) throw new Error("Local indicator requires inline incremental input");
     return this.executeAsync(node, input, context, processedParams);
   }
 
@@ -602,6 +624,7 @@ export class IndicatorsExecutor implements INodeExecutor {
     }
 
     for (const bar of parsed.bars) {
+      if (context?.indicatorStateManager?.localOnly && window.count && isDeepStrictEqual(window.at(0), bar)) continue;
       window.add(bar);
     }
     const payload = buildRollingWindowPayload(window, requestedSymbol, requestedTimeframe);

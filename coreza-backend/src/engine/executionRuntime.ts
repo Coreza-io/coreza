@@ -34,6 +34,9 @@ export type RuntimeOptions = {
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   nodeExecutorMap?: ReadonlyMap<string, INodeExecutor>;
+  isolatedParameters?: boolean;
+  maxInvocations?: number;
+  checkNodeResult?: (nodeId: string, result: NodeResult, workflowFailureMessage?: string) => void;
   dataContext: DataContext;
   indicatorStateManager: IndicatorStateManager;
   allowedExecutableNodeIds?: readonly string[];
@@ -203,6 +206,7 @@ export abstract class BaseExecutionRuntime {
             input,
             () => this.store.getAllResults() ?? {},
             ctx.variables,
+            this.options.isolatedParameters,
           );
           ctx.resolvedParams = resolved;
           return resolved;
@@ -259,6 +263,7 @@ export abstract class BaseExecutionRuntime {
     const order = result.control?.ownedExecutionOrder ?? Object.keys(owned);
     for (const nodeId of order) {
       if (nodeId === ownerId || owned[nodeId] == null) continue;
+      this.options.checkNodeResult?.(nodeId, owned[nodeId]);
       this.store.setNodeResult(nodeId, owned[nodeId]);
       if (!this.executionOrder.includes(nodeId)) this.executionOrder.push(nodeId);
     }
@@ -324,6 +329,8 @@ export abstract class BaseExecutionRuntime {
     const result = continuation ? readNodeResult(continuation)
       : error instanceof NodeResultError ? error.result : resultFailure(errorMessage);
     const recorded = withVariableInputs(result, variableInputs);
+    const stop = !continuation && (this.options.mode === "fail-fast" || (!!node && isPersistentVariableEdit(node)));
+    this.options.checkNodeResult?.(nodeId, recorded, stop ? errorMessage : this.getFailureMessage());
     this.store.setNodeResult(nodeId, recorded);
     this.nodeResultObserver?.(nodeId, recorded, startedAt === undefined ? 0 : performance.now() - startedAt);
     if (continuation) {
@@ -332,7 +339,7 @@ export abstract class BaseExecutionRuntime {
       for (const edge of outgoing) this.routeEdge(edge, readNodeResult(continuation), meta);
       return;
     }
-    if (this.options.mode === "fail-fast" || isPersistentVariableEdit(this.graph.nodeById.get(nodeId))) throw error;
+    if (stop) throw error;
   }
 
   executeOnce(item: QueueItem): void | Promise<void> {
@@ -424,8 +431,10 @@ export abstract class BaseExecutionRuntime {
     prev.count += 1;
     this.nodeTiming.set(node.id, prev);
 
+    const recorded = withVariableInputs(result, variableInputs);
+    this.options.checkNodeResult?.(node.id, recorded);
     this.executionOrder.push(node.id);
-    this.store.setNodeResult(node.id, withVariableInputs(result, variableInputs));
+    this.store.setNodeResult(node.id, recorded);
 
     this.recordOwnedResults(result, node.id);
     if (result.control?.suppressRouting) return;
@@ -458,18 +467,23 @@ export abstract class BaseExecutionRuntime {
 export class StandardExecutionRuntime extends BaseExecutionRuntime {
   private readonly edgePayload = new Map<string, any>();
   private readonly enqueuedKeys = new Set<string>();
+  private admittedInvocations = 0;
+  private readonly eventLoopFeedback = new Map<string, { startupMeta?: IterMeta; expected?: number }>();
 
   private keyFor(item: QueueItem): string {
     const iterPart = item.meta?.originLoopId
       ? `@loop:${item.meta.originLoopId}:${item.meta.iterIndex ?? "na"}`
       : "";
-    return `${item.nodeId}${iterPart}`;
+    return this.options.maxInvocations === undefined ? `${item.nodeId}${iterPart}` :
+      JSON.stringify([item.nodeId, item.meta?.originLoopId ?? null, item.meta?.iterIndex ?? null]);
   }
 
   override enqueue(item: QueueItem): boolean {
     this.assertNodeAllowed(item.nodeId, "enqueue");
     const key = this.keyFor(item);
     if (this.enqueuedKeys.has(key)) return false;
+    if (this.options.maxInvocations !== undefined && ++this.admittedInvocations > this.options.maxInvocations)
+      throw new Error("Workflow event invocation limit exceeded");
     this.enqueuedKeys.add(key);
     this.queue.enqueue(item);
     return true;
@@ -492,6 +506,24 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
     if (this.graph.isSubNode(edge.source) || this.graph.isSubNode(edge.target)) return;
     this.assertNodeAllowed(edge.source, "route");
     this.assertNodeAllowed(edge.target, "route");
+    if (this.options.maxInvocations !== undefined && this.graph.isLoopNode(edge.target)) {
+      const { feedbackEdgeIds, startup } = this.graph.getLoopScheduling(edge.target);
+      const active = this.eventLoopFeedback.get(edge.target);
+      if (feedbackEdgeIds.has(edge.id)) {
+        if (!active || active.expected === undefined || meta?.originLoopId !== edge.target ||
+            meta.iterIndex !== active.expected) throw new Error("Invalid or duplicate Loop feedback");
+        active.expected = undefined;
+        this.enqueue({ nodeId: edge.target, input: payload, meta: active.startupMeta });
+        return;
+      }
+      if (active) throw new Error("Overlapping Loop activation");
+      this.edgePayload.set(edge.id, payload);
+      const ready = startup.requiredCount > 0 && startup.independentEdgeIds.every(id => this.edgePayload.has(id)) &&
+        startup.branchGroups.every(group => group.some(id => this.edgePayload.has(id)));
+      if (ready || this.graph.nodeById.get(edge.target)?.values?.checkDependency)
+        this.enqueue({ nodeId: edge.target, input: payload, meta });
+      return;
+    }
     if (this.routeOrderedLoopJoin(edge, payload, meta)) return;
     this.edgePayload.set(edge.id, payload);
 
@@ -503,6 +535,21 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
       return;
 
     this.enqueue({ nodeId: edge.target, input: payload, meta });
+  }
+
+  protected override routeNodeResult(node: WorkflowNode, result: NodeResult, t0: number, meta?: IterMeta,
+    variableInputs?: ResultMeta["variableInputs"]): void {
+    if (this.options.maxInvocations !== undefined && node.name === "Loop") {
+      const active = this.eventLoopFeedback.get(node.id) ?? { startupMeta: meta };
+      if (result.control?.loopCompleted) {
+        this.eventLoopFeedback.delete(node.id);
+        meta = active.startupMeta;
+      } else if (result.control?.loopIteration && result.control.currentIndex !== undefined && !result.control.parallelDistributed) {
+        active.expected = result.control.currentIndex;
+        this.eventLoopFeedback.set(node.id, active);
+      } else throw new Error("Incomplete sequential Loop result");
+    }
+    super.routeNodeResult(node, result, t0, meta, variableInputs);
   }
 
   areDependenciesSatisfied(nodeId: string): boolean {
@@ -530,6 +577,8 @@ export class StandardExecutionRuntime extends BaseExecutionRuntime {
   }
 
   resetForNextBar(full = false): void {
+    this.admittedInvocations = 0;
+    this.eventLoopFeedback.clear();
     this.resetVariableInvocations();
     this.failed.clear();
     this.failedNodeErrors.clear();
@@ -594,8 +643,9 @@ export class BacktestExecutionRuntime extends BaseExecutionRuntime {
       this.nodeTiming.set(node.id, prev);
     }
 
-    this.executionOrder.push(node.id);
     const recorded = withVariableInputs(result, variableInputs);
+    this.options.checkNodeResult?.(node.id, recorded);
+    this.executionOrder.push(node.id);
     this.store.setNodeResult(node.id, recorded);
     this.nodeResultObserver?.(node.id, recorded, elapsed);
 

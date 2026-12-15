@@ -39,15 +39,16 @@ export class ParameterResolver {
     input: any,
     getAllResults: () => Record<string, any>,
     variables?: Readonly<Record<string, unknown>>,
+    isolated?: boolean,
   ): Record<string, any> {
     const compiled = this.compiledParams.get(node.id);
     if (compiled) {
       if (!compiled.hasTemplates) return compiled.staticParams ?? {};
       if (compiled.resolve) {
         const allNodeData = getAllResults();
-        const parameters = compiled.resolve(allNodeData, input);
+        const parameters = compiled.resolve(allNodeData, input, isolated);
         // Plans can be reused by overlapping runs with different pinned revisions.
-        const resolved = variables ? { ...parameters } : parameters;
+        const resolved = variables && !isolated ? { ...parameters } : parameters;
         if (compiled.fallbackKeys?.length) {
           for (const key of compiled.fallbackKeys) {
             resolved[key] = this.resolveDeep(

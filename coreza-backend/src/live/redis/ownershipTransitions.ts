@@ -427,7 +427,8 @@ export const reaffirmRenewalScript = loadOutcome + controlProof + coverageProof 
    if row[1] ~= ARGV[13+2*i] or orderedRaw(row[2]) ~= ARGV[14+2*i] then return 'conflict' end
  end
  local finalNow = clock()
- if finalNow < now or finalNow >= cutoff or finalNow >= oldExpiry or finalNow >= source.expiresAtMs or
+ local margin = ${FSYNC_MS + CLOCK_TOLERANCE_MS}
+ if finalNow < now or finalNow + margin >= cutoff or finalNow + margin >= oldExpiry or finalNow + margin >= source.expiresAtMs or
    finalNow <= tonumber(root[5]) then return 'conflict' end
  root[5] = string.format('%.0f', finalNow)
  local size = outcomeSize(root)
@@ -789,12 +790,13 @@ elseif op == 'release' then
     (state.maintenance and not matchingMarker(state.maintenance)) or desired.maintenance or ARGV[15] ~= prior[7] then return 'conflict' end
 else return 'conflict' end
 local cutoff, observed = tonumber(ARGV[16]), tonumber(ARGV[17])
+local margin = ${FSYNC_MS + CLOCK_TOLERANCE_MS}
 local function allowed(t)
-  if not cutoff or not observed or t < observed or t >= cutoff then return false end
+  if not cutoff or not observed or t < observed or t + margin >= cutoff then return false end
   if ARGV[22] == 'recovery' then
     return (source.lifecycle == 'retired' or source.expiresAtMs <= t) and state.owner.expiresAtMs <= t
   end
-  return ARGV[22] == 'live' and source.lifecycle == 'publishing' and source.gap == cjson.null and t < source.expiresAtMs
+  return ARGV[22] == 'live' and source.lifecycle == 'publishing' and source.gap == cjson.null and t + margin < source.expiresAtMs
 end
 local final = clock()
 if final < now or final <= tonumber(prior[5]) or not allowed(final) then return 'conflict' end
@@ -804,6 +806,8 @@ local write = {'HSET', KEYS[1], 'state', row[3], 'clockMs', row[5], 'usedBytes',
 local projection = op == 'release' and nextRaw or frozenRaw
 if not size or not redis.acl_check_cmd(unpack(write)) or not redis.acl_check_cmd('SET', KEYS[4], projection, 'XX') or
    (op == 'apply' and proof.phase == 'pre' and not redis.acl_check_cmd('XTRIM', KEYS[2], 'MINID', '=', boundary)) then return 'conflict' end
+local beforeWrite = clock()
+if beforeWrite < final or not allowed(beforeWrite) then return 'conflict' end
 if op == 'prepare' then
   -- Gate first. A partial script cannot leave append enabled with an intent.
   redis.call('SET', KEYS[4], frozenRaw, 'XX')
@@ -815,7 +819,8 @@ elseif op == 'apply' and proof.phase == 'pre' then
     local original = proof.rows[batch+i]
     if survivor[1] ~= original[1] or orderedRaw(survivor[2]) ~= orderedRaw(original[2]) then return false end
   end
-  if not allowed(clock()) then return false end
+  local afterTrim = clock()
+  if afterTrim < beforeWrite or not allowed(afterTrim) then return false end
 end
 redis.call(unpack(write))
 -- Clear the root intent first; projection stays frozen until this final SET.

@@ -10,7 +10,7 @@
 
 // src/services/IndicatorService.ts
 
-import { RSI, EMA, SMA, MACD, BollingerBands } from "trading-signals";
+import { EMA, SMA, MACD, BollingerBands } from "trading-signals";
 import { ADX, Stochastic, IchimokuCloud } from "technicalindicators";
 import Big from "big.js";
 import { createError } from "../../middleware/errorHandler";
@@ -225,6 +225,66 @@ function asVolume(bar: any): number {
 
 function asBarTime(bar: any): string {
   return String(bar?.time ?? bar?.t ?? bar?.timestamp ?? "");
+}
+
+export function normalizeIndicatorTimestamp(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const numeric = Number(value);
+  if (Number.isFinite(numeric)) return numeric;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export const RSI_ALGORITHM = "wilder/v2";
+
+interface RsiState extends Record<string, unknown> {
+  period: number;
+  avgGain: number;
+  avgLoss: number;
+  prevClose: number | null;
+  count: number;
+  algorithm: typeof RSI_ALGORITHM;
+}
+
+function createRsiState(period: number): RsiState {
+  if (!Number.isSafeInteger(period) || period < 1) {
+    throw createError("period/window must be a positive integer", 400);
+  }
+  return { period, avgGain: 0, avgLoss: 0, prevClose: null, count: 0, algorithm: RSI_ALGORITHM };
+}
+
+function updateRsi(state: RsiState, close: number): number | null {
+  const { period, prevClose } = state;
+  if (prevClose === null) {
+    state.prevClose = close;
+    return null;
+  }
+
+  const count = state.count + 1;
+  const change = close - prevClose;
+  const gain = Math.max(change, 0);
+  const loss = Math.max(-change, 0);
+  // Before the seed frontier these fields hold sums. Normalize once, then
+  // advance the Wilder averages for every subsequent close.
+  const weight = count <= period ? 1 : period - 1;
+  const divisor = count < period ? 1 : period;
+  const avgGain = (state.avgGain * weight + gain) / divisor;
+  const avgLoss = (state.avgLoss * weight + loss) / divisor;
+  if (!Number.isFinite(avgGain) || !Number.isFinite(avgLoss)) {
+    throw createError("RSI change exceeds the numeric range", 400);
+  }
+  state.prevClose = close;
+  state.count = count;
+  state.avgGain = avgGain;
+  state.avgLoss = avgLoss;
+  if (count < period) return null;
+  return avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+function rsiClose(bar: { close?: unknown; c?: unknown } | null | undefined): number {
+  const value = bar?.close ?? bar?.c;
+  return typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN;
 }
 
 type AtrSmoothing = "wilders" | "simple";
@@ -536,31 +596,28 @@ export class IndicatorService {
         return {
           warmUp: (bars) => {
             let prevEma: number | null = null;
+            let previousValue: number | null = null;
+            let lastBarTime = "";
+            let acceptedCount = 0;
             for (const bar of bars) {
               const close = asClose(bar);
               if (!Number.isFinite(close)) continue;
-              prevEma =
-                prevEma == null
-                  ? close
-                  : close * multiplier + prevEma * (1 - multiplier);
+              previousValue = prevEma;
+              prevEma = prevEma === null ? close : close * multiplier + prevEma * (1 - multiplier);
+              lastBarTime = asBarTime(bar);
+              acceptedCount++;
             }
             return {
-              internalState: {
-                prevEma,
-                multiplier,
-                period,
-              },
-              value: prevEma,
-              lastBarTime: bars.length ? asBarTime(bars[bars.length - 1]) : "",
+              internalState: { prevEma, multiplier, period },
+              value: prevEma, previousValue, acceptedCount, lastBarTime,
             };
           },
           update: (state, bar) => {
             const close = asClose(bar);
-            const prevEma = Number.isFinite(state.prevEma)
-              ? state.prevEma
+            if (!Number.isFinite(close)) return { value: null, internalState: state, accepted: false };
+            const ema = Number.isFinite(state.prevEma)
+              ? close * state.multiplier + state.prevEma * (1 - state.multiplier)
               : close;
-            const ema =
-              close * state.multiplier + prevEma * (1 - state.multiplier);
             state.prevEma = ema;
             return {
               value: ema,
@@ -618,74 +675,35 @@ export class IndicatorService {
       }
       case "rsi": {
         const period = Number(params.period ?? params.window);
-        if (!Number.isFinite(period) || period <= 0) {
-          throw createError("period/window must be a positive number", 400);
-        }
         return {
           warmUp: (bars) => {
-            const closes = bars.map(asClose).filter(Number.isFinite);
-            let avgGain = 0;
-            let avgLoss = 0;
-            for (let i = 1; i < closes.length; i++) {
-              const change = closes[i] - closes[i - 1];
-              const gain = Math.max(change, 0);
-              const loss = Math.max(-change, 0);
-              if (i <= period) {
-                avgGain += gain;
-                avgLoss += loss;
-              } else {
-                avgGain = (avgGain * (period - 1) + gain) / period;
-                avgLoss = (avgLoss * (period - 1) + loss) / period;
-              }
+            const state = createRsiState(period);
+            let value: number | null = null;
+            let previousValue: number | null = null;
+            let lastBarTime = "";
+            let lastTimestamp: number | null = null;
+            let acceptedCount = 0;
+            for (const bar of bars) {
+              const close = rsiClose(bar);
+              if (!Number.isFinite(close)) continue;
+              const barTime = asBarTime(bar);
+              const timestamp = normalizeIndicatorTimestamp(barTime);
+              if (timestamp !== null && lastTimestamp !== null && timestamp <= lastTimestamp) continue;
+              previousValue = value;
+              value = updateRsi(state, close);
+              lastBarTime = barTime;
+              lastTimestamp = timestamp;
+              acceptedCount++;
             }
-            if (closes.length > 1) {
-              avgGain =
-                closes.length - 1 <= period ? avgGain / period : avgGain;
-              avgLoss =
-                closes.length - 1 <= period ? avgLoss / period : avgLoss;
-            }
-            const rs = avgLoss === 0 ? Infinity : avgGain / avgLoss;
-            const value = closes.length > period ? 100 - 100 / (1 + rs) : null;
-            return {
-              internalState: {
-                period,
-                avgGain,
-                avgLoss,
-                prevClose: closes[closes.length - 1],
-                count: Math.max(0, closes.length - 1),
-              },
-              value,
-
-              lastBarTime: bars.length ? asBarTime(bars[bars.length - 1]) : "",
-            };
+            return { internalState: state, value, previousValue, lastBarTime, acceptedCount };
           },
           update: (state, bar) => {
-            const close = asClose(bar);
-            const prevClose = Number(state.prevClose);
-            if (!Number.isFinite(prevClose)) {
-              state.prevClose = close;
-              state.count = 0;
-              return { value: null, internalState: state };
+            if (state.algorithm !== RSI_ALGORITHM) {
+              throw createError("RSI state requires a fresh historical warmup", 409);
             }
-            const change = close - prevClose;
-            const gain = Math.max(change, 0);
-            const loss = Math.max(-change, 0);
-            const avgGain =
-              (state.avgGain * (state.period - 1) + gain) / state.period;
-            const avgLoss =
-              (state.avgLoss * (state.period - 1) + loss) / state.period;
-            const rs = avgLoss === 0 ? Infinity : avgGain / avgLoss;
-            const value = 100 - 100 / (1 + rs);
-
-            state.prevClose = close;
-            state.avgGain = avgGain;
-            state.avgLoss = avgLoss;
-            state.count = Number(state.count || 0) + 1;
-
-            return {
-              value: state.count >= state.period ? value : null,
-              internalState: state,
-            };
+            const close = rsiClose(bar);
+            if (!Number.isFinite(close)) return { value: null, internalState: state, accepted: false };
+            return { value: updateRsi(state as RsiState, close), internalState: state };
           },
         };
       }
@@ -884,8 +902,10 @@ export class IndicatorService {
         return {
           warmUp: (bars) => {
             let obv = 0;
+            let previousValue = 0;
             let prevClose: number | null = null;
             for (const bar of bars) {
+              previousValue = obv;
               const close = asClose(bar);
               const volume = asVolume(bar);
               if (prevClose == null) obv = volume;
@@ -897,20 +917,15 @@ export class IndicatorService {
             return {
               internalState: { obv, prevClose },
               value: obv,
-
+              previousValue,
               lastBarTime: bars.length ? asBarTime(bars[bars.length - 1]) : "",
             };
           },
           update: (state, bar) => {
             const close = asClose(bar);
             const volume = asVolume(bar);
-            const obv =
-              state.obv +
-              (close > state.prevClose
-                ? volume
-                : close < state.prevClose
-                  ? -volume
-                  : 0);
+            const obv = state.prevClose === null ? volume :
+              state.obv + (close > state.prevClose ? volume : close < state.prevClose ? -volume : 0);
 
             state.obv = obv;
             state.prevClose = close;
@@ -1615,22 +1630,11 @@ export class IndicatorService {
         window: rawWindow,
       } = input;
       const prices = extractPrices(rawPrices, rawCandles);
-      const period = Number(rawPeriod || rawWindow);
-      if (!Number.isFinite(period) || period <= 0) {
-        throw createError(
-          "period/window is required and must be a positive number",
-          400,
-        );
-      }
-
-      const rsi = new RSI(period);
+      const state = createRsiState(Number(rawPeriod ?? rawWindow));
       const results: number[] = [];
       for (const price of prices) {
-        rsi.update(price, false);
-        if (rsi.isStable) {
-          const raw = rsi.getResult();
-          results.push(toNumber(raw));
-        }
+        const value = updateRsi(state, price);
+        if (value !== null) results.push(value);
       }
 
       return createSuccessOutput(results, {

@@ -15,6 +15,8 @@ export { buildIndicatorKey } from "../utils/executionKey";
 import {
   IndicatorService,
   IncrementalUpdater,
+  normalizeIndicatorTimestamp,
+  RSI_ALGORITHM,
 } from "../nodes/logic/indicators";
 
 export interface IndicatorState {
@@ -32,13 +34,12 @@ export interface IndicatorState {
   lastWarmupTs?: number | null;
 }
 
-export function normalizeIndicatorTimestamp(value: unknown): number | null {
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value !== "string" || value.trim() === "") return null;
-  const numeric = Number(value);
-  if (Number.isFinite(numeric)) return numeric;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
+export { normalizeIndicatorTimestamp };
+
+function validateCachedRsi(state: IndicatorState): void {
+  if (normalizeIndicatorType(state.indicator) === "rsi" && state.internalState?.algorithm !== RSI_ALGORITHM) {
+    throw new Error("RSI state requires a fresh historical warmup");
+  }
 }
 
 export function normalizeIndicatorType(value: string): string {
@@ -74,7 +75,7 @@ export function serializeParams(params: Record<string, any>): string {
     .join(":");
 }
 
-const STATE_VERSION = 4;
+export const STATE_VERSION = 4;
 
 const CALCULATION_PARAM_KEYS = [
   "period",
@@ -156,7 +157,8 @@ export function requiredWarmupBars(
         positivePeriod(params.k_period) + positivePeriod(params.d_period) - 1
       );
     case "ichimoku":
-      return positivePeriod(params.leading_span_b_period);
+      return Math.max(positivePeriod(params.conversion_period), positivePeriod(params.base_period),
+        positivePeriod(params.leading_span_b_period), 1) + positivePeriod(params.displacement);
     case "volume-oscillator":
     case "volumeoscillator":
       return positivePeriod(params.long_period);
@@ -181,7 +183,18 @@ export class IndicatorStateManager {
   private redisTail: Promise<void> = Promise.resolve();
   private readonly updaterCache = new Map<string, IncrementalUpdater>();
 
-  constructor(private readonly ttlSeconds?: number, private readonly measureLive = false) {}
+  constructor(private readonly ttlSeconds?: number, private readonly measureLive = false,
+    readonly localOnly = false) {}
+
+  restoreLocalState(key: string, state: IndicatorState): void {
+    if (!this.localOnly || this.l1Cache.has(key)) throw new Error("Invalid local indicator restore");
+    this.l1Cache.set(key, state);
+  }
+
+  captureLocalStates(): ReadonlyMap<string, IndicatorState> {
+    if (!this.localOnly) throw new Error("Local indicator capture unavailable");
+    return this.l1Cache;
+  }
 
   private sequenceRedis<T>(work: () => Promise<T>): Promise<T> {
     const next = this.redisTail.then(work);
@@ -201,7 +214,8 @@ export class IndicatorStateManager {
 
   async getState(key: string): Promise<IndicatorState | null> {
     const fromL1 = this.l1Cache.get(key);
-    if (fromL1) return fromL1;
+    if (fromL1) validateCachedRsi(fromL1);
+    if (fromL1 || this.localOnly) return fromL1 ?? null;
     const pending = this.redisReads.get(key);
     if (pending) return pending;
     const read: Promise<IndicatorState | null> = this.sequenceRedis(async () => {
@@ -214,6 +228,11 @@ export class IndicatorStateManager {
       if (!raw || this.redisReads.get(key) !== read) return null;
       const state = JSON.parse(raw) as IndicatorState;
       if (state.version !== STATE_VERSION) return null;
+      validateCachedRsi(state);
+      if (normalizeIndicatorType(state.indicator) === "ichimoku") {
+        state.requiredWarmupBars = requiredWarmupBars(state.indicator, state.params);
+        state.isReady = state.observedBars >= state.requiredWarmupBars;
+      }
       this.l1Cache.set(key, state);
       return state;
     });
@@ -227,11 +246,14 @@ export class IndicatorStateManager {
 
   getStateSync(key: string): IndicatorState | null {
     const state = this.l1Cache.get(key);
-    return state?.version === STATE_VERSION ? state : null;
+    if (state?.version !== STATE_VERSION) return null;
+    validateCachedRsi(state);
+    return state;
   }
 
   /** Reports the captured generation at its Redis confirmation boundary. */
   async setState(key: string, state: IndicatorState): Promise<ImmediateWriteOutcome> {
+    if (this.localOnly) throw new Error("Local indicator state requires synchronous writes");
     this.l1Cache.set(key, state);
     const generation = this.markDirty(key);
     const startedAt = this.measureLive ? timingNow() : 0;
@@ -265,6 +287,7 @@ export class IndicatorStateManager {
   }
 
   flushToRedis(): Promise<FlushOutcome> {
+    if (this.localOnly) throw new Error("Local indicator state cannot be flushed");
     const dirtyCount = this.dirtyKeys.size;
     if (this.measureLive) observeLive(liveIndicatorDirtyKeys, {}, dirtyCount);
     const captured: { key: string; generation: symbol; json: string }[] = [];
@@ -438,14 +461,7 @@ export class IndicatorStateManager {
       internalState: warmup.internalState,
       observedBars: warmup.acceptedCount ?? bars.length,
       requiredWarmupBars: minimumBars,
-      lastWarmupTs:
-        bars.length > 0
-          ? normalizeIndicatorTimestamp(
-              bars[bars.length - 1]?.time ??
-                bars[bars.length - 1]?.t ??
-                bars[bars.length - 1]?.timestamp,
-            )
-          : null,
+      lastWarmupTs: normalizeIndicatorTimestamp(warmup.lastBarTime),
     };
 
     return state;
@@ -516,6 +532,7 @@ export class IndicatorStateManager {
   }
 
   async invalidate(key: string): Promise<void> {
+    if (this.localOnly) throw new Error("Local indicator invalidation requires a checkpoint codec");
     this.redisReads.delete(key);
     this.l1Cache.delete(key);
     this.dirtyKeys.delete(key);
@@ -531,6 +548,7 @@ export class IndicatorStateManager {
   }
 
   private clearPrefix(prefix: string): Promise<number> {
+    if (this.localOnly) throw new Error("Local indicator scope cannot be cleared in Redis");
     for (const key of this.redisReads.keys()) {
       if (key.startsWith(prefix)) this.redisReads.delete(key);
     }

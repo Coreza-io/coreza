@@ -41,6 +41,7 @@ export interface CompiledNodeParams {
   resolve?: (
     allNodeData: Record<string, any>,
     input: any,
+    isolated?: boolean,
   ) => Record<string, any>;
   /** Optional reusable result object for hot-path compiled resolution */
   reusableResult?: Record<string, any>;
@@ -578,18 +579,19 @@ export function compileNodeParams(
     fallbackKeys,
     reusableResult,
     templateDeps: Array.from(templateDeps),
-    resolve: (allNodeData) => {
+    resolve: (allNodeData, _input, isolated) => {
+      const resolved = isolated ? Object.create(null) : reusableResult;
       for (const entry of compiledEntries) {
         if (entry.fallback) {
           // Will be handled by the engine's resolveDeep fallback
-          reusableResult[entry.key] = entry.staticValue;
+          resolved[entry.key] = entry.staticValue;
         } else if (entry.accessor) {
-          reusableResult[entry.key] = entry.accessor(allNodeData);
+          resolved[entry.key] = entry.accessor(allNodeData);
         } else {
-          reusableResult[entry.key] = entry.staticValue;
+          resolved[entry.key] = entry.staticValue;
         }
       }
-      return reusableResult;
+      return resolved;
     },
   };
 }

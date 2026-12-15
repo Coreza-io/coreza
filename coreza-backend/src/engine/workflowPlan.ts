@@ -3,8 +3,8 @@ import { resolveCategory } from "../nodes/categoryMap";
 import { getNodeExecutor } from "../nodes/registry";
 import { GraphRuntime, type BranchOrderEntry } from "./graphRuntime";
 import { ParameterResolver } from "./parameterResolver";
-import { ExecutionMode, FlushPolicy } from "./types";
-import { WorkflowRun } from "./workflowRun";
+import { ExecutionMode } from "./types";
+import { WorkflowRun, type WorkflowRunOptions } from "./workflowRun";
 
 export class WorkflowPlan {
   readonly graph: GraphRuntime;
@@ -54,19 +54,7 @@ export class WorkflowPlan {
     return this.executionMode === "backtest";
   }
 
-  createRun(opts: {
-    executionId: string;
-    reportingExecutionId?: string;
-    workflowId: string;
-    userId: string;
-    mode?: "best-effort" | "fail-fast";
-    abortSignal?: AbortSignal;
-    flushPolicy?: FlushPolicy;
-    executionMode: ExecutionMode;
-    allowedExecutableNodeIds?: readonly string[];
-    executionScope?: import("./types").NodeExecutionContext["executionScope"];
-    boundaryOutputEdges?: readonly WorkflowEdge[];
-  }): WorkflowRun {
+  createRun(opts: WorkflowRunOptions): WorkflowRun {
     return new WorkflowRun(this, opts);
   }
 }

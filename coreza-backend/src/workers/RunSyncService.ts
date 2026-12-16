@@ -364,14 +364,19 @@ export class RunSyncService {
             }));
             // A grant that can complete the order must evaluate its terminal evidence again.
             for (const [digest, observation] of pending) {
-              if ((preparedOnly || order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) {
+              if (preparedOnly && (order.recovery?.released || observation.kind !== "terminal" ||
+                  observation.status !== "not_submitted" || observation.nativeOrderId !== null ||
+                  observation.clientOrderId !== order.intent.clientOrderId || observation.quantity !== "0" ||
+                  observation.notional !== "0" || observation.fee !== "0")) {
+                pending.delete(digest);
+              } else if ((order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) {
                 pending.delete(digest);
               }
             }
             const observations = [...pending.values()].sort(compareRecoveryObservations);
             const evidence = { actionId: order.intent.action.actionId, attemptId: order.attempt?.attemptId ?? null,
               generation: inventory.generation, rootDigest: inventory.rootDigest, observations: [...pending.keys()] };
-            if (observations.length && !this.financialPasses.has(key)) {
+            if (observations.length && (!preparedOnly || observations.length === 1) && !this.financialPasses.has(key)) {
               this.financialPasses.add(key);
               await withAuthority(financial.recovery, "financialRecovery", "reconcileFinancial", reportingApproval,
                 async (authority, recoverySignal) => {
@@ -388,7 +393,7 @@ export class RunSyncService {
                     recovered = result.order.recovery;
                     if (recovered?.block) return;
                   }
-                  if (preparedOnly || !recovered?.terminal || recovered.released) return;
+                  if (!recovered?.terminal || recovered.released) return;
                   if (recovered.fills.length) {
                     const projected = await authority.projectRecoveredOrder();
                     if (projected.kind !== "reconciled" && projected.kind !== "observed") return;

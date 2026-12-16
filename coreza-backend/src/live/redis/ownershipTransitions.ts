@@ -1244,9 +1244,11 @@ if op ~= 'check' and not initializing then
         if otherId ~= id and retained.accountKey == account then
           local view = before.recovery.orders[otherId]
           local predecessor = retained.settledBefore and link[#retained.settledBefore+1]
-          if retained.attempt == cjson.null or not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
+          if not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
               not view or not view.released or view.terminal == cjson.null or view.block ~= cjson.null or
               #view.remaining ~= 0 or not view.completion or predecessor.digest ~= view.completion.digest or
+              (retained.attempt == cjson.null and (not digest(view.completion.abortWitness) or view.terminal.status ~= 'not_submitted' or
+                view.nativeOrderId ~= cjson.null or #view.fills ~= 0)) or
               (#view.fills > 0 and not view.allocation) or retained.intent.clientOrderId == order.intent.clientOrderId then
             return 'rejected'
           end
@@ -1518,15 +1520,29 @@ else
     if not same(beforeView, view) then return false end
   elseif op == 'complete' then
     local receipt, projection = event.receipt, beforeView.projection
-    if order.settledBefore and order.attempt == cjson.null then return 'rejected' end
-    if width(event) ~= 4 or width(receipt) ~= 5 or receipt.version ~= 1 or not digest(receipt.digest) or
+    local preparedAbort = order.settledBefore and order.attempt == cjson.null
+    if preparedAbort then
+      local terminal = beforeView.terminal
+      if before.blocks[order.accountKey] or order.unknown ~= cjson.null or not terminal or terminal == cjson.null or
+          terminal.status ~= 'not_submitted' or terminal.clientOrderId ~= order.intent.clientOrderId or
+          terminal.nativeOrderId ~= cjson.null or beforeView.nativeOrderId ~= cjson.null or
+          terminal.quantity ~= '0' or terminal.notional ~= '0' or terminal.fee ~= '0' or
+          beforeView.totals.quantity ~= '0' or beforeView.totals.notional ~= '0' or beforeView.totals.fee ~= '0' or
+          beforeView.risk.base ~= '0' or beforeView.risk.quote ~= '0' or #beforeView.fills ~= 0 or
+          beforeView.allocation or projection ~= cjson.null or #approved.observations ~= 1 or
+          type(receipt) ~= 'table' or not digest(receipt.abortWitness) then return 'rejected' end
+    elseif type(receipt) ~= 'table' or receipt.abortWitness ~= nil then return false end
+    if width(event) ~= 4 or width(receipt) ~= (preparedAbort and 6 or 5) or receipt.version ~= 1 or not digest(receipt.digest) or
         not same(view.completion, receipt) or not allowed[receipt.terminal] then return false end
     if beforeView.released or not view.released or #view.remaining ~= 0 or beforeView.terminal == cjson.null or
         not same(evaluated[receipt.terminal], beforeView.terminal) then return false end
     for _, link in ipairs(order.settledBefore or {}) do
       local predecessor = old.orders[link.actionId]
       local retained = before.actions[link.actionId]
-      if not retained or retained.attempt == cjson.null or not predecessor or not predecessor.completion or
+      if not retained or not predecessor or not predecessor.completion or
+          (retained.attempt == cjson.null and (not digest(predecessor.completion.abortWitness) or
+            predecessor.terminal == cjson.null or predecessor.terminal.status ~= 'not_submitted' or
+            predecessor.nativeOrderId ~= cjson.null or #predecessor.fills ~= 0)) or
           predecessor.completion.digest ~= link.digest or
           not predecessor.released or predecessor.terminal == cjson.null or predecessor.block ~= cjson.null or
           #predecessor.remaining ~= 0 then return false end

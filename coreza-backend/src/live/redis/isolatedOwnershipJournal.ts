@@ -36,7 +36,7 @@ export type RegisteredScope = Readonly<{
 }>;
 
 type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "stop" | "financial" |
-  `financial_recovery_${1 | 2 | 3 | 4}` | `financial_attempt_${string}` | `outcome_${number}` | `lease_${number}` | `trim_${number}`;
+  `financial_recovery_${1 | 2 | 3 | 4}` | `financial_attempt_${string}` | `financial_abort_${string}` | `outcome_${number}` | `lease_${number}` | `trim_${number}`;
 type RenewalIntent = Readonly<{ version: 1; previous: string; previousSha256: string; candidate: string; frontier: string }>;
 type Attempt = { id: string; bootstrapSha256: string; renewal?: RenewalIntent; reclamation?: string; stop?: string };
 const TRIM_RECORD_BYTES = 64 * 1024;
@@ -383,7 +383,7 @@ export class IsolatedOwnershipJournal {
     const outcomeOrdinal = slot && /^outcome_([1-9][0-9]{0,15})$/.exec(slot);
     const lease = slot && /^lease_([1-9][0-9]{0,15})$/.exec(slot);
     const trim = slot && /^trim_([1-9][0-9]{0,15})$/.exec(slot);
-    const financialSlot = slot === "financial" || /^financial_(?:recovery_[1-4]|attempt_[a-f0-9]{64})$/.test(slot ?? "");
+    const financialSlot = slot === "financial" || /^financial_(?:recovery_[1-4]|(?:attempt|abort)_[a-f0-9]{64})$/.test(slot ?? "");
     const enrolledSlot = !slot || (financialSlot && !!this.financial && scope === this.financialJournalScope) || (slot.startsWith("trim_") ? !!trim && continuous && Number(trim[1]) <= MAX_CONTINUOUS_COUNT :
       slot.startsWith("lease_") ? !!lease && kind === "ordered_synthetic_v2" &&
       Number(lease[1]) <= (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) : outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
@@ -691,6 +691,26 @@ export class IsolatedOwnershipJournal {
     const final = await this.status(scope, slot, !written);
     if (final.kind !== "known" || !this.encode(scope, final.attempt, slot).equals(bytes))
       throw new Error("Unconfirmed renewal reservation");
+  }
+
+  /** Exact prepared-abort evidence is idempotent after a newly durable
+   * terminal observation; never use this to confirm a dispatch attempt. */
+  async confirmPreparedAbort(scope: RegisteredScope, slot: `financial_abort_${string}`, evidence: Buffer): Promise<void> {
+    const digest = sha256(evidence);
+    let current = await this.status(scope, slot, true);
+    if (current.kind === "fresh") {
+      const reserved = await this.reserve(scope, evidence, slot);
+      if (!reserved) throw new Error("Prepared abort reservation unavailable");
+      current = await this.status(scope, slot, true);
+    }
+    if (current.kind === "fresh" || current.attempt.bootstrapSha256 !== digest)
+      throw new Error("Changed prepared abort evidence");
+    if (current.kind === "attempted") {
+      await writeExclusive(this.directory, this.paths(scope, slot).confirmed, this.encode(scope, current.attempt, slot), this.identity);
+    }
+    const final = await this.status(scope, slot, true);
+    if (final.kind !== "known" || final.attempt.bootstrapSha256 !== digest ||
+        final.attempt.id !== current.attempt.id) throw new Error("Unconfirmed prepared abort");
   }
 
   async confirm(scope: RegisteredScope, attempt: Attempt, slot?: JournalSlot): Promise<void> {

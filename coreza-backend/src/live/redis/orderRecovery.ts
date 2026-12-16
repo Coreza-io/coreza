@@ -54,7 +54,8 @@ export type AllocationSettlement = Readonly<{
 }>;
 type ProjectionProof = Readonly<{ digest: Sha256Digest; head: Sha256Digest }>;
 type CompletionReceipt = Readonly<{
-  version: 1; terminal: Sha256Digest; fillHead: Sha256Digest | null; projection: ProjectionProof | null; digest: Sha256Digest;
+  version: 1; terminal: Sha256Digest; fillHead: Sha256Digest | null; projection: ProjectionProof | null;
+  abortWitness?: Sha256Digest; digest: Sha256Digest;
 }>;
 type RecoveryEvent =
   | Readonly<{ kind: "grant"; grant: RecoveryGrant }>
@@ -315,7 +316,24 @@ function currentGrantEvents(book: RecoveryBook): readonly RecoveryEvent[] {
   return book.events.slice(index + 1);
 }
 
-export function recoveryCompletionReceipt(book: RecoveryBook, actionId: string, at: number): CompletionReceipt | null {
+/** A retained prepared action has never crossed the durable authorization boundary.
+ * This evidence is stable across independently approved recovery grants. The
+ * journal must witness it AFTER durable terminal observation, BEFORE release.
+ */
+export function preparedAbortEvidence(order: RetainedOrder, view: RecoveredOrder, generation: string): Buffer | null {
+  const terminal = view.terminal;
+  if (!order.settledBefore || order.attempt || order.unknown || !terminal || terminal.status !== "not_submitted" ||
+      terminal.clientOrderId !== order.intent.clientOrderId || orderAccountKey(terminal.account) !== order.accountKey ||
+      terminal.nativeOrderId !== null || view.nativeOrderId !== null || view.block || view.fills.length ||
+      view.projection !== null || view.allocation || view.lifecycle !== "not_submitted" ||
+      terminal.quantity !== "0" || terminal.notional !== "0" || terminal.fee !== "0" ||
+      view.totals.quantity !== "0" || view.totals.notional !== "0" || view.totals.fee !== "0" ||
+      view.risk.base !== "0" || view.risk.quote !== "0") return null;
+  return encodeRecord(["coreza.live.prepared-abort.v1", generation, order, terminal]);
+}
+
+export function recoveryCompletionReceipt(book: RecoveryBook, actionId: string, at: number,
+  preparedOrder?: RetainedOrder): CompletionReceipt | null {
   const grant = book.grant;
   const order = book.orders[actionId];
   if (!grant?.proof || grant.actionId !== actionId || !order?.terminal || order.block ||
@@ -330,9 +348,16 @@ export function recoveryCompletionReceipt(book: RecoveryBook, actionId: string, 
   if (fillHead ? !projection || projection.head !== recoveryProjectionHead(order) ||
       !events.some((event) => event.kind === "project" && event.digest === projection.digest && event.head === projection.head)
     : projection !== null) return null;
+  let abortWitness: Sha256Digest | undefined;
+  if (preparedOrder) {
+    const evidence = preparedAbortEvidence(preparedOrder, order, grant.generation);
+    if (!evidence || grant.attemptId !== null || preparedOrder.intent.action.actionId !== actionId ||
+        approved.length !== 1 || approved[0] !== terminal) return null;
+    abortWitness = orderDigest(evidence);
+  }
   const digest = orderDigest(encodeRecord([1, grant.fence, grant.ownerId, grant.journalId, grant.approval, actionId,
-    grant.attemptId, approved, terminal, fillHead, projection, at]));
-  return { version: 1, terminal, fillHead, projection, digest };
+    grant.attemptId, approved, terminal, fillHead, projection, at, ...(abortWitness ? [abortWitness] : [])]));
+  return { version: 1, terminal, fillHead, projection, ...(abortWitness && { abortWitness }), digest };
 }
 
 export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: RecoveryTerms): RecoveryBook {
@@ -385,9 +410,10 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
     } else {
       demand(!prior.block && prior.terminal && (!prior.fills.length || prior.projection?.head === recoveryProjectionHead(prior)));
       if (proof) {
-        const receipt = recoveryCompletionReceipt(book, id, event.at);
+        const receipt = recoveryCompletionReceipt(book, id, event.at,
+          terms.order.settledBefore && !terms.order.attempt ? terms.order : undefined);
         demand(receipt && event.receipt && encodeRecord(receipt).equals(encodeRecord(event.receipt)));
-      } else demand(event.receipt === undefined);
+      } else demand(event.receipt === undefined && !(terms.order.settledBefore && !terms.order.attempt));
       if (prior.released) return book;
       result = { ...prior, remaining: [], released: true, ...(event.receipt && { completion: event.receipt }) };
     }
@@ -425,20 +451,25 @@ export function preflightRecoveryGrant(book: RecoveryBook, grant: RecoveryGrant,
     return;
   }
   const projection = { digest, head: digest };
-  const receipt: CompletionReceipt = { version: 1, terminal: digest, fillHead: digest, projection, digest };
+  const receipt: CompletionReceipt = { version: 1, terminal: digest, fillHead: digest, projection,
+    ...(terms.order.settledBefore && !terms.order.attempt && { abortWitness: digest }), digest };
   const fixed = encodeRecord([{ kind: "project", actionId, at, ...projection }, { kind: "complete", actionId, at, receipt },
     projection, receipt]).length;
   checkRecoveryCapacity(next, actionId, order, observations + 2, observations * observe + fixed);
 }
 
 function readCompletionReceipt(value: unknown): CompletionReceipt {
-  demand(hasExactFields(value, ["version", "terminal", "fillHead", "projection", "digest"]) && value.version === 1 &&
+  const fields = ["version", "terminal", "fillHead", "projection", "digest"] as const;
+  demand((hasExactFields(value, fields) || hasExactFields(value, [...fields, "abortWitness"])) && value.version === 1 &&
     isOrderDigest(value.terminal) && (value.fillHead === null || isOrderDigest(value.fillHead)) && isOrderDigest(value.digest));
+  const abortWitness = "abortWitness" in value ? value.abortWitness : undefined;
+  demand(abortWitness === undefined || isOrderDigest(abortWitness));
   const projection = value.projection;
   demand(projection === null || (hasExactFields(projection, ["digest", "head"]) &&
     isOrderDigest(projection.digest) && isOrderDigest(projection.head)));
   return { version: 1, terminal: value.terminal, fillHead: value.fillHead,
-    projection: projection && { digest: projection.digest, head: projection.head }, digest: value.digest };
+    projection: projection && { digest: projection.digest, head: projection.head },
+    ...(abortWitness && { abortWitness }), digest: value.digest };
 }
 
 function readRecoveryEvent(value: unknown, maxTime: number): RecoveryEvent {

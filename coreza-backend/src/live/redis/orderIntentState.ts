@@ -8,12 +8,12 @@ import type {
 } from "../eventLedger";
 import {
   deriveOrderAction, deriveOrderAttemptId, isOrderAlias, isOrderDigest, MAX_ORDER_REQUEST_BYTES, orderAccountKey, orderAmount,
-  readOrderAccount, readOrderSlot, resolveOrderRequest, type OrderSlot, type ResolvedOrder,
+  readOrderAccount, readOrderSlot, resolveOrderRequest, orderDigest, type OrderSlot, type ResolvedOrder,
 } from "../orderIdentity";
 import { sameSourceBinding } from "../protectedDelivery";
 import { incrementOwnershipCounter } from "./activationState";
 import { decodeRecord, encodeRecord } from "./recordBytes";
-import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, type RecoveredOrder, type RecoveryBook,
+import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, preparedAbortEvidence, type RecoveredOrder, type RecoveryBook,
   type RecoveryTerms } from "./orderRecovery";
 
 // One domain per independently approved standalone target/DB, even across journals and epochs.
@@ -259,8 +259,11 @@ export function settledOrderPredecessors(state: FinancialState, accountKey: stri
     const { actionId } = order.intent.action;
     if (order.accountKey !== accountKey || actionId === except) continue;
     const view = state.recovery?.orders[actionId];
-    // Prepared-only actions require a separate, independently witnessed abort.
-    if (!order.settledBefore || !order.attempt || !view?.completion || !view.terminal || !view.released || view.block || view.remaining.length ||
+    // For a prepared-only predecessor the receipt must bind the exact
+    // abort witness. The authority independently verifies the journal slot
+    // before exposing this decoded state or authorizing a successor.
+    if (!order.settledBefore || !view?.completion || !view.terminal || !view.released || view.block || view.remaining.length ||
+        (!order.attempt && !view.completion.abortWitness) ||
         (view.fills.length && !view.allocation)) return null;
     if (predecessors[order.settledBefore.length]) return null;
     predecessors[order.settledBefore.length] = { actionId, digest: view.completion.digest };
@@ -454,6 +457,11 @@ export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: n
       .sort((left, right) => left.settledBefore!.length - right.settledBefore!.length);
     const scope = scopeFor(order.activationRoot);
     const terms = scope && recoveryTerms(enrollment, scope, order, { actions: state.actions, recovery: book });
+    const view = book?.orders[order.intent.action.actionId];
+    if (!order.attempt && view?.released) {
+      const evidence = preparedAbortEvidence(order, view, enrollment.reconciliationGeneration);
+      requireFinancial(evidence && view.completion?.abortWitness === orderDigest(evidence));
+    }
     requireFinancial(terms && fitsSequentialReservation(terms) && earlier.length === settledBefore.length &&
       accountOrders.filter(item => item.settledBefore?.length === settledBefore.length).length === 1 &&
       earlier.every((item, index) => item.intent.action.actionId === settledBefore[index].actionId));

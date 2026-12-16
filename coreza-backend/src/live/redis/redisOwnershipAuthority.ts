@@ -44,7 +44,7 @@ import {
   type FinancialState, type OrderEvidence, type RetainedOrder,
 } from "./orderIntentState";
 import { appendRecovery, MAX_RECOVERY_GRANTS, preflightRecoveryGrant, readRecoveryApproval, readRecoveryObservation,
-  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, recoveryOpenPosition, recoveryProjectionHead, RecoveryWaiting,
+  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, preparedAbortEvidence, recoveryOpenPosition, recoveryProjectionHead, RecoveryWaiting,
   type RecoveryApproval, type RecoveryBook, type RecoveryGrant } from "./orderRecovery";
 import { PortfolioManager, type ProtectedPortfolioSettlement, type ProtectedPortfolioView } from "../../simulation/PortfolioManager";
 import {
@@ -1226,9 +1226,28 @@ class RedisOwnershipAuthority {
     return { root, state, receipt };
   }
 
+  private async verifyPreparedAbortWitnesses(state: FinancialState): Promise<void> {
+    const registration = this.journal.financialJournalScope;
+    const generation = this.journal.financial?.reconciliationGeneration;
+    for (const order of Object.values(state.actions)) {
+      if (!order.settledBefore || order.attempt) continue;
+      const actionId = order.intent.action.actionId;
+      const view = state.recovery?.orders[actionId];
+      if (!view?.released) continue;
+      const evidence = generation && preparedAbortEvidence(order, view, generation);
+      if (!registration || !evidence || view.completion?.abortWitness !== orderDigest(evidence))
+        throw new OwnershipUncertain("journal");
+      const witness = await this.journal.status(registration, `financial_abort_${actionId}`, true);
+      if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== view.completion.abortWitness)
+        throw new OwnershipUncertain("journal");
+    }
+  }
+
   private async readFinancialState(): Promise<VerifiedFinancial> {
     await this.financialJournal();
-    return this.observeFinancial(await this.writer.readFinancial(this.financial!.root));
+    const verified = this.observeFinancial(await this.writer.readFinancial(this.financial!.root));
+    await this.verifyPreparedAbortWitnesses(verified.state);
+    return verified;
   }
 
   async initializeFinancialDomain(): Promise<FinancialInitialization> {
@@ -1323,6 +1342,9 @@ class RedisOwnershipAuthority {
           (order.attempt?.attemptId ?? null) !== approval.attemptId ||
           (book.grant && before.root.now < book.grant.expiresAtMs)) return rejected();
       if (book.grant && !book.grant.proof) return { kind: "ineligible", reason: "evidence" };
+      if (order.settledBefore && !order.attempt &&
+          (order.unknown || before.state.blocks[order.accountKey] || book.orders[approval.actionId]?.released ||
+            approval.observations.length !== 1)) return { kind: "ineligible", reason: "evidence" };
       await this.verifyRecoveryJournal(book);
       const fence = (book.grant?.fence ?? 0) + 1;
       if (fence > MAX_RECOVERY_GRANTS || !hasRecoveryCapacity(before.state, approval.actionId))
@@ -1374,6 +1396,7 @@ class RedisOwnershipAuthority {
     const confirmed = this.observeFinancial(written);
     if (operation === "grant") return confirmed; // The independent journal is confirmed by the grant caller.
     await this.verifyRecoveryJournal(recovery);
+    await this.verifyPreparedAbortWitnesses(confirmed.state);
     const fresh = await this.refreshRecoverySample(confirmed);
     if (!fresh || conservativeAuthorityTime(verified.root, fresh.root) >= grant.expiresAtMs)
       throw new OwnershipUncertain("revalidation");
@@ -1417,6 +1440,12 @@ class RedisOwnershipAuthority {
       const current = await this.currentRecovery(local);
       if (!current) return rejected("stale_owner");
       const { verified, book, terms, scope, order } = current;
+      const preparedOnly = !!order.settledBefore && !order.attempt;
+      if (preparedOnly && (order.unknown || verified.state.blocks[order.accountKey] ||
+          observation.kind !== "terminal" || observation.status !== "not_submitted" ||
+          observation.nativeOrderId !== null || observation.clientOrderId !== order.intent.clientOrderId ||
+          observation.quantity !== "0" || observation.notional !== "0" || observation.fee !== "0"))
+        return { kind: "ineligible", reason: "evidence" };
       let next;
       let operation: "observe" | "capacity" = "observe";
       const { actionId } = local.grant;
@@ -1435,7 +1464,19 @@ class RedisOwnershipAuthority {
       }
       if (next === book) return this.recoveryResult("observed", verified, scope, order);
       const written = await this.writeRecovery(verified, next, operation, local.grant, deadline);
-      return "kind" in written ? written : this.recoveryResult("reconciled", written, scope, order);
+      if ("kind" in written) return written;
+      if (preparedOnly && operation === "observe") {
+        const registration = this.journal.financialJournalScope;
+        const view = written.state.recovery?.orders[actionId];
+        const evidence = view && preparedAbortEvidence(order, view, local.grant.generation);
+        if (!registration || !evidence || performance.now() >= deadline)
+          throw new OwnershipUncertain("journal");
+        // Only a confirmed durable observation may create/repair this witness.
+        // An exact later grant can re-observe after an interrupted confirmation.
+        await this.journal.confirmPreparedAbort(registration, `financial_abort_${actionId}`, evidence);
+        if (performance.now() >= deadline) throw new OwnershipUncertain("journal");
+      }
+      return this.recoveryResult("reconciled", written, scope, order);
     }, rejected(), uncertain, ADMISSION_WORK_MS);
   }
 
@@ -1504,14 +1545,23 @@ class RedisOwnershipAuthority {
       if (!current) return rejected("stale_owner");
       const { order, terms, book, scope, verified } = current;
       const actionId = local.grant.actionId;
-      // A terminal observation alone does not witness the release of a prepared claim.
-      if (order.settledBefore && !order.attempt) return { kind: "ineligible", reason: "evidence" };
+      const preparedOnly = !!order.settledBefore && !order.attempt;
+      if (preparedOnly) {
+        const registration = this.journal.financialJournalScope;
+        const view = book.orders[actionId];
+        const evidence = view && preparedAbortEvidence(order, view, local.grant.generation);
+        if (!registration || !evidence || verified.state.blocks[order.accountKey])
+          return { kind: "ineligible", reason: "evidence" };
+        const witness = await this.journal.status(registration, `financial_abort_${actionId}`, true);
+        if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== orderDigest(evidence))
+          return { kind: "ineligible", reason: "evidence" };
+      }
       // A disputed predecessor blocks a new release while recovery can still record evidence.
       if (order.settledBefore && !book.orders[actionId]?.released &&
           !isDeepStrictEqual(order.settledBefore, settledOrderPredecessors(verified.state, order.accountKey, actionId))) {
         return { kind: "ineligible", reason: "evidence" };
       }
-      const receipt = recoveryCompletionReceipt(book, actionId, verified.root.now);
+      const receipt = recoveryCompletionReceipt(book, actionId, verified.root.now, preparedOnly ? order : undefined);
       if (!receipt) return { kind: "ineligible", reason: "evidence" };
       let next;
       try {
@@ -1590,10 +1640,10 @@ class RedisOwnershipAuthority {
         orders: orders.map(order => {
           const { actionId } = order.intent.action;
           const view = book.orders[actionId];
-          const unprovedRelease = order.settledBefore && !order.attempt && view?.released;
+          const unprovedRelease = order.settledBefore && !order.attempt && view?.released && !view.completion?.abortWitness;
           const identityConflict = accountBlock?.reason === "identity_conflict" && accountBlock.actionId === actionId;
           const status = view?.block || identityConflict || unprovedRelease ? "blocked" : order.unknown ? "unknown" :
-            !order.attempt ? "prepared" : view?.lifecycle ?? "authorized";
+            !order.attempt ? (view?.released && view.completion?.abortWitness ? "not_submitted" : "prepared") : view?.lifecycle ?? "authorized";
           return { actionId, attemptId: order.attempt?.attemptId ?? null, clientOrderId: order.intent.clientOrderId,
             nativeOrderId: view?.nativeOrderId ?? null, status,
             released: !unprovedRelease && (view?.released ?? false),

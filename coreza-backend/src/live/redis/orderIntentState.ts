@@ -13,7 +13,7 @@ import {
 import { sameSourceBinding } from "../protectedDelivery";
 import { incrementOwnershipCounter } from "./activationState";
 import { decodeRecord, encodeRecord } from "./recordBytes";
-import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, preparedAbortEvidence, isPreparedAbort, type RecoveredOrder, type RecoveryBook,
+import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, preparedAbortEvidence, isPreparedAbort, hasPreparedAbortDispute, type RecoveredOrder, type RecoveryBook,
   type RecoveryTerms } from "./orderRecovery";
 
 // One domain per independently approved standalone target/DB, even across journals and epochs.
@@ -244,16 +244,17 @@ export function accountHasAttempt(state: FinancialState, accountKey: string): bo
     !!state.recovery && Object.values(state.recovery.orders).some((order) => order.accountKey === accountKey);
 }
 
-export function hasRecoveryCapacity(state: FinancialState, actionId: string): boolean {
+export function hasRecoveryCapacity(state: FinancialState, actionId?: string): boolean {
   if (!state.recovery) return true;
-  const obligations = new Set(Object.entries(state.recovery.orders).filter(([, view]) => !isPreparedAbort(view)).map(([id]) => id));
-  if (!isPreparedAbort(state.recovery.orders[actionId])) obligations.add(actionId);
+  const obligations = new Set<string | undefined>(Object.entries(state.recovery.orders).filter(([, view]) => !isPreparedAbort(view)).map(([id]) => id));
+  if (actionId === undefined || !isPreparedAbort(state.recovery.orders[actionId])) obligations.add(actionId);
   for (const order of Object.values(state.actions)) if (order.attempt) obligations.add(order.intent.action.actionId);
   return obligations.size <= MAX_SETTLED_ORDERS;
 }
 
 /** A historical attempt stops blocking only after its exact independent release receipt. */
 export function settledOrderPredecessors(state: FinancialState, accountKey: string, except?: ActionId): SettledPredecessor[] | null {
+  if (state.recovery && hasPreparedAbortDispute(state.recovery, accountKey)) return null;
   const predecessors: SettledPredecessor[] = [];
   let count = 0;
   for (const order of Object.values(state.actions)) {

@@ -3,7 +3,7 @@
 // independently approved SQL graph, Broker dispatch or outcome witness path.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -75,6 +75,9 @@ async function grant(server: RedisFixture, directory: string, fixture: ReturnTyp
   const beyondCeiling = JSON.stringify(publishing(await clock(server) + ceiling + 5_000));
   assert.equal(await mutateSource("grant", readyBytes, beyondCeiling), "conflict");
   assert.equal(await oracle.get(keys.control), readyBytes);
+  const changedAge = JSON.stringify({ ...publishing(await clock(server) + ceiling), maxAgeMs: ready.maxAgeMs + 1 });
+  assert.equal(await mutateSource("grant", readyBytes, changedAge), "conflict");
+  assert.equal(await oracle.get(keys.control), readyBytes);
   let record = publishing(await clock(server) + ceiling);
   let bytes = JSON.stringify(record);
   assert.equal(await mutateSource("grant", readyBytes, bytes), "OK");
@@ -108,7 +111,9 @@ async function grant(server: RedisFixture, directory: string, fixture: ReturnTyp
 async function run() {
   const { port, approval } = readAuthorityFixtureArgs(process.argv.slice(2));
   const parent = await mkdtemp(join(await realpath(tmpdir()), "coreza-financial-timing-"));
+  const parentIdentity = await stat(parent);
   let server: RedisFixture | undefined;
+  let complete = false;
   try {
     const data = join(parent, "data"), first = join(parent, "first"), restart = join(parent, "restart");
     await Promise.all([data, first, restart].map(dir => mkdir(dir, { mode: 0o700 })));
@@ -180,12 +185,22 @@ async function run() {
     assert.equal(pending[0], 1);
     assert.equal(pending[1], entry);
     assert.equal(pending[2], entry);
-    console.log(JSON.stringify({ status: "completed", scope: "schema4_source_grant_renew_admit_restart",
-      financialDispatch: "not_run", outcomeCommitAndAck: "not_run" }));
+    complete = true;
   } finally {
-    if (server) await server.stop();
-    await rm(parent, { recursive: true, force: true });
+    // Match the owned authority harness: preserve evidence on failure, and
+    // never remove a directory if startup/teardown ownership was uncertain.
+    await server?.stop();
+    if (complete) {
+      const current = await stat(parent);
+      if (current.dev !== parentIdentity.dev || current.ino !== parentIdentity.ino)
+        throw new Error("Timing fixture directory identity changed");
+      await rm(parent, { recursive: true });
+    } else {
+      console.error("Inspect private timing fixture evidence at " + parent);
+    }
   }
+  console.log(JSON.stringify({ status: "completed", scope: "schema4_source_grant_renew_admit_restart",
+    financialDispatch: "not_run", outcomeCommitAndAck: "not_run" }));
 }
 
 void run().catch(() => {

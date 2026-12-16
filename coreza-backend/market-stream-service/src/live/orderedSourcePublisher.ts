@@ -7,7 +7,7 @@ import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
   ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RENEWAL_MS, ISOLATED_FINANCIAL_RUNWAY_MS,
-  isolatedFinancialRenewalDelay, ORDERED_TIMING, orderedLeaseCeiling,
+  isolatedFinancialHasRunway, isolatedFinancialRenewalDelay, ORDERED_TIMING, orderedLeaseCeiling,
   type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
@@ -344,6 +344,16 @@ export async function openOrderedSourcePublisher(options: Options) {
         signal?.throwIfAborted();
         if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
             next.expiresAtMs - Number(reply) > leaseCeiling) throw new Error("Unconfirmed producer adoption");
+        // A late but durable successor is retained for independent recovery,
+        // not used to spin through finite grant revisions with no admission runway.
+        if (financialTiming) {
+          const sampledNow = performance.now();
+          const successorRemaining = next.expiresAtMs - Math.max(
+            firstClock!.now + sampledNow - firstClock!.started,
+            lastClock!.now + sampledNow - lastClock!.started,
+          ) - CLOCK_TOLERANCE_MS;
+          if (!isolatedFinancialHasRunway(successorRemaining)) throw new Error("Financial renewal lacks admission runway");
+        }
         lease = { revision: next.lease.revision, binding: next.lease.binding };
         grantExpiry = next.expiresAtMs;
         control = bytes;

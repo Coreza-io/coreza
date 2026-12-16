@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_RENEWAL_MS, ISOLATED_FINANCIAL_SCHEDULING_MS, isolatedFinancialHasRunway, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, isolatedFinancialHasRunway, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { createHash, randomUUID } from "node:crypto";
 import Redis from "ioredis";
 import { sep } from "node:path";
@@ -2931,10 +2931,7 @@ class RedisOwnershipAuthority {
     // The admission check below also charges the unfinished admission work.
     const leaseCeiling = outcomeLeaseCeiling(scope);
     const isolatedFinancial = scope.admission.timingProfile === ISOLATED_FINANCIAL_TIMING;
-    if (isolatedFinancial && (!slot || !this.financial ||
-        ISOLATED_FINANCIAL_RUNWAY_MS !== timing.totalMs + OUTCOME_ACK_BUDGET_MS + ISOLATED_FINANCIAL_RENEWAL_MS +
-          ISOLATED_FINANCIAL_SCHEDULING_MS + CLOCK_TOLERANCE_MS ||
-        ISOLATED_FINANCIAL_RUNWAY_MS >= leaseCeiling)) return rejected();
+    if (isolatedFinancial && (!slot || !this.financial || ISOLATED_FINANCIAL_RUNWAY_MS >= leaseCeiling)) return rejected();
     if (slot && timing.afterAdmissionMs >= Math.min(leaseCeiling, scope.admission.maxAgeMs)) return rejected();
     const reducerMs = workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS;
     const outerDeadline = started + outcomeExecutionBudget(workflow);

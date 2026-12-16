@@ -9,8 +9,10 @@
  */
 
 import { randomUUID } from "crypto";
+import { isDeepStrictEqual } from "node:util";
 import { decimal } from "../portfolio/decimal";
-import { FillInput, FillProgress, OpenCost, InventoryQuantityResolver, normalizeFill, calculatePositionFill } from "../portfolio/fillAccounting";
+import { FillInput, FillProgress, OpenCost, InventoryQuantityResolver, normalizeFill, calculatePositionFill,
+  cashAfterQuoteFill } from "../portfolio/fillAccounting";
 import { finished } from "stream";
 import { Position, Trade } from "../backtest/simBroker/interfaces";
 import {
@@ -26,6 +28,40 @@ import {
   PositionQueryPayload,
   shapePositionQuery,
 } from "../utils/portfolioHelpers";
+
+export type ProtectedPortfolioSettlement = Readonly<{
+  tenantId: string;
+  workflowId: string;
+  activationId: string;
+  accountKey: string;
+  authorityAnchor: string;
+  generation: string;
+  revision: string;
+  digest: string;
+  instrument: string;
+  base: string;
+  quote: string;
+  cash: string;
+  position: Readonly<OpenCost> | null;
+  realized: string;
+  fees: string;
+  ready: boolean;
+  orders: readonly Readonly<{
+    actionId: string;
+    attemptId: string | null;
+    clientOrderId: string | null;
+    nativeOrderId: string | null;
+    status: string;
+    released: boolean;
+    hold: readonly Readonly<{ asset: string; quantity: string }>[];
+    fills: readonly string[];
+    fillHead: string | null;
+    quantity: string;
+    notional: string;
+    fee: string;
+  }>[];
+}>;
+export type ProtectedPortfolioView = ProtectedPortfolioSettlement & Readonly<{ cashBook: Readonly<Record<string, number>> }>;
 
 // ============== NEW INTERFACES (portfolio state model) ==============
 
@@ -392,7 +428,7 @@ export class PortfolioManager {
     const netPositionDelta = decimal(inventoryQty).mul(side === "buy" ? 1 : -1).toNumber();
     const calculated = calculatePositionFill(previousCost, side, inventoryQty, fill.notional, quoteFee, input.orderId, input.timestamp);
     if (input.positionQty != null && decimal(input.positionQty).compare(calculated.position?.quantity ?? 0) !== 0) throw new Error("Broker position differs from the attributed quantity");
-    const cash = decimal(this.exactCash.get(currency) ?? this.cashBook.get(currency) ?? 0).add(side === "buy" ? decimal(fill.notional).neg() : fill.notional).sub(quoteFee);
+    const cash = cashAfterQuoteFill(this.exactCash.get(currency) ?? this.cashBook.get(currency) ?? 0, side, fill.notional, quoteFee);
     if (cash.compare(0) < 0) throw new Error("Execution exceeds allocated cash");
     const cashNumber = cash.toNumber();
     const exactPosition = calculated.position;
@@ -497,6 +533,49 @@ export class PortfolioManager {
   private constructor(userId: string, executionId: string, private readonly isolatedClosingId?: string) {
     this.userId = userId;
     this.executionId = executionId;
+  }
+
+  private protectedSettlement?: ProtectedPortfolioSettlement;
+  private protectedSettlementConflict = false;
+
+  isProtectedSettlement(): boolean {
+    return this.protectedSettlement !== undefined;
+  }
+
+  static applyProtectedSettlement(settlement: ProtectedPortfolioSettlement): ProtectedPortfolioView | null {
+    const { tenantId, workflowId, activationId, accountKey, authorityAnchor, generation, revision, instrument, quote, cash,
+      position, realized, fees } = settlement;
+    const key = `${tenantId}:${activationId}`;
+    const existing = this.instances.get(key);
+    const prior = existing?.protectedSettlement;
+    if (existing && (!prior || prior.workflowId !== workflowId || prior.accountKey !== accountKey ||
+        prior.authorityAnchor !== authorityAnchor || prior.generation !== generation || prior.instrument !== instrument)) return null;
+    if (existing && prior) {
+      if (BigInt(prior.revision) > BigInt(revision)) return null;
+      if (prior.revision === revision) {
+        if (!isDeepStrictEqual(prior, settlement)) existing.protectedSettlementConflict = true;
+        return existing.protectedSettlementConflict ? null :
+          Object.freeze({ ...prior, cashBook: Object.freeze(existing.getCash()) });
+      }
+    }
+    const numericCash = decimal(cash).toNumber();
+    const numericRealized = decimal(realized).toNumber();
+    const numericFees = decimal(fees).toNumber();
+    const portfolio = existing ?? new PortfolioManager(tenantId, activationId);
+    portfolio.exactCash.set(quote, cash);
+    portfolio.cashBook.set(quote, numericCash);
+    if (position) portfolio.openCosts.set(instrument, { ...position });
+    else portfolio.openCosts.delete(instrument);
+    portfolio.realizedTotalExact = realized;
+    portfolio.realizedTotal = numericRealized;
+    portfolio.realizedBySymbol.set(instrument, { exact: realized, value: numericRealized });
+    portfolio.feesTotalExact = fees;
+    portfolio.feesTotal = numericFees;
+    portfolio.nativeFees.set(quote, fees);
+    portfolio.protectedSettlement = settlement;
+    portfolio.protectedSettlementConflict = false;
+    this.instances.set(key, portfolio);
+    return Object.freeze({ ...settlement, cashBook: Object.freeze(portfolio.getCash()) });
   }
 
   /** Replay an approved empty-position allocation without registering an active portfolio. */

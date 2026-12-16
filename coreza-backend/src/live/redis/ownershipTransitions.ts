@@ -28,13 +28,30 @@ export const CONSUMPTION_MARGIN_MS = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS + 
 export const ADMISSION_LEASE_BUDGET_MS = ADMISSION_WORK_MS + CONSUMPTION_MARGIN_MS;
 export const ADMISSION_RENEW_MS = Math.max(RENEW_MS, ADMISSION_LEASE_BUDGET_MS);
 
-/** Conservative budget of the current helpers, before reducer, startup or new C-only work. */
-export function outcomeBudgetMs(financial: boolean): number {
-  const verifyStages = 2; // Target inspection pipeline and its ACL pipeline.
-  const completionStages = 2 * verifyStages + 4; // ACL, mutation, WAITAOF and exact readback.
-  const noEffect = ADMISSION_LEASE_BUDGET_MS + 2 * OWNERSHIP_QUEUE_MS + completionStages * COMMAND_MS;
-  return financial ? noEffect + 3 * OWNERSHIP_QUEUE_MS + 2 * ADMISSION_WORK_MS + CONSUMPTION_WORK_MS : noEffect;
-}
+export const OUTCOME_WORKFLOW_MS = 4_000;
+const financialAdmissionMs = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS;
+const financialMutationMs = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS;
+const financialConsumeMs = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS;
+// Retain the conservative completion allowance for validation, mutation,
+// same-socket durability, exact readback and the independent witness.
+const financialCompletionMs = 2 * OWNERSHIP_QUEUE_MS + 8 * COMMAND_MS;
+const financialAfterPrepareMs = Math.max(financialMutationMs + financialConsumeMs, financialMutationMs);
+const financialBeforePrepareMs = financialMutationMs + financialAfterPrepareMs;
+const financialAfterAdmissionMs = OUTCOME_WORKFLOW_MS + financialBeforePrepareMs + financialCompletionMs;
+
+/** Current bounded source contract. It does not qualify a longer ownership profile. */
+export const FINANCIAL_OUTCOME_TIMING = Object.freeze({
+  admissionMs: financialAdmissionMs,
+  prepareMs: financialMutationMs,
+  authorizeMs: financialMutationMs,
+  consumeMs: financialConsumeMs,
+  closureMs: financialMutationMs,
+  completionMs: financialCompletionMs,
+  afterAdmissionMs: financialAfterAdmissionMs,
+  beforePrepareMs: financialBeforePrepareMs,
+  afterPrepareMs: financialAfterPrepareMs,
+  totalMs: financialAdmissionMs + financialAfterAdmissionMs,
+});
 
 const fields = ["schema", "bootstrap", "state", "reaffirm", "clockMs", "usedBytes"] as const;
 const bootstrapLimit = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
@@ -460,11 +477,26 @@ local first = rows[disposed+1]
 return {string.format('%.0f', now), first and first[1] or '', first and orderedRaw(first[2]) or '', tostring(#pending), tostring(#rows)}
 `;
 
-export type OutcomeOperation = "admit" | "commit" | "reaffirm" | "ack" | "confirmReceipt" | "orphan" | "block" |
+const structuralComparison = `local function same(a, b)
+  if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
+  for k, v in pairs(a) do if not same(v, b[k]) then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+local function increment(s)
+  for i = #s, 1, -1 do
+    local c = string.byte(s, i)
+    if c < 57 then return s:sub(1, i-1) .. string.char(c+1) .. string.rep('0', #s-i) end
+  end
+  if #s < 32 then return '1' .. string.rep('0', #s) end
+end
+`;
+
+export type OutcomeOperation = "admit" | "commit" | "commitClosed" | "reaffirmClosed" | "reaffirm" | "ack" | "confirmReceipt" | "orphan" | "block" |
   "confirmBlockedOutcome" | "confirmOrphanOutcome" | "confirmHistory" | "publish" | "clean" | "compact" | "trimIntent" | "trim";
 
 /** The exact prior root binds the scope, predecessor and revision validated by the authority. */
-export const changeOutcomeScript = outcomeSource + `
+export const changeOutcomeScript = outcomeSource + structuralComparison + `
 if #ARGV < 20 or #ARGV > 20 + ${MAX_ROWS} or (#KEYS ~= 3 and #KEYS ~= 4) then return false end
 local started = clock()
 local prior = loadOutcome(started)
@@ -478,7 +510,7 @@ if state.trim and op ~= 'trim' and (op ~= 'trimIntent' or state.trim.phase ~= 'i
 local source, rows, pending, disposed, removed = outcomeSource(control, state.trim)
 if not source then return 'conflict' end
 -- Once sealed, no recovery action may change the terminal row/disposition evidence.
-if source.lifecycle == 'retired' and (op == 'admit' or op == 'commit' or op == 'reaffirm' or op == 'ack' or
+if source.lifecycle == 'retired' and (op == 'admit' or op == 'commit' or op == 'commitClosed' or op == 'reaffirmClosed' or op == 'reaffirm' or op == 'ack' or
    op == 'confirmReceipt' or op == 'orphan' or op == 'block' or op == 'confirmBlockedOutcome' or op == 'confirmOrphanOutcome') then
   return 'conflict'
 end
@@ -543,7 +575,7 @@ if not positive(nextState.revision, 32) or not positive(state.revision, 32) or #
    (#nextState.revision == #state.revision and nextState.revision <= state.revision) then return false end
 if op ~= 'admit' and op ~= 'orphan' and (not owner or not nextState.owner or nextState.owner.id ~= owner.id or
     nextState.owner.fence ~= owner.fence or nextState.owner.expiresAtMs ~= owner.expiresAtMs or
-    (op ~= 'compact' and #records ~= #nextRecords) or (op ~= 'commit' and nextState.checkpoint ~= state.checkpoint)) then return false end
+    (op ~= 'compact' and #records ~= #nextRecords) or (op ~= 'commit' and op ~= 'commitClosed' and nextState.checkpoint ~= state.checkpoint)) then return false end
 if op == 'admit' then
   if source.lifecycle ~= 'publishing' or not enrolledConsumer(source, consumer) or not firstMatches or #pending ~= 0 or
      disposed ~= disposedCount or (state.block and state.block ~= cjson.null) or (current and current.ack == cjson.null) or
@@ -551,13 +583,29 @@ if op == 'admit' then
      #nextRecords ~= #records + 1 or next.entry ~= entry or next.status ~= 'executing' or next.owner ~= expectedOwner or
      nextState.owner.id ~= expectedOwner or nextState.owner.fence ~= nextState.revision or
      next.fence ~= nextState.owner.fence or nextState.checkpoint ~= state.checkpoint then return 'conflict' end
-elseif op == 'commit' then
-  if source.lifecycle ~= 'publishing' or not owner or owner.id ~= expectedOwner or not firstMatches or
-     #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or disposed ~= disposedCount or
-     state.block ~= cjson.null or not current or current.status ~= 'executing' or current.entry ~= entry or
-     current.owner ~= expectedOwner or current.fence ~= owner.fence or next.fence ~= current.fence or
-     next.owner ~= current.owner or next.admittedAt ~= current.admittedAt or next.raw ~= current.raw or next.graph ~= current.graph or
-     nextState.checkpoint ~= entry or next.entry ~= entry or next.status ~= 'committed' or next.ack ~= cjson.null then return 'conflict' end
+elseif op == 'commit' or op == 'commitClosed' or op == 'reaffirmClosed' then
+  if not owner or not firstMatches or #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or
+     disposed ~= disposedCount or state.block ~= cjson.null or not current or current.status ~= 'executing' or
+     current.entry ~= entry or current.owner ~= owner.id or current.fence ~= owner.fence then return 'conflict' end
+  local closed = type(current.completion) == 'table' and current.completion.noEffect
+  if op == 'commit' then
+    if source.lifecycle ~= 'publishing' or owner.id ~= expectedOwner then return 'conflict' end
+  elseif not closed or owner.expiresAtMs > started or source.expiresAtMs > started then return 'conflict' end
+  if op == 'reaffirmClosed' then
+    if ARGV[16] ~= prior[7] or nextState.revision ~= increment(state.revision) then return 'conflict' end
+  else
+    if next.fence ~= current.fence or next.owner ~= current.owner or next.admittedAt ~= current.admittedAt or
+       next.raw ~= current.raw or next.graph ~= current.graph or next.financialNode ~= current.financialNode or
+       nextState.checkpoint ~= entry or next.entry ~= entry or next.status ~= 'committed' or next.ack ~= cjson.null then return 'conflict' end
+    if closed then
+      if not current.financialNode or not same(current.completion, next.completion) or next.ackIntent ~= cjson.null or
+          next.publication ~= cjson.null or nextState.revision ~= increment(state.revision) then return 'conflict' end
+      for i = 1, #records - 1 do if not same(records[i], nextRecords[i]) then return 'conflict' end end
+    elseif next.completion.noEffect or (current.financialNode and (not next.completion.effect or
+        next.completion.effect.nodeId ~= current.financialNode)) or (not current.financialNode and next.completion.effect) then
+      return 'conflict'
+    end
+  end
 elseif op == 'orphan' then
   if (state.block and state.block ~= cjson.null) or not firstMatches or disposed ~= disposedCount or disposed ~= #prefix + #records or
     #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or ARGV[16] ~= prior[7] or
@@ -590,7 +638,7 @@ elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
     local block = nextState.block
     if type(block) ~= 'table' or block.entry ~= entry or ARGV[16] ~= prior[7] then return 'conflict' end
     if current.status == 'executing' then
-      if block.reason ~= 'interrupted_execution' or not owner or owner.expiresAtMs > started or disposed ~= disposedCount or
+      if current.completion ~= cjson.null or block.reason ~= 'interrupted_execution' or not owner or owner.expiresAtMs > started or disposed ~= disposedCount or
         #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer then return 'conflict' end
     elseif current.status ~= 'committed' or block.reason ~= 'ack_unverified' or #pending ~= 0 or
       disposed ~= disposedCount + 1 then return 'conflict' end
@@ -630,7 +678,7 @@ elseif reporting then
      (action.publication ~= cjson.null and action.publication ~= full.digest)) then return 'conflict' end
   if op ~= 'confirmHistory' and nextAction.publication ~= full.digest then return 'conflict' end
   if op == 'publish' and action.publication ~= cjson.null then return 'conflict' end
-  if op == 'clean' and (action.publication ~= full.digest or nextAction.completion.full ~= full.digest) then return 'conflict' end
+  if op == 'clean' and (action.financialNode or action.publication ~= full.digest or nextAction.completion.full ~= full.digest) then return 'conflict' end
 else return false end
 local now = clock()
 if now < started or now < observed or now - observed >= ${OWNERSHIP_SAMPLE_MS} or now + margin >= deadline then return 'rejected' end
@@ -843,20 +891,6 @@ local raw = orderedPending(KEYS[2], KEYS[3], ARGV[6], ARGV[2], ARGV[3], ARGV[4])
 if not raw or raw ~= ARGV[5] then return false end
 ` + readRoot;
 
-const structuralComparison = `local function same(a, b)
-  if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
-  for k, v in pairs(a) do if not same(v, b[k]) then return false end end
-  for k in pairs(b) do if a[k] == nil then return false end end
-  return true
-end
-local function increment(s)
-  for i = #s, 1, -1 do
-    local c = string.byte(s, i)
-    if c < 57 then return s:sub(1, i-1) .. string.char(c+1) .. string.rep('0', #s-i) end
-  end
-  if #s < 32 then return '1' .. string.rep('0', #s) end
-end
-`;
 
 const transition = `
 -- ARGV: quota, sample, nine prior slots, bootstrap, state, marker, owner, new claim ref/bytes, group, consumer, entry and raw.
@@ -1133,8 +1167,8 @@ export function decodeOwnershipSnapshot(reply: unknown): OwnershipSnapshot {
   return { now, fields: row as Fields };
 }
 
-const financialRoot = `
-local financial = KEYS[#KEYS]
+const financialRoot = (keyIndex = "#KEYS") => `
+local financial = KEYS[${keyIndex}]
 local financialQuota, anchor = tonumber(ARGV[2]), ARGV[3]
 local financialSchema = ARGV[#ARGV]
 local financialFields = {'schema', 'anchor', 'state', 'revision', 'clockMs', 'usedBytes'}
@@ -1183,14 +1217,116 @@ if financialRow == false or now < 1 or now > 9007199254740991 or
     (financialRow and now < tonumber(financialRow[5])) then return false end
 `;
 
-export const readFinancialScript = common + financialRoot + `
+export const readFinancialScript = common + financialRoot() + `
 if #KEYS ~= 1 or #ARGV ~= 4 then return false end
 local time = string.format('%.0f', now)
 if not financialRow then return {time} end
 return {time, unpack(financialRow)}
 `;
 
-export const financialOrderScript = common + orderedProof + structuralComparison + financialRoot + `
+const financialOrderTransition = `
+if op ~= 'check' and not initializing then
+  if not digest(id) or not digest(account) or key ~= activationRoot or #nextBytes < 1 or #nextBytes > financialQuota or
+      revision ~= increment(financialRow[4]) or evidenceTime ~= sampleBytes then return false end
+  local before, next = cjson.decode(financialRow[3]), cjson.decode(nextBytes)
+  local function count(object)
+    local n = 0
+    for _ in pairs(object) do n = n + 1 end
+    return n
+  end
+  local function others(a, b, except)
+    for k, v in pairs(a) do if k ~= except and not same(v, b[k]) then return false end end
+    for k in pairs(b) do if k ~= except and a[k] == nil then return false end end
+    return true
+  end
+  if count(next) ~= (financialSchema == '1' and 3 or 4) or not same(before.recovery, next.recovery) or
+      next.revision ~= revision or before.revision ~= financialRow[4] or
+      count(next.actions) > ${MAX_FINANCIAL_ACTIONS} or count(next.blocks) > 2 or
+      not others(before.actions, next.actions, id) or not others(before.blocks, next.blocks, account) then return false end
+  local old, order, block = before.actions[id], next.actions[id], next.blocks[account]
+  local previousBlock = before.blocks[account]
+  if not order or count(order) ~= (financialNode and 8 or 7) or order.activationRoot ~= key or order.accountKey ~= account or
+      order.entryId ~= entry or order.intent.action.eventId ~= eventId or order.intent.action.actionId ~= id or
+      (financialNode and (order.intent.action.nodeId ~= financialNode or order.intent.action.effectSlot ~= 0 or
+        #order.intent.action.invocationPath ~= 0)) then return false end
+  if op == 'prepare' or op == 'authorize' then
+    if block or previousBlock then return false end
+    if financialNode then
+      local link = order.settledBefore
+      if type(link) ~= 'table' or #link >= ${MAX_SETTLED_ORDERS} or count(link) ~= #link or
+          not hasRecoveryCapacity(before, id) or before.recovery.orders[id] then return 'rejected' end
+      local predecessors = 0
+      for otherId, retained in pairs(before.actions) do
+        if otherId ~= id and retained.accountKey == account then
+          local view = before.recovery.orders[otherId]
+          local predecessor = retained.settledBefore and link[#retained.settledBefore+1]
+          if retained.attempt == cjson.null or not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
+              not view or not view.released or view.terminal == cjson.null or view.block ~= cjson.null or
+              #view.remaining ~= 0 or not view.completion or predecessor.digest ~= view.completion.digest or
+              (#view.fills > 0 and not view.allocation) or retained.intent.clientOrderId == order.intent.clientOrderId then
+            return 'rejected'
+          end
+          predecessors = predecessors + 1
+        end
+      end
+      if predecessors ~= #link then return 'rejected' end
+    else
+      if before.recovery then
+        for _, item in pairs(before.recovery.orders) do
+          if item.accountKey == account then return 'rejected' end
+        end
+        if op == 'authorize' and not hasRecoveryCapacity(before, id) then return 'rejected' end
+      end
+      for _, retained in pairs(before.actions) do
+        if retained.accountKey == account and (retained.attempt ~= cjson.null or
+            (op == 'prepare' and retained.intent.clientOrderId == order.intent.clientOrderId)) then return false end
+      end
+    end
+  end
+  if op == 'prepare' then
+    if old or order.preparedAtMs ~= sample or order.attempt ~= cjson.null or order.unknown ~= cjson.null then return false end
+  else
+    if not old or not others(old, order, op == 'authorize' and 'attempt' or 'unknown') then return false end
+    if op == 'authorize' then
+      local attempt = order.attempt
+      if old.attempt ~= cjson.null or type(attempt) ~= 'table' or count(attempt) ~= 6 or not digest(attempt.attemptId) or
+          attempt.actionId ~= id or attempt.fingerprint ~= order.intent.fingerprint or attempt.revision ~= activationRevision or
+          attempt.authorizedAtMs ~= sample or attempt.owner.ownerId ~= ownerId or attempt.owner.fence ~= fence or
+          not same(attempt.owner.source, lease.source) then return false end
+    elseif op == 'conflict' or op == 'unknown' then
+      if op == 'conflict' then
+        if not same(old, order) or previousBlock then return false end
+      else
+        if type(old.attempt) ~= 'table' or old.attempt.owner.ownerId ~= ownerId or old.attempt.owner.fence ~= fence or
+            old.attempt.revision ~= activationRevision or old.unknown ~= cjson.null or type(order.unknown) ~= 'table' or
+            count(order.unknown) ~= 2 or not digest(order.unknown.evidence) or order.unknown.recordedAtMs ~= sample then return false end
+      end
+      if previousBlock then
+        if not same(previousBlock, block) then return false end
+      elseif type(block) ~= 'table' or count(block) ~= 4 or block.actionId ~= id or block.recordedAtMs ~= sample or
+          not digest(block.evidence) or (op == 'conflict' and block.reason ~= 'identity_conflict') or
+          (op == 'unknown' and (block.reason ~= 'unknown_effect' or block.evidence ~= order.unknown.evidence)) then return false end
+    else return false end
+  end
+end
+
+local final = clock()
+if final < now or final > 9007199254740991 then return false end
+if lease and (final >= cutoff or final >= math.min(lease.expiresAtMs, source.expiresAtMs) - margin or
+    aged(entry, final, source.maxAgeMs - margin)) then
+  return 'rejected'
+end
+local time = string.format('%.0f', final)
+if op == 'check' then return {time, unpack(financialRow)} end
+if final - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
+local used = usedBytes(#nextBytes, #revision, #time)
+if used > financialQuota - (op == 'prepare' and ${FINANCIAL_RECOVERY_RESERVE} or 0) then return 'rejected' end
+redis.call('HSET', financial, 'schema', financialSchema, 'anchor', anchor, 'state', nextBytes, 'revision', revision,
+  'clockMs', time, 'usedBytes', tostring(used))
+return {'changed', time, tostring(used)}
+`;
+
+export const financialOrderScript = common + orderedProof + structuralComparison + financialRoot() + `
 -- ARGV 1..3: activation quota, financial quota, financial anchor
 -- 4..13: authority sample and nine exact activation hash slots
 -- 14..22: ordered group, consumer, entry, raw, source control, owner, fence, revision, event ID
@@ -1203,7 +1339,10 @@ local sample, margin = tonumber(ARGV[4]), tonumber(ARGV[34])
 if not positive(ARGV[4], 16, '9007199254740991') or now < sample or
     not margin or margin < 0 or margin > ${ADMISSION_LEASE_BUDGET_MS} then return false end
 if op ~= 'check' and now - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
-local lease, source
+local entry, ownerId, fence, activationRevision, eventId = ARGV[16], ARGV[19], ARGV[20], ARGV[21], ARGV[22]
+local activationRoot, evidenceTime, sampleBytes = ARGV[32], ARGV[33], ARGV[4]
+local cutoff = 9007199254740991
+local lease, source, financialNode
 if initializing then
   if #KEYS ~= 1 or financialRow then return 'conflict' end
   local initial = financialSchema == '1' and '${JSON.stringify(INITIAL_FINANCIAL_STATE)}'
@@ -1228,86 +1367,90 @@ else
   source = publishing(KEYS[3], KEYS[2], ARGV[18])
   if not source then return 'rejected' end
 end
+` + financialOrderTransition;
 
-if op ~= 'check' and not initializing then
-  if not digest(id) or not digest(account) or key ~= ARGV[32] or #nextBytes < 1 or #nextBytes > financialQuota or
-      revision ~= increment(financialRow[4]) or ARGV[33] ~= ARGV[4] then return false end
-  local before, next = cjson.decode(financialRow[3]), cjson.decode(nextBytes)
-  local function count(object)
-    local n = 0
-    for _ in pairs(object) do n = n + 1 end
-    return n
-  end
-  local function others(a, b, except)
-    for k, v in pairs(a) do if k ~= except and not same(v, b[k]) then return false end end
-    for k in pairs(b) do if k ~= except and a[k] == nil then return false end end
-    return true
-  end
-  if count(next) ~= (financialSchema == '1' and 3 or 4) or not same(before.recovery, next.recovery) or
-      next.revision ~= revision or before.revision ~= financialRow[4] or
-      count(next.actions) > ${MAX_FINANCIAL_ACTIONS} or count(next.blocks) > 2 or
-      not others(before.actions, next.actions, id) or not others(before.blocks, next.blocks, account) then return false end
-  local old, order, block = before.actions[id], next.actions[id], next.blocks[account]
-  local previousBlock = before.blocks[account]
-  if not order or count(order) ~= 7 or order.activationRoot ~= key or order.accountKey ~= account or
-      order.entryId ~= ARGV[16] or order.intent.action.eventId ~= ARGV[22] or order.intent.action.actionId ~= id then return false end
-  if op == 'prepare' or op == 'authorize' then
-    if block or previousBlock then return false end
-    if before.recovery then
-      for _, item in pairs(before.recovery.orders) do
-        if item.accountKey == account then return 'rejected' end
-      end
-      if op == 'authorize' and not hasRecoveryCapacity(before, id) then return 'rejected' end
-    end
-    for _, retained in pairs(before.actions) do
-      if retained.accountKey == account and (retained.attempt ~= cjson.null or
-          (op == 'prepare' and retained.intent.clientOrderId == order.intent.clientOrderId)) then return false end
-    end
-  end
-  if op == 'prepare' then
-    if old or order.preparedAtMs ~= sample or order.attempt ~= cjson.null or order.unknown ~= cjson.null then return false end
-  else
-    if not old or not others(old, order, op == 'authorize' and 'attempt' or 'unknown') then return false end
-    if op == 'authorize' then
-      local attempt = order.attempt
-      if old.attempt ~= cjson.null or type(attempt) ~= 'table' or count(attempt) ~= 6 or not digest(attempt.attemptId) or
-          attempt.actionId ~= id or attempt.fingerprint ~= order.intent.fingerprint or attempt.revision ~= ARGV[21] or
-          attempt.authorizedAtMs ~= sample or attempt.owner.ownerId ~= ARGV[19] or attempt.owner.fence ~= ARGV[20] or
-          not same(attempt.owner.source, lease.source) then return false end
-    elseif op == 'conflict' or op == 'unknown' then
-      if op == 'conflict' then
-        if not same(old, order) or previousBlock then return false end
-      else
-        if type(old.attempt) ~= 'table' or old.attempt.owner.ownerId ~= ARGV[19] or old.attempt.owner.fence ~= ARGV[20] or
-            old.attempt.revision ~= ARGV[21] or old.unknown ~= cjson.null or type(order.unknown) ~= 'table' or
-            count(order.unknown) ~= 2 or not digest(order.unknown.evidence) or order.unknown.recordedAtMs ~= sample then return false end
-      end
-      if previousBlock then
-        if not same(previousBlock, block) then return false end
-      elseif type(block) ~= 'table' or count(block) ~= 4 or block.actionId ~= id or block.recordedAtMs ~= sample or
-          not digest(block.evidence) or (op == 'conflict' and block.reason ~= 'identity_conflict') or
-          (op == 'unknown' and (block.reason ~= 'unknown_effect' or block.evidence ~= order.unknown.evidence)) then return false end
-    else return false end
-  end
+/** Schema 4 uses its own exact seven-field proof. The projection, when present, is the last key. */
+export const outcomeFinancialOrderScript = outcomeSource + structuralComparison +
+  financialRoot("4") + `
+-- quota, financial quota/anchor, sample; seven exact root fields; control, group, consumer,
+-- entry, raw, raw base64, owner, fence, revision, event, graph; four exact financial fields;
+-- projection, cutoff, operation, candidate, revision, action, account, margin, disposed rows, schema.
+if #ARGV < 35 or #ARGV > 35 + ${MAX_ROWS} or (#KEYS ~= 4 and #KEYS ~= 5) or financialSchema ~= '2' or not financialRow then return false end
+for i, name in ipairs(KEYS) do
+  for j = 1, i-1 do if name == KEYS[j] then return false end end
 end
-
-local final = clock()
-if final < now or final > 9007199254740991 then return false end
-if lease and (final >= math.min(lease.expiresAtMs, source.expiresAtMs) - margin or
-    aged(ARGV[16], final, source.maxAgeMs - margin)) then
-  return 'rejected'
+for i = 3, 6 do if financialRow[i] ~= ARGV[21+i] then return 'conflict' end end
+local sampleBytes = ARGV[4]
+local sample, cutoff = tonumber(sampleBytes), tonumber(ARGV[28])
+local op, nextBytes, revision, id, account = ARGV[29], ARGV[30], ARGV[31], ARGV[32], ARGV[33]
+local margin = tonumber(ARGV[34])
+if not positive(sampleBytes, 16, '9007199254740991') or not cutoff or now < sample or
+    not margin or margin < 0 or margin > ${ADMISSION_LEASE_BUDGET_MS} or op == 'initialize' then return false end
+if now >= cutoff or (op ~= 'check' and now - sample > ${OWNERSHIP_SAMPLE_MS}) then return 'rejected' end
+local root = loadOutcome(now)
+if not root then return 'conflict' end
+for i = 1, 7 do if root[i] ~= ARGV[4+i] then return 'conflict' end end
+local control, group, consumer, entry, raw = ARGV[12], ARGV[13], ARGV[14], ARGV[15], ARGV[16]
+local ownerId, fence, activationRevision, eventId, graph = ARGV[18], ARGV[19], ARGV[20], ARGV[21], ARGV[22]
+local activationRoot, evidenceTime, initializing = key, sampleBytes, false
+local state, wire = cjson.decode(root[3]), cjson.decode(root[7])
+if state.trim or state.maintenance or (state.block and state.block ~= cjson.null) then return 'conflict' end
+local source, rows, pending, disposed = outcomeSource(control)
+if not source or source.lifecycle ~= 'publishing' or source.group ~= group or not enrolledConsumer(source, consumer) then return 'conflict' end
+if source.version == 3 then
+  local projection, rawProjection = readRetentionProjection(KEYS[2], KEYS[5], source)
+  if #KEYS ~= 5 or not projection or rawProjection ~= ARGV[27] then return 'conflict' end
+elseif #KEYS ~= 4 or ARGV[27] ~= '' then return 'conflict' end
+local lease = state.owner
+local provenance = cjson.decode(root[2]).state.source
+local prefix, records = wire.entries or {}, wire.records or wire
+local current = records[#records]
+local first = rows[disposed+1]
+if #ARGV ~= 35 + #prefix + #records - 1 then return 'conflict' end
+for i = 1, disposed do
+  local prior = prefix[i] or records[i - #prefix]
+  if not prior or rows[i][1] ~= prior.entry or orderedRaw(rows[i][2]) ~= ARGV[34+i] then return 'conflict' end
 end
-local time = string.format('%.0f', final)
-if op == 'check' then return {time, unpack(financialRow)} end
-if final - sample > ${OWNERSHIP_SAMPLE_MS} then return 'rejected' end
-local used = usedBytes(#nextBytes, #revision, #time)
-if used > financialQuota - (op == 'prepare' and ${FINANCIAL_RECOVERY_RESERVE} or 0) then return 'rejected' end
-redis.call('HSET', financial, 'schema', financialSchema, 'anchor', anchor, 'state', nextBytes, 'revision', revision,
-  'clockMs', time, 'usedBytes', tostring(used))
-return {'changed', time, tostring(used)}
-`;
+if not lease or lease.id ~= ownerId or lease.fence ~= fence or state.revision ~= activationRevision or
+    provenance.provenance.streamKey ~= KEYS[2] or provenance.provenance.consumerGroup ~= group or
+    disposed ~= #prefix + #records - 1 or
+    #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or not first or first[1] ~= entry or
+    orderedRaw(first[2]) ~= raw or not current or current.entry ~= entry or current.raw ~= ARGV[17] or
+    current.owner ~= ownerId or current.fence ~= fence or current.graph ~= graph or not current.financialNode or current.status ~= 'executing' then return 'conflict' end
+local financialNode = current.financialNode
+if current.completion ~= cjson.null then return 'conflict' end
+if op == 'closeNoEffect' then
+  local financialState = cjson.decode(financialRow[3])
+  if not digest(id) or financialState.actions[id] then return 'conflict' end
+  if #nextBytes < 1 or #nextBytes > quota or #revision > ${OUTCOME_STATE_LIMIT} then return false end
+  local closedState, closedWire = cjson.decode(revision), cjson.decode(nextBytes)
+  if closedState.revision ~= increment(state.revision) then return 'conflict' end
+  closedState.revision = state.revision
+  local closedRecords = closedWire.records or closedWire
+  local closed = closedRecords[#closedRecords]
+  if not closed or type(closed.completion) ~= 'table' or not closed.completion.noEffect or
+      closed.completion.noEffect.actionId ~= id or closed.completion.noEffect.nodeId ~= financialNode or
+      closed.completion.noEffect.financialRevision ~= financialRow[4] or closed.completion.failed ~= true or
+      closed.completion.effect then return 'conflict' end
+  closed.completion = cjson.null
+  if not same(state, closedState) or not same(wire, closedWire) then return 'conflict' end
+  local final = clock()
+  if final < now or final - sample > ${OWNERSHIP_SAMPLE_MS} or final >= cutoff or
+      final + margin >= math.min(lease.expiresAtMs, source.expiresAtMs) or aged(entry, final + margin, source.maxAgeMs) then
+    return 'rejected'
+  end
+  root[3], root[5], root[7] = revision, string.format('%.0f', final), nextBytes
+  local size = outcomeSize(root)
+  if not size then return 'rejected' end
+  local write = {'HSET', key, 'state', root[3], 'clockMs', root[5], 'usedBytes', size, 'ledger', root[7]}
+  if not redis.acl_check_cmd(unpack(write)) then return false end
+  redis.call(unpack(write))
+  return root[5]
+end
+lease.source = provenance
+` + financialOrderTransition;
 
-export const financialRecoveryScript = common + structuralComparison + financialRoot + `
+export const financialRecoveryScript = common + structuralComparison + financialRoot() + `
 -- KEYS: financial root only. ARGV: root parameters and clock, four prior hash
 -- slots, operation and candidate, owner/fence, action, approval, journal, prior digest, schema.
 if #KEYS ~= 1 or #ARGV ~= 18 or financialSchema ~= '2' or not financialRow then return false end
@@ -1391,10 +1534,19 @@ else
     if not same(beforeView, view) then return false end
   elseif op == 'complete' then
     local receipt, projection = event.receipt, beforeView.projection
+    if order.settledBefore and order.attempt == cjson.null then return 'rejected' end
     if width(event) ~= 4 or width(receipt) ~= 5 or receipt.version ~= 1 or not digest(receipt.digest) or
         not same(view.completion, receipt) or not allowed[receipt.terminal] then return false end
     if beforeView.released or not view.released or #view.remaining ~= 0 or beforeView.terminal == cjson.null or
         not same(evaluated[receipt.terminal], beforeView.terminal) then return false end
+    for _, link in ipairs(order.settledBefore or {}) do
+      local predecessor = old.orders[link.actionId]
+      local retained = before.actions[link.actionId]
+      if not retained or retained.attempt == cjson.null or not predecessor or not predecessor.completion or
+          predecessor.completion.digest ~= link.digest or
+          not predecessor.released or predecessor.terminal == cjson.null or predecessor.block ~= cjson.null or
+          #predecessor.remaining ~= 0 then return false end
+    end
     for evidence in pairs(allowed) do if not evaluated[evidence] then return false end end
     for evidence in pairs(evaluated) do if not allowed[evidence] then return false end end
     local lastFill = beforeView.fills[#beforeView.fills]
@@ -1405,11 +1557,21 @@ else
     view.released, view.remaining, view.completion = beforeView.released, beforeView.remaining, beforeView.completion
     if not same(beforeView, view) then return false end
   else
-    if width(event) ~= 5 or not allowed[event.digest] or evaluated[event.digest] or type(event.observation) ~= 'table' or
+    if width(event) ~= (event.positionRealized and 6 or 5) or
+        not allowed[event.digest] or evaluated[event.digest] or type(event.observation) ~= 'table' or
         not same(view.completion, beforeView.completion) or
         view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
         (beforeView.nativeOrderId ~= cjson.null and beforeView.nativeOrderId ~= view.nativeOrderId) then return false end
+    if order.settledBefore and event.observation.kind == 'fill' then
+      if event.positionRealized ~= 1 then return false end
+    elseif event.positionRealized ~= nil then return false end
     for i, fill in ipairs(beforeView.fills) do if not same(fill, view.fills[i]) then return false end end
+    if #view.fills == #beforeView.fills then
+      if not same(beforeView.allocation, view.allocation) then return false end
+    elseif beforeView.allocation or view.allocation then
+      if width(view.allocation) ~= 6 or view.allocation.generation ~= grant.generation or
+          view.allocation.fillHead ~= view.fills[#view.fills].obligation then return false end
+    end
     if view.block ~= cjson.null then
       view.block = cjson.null
       if not same(beforeView, view) then return false end

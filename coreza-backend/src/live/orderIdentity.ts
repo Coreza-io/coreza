@@ -5,6 +5,44 @@ import { decimal } from "../portfolio/decimal";
 
 export const MAX_ORDER_REQUEST_BYTES = 8 * 1024;
 export type OrderSlot = Pick<ActionIdentity, "nodeId" | "invocationPath" | "effectSlot">;
+export function isTerminalOrderSlot(slot: OrderSlot): boolean {
+  return slot.effectSlot === 0 && slot.invocationPath.length === 0;
+}
+
+export type IsolatedSubmission = Readonly<{
+  status: "simulated_submission";
+  actionId: ActionId;
+  clientOrderId: string;
+  attemptId: string;
+}>;
+
+export const FINANCIAL_REJECTIONS = {
+  invalid_request: "Invalid isolated order request",
+  unsupported_order: "Unsupported isolated order",
+  insufficient_reservation: "Insufficient isolated order balance",
+  capacity: "Isolated financial capacity reached",
+  account_blocked: "Isolated account has unresolved obligations",
+} as const;
+export type FinancialRejectionReason = keyof typeof FINANCIAL_REJECTIONS;
+export type IsolatedOrderResult = IsolatedSubmission | Readonly<{ status: "no_effect"; reason: FinancialRejectionReason }>;
+export type FinancialNoEffect = Readonly<{
+  nodeId: string;
+  actionId: ActionId;
+  reason: FinancialRejectionReason;
+  fingerprint: Sha256Digest | null;
+  financialRevision: string;
+  financialRootDigest: Sha256Digest;
+}>;
+export type FinancialOutcomeEffect = Readonly<{
+  nodeId: string;
+  actionId: ActionId;
+  fingerprint: Sha256Digest;
+  attemptId: string;
+  attemptWitness: Sha256Digest;
+  financialRevision: string;
+  financialRootDigest: Sha256Digest;
+}>;
+
 type Selector = Readonly<{ account: PhysicalBrokerAccount; route: string; routeVersion: string }>;
 export type SyntheticOrderRequest = Selector & Readonly<{
   operation: "submit" | "cancel" | "replace";
@@ -73,6 +111,10 @@ export function deriveOrderAction(eventId: EventId, value: unknown): ActionIdent
   ]);
   const actionId = createHash("sha256").update(encoded).digest("hex") as ActionId;
   return { version: 1, actionId, eventId, ...slot };
+}
+
+export function deriveOrderAttemptId(actionId: ActionId): string {
+  return orderDigest("coreza.live.order.attempt.v1/" + actionId);
 }
 
 export function orderAmount(input: unknown, allowZero = false): string {

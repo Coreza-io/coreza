@@ -1,3 +1,5 @@
+import { FINANCIAL_REJECTIONS, type IsolatedOrderResult } from "../../live/orderIdentity";
+import type { NodeExecutionContext } from "../../engine/types/executionContext";
 import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -286,6 +288,16 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
 }
 
 export class BrokerExecutor implements INodeExecutor {
+  constructor(private readonly isolatedSubmit?: (nodeId: string, params: unknown) => Promise<IsolatedOrderResult>) {}
+
+  private async submitIsolated(node: WorkflowNode, input: NodeInput, context?: NodeExecutionContext): Promise<NodeResult> {
+    if (!this.isolatedSubmit || !context || context.nodeId !== node.id || context.executionMode !== "live" ||
+        context.isWarmingUp || context.checkCancellation()) return resultFailure("Isolated submission unavailable");
+    const params: unknown = context.resolveNodeParameters(node, input);
+    const result = await this.isolatedSubmit(node.id, params);
+    return result.status === "no_effect" ? resultFailure(FINANCIAL_REJECTIONS[result.reason]) : resultSuccess(result);
+  }
+
   /** Inactive synthetic boundary. Real transport requires separate account and adapter qualification. */
   async consumeIsolatedOrderDispatch(
     authority: import("../../live/redis/redisOwnershipAuthority").IsolatedRedisOwnershipAuthority,
@@ -301,6 +313,7 @@ export class BrokerExecutor implements INodeExecutor {
     input: NodeInput,
     context?: any,
   ): Promise<NodeResult> {
+    if (this.isolatedSubmit) return this.submitIsolated(node, input, context);
     const orderOperation = ["place_order", "close_position"].includes(node.values?.operation);
     const liveTiming: LiveExecutionTiming | undefined = LIVE_TIMING_ENABLED && orderOperation ? context?.liveTiming : undefined;
     if (liveTiming) liveTiming.orderRequested = true;

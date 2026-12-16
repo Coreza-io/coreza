@@ -2877,12 +2877,18 @@ class RedisOwnershipAuthority {
     // No automatic retry. Only the caller's next explicit step may admit
     // the exact unread row using the independently verified adopted control.
     if (wait && !wait.control) return rejected();
-    this.financialRenewalWait = undefined;
     this.outcomeBusy = true;
     try {
       const pending = this.runOutcomeEvent(source, Infinity, wait?.entryId, wait?.control ?? undefined);
       this.outcomeWork = pending;
-      return await pending;
+      const result = await pending;
+      // A failed exact-row continuation remains terminal for this reader.
+      // A later call must not silently discard the adopted-control binding.
+      if (wait && this.financialRenewalWait === wait) {
+        if (result.kind === "applied") this.financialRenewalWait = undefined;
+        else wait.control = null;
+      }
+      return result;
     } finally {
       this.outcomeWork = undefined;
       this.outcomeBusy = false;

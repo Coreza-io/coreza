@@ -1,7 +1,7 @@
 import { decimal } from "../../portfolio/decimal";
 import { calculatePositionFill, cashAfterQuoteFill, type OpenCost } from "../../portfolio/fillAccounting";
 import type { ProtectedPortfolioSettlement } from "../../simulation/PortfolioManager";
-import { financialAllocation, hasRecoveryCapacity, MAX_FINANCIAL_ACTIONS, settledOrderPredecessors,
+import { financialAllocation, hasRecoveryCapacity, MAX_FINANCIAL_ACTIONS, recoveryTerms, settledOrderPredecessors,
   type FinancialEnrollment, type FinancialScope, type FinancialState } from "./orderIntentState";
 import { hasPreparedAbortDispute, isPreparedAbort, MAX_RECOVERY_EVENTS, MAX_RECOVERY_GRANTS } from "./orderRecovery";
 
@@ -14,10 +14,8 @@ export function projectProtectedPortfolio(enrollment: FinancialEnrollment, scope
   state: FinancialState): Economics | null {
   const allocation = financialAllocation(enrollment, scope);
   const book = state.recovery;
-  if (!allocation || !book || allocation.account.routes.length !== 1 || allocation.account.instruments.length !== 1 ||
+  if (!allocation || !book || allocation.account.routes.length !== 1 ||
       scope.admission?.kind !== "ordered_synthetic_v2") return null;
-  const { instrument, venue, base, quote } = allocation.account.instruments[0];
-  if (allocation.owned.some(item => item.asset !== base && item.asset !== quote && item.quantity !== "0")) return null;
   const accountOrders = Object.values(state.actions).filter(order => order.accountKey === allocation.accountKey);
   const releasedAt = new Map(book.events.flatMap((event, index) =>
     event.kind === "complete" ? [[event.actionId, index] as const] : []));
@@ -29,6 +27,15 @@ export function projectProtectedPortfolio(enrollment: FinancialEnrollment, scope
     if (byRelease) return byRelease;
     return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
   });
+  const economicOrder = orders.find(order => !isPreparedAbort(book.orders[order.intent.action.actionId]));
+  const terms = economicOrder && recoveryTerms(enrollment, scope, economicOrder, state);
+  if (economicOrder && !terms?.settlement) return null;
+  const market = terms ? allocation.account.instruments.find(item =>
+    item.instrument === terms.request.instrument && item.venue === terms.request.venue) :
+    allocation.account.instruments.length === 1 ? allocation.account.instruments[0] : undefined;
+  if (!market) return null;
+  const { instrument, venue, base, quote } = market;
+  if (allocation.owned.some(item => item.asset !== base && item.asset !== quote && item.quantity !== "0")) return null;
   const quantity = allocation.owned.find(item => item.asset === base)?.quantity ?? "0";
   const basis = allocation.openingBasis?.find(item => item.asset === base);
   if (quantity !== "0" && !basis) return null;

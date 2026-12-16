@@ -754,7 +754,7 @@ class DurableOwnershipWriter {
       operation === "trimIntent" || operation === "trim" ? change.disposed : undefined);
     if (!current.fields || !current.fields[1].equals(change.prior.fields[1]) || !current.fields[2].equals(change.state) ||
         !current.fields[6].equals(change.ledger) || readAuthorityTime(current.fields[4]) !== changedAt || !coverage ||
-        ((operation === "admit" || operation === "commit" || operation === "reaffirm" ||
+        ((operation === "admit" || operation === "commit" || operation === "commitClosed" || operation === "reaffirmClosed" || operation === "reaffirm" ||
           operation === "orphan" || operation === "confirmOrphanOutcome") && (!coverage.pending ||
           coverage.row?.id !== change.row.id || !coverage.row.raw?.equals(change.row.raw))) ||
         (operation === "ack" && (coverage.pending || coverage.row?.id === change.row.id)) ||
@@ -794,13 +794,13 @@ class DurableOwnershipWriter {
   }
 
   private financialArguments(root: FinancialRoot, prior: FinancialSnapshot, proof: FinancialProof | undefined,
-    margin: number, state?: Buffer, change?: FinancialChange, deadline = Infinity) {
+    margin: number, state?: Buffer, change?: FinancialChange, deadline = Infinity, closure?: Readonly<{ state: Buffer; ledger: Buffer; actionId: string }>) {
     const sample = proof?.prior ?? prior;
     const financialFields = prior.fields?.slice(2) ?? ["", "", "", ""];
     const prefix: Arg[] = [proof?.quota ?? 0, root.quota, root.anchor, sample.now];
     const operation = change?.operation ?? (state ? "initialize" : "check");
-    const candidate = [operation, state ?? "", change?.state.revision ?? (state ? "1" : ""),
-      change?.actionId ?? "", change?.accountKey ?? ""];
+    const candidate = closure ? ["closeNoEffect", closure.ledger, closure.state, closure.actionId, ""] :
+      [operation, state ?? "", change?.state.revision ?? (state ? "1" : ""), change?.actionId ?? "", change?.accountKey ?? ""];
     if (proof?.kind === "outcome") {
       const [activation, stream, control, projection] = proof.keys;
       // The phase deadline stops the current write. Only the wider effect deadline
@@ -840,6 +840,30 @@ class DurableOwnershipWriter {
       throw new OwnershipUncertain("revalidation");
     }
     return this.financialLive(proof, current, margin) ? current : "rejected";
+  }
+
+  async closeOutcomeWithoutOrder(root: FinancialRoot, expected: FinancialSnapshot, proof: OutcomeFinancialProof,
+    closure: Readonly<{ state: Buffer; ledger: Buffer; actionId: string }>, deadline: number): Promise<MutationReply> {
+    if (!expected.fields) throw new OwnershipUncertain("snapshot");
+    const margin = FSYNC_MS + CLOCK_TOLERANCE_MS;
+    const { keys, args, script, sample } = this.financialArguments(root, expected, proof, margin, undefined, undefined, deadline, closure);
+    if (!argumentsFit(keys, args)) return "rejected";
+    await this.verify();
+    await this.checkFinancialRole(root, proof.keys, true);
+    if (performance.now() >= deadline || !this.financialLive(proof, sample, margin)) return "rejected";
+    this.checkSockets();
+    const reply: unknown = await this.writer.call("EVAL", script, keys.length, ...keys, ...args);
+    this.checkSockets();
+    if (reply === "conflict" || reply === "rejected") return reply;
+    if (typeof reply !== "string" || reply.length > 16) throw new OwnershipUncertain("mutation");
+    await this.confirmWrite();
+    await this.verify();
+    const current = await this.read(proof.root, proof.quota, true, undefined, true);
+    if (current.fields?.length !== 7 || !current.fields[1].equals(proof.prior.fields[1]) ||
+        !current.fields[2].equals(closure.state) || !current.fields[6].equals(closure.ledger) ||
+        current.fields[4].toString("ascii") !== reply || performance.now() >= deadline || !this.financialLive(proof, current))
+      throw new OwnershipUncertain("revalidation");
+    return current;
   }
 
   async initializeFinancial(root: FinancialRoot, prior: FinancialSnapshot, initial: FinancialState, deadline: number): Promise<FinancialReply> {

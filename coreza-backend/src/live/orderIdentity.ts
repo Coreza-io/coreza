@@ -16,6 +16,23 @@ export type IsolatedSubmission = Readonly<{
   attemptId: string;
 }>;
 
+export const FINANCIAL_REJECTIONS = {
+  invalid_request: "Invalid isolated order request",
+  unsupported_order: "Unsupported isolated order",
+  insufficient_reservation: "Insufficient isolated order balance",
+  capacity: "Isolated financial capacity reached",
+  account_blocked: "Isolated account has unresolved obligations",
+} as const;
+export type FinancialRejectionReason = keyof typeof FINANCIAL_REJECTIONS;
+export type IsolatedOrderResult = IsolatedSubmission | Readonly<{ status: "no_effect"; reason: FinancialRejectionReason }>;
+export type FinancialNoEffect = Readonly<{
+  nodeId: string;
+  actionId: ActionId;
+  reason: FinancialRejectionReason;
+  fingerprint: Sha256Digest | null;
+  financialRevision: string;
+  financialRootDigest: Sha256Digest;
+}>;
 export type FinancialOutcomeEffect = Readonly<{
   nodeId: string;
   actionId: ActionId;

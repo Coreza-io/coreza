@@ -65,11 +65,13 @@ type FinancialBlock = Readonly<{
   evidence: Sha256Digest;
   recordedAtMs: number;
 }>;
+type SettledPredecessor = Readonly<{ actionId: ActionId; digest: Sha256Digest }>;
 export type RetainedOrder = Readonly<{
   activationRoot: string;
   accountKey: string;
   entryId: RedisEntryId;
   preparedAtMs: number;
+  settledBefore?: readonly SettledPredecessor[];
   intent: OrderIntent;
   attempt: RetainedAttempt | null;
   unknown: Readonly<{ evidence: Sha256Digest; recordedAtMs: number }> | null;
@@ -183,6 +185,8 @@ export function snapshotFinancialEnrollment(value: unknown, scopes: ReadonlyMap<
   });
   for (const { account, balances, coexistence } of accounts) {
     const participants = allocations.filter(({ accountKey }) => accountKey === orderAccountKey(account));
+    const profiles = new Set(participants.map(({ activationRoot }) => scopes.get(activationRoot)?.admission?.kind));
+    requireFinancial(!profiles.has("ordered_synthetic_v2") || profiles.size === 1);
     const tenants = new Set(participants.map(({ activationRoot }) =>
       scopes.get(activationRoot)!.evidence.source.provenance.activation.tenantId));
     requireFinancial(participants.length > 0 && (tenants.size === 1 || coexistence === "approved_shared_synthetic"));
@@ -247,27 +251,79 @@ export function hasRecoveryCapacity(state: FinancialState, actionId: string): bo
   return obligations.size <= MAX_SETTLED_ORDERS;
 }
 
-export function recoveryTerms(enrollment: FinancialEnrollment, scope: FinancialScope, order: RetainedOrder): RecoveryTerms | undefined {
-  const allocation = financialAllocation(enrollment, scope);
-  if (!allocation || order.activationRoot !== scope.root || allocation.accountKey !== order.accountKey ||
-      order.intent.request.kind !== "inline") return undefined;
+/** A historical attempt stops blocking only after its exact independent release receipt. */
+export function settledOrderPredecessors(state: FinancialState, accountKey: string, except?: ActionId): SettledPredecessor[] | null {
+  const predecessors: SettledPredecessor[] = [];
+  let count = 0;
+  for (const order of Object.values(state.actions)) {
+    const { actionId } = order.intent.action;
+    if (order.accountKey !== accountKey || actionId === except) continue;
+    const view = state.recovery?.orders[actionId];
+    if (!order.settledBefore || !view?.completion || !view.terminal || !view.released || view.block || view.remaining.length ||
+        (view.fills.length && !view.allocation)) return null;
+    if (predecessors[order.settledBefore.length]) return null;
+    predecessors[order.settledBefore.length] = { actionId, digest: view.completion.digest };
+    count++;
+  }
+  return count === predecessors.length ? predecessors : null;
+}
+
+function orderInstrument(allocation: RegisteredAllocation, order: RetainedOrder) {
+  if (order.intent.request.kind !== "inline") return undefined;
   const payload = decodeRecord(Buffer.from(order.intent.request.base64, "base64"), MAX_ORDER_REQUEST_BYTES);
   if (!payload) return undefined;
   const { request } = resolveOrderRequest(payload.value);
-  const instrument = allocation.account.instruments.find((item) => item.instrument === request.instrument && item.venue === request.venue);
-  if (!instrument) return undefined;
-  const { base, quote, quantityScale, priceScale } = instrument;
-  const accountBase = allocation.account.balances.find(({ asset }) => asset === base)?.spendable;
-  const accountQuote = allocation.account.balances.find(({ asset }) => asset === quote)?.spendable;
+  const instrument = allocation.account.instruments.find(item => item.instrument === request.instrument && item.venue === request.venue);
+  return instrument && { request, instrument };
+}
+
+export function recoveryTerms(enrollment: FinancialEnrollment, scope: FinancialScope, order: RetainedOrder,
+  state: Pick<FinancialState, "actions" | "recovery">): RecoveryTerms | undefined {
+  const allocation = financialAllocation(enrollment, scope);
+  if (!allocation || order.activationRoot !== scope.root || allocation.accountKey !== order.accountKey) return undefined;
+  const resolved = orderInstrument(allocation, order);
+  if (!resolved) return undefined;
+  const { request, instrument: { base, quote, quantityScale, priceScale } } = resolved;
+  let accountBase = allocation.account.balances.find(({ asset }) => asset === base)?.spendable;
+  let accountQuote = allocation.account.balances.find(({ asset }) => asset === quote)?.spendable;
   if (accountBase === undefined || accountQuote === undefined) return undefined;
-  const ownedBase = quantity(allocation.owned, base);
+  let ownedBase = quantity(allocation.owned, base);
+  let ownedQuote = quantity(allocation.owned, quote);
   const openingBasis = allocation.openingBasis?.find(item => item.asset === base);
-  const opening: OpenCost | null = openingBasis ? { quantity: ownedBase, cost: openingBasis.cost, entryFees: openingBasis.entryFees,
+  let opening: OpenCost | null = openingBasis ? { quantity: ownedBase, cost: openingBasis.cost, entryFees: openingBasis.entryFees,
     entryOrderId: openingBasis.entryOrderId, entryTime: openingBasis.entryTime, realized: "0" } : null;
+  let fees = "0";
+  let realized = "0";
+  for (const { actionId, digest } of order.settledBefore ?? []) {
+    const prior = state.actions[actionId];
+    const view = state.recovery?.orders[actionId];
+    const previous = prior && orderInstrument(allocation, prior);
+    // The finite profile continues on the same instrument and quote currency.
+    if (!prior || prior.accountKey !== order.accountKey || !view?.terminal || !view.released || view.remaining.length ||
+        view.completion?.digest !== digest || !previous || previous.request.instrument !== request.instrument ||
+        previous.request.venue !== request.venue ||
+        !state.recovery?.events.some(event => event.kind === "complete" && event.actionId === actionId &&
+          event.receipt?.digest === digest && event.at <= order.preparedAtMs)) return undefined;
+    accountBase = decimal(accountBase).add(view.risk.base).toString();
+    accountQuote = decimal(accountQuote).add(view.risk.quote).toString();
+    if (prior.activationRoot === scope.root && view.allocation) {
+      ownedBase = view.allocation.position?.quantity ?? "0";
+      ownedQuote = view.allocation.cash;
+      opening = view.allocation.position;
+      fees = view.allocation.fees;
+      realized = view.allocation.realized;
+    }
+  }
   return { order, request, base, quote, quantityScale, priceScale, ownedBase,
-    ...(scope.admission?.kind === "ordered_synthetic_v2" && { settlement: { opening } }),
-    ownedQuote: quantity(allocation.owned, quote), accountBase, accountQuote, generation: enrollment.reconciliationGeneration,
+    ...(order.settledBefore && { settlement: { opening, fees, realized } }),
+    ownedQuote, accountBase, accountQuote, generation: enrollment.reconciliationGeneration,
     emptyOpening: allocation.owned.every((position) => position.asset === quote || position.quantity === "0") };
+}
+
+export function fitsSequentialReservation(terms: RecoveryTerms): boolean {
+  return terms.order.intent.reservation.debits.every(({ asset, quantity: debit }) => asset === terms.base
+    ? decimal(terms.accountBase).compare(debit) >= 0 && decimal(terms.ownedBase).compare(debit) >= 0
+    : asset === terms.quote && decimal(terms.accountQuote).compare(debit) >= 0 && decimal(terms.ownedQuote).compare(debit) >= 0);
 }
 
 export function fitsReservation(state: FinancialState, allocation: RegisteredAllocation, intent: OrderIntent): boolean {
@@ -296,8 +352,10 @@ function authorityTime(value: unknown, max: number, min = 1): value is number {
 }
 
 function readOrder(value: unknown, key: string, allocation: RegisteredAllocation, maxTime: number): RetainedOrder {
-  requireFinancial(hasExactFields(value, ["activationRoot", "accountKey", "entryId", "preparedAtMs", "intent", "attempt", "unknown"]) &&
-    value.activationRoot === allocation.activationRoot && value.accountKey === allocation.accountKey &&
+  const fields = ["activationRoot", "accountKey", "entryId", "preparedAtMs", "intent", "attempt", "unknown"] as const;
+  const sequential = allocation.scope.admission?.kind === "ordered_synthetic_v2";
+  requireFinancial((hasExactFields(value, [...fields, "settledBefore"]) || hasExactFields(value, fields)) &&
+    ("settledBefore" in value) === sequential && value.activationRoot === allocation.activationRoot && value.accountKey === allocation.accountKey &&
     authorityTime(value.preparedAtMs, maxTime));
   const { intent, preparedAtMs, unknown } = value;
   const entryId = parseRedisEntryId(value.entryId);
@@ -329,8 +387,13 @@ function readOrder(value: unknown, key: string, allocation: RegisteredAllocation
   }
   requireFinancial(unknown === null || (attempt && hasExactFields(unknown, ["evidence", "recordedAtMs"]) &&
     isOrderDigest(unknown.evidence) && authorityTime(unknown.recordedAtMs, maxTime, attempt.authorizedAtMs)));
-  return { activationRoot: allocation.activationRoot, accountKey: allocation.accountKey, entryId,
-    preparedAtMs, intent: rebuilt, attempt, unknown: unknown as RetainedOrder["unknown"] };
+  const settledBefore = "settledBefore" in value ? list(value.settledBefore, MAX_SETTLED_ORDERS - 1, 0).map(item => {
+    requireFinancial(hasExactFields(item, ["actionId", "digest"]) && isOrderDigest(item.actionId) && isOrderDigest(item.digest) &&
+      String(item.actionId) !== String(action.actionId));
+    return { actionId: item.actionId as string as ActionId, digest: item.digest };
+  }) : undefined;
+  return { activationRoot: allocation.activationRoot, accountKey: allocation.accountKey, entryId, preparedAtMs,
+    ...(settledBefore && { settledBefore }), intent: rebuilt, attempt, unknown: unknown as RetainedOrder["unknown"] };
 }
 
 export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: number, enrollment: FinancialEnrollment,
@@ -350,17 +413,17 @@ export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: n
   const attempted = new Set<string>();
   for (const key of actionsKeys) {
     const raw = actions[key];
-    requireFinancial(isOrderDigest(key) && hasExactFields(raw, ["activationRoot", "accountKey", "entryId", "preparedAtMs", "intent", "attempt", "unknown"]) &&
+    requireFinancial(isOrderDigest(key) && raw && typeof raw === "object" && "activationRoot" in raw &&
       typeof raw.activationRoot === "string");
     const scope = scopeFor(raw.activationRoot);
     const allocation = scope && financialAllocation(enrollment, scope);
     requireFinancial(allocation && encodeRecord(raw).length <= MAX_ACTION_BYTES);
     const order = readOrder(raw, key, allocation, maxTime);
     const client = order.accountKey + ":" + order.intent.clientOrderId;
-    requireFinancial(!clients.has(client) && fitsReservation(state, allocation, order.intent) &&
-      (!order.attempt || !attempted.has(order.accountKey)));
+    requireFinancial(!clients.has(client) && (order.settledBefore ||
+      (fitsReservation(state, allocation, order.intent) && (!order.attempt || !attempted.has(order.accountKey)))));
     clients.add(client);
-    if (order.attempt) attempted.add(order.accountKey);
+    if (!order.settledBefore && order.attempt) attempted.add(order.accountKey);
     state.actions[key] = order;
   }
   for (const key of blockKeys) {
@@ -377,11 +440,23 @@ export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: n
   }
   const orders = Object.values(state.actions);
   requireFinancial(orders.every((order) => !order.unknown || state.blocks[order.accountKey]));
-  const book = enrollment.version === 2 ? decodeRecoveryBook(decoded.value.recovery, maxTime, (id) => {
+  const book = enrollment.version === 2 ? decodeRecoveryBook(decoded.value.recovery, maxTime, (id, recovery) => {
     const order = state.actions[id];
     const scope = order && scopeFor(order.activationRoot);
-    return scope && recoveryTerms(enrollment, scope, order);
+    return scope && recoveryTerms(enrollment, scope, order, { actions: state.actions, recovery });
   }) : undefined;
+  for (const order of orders) {
+    const settledBefore = order.settledBefore;
+    if (!settledBefore) continue;
+    const accountOrders = orders.filter(item => item.accountKey === order.accountKey);
+    const earlier = accountOrders.filter(item => (item.settledBefore?.length ?? Infinity) < settledBefore.length)
+      .sort((left, right) => left.settledBefore!.length - right.settledBefore!.length);
+    const scope = scopeFor(order.activationRoot);
+    const terms = scope && recoveryTerms(enrollment, scope, order, { actions: state.actions, recovery: book });
+    requireFinancial(terms && fitsSequentialReservation(terms) && earlier.length === settledBefore.length &&
+      accountOrders.filter(item => item.settledBefore?.length === settledBefore.length).length === 1 &&
+      earlier.every((item, index) => item.intent.action.actionId === settledBefore[index].actionId));
+  }
   const changes = orders.reduce((count, order) => count + 1n + (order.attempt ? 1n : 0n) + (order.unknown ? 1n : 0n), 1n)
     + BigInt(book?.events.length ?? 0)
     + BigInt(Object.values(state.blocks).filter(({ reason }) => reason === "identity_conflict").length);
@@ -405,7 +480,8 @@ export function scopedOrderEvidence(state: FinancialState, scope: FinancialScope
   const { action, fingerprint, request } = order.intent;
   const block = accountBlock?.actionId === action.actionId ? accountBlock : null;
   const recovery = state.recovery?.orders[action.actionId];
-  const recoveryBlocked = state.recovery && Object.values(state.recovery.orders).some((item) => item.accountKey === order.accountKey);
+  const recoveryBlocked = order.settledBefore ? !settledOrderPredecessors(state, order.accountKey) :
+    state.recovery && Object.values(state.recovery.orders).some(item => item.accountKey === order.accountKey);
   let status: OrderEvidence["status"] = order.attempt ? "dispatch_authorized" : "prepared";
   if (order.unknown) status = "unknown";
   else if (block?.reason === "identity_conflict") status = "conflict";

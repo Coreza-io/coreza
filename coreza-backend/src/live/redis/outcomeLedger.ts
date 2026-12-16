@@ -4,7 +4,7 @@ import { isNodeResult } from "../../contracts/nodeResult";
 import { isPersistentVariableEdit } from "../../variables/contract";
 import { compareRedisEntryIds, deriveEventIdentity, hasExactFields, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
 import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest, SourceBinding } from "../eventLedger";
-import { deriveOrderAction, deriveOrderAttemptId, isOrderAlias, type FinancialOutcomeEffect } from "../orderIdentity";
+import { deriveOrderAction, deriveOrderAttemptId, FINANCIAL_REJECTIONS, isOrderAlias, type FinancialNoEffect, type FinancialOutcomeEffect } from "../orderIdentity";
 import { protectedHistorySourceDigest } from "../protectedDelivery";
 import { isJsonObject, readProtectedEnvelope, readProtectedJson } from "../protectedJson";
 import { STATEFUL_OUTCOME_VERSION, readProtectedStateSections, validProtectedSuccessor, type ProtectedStateSection } from "../protectedOutcomeState";
@@ -48,7 +48,7 @@ export type OutcomeRecord = Readonly<{
   status: "executing" | "committed";
   graph?: Sha256Digest;
   financialNode?: string;
-  completion?: Readonly<{ at: number; checkpoint: InlineArtifact; full: InlineArtifact | Sha256Digest; failed?: boolean; effect?: FinancialOutcomeEffect }>;
+  completion?: Readonly<{ at: number; checkpoint: InlineArtifact; full: InlineArtifact | Sha256Digest; failed?: boolean; effect?: FinancialOutcomeEffect; noEffect?: FinancialNoEffect }>;
   ackIntent?: Readonly<{ owner: string; at: number }>;
   ack?: Readonly<{ owner: string; at: number }>;
   publication?: Sha256Digest;
@@ -331,10 +331,26 @@ function readFinancialEffect(claim: EventClaim, nodeId: string, effect: unknown,
     attemptWitness: effect.attemptWitness, financialRevision: effect.financialRevision, financialRootDigest: effect.financialRootDigest };
 }
 
+function readFinancialNoEffect(claim: EventClaim, nodeId: string, evidence: unknown, result: unknown): FinancialNoEffect | null {
+  if (!hasExactFields(evidence, ["nodeId", "actionId", "reason", "fingerprint", "financialRevision", "financialRootDigest"]) ||
+      evidence.nodeId !== nodeId || !digest(evidence.actionId) || !counter(evidence.financialRevision) ||
+      !digest(evidence.financialRootDigest) || (evidence.fingerprint !== null && !digest(evidence.fingerprint)) ||
+      typeof evidence.reason !== "string" || !Object.prototype.hasOwnProperty.call(FINANCIAL_REJECTIONS, evidence.reason) ||
+      !result || typeof result !== "object" || !("success" in result) || result.success !== false ||
+      !("nodeResults" in result) || !result.nodeResults || typeof result.nodeResults !== "object" || Array.isArray(result.nodeResults)) return null;
+  const { actionId } = deriveOrderAction(claim.identity.eventId, { nodeId, invocationPath: [], effectSlot: 0 });
+  const node = (result.nodeResults as Record<string, unknown>)[nodeId];
+  const reason = evidence.reason as FinancialNoEffect["reason"];
+  if (String(actionId) !== String(evidence.actionId) || !isNodeResult(node) || node.status !== "error" ||
+      node.error !== FINANCIAL_REJECTIONS[reason] || (reason === "invalid_request") !== (evidence.fingerprint === null)) return null;
+  return { nodeId, actionId, reason, fingerprint: evidence.fingerprint,
+    financialRevision: evidence.financialRevision, financialRootDigest: evidence.financialRootDigest };
+}
+
 export function completeOutcome(claim: EventClaim, count: number, completedAt: number,
   result: { success: boolean; error?: { message: string }; data?: unknown; nodeResults?: unknown; executionOrder?: unknown },
   graph: { nodes: unknown; edges: unknown; nodeClusters: unknown }, variableRevision = "0",
-  sections?: readonly ProtectedStateSection[], effect?: FinancialOutcomeEffect) {
+  sections?: readonly ProtectedStateSection[], effect?: FinancialOutcomeEffect, noEffect?: FinancialNoEffect) {
   if (!time(completedAt) || completedAt < claim.admittedAtMs) return null;
   const { tenantId, workflowId, reportingActivationId, workflowVersionId } = claim.delivery.source.provenance.activation;
   const { eventId, runId } = claim.identity;
@@ -355,12 +371,14 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
   const checkpoint = eventCheckpoint(source, count, entryId, graphDigest, variableRevision,
     sections && { predecessor: prior.checkpoint.state.digest, sections });
   if (sections && !readStatefulOutcomeCheckpoint(checkpoint, source, graphDigest)) return null;
-  if (effect && !readFinancialEffect(claim, effect.nodeId, effect, result)) return null;
+  if ((effect && !readFinancialEffect(claim, effect.nodeId, effect, result)) ||
+      (noEffect && (effect || !readFinancialNoEffect(claim, noEffect.nodeId, noEffect, result)))) return null;
   const payload = artifact(OUTCOME_FULL_VERSION, {
     version: OUTCOME_FULL_VERSION, tenantId, workflowId, activationId: reportingActivationId, workflowVersionId,
     sourceDigest: protectedHistorySourceDigest(claim.delivery.source), entryId, eventId, runId, status: result.success ? "success" : "failed",
     startedAt: new Date(claim.admittedAtMs).toISOString(), completedAt: new Date(completedAt).toISOString(),
-    result: effect ? { ...result, financialEffect: effect } : result, errorMessage: result.success ? null : result.error?.message ?? "Workflow execution failed", variableRevision,
+    result: effect ? { ...result, financialEffect: effect } : noEffect ? { ...result, financialNoEffect: noEffect } : result,
+    errorMessage: result.success ? null : result.error?.message ?? "Workflow execution failed", variableRevision,
     nodes: graph.nodes, edges: graph.edges, nodeClusters: graph.nodeClusters,
   });
   if (!readProtectedJson(Buffer.from(payload.base64, "base64"), { maxBytes: OUTCOME_FULL_LIMIT })) return null;
@@ -372,7 +390,7 @@ export function completeOutcome(claim: EventClaim, count: number, completedAt: n
 }
 
 function readWorkflowCompletion(claim: EventClaim, count: number, at: number, graph: Sha256Digest, failed: boolean,
-  full: unknown, publication: unknown, state: unknown, financialNode?: string, effect?: unknown) {
+  full: unknown, publication: unknown, state: unknown, financialNode?: string, effect?: unknown, noEffect?: unknown) {
   const decoded = readEventCheckpoint(claim.delivery.source, count, claim.delivery.entryId, graph, state);
   if (!decoded) return null;
   const { checkpoint, stateful } = decoded;
@@ -389,7 +407,7 @@ function readWorkflowCompletion(claim: EventClaim, count: number, at: number, gr
   const base = { version: "live-outcome/v1", status: failed ? "failed" as const : "succeeded" as const, checkpoint, actionIds: [],
     progress: { admittedOrDisposedThrough: claim.delivery.entryId, appliedThrough: claim.delivery.entryId } };
   if (digest(full)) {
-    if (publication !== full || financialNode || effect !== undefined) return null;
+    if (publication !== full || financialNode || effect !== undefined || noEffect !== undefined) return null;
     const published = { ...history, digest: full };
     const outcome: EventOutcome = { ...base, fullHistory: { kind: "published", receipt: { history: published, evidenceRef: full } } };
     return { outcome, history: published, checkpoint, full };
@@ -400,10 +418,15 @@ function readWorkflowCompletion(claim: EventClaim, count: number, at: number, gr
   if (!verified || !content || !isJsonObject(content)) return null;
   const result = content.result;
   if (!isJsonObject(result)) return null;
-  const financialEffect = financialNode && readFinancialEffect(claim, financialNode, effect, result);
-  if (financialNode ? !financialEffect || !isJsonObject(result.financialEffect) ||
+  const financialEffect = financialNode && !failed ? readFinancialEffect(claim, financialNode, effect, result) : null;
+  const financialNoEffect = financialNode && failed ? readFinancialNoEffect(claim, financialNode, noEffect, result) : null;
+  if (financialNode && !(failed ? financialNoEffect : financialEffect)) return null;
+  if (financialEffect ? !isJsonObject(result.financialEffect) ||
       !encodeRecord(financialEffect).equals(encodeRecord(result.financialEffect)) :
       effect !== undefined || "financialEffect" in result) return null;
+  if (financialNoEffect ? !isJsonObject(result.financialNoEffect) ||
+      !encodeRecord(financialNoEffect).equals(encodeRecord(result.financialNoEffect)) :
+      noEffect !== undefined || "financialNoEffect" in result) return null;
   if (!hasExactFields(content, ["version", "tenantId", "workflowId", "activationId", "workflowVersionId", "sourceDigest",
     "entryId", "eventId", "runId", "status", "startedAt", "completedAt", "result", "errorMessage", "variableRevision", "nodes", "edges", "nodeClusters"]) ||
       !encodeRecord(content).equals(verified.bytes) || content.version !== OUTCOME_FULL_VERSION || content.tenantId !== history.tenantId ||
@@ -420,7 +443,7 @@ function readWorkflowCompletion(claim: EventClaim, count: number, at: number, gr
   const payload = { ...verified.artifact, kind: "inline" as const };
   const retained = { ...history, digest: payload.digest };
   const outcome: EventOutcome = { ...base, actionIds: financialEffect ? [financialEffect.actionId] : [], fullHistory: { kind: "pending", history: retained, payload } };
-  return { outcome, history: retained, checkpoint, full: payload, effect: financialEffect || undefined };
+  return { outcome, history: retained, checkpoint, full: payload, effect: financialEffect || undefined, noEffect: financialNoEffect || undefined };
 }
 
 function readState(bytes: Buffer, writtenAt: number, continuous = false): OutcomeState | null {
@@ -535,27 +558,41 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     const record = { entry, raw: value.raw, owner, fence, admittedAt: value.admittedAt, ...(digest(workflow) && { graph: workflow }), ...(financialNode && { financialNode }) };
     previousEntry = entry;
     if (value.status === "executing") {
-      if (index !== decoded.length - 1 || value.completion !== null || value.ackIntent !== null || value.ack !== null || value.publication !== null) return null;
-      records.push({ ...record, status: "executing" });
-      deliveries.push({ kind: "executing", claim });
-      continue;
+      if (index !== decoded.length - 1 || value.ackIntent !== null || value.ack !== null || value.publication !== null) return null;
+      if (value.completion === null) {
+        records.push({ ...record, status: "executing" });
+        deliveries.push({ kind: "executing", claim });
+        continue;
+      }
     }
     const completion = value.completion;
     const completionFields = ["at", "checkpoint", "full"] as const;
-    if (value.status !== "committed" ||
+    if ((value.status !== "committed" && value.status !== "executing") ||
         (!hasExactFields(completion, completionFields) && !hasExactFields(completion, [...completionFields, "failed"]) &&
-          !hasExactFields(completion, [...completionFields, "failed", "effect"])) ||
+          !hasExactFields(completion, [...completionFields, "failed", "effect"]) &&
+          !hasExactFields(completion, [...completionFields, "failed", "noEffect"])) ||
         !time(completion.at, writtenAt) || completion.at >= (index === decoded.length - 1 ? state.owner.expiresAtMs : Infinity))
       return null;
     const failed = "failed" in completion ? completion.failed : undefined;
     const retainedEffect = "effect" in completion ? completion.effect : undefined;
-    if (financialNode ? failed !== false || !retainedEffect : retainedEffect !== undefined ||
+    const retainedNoEffect = "noEffect" in completion ? completion.noEffect : undefined;
+    if (financialNode ? (failed === false ? !retainedEffect || retainedNoEffect !== undefined :
+        failed !== true || !retainedNoEffect || retainedEffect !== undefined) :
+        retainedEffect !== undefined || retainedNoEffect !== undefined ||
         (workflow ? typeof failed !== "boolean" : failed !== undefined)) return null;
     const ordinal = outcomeOrdinalBase({ prefix: prefix ?? undefined }) + index + 1;
     const complete = digest(workflow) ? readWorkflowCompletion(claim, ordinal, completion.at, workflow, failed === true, completion.full, value.publication, completion.checkpoint,
-      financialNode, retainedEffect) :
+      financialNode, retainedEffect, retainedNoEffect) :
       completeSyntheticEvent(claim, ordinal, completion.at);
     if (!complete || !isDeepStrictEqual(completion.checkpoint, complete.checkpoint.state)) return null;
+    const noEffect = "noEffect" in complete ? complete.noEffect : undefined;
+    if (value.status === "executing") {
+      if (!noEffect || !("full" in complete) || digest(complete.full)) return null;
+      records.push({ ...record, status: "executing",
+        completion: { at: completion.at, checkpoint: complete.checkpoint.state, full: complete.full, failed: true, noEffect } });
+      deliveries.push({ kind: "executing", claim });
+      continue;
+    }
     const publication = value.publication;
     if (publication !== null && (!digest(publication) || publication !== complete.history.digest || value.ack === null)) return null;
     const outcome: EventOutcome = publication === null ? complete.outcome : { ...complete.outcome,
@@ -581,7 +618,7 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     predecessor = complete.checkpoint;
     const effect = "effect" in complete ? complete.effect : undefined;
     records.push({ ...record, status: "committed", completion: { at: completion.at, checkpoint: complete.checkpoint.state,
-      full: digest(full) ? full : expectedFull, ...(typeof failed === "boolean" && { failed }), ...(effect && { effect }) }, ...(ackIntent && { ackIntent }),
+      full: digest(full) ? full : expectedFull, ...(typeof failed === "boolean" && { failed }), ...(effect && { effect }), ...(noEffect && { noEffect }) }, ...(ackIntent && { ackIntent }),
       ...(receipt && { ack: { owner: receipt.owner.ownerId, at: receipt.recordedAtMs } }),
       ...(digest(publication) && { publication }) });
     deliveries.push({ kind: "committed", claim, outcome, receipt });

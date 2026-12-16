@@ -14,7 +14,7 @@ import { GraphRuntime } from "../engine/graphRuntime";
 import { WorkflowPlan } from "../engine/workflowPlan";
 import { resultSuccess, serializeNodeResult, type NodeResult } from "../contracts/nodeResult";
 import { BrokerExecutor } from "../nodes/executors/BrokerExecutor";
-import { isTerminalOrderSlot, type IsolatedSubmission, type OrderSlot } from "./orderIdentity";
+import { isTerminalOrderSlot, type IsolatedOrderResult, type OrderSlot } from "./orderIdentity";
 import { ControlFlowExecutor } from "../nodes/executors/ControlFlowExecutor";
 import { IndicatorsExecutor } from "../nodes/executors/IndicatorsExecutor";
 import { ConsolidatorExecutor } from "../nodes/executors/ConsolidatorExecutor";
@@ -475,7 +475,7 @@ export function supportsOutcomeWorkflowInput(workflow: ProtectedOutcomeWorkflow,
 
 export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, claim: EventClaim, signal: AbortSignal,
   restore?: ReturnType<WorkflowRun["stageLiveVariables"]>, deadline = Infinity,
-  submit?: (nodeId: string, params: unknown) => Promise<IsolatedSubmission>) {
+  submit?: (nodeId: string, params: unknown) => Promise<IsolatedOrderResult>) {
   if (!!workflow.financialSlot !== !!submit || signal.aborted || performance.now() >= deadline || claim.input.kind !== "inline") return null;
   const input = readProtectedEnvelope(Buffer.from(claim.input.base64, "base64"));
   if (input.kind !== "valid") return null;

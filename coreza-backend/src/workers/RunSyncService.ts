@@ -364,7 +364,7 @@ export class RunSyncService {
             }));
             // Terminal evidence must be evaluated in the grant that completes the order.
             for (const [digest, observation] of pending) {
-              if (observation.kind !== "terminal" && observed.includes(digest)) pending.delete(digest);
+              if ((order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) pending.delete(digest);
             }
             const observations = [...pending.values()].sort(compareRecoveryObservations);
             const evidence = { actionId: order.intent.action.actionId, attemptId: order.attempt?.attemptId ?? null,

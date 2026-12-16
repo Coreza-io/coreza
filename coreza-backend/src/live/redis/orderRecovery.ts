@@ -78,9 +78,9 @@ export type RecoveryTerms = Readonly<{
   order: RetainedOrder; request: SyntheticOrderRequest; base: string; quote: string;
   quantityScale: number; priceScale: number; ownedBase: string; ownedQuote: string;
   accountBase: string; accountQuote: string; generation: string; emptyOpening: boolean;
-  settlement?: Readonly<{ opening: OpenCost | null }>;
+  settlement?: Readonly<{ opening: OpenCost | null; fees: string; realized: string }>;
 }>;
-type LookupTerms = (id: string) => RecoveryTerms | undefined;
+type LookupTerms = (id: string, book: RecoveryBook) => RecoveryTerms | undefined;
 export const EMPTY_RECOVERY_BOOK: RecoveryBook = { events: [], grant: null, orders: {} };
 
 export class RecoveryCapacity extends Error {}
@@ -211,9 +211,10 @@ function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: Fil
   const applied = calculatePositionFill(position ?? undefined, fill.side, quantity, notional, fee, fill.nativeOrderId,
     new Date(fill.executedAtMs).toISOString());
   const quote = fill.side === "buy" ? decimal(notional).neg() : decimal(notional);
+  const realized = decimal(before?.realized ?? terms.settlement.realized).add(applied.realized).toString();
   return { generation: terms.generation, fillHead, cash: decimal(before?.cash ?? terms.ownedQuote).add(quote).sub(fee).toString(),
-    position: applied.position ?? null, fees: decimal(before?.fees ?? "0").add(fee).toString(),
-    realized: decimal(before?.realized ?? "0").add(applied.realized).toString() };
+    position: applied.position ? { ...applied.position, realized } : null,
+    fees: decimal(before?.fees ?? terms.settlement.fees).add(fee).toString(), realized };
 }
 
 function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observation, book: RecoveryBook,
@@ -224,6 +225,9 @@ function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observ
   const { nativeOrderId, clientOrderId } = observation;
   const account = observation.kind === "fill" ? observation.identity.account : observation.account;
   demand(orderAccountKey(account) === order.accountKey);
+  if (order.settledBefore && nativeOrderId && Object.entries(book.orders).some(([id, item]) =>
+    id !== order.intent.action.actionId && item.accountKey === order.accountKey && item.nativeOrderId === nativeOrderId))
+    return block("conflicting_order");
   if (observation.kind === "fill") {
     const id = durableFillId(observation.identity);
     const fingerprint = economicFingerprint(order.intent.action.actionId, observation);
@@ -479,7 +483,7 @@ export function decodeRecoveryBook(value: unknown, maxTime: number, lookup: Look
   for (const item of events) {
     const event = readRecoveryEvent(item, maxTime);
     const time = event.kind === "grant" ? event.grant.openedAtMs : event.at;
-    const terms = lookup(event.kind === "grant" ? event.grant.actionId : event.actionId);
+    const terms = lookup(event.kind === "grant" ? event.grant.actionId : event.actionId, book);
     demand(terms && time >= priorTime);
     const next = appendRecovery(book, event, terms);
     demand(next !== book);

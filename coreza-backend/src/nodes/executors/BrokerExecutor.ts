@@ -1,4 +1,4 @@
-import type { IsolatedSubmission } from "../../live/orderIdentity";
+import { FINANCIAL_REJECTIONS, type IsolatedOrderResult } from "../../live/orderIdentity";
 import type { NodeExecutionContext } from "../../engine/types/executionContext";
 import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
 /**
@@ -288,13 +288,14 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
 }
 
 export class BrokerExecutor implements INodeExecutor {
-  constructor(private readonly isolatedSubmit?: (nodeId: string, params: unknown) => Promise<IsolatedSubmission>) {}
+  constructor(private readonly isolatedSubmit?: (nodeId: string, params: unknown) => Promise<IsolatedOrderResult>) {}
 
   private async submitIsolated(node: WorkflowNode, input: NodeInput, context?: NodeExecutionContext): Promise<NodeResult> {
     if (!this.isolatedSubmit || !context || context.nodeId !== node.id || context.executionMode !== "live" ||
         context.isWarmingUp || context.checkCancellation()) return resultFailure("Isolated submission unavailable");
     const params: unknown = context.resolveNodeParameters(node, input);
-    return resultSuccess(await this.isolatedSubmit(node.id, params));
+    const result = await this.isolatedSubmit(node.id, params);
+    return result.status === "no_effect" ? resultFailure(FINANCIAL_REJECTIONS[result.reason]) : resultSuccess(result);
   }
 
   /** Inactive synthetic boundary. Real transport requires separate account and adapter qualification. */

@@ -362,16 +362,16 @@ export class RunSyncService {
               const observation = readRecoveryObservation(value);
               return [orderDigest(encodeRecord(observation)), observation] as const;
             }));
-            // A grant that can complete the order must evaluate its terminal evidence again.
-            for (const [digest, observation] of pending) {
-              if (preparedOnly && (order.recovery?.released || observation.kind !== "terminal" ||
+            // Never discard contradictory evidence and then release on the
+            // remaining subset. Prepared abort accepts one exact terminal only.
+            if (preparedOnly && (order.recovery?.released || pending.size !== 1 ||
+                [...pending.values()].some(observation => observation.kind !== "terminal" ||
                   observation.status !== "not_submitted" || observation.nativeOrderId !== null ||
                   observation.clientOrderId !== order.intent.clientOrderId || observation.quantity !== "0" ||
-                  observation.notional !== "0" || observation.fee !== "0")) {
-                pending.delete(digest);
-              } else if ((order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) {
-                pending.delete(digest);
-              }
+                  observation.notional !== "0" || observation.fee !== "0"))) pending.clear();
+            // A grant that can complete the order must evaluate its terminal evidence again.
+            for (const [digest, observation] of pending) {
+              if ((order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) pending.delete(digest);
             }
             const observations = [...pending.values()].sort(compareRecoveryObservations);
             const evidence = { actionId: order.intent.action.actionId, attemptId: order.attempt?.attemptId ?? null,

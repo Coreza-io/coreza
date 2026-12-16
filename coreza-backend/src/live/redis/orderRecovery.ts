@@ -423,12 +423,22 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
   return next;
 }
 
+/** Structurally valid abort receipts are not economic orders. Authority reads
+ * additionally verify their independent release witnesses before reuse. */
+export function isPreparedAbort(view: RecoveredOrder | undefined): boolean {
+  return !!view?.released && !!view.completion?.abortWitness && view.terminal?.status === "not_submitted" &&
+    !view.block && !view.remaining.length && !view.fills.length && view.nativeOrderId === null;
+}
+
 function checkRecoveryCapacity(book: RecoveryBook, actionId: string, order: RecoveredOrder, pendingEvents = 0, pendingBytes = 0): void {
   const orderEvents = book.events.filter((item) => item.kind !== "grant" && item.actionId === actionId);
   // Reserve one digest-only block for each slot without a first block, including
   // slots whose grant has yet to be opened.
-  const reserved = MAX_SETTLED_ORDERS - Object.values(book.orders).filter((item) => item.block !== null).length;
-  if (book.events.length + reserved + pendingEvents > MAX_RECOVERY_EVENTS || Object.keys(book.orders).length > MAX_SETTLED_ORDERS ||
+  const economic = Object.values(book.orders).filter(item => !isPreparedAbort(item));
+  const reserved = MAX_SETTLED_ORDERS - economic.filter(item => item.block !== null).length;
+  // Aborts still consume bounded grant, action, event and byte capacity.
+  if (book.events.length + reserved + pendingEvents > MAX_RECOVERY_EVENTS || economic.length > MAX_SETTLED_ORDERS ||
+      Object.keys(book.orders).length > MAX_RECOVERY_GRANTS ||
       encodeRecord([orderEvents, order]).length + pendingBytes + (order.block ? 0 : CAPACITY_BLOCK_BYTES) > MAX_ORDER_RECOVERY_BYTES ||
       encodeRecord(book).length + pendingBytes + reserved * CAPACITY_BLOCK_BYTES > MAX_RECOVERY_BYTES) {
     throw new RecoveryCapacity("Isolated recovery evidence capacity reached");

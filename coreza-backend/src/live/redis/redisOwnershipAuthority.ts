@@ -44,7 +44,7 @@ import {
   type FinancialState, type OrderEvidence, type RetainedOrder,
 } from "./orderIntentState";
 import { appendRecovery, MAX_RECOVERY_GRANTS, preflightRecoveryGrant, readRecoveryApproval, readRecoveryObservation,
-  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, preparedAbortEvidence, recoveryOpenPosition, recoveryProjectionHead, RecoveryWaiting,
+  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, preparedAbortEvidence, isPreparedAbort, recoveryOpenPosition, recoveryProjectionHead, RecoveryWaiting,
   type RecoveryApproval, type RecoveryBook, type RecoveryGrant } from "./orderRecovery";
 import { PortfolioManager, type ProtectedPortfolioSettlement, type ProtectedPortfolioView } from "../../simulation/PortfolioManager";
 import {
@@ -1240,6 +1240,12 @@ class RedisOwnershipAuthority {
       const witness = await this.journal.status(registration, `financial_abort_${actionId}`, true);
       if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== view.completion.abortWitness)
         throw new OwnershipUncertain("journal");
+      // A visible complete mutation is not spendable until independently
+      // witnessed AFTER its own durability barrier and exact readback.
+      const release = await this.journal.status(registration, `financial_abort_release_${actionId}`, true);
+      const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", generation, actionId, view.completion]);
+      if (release.kind !== "known" || release.attempt.bootstrapSha256 !== sha256(releaseEvidence))
+        throw new OwnershipUncertain("journal");
     }
   }
 
@@ -1396,6 +1402,17 @@ class RedisOwnershipAuthority {
     const confirmed = this.observeFinancial(written);
     if (operation === "grant") return confirmed; // The independent journal is confirmed by the grant caller.
     await this.verifyRecoveryJournal(recovery);
+    if (operation === "complete") {
+      const order = confirmed.state.actions[grant.actionId];
+      const view = recovery.orders[grant.actionId];
+      if (order?.settledBefore && !order.attempt) {
+        const registration = this.journal.financialJournalScope;
+        if (!registration || !isPreparedAbort(view) || !view.completion || performance.now() >= deadline)
+          throw new OwnershipUncertain("journal");
+        const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", grant.generation, grant.actionId, view.completion]);
+        await this.journal.confirmPreparedAbort(registration, `financial_abort_release_${grant.actionId}`, releaseEvidence);
+      }
+    }
     await this.verifyPreparedAbortWitnesses(confirmed.state);
     const fresh = await this.refreshRecoverySample(confirmed);
     if (!fresh || conservativeAuthorityTime(verified.root, fresh.root) >= grant.expiresAtMs)
@@ -1607,7 +1624,9 @@ class RedisOwnershipAuthority {
         !book || scope.admission?.kind !== "ordered_synthetic_v2") return null;
     try {
       const orders = Object.values(verified.state.actions).filter(order => order.activationRoot === scope.root)
-        .sort((left, right) => (left.settledBefore?.length ?? 0) - (right.settledBefore?.length ?? 0));
+        .sort((left, right) => (left.settledBefore?.length ?? 0) - (right.settledBefore?.length ?? 0) ||
+          Number(isPreparedAbort(book.orders[right.intent.action.actionId])) - Number(isPreparedAbort(book.orders[left.intent.action.actionId])) ||
+          left.preparedAtMs - right.preparedAtMs);
       const last = orders.at(-1);
       const terms = last && recoveryTerms(enrollment, scope, last, verified.state);
       const openingSettlement = terms?.settlement;

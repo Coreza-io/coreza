@@ -1165,9 +1165,14 @@ local function usedBytes(stateLength, revisionLength, timeLength)
   for _, field in ipairs(financialFields) do used = used + #field end
   return used
 end
+local function preparedAbortView(view)
+  return view and view.released and view.completion and digest(view.completion.abortWitness) and
+    view.terminal ~= cjson.null and view.terminal.status == 'not_submitted' and view.block == cjson.null and
+    view.nativeOrderId == cjson.null and #view.remaining == 0 and #view.fills == 0
+end
 local function hasRecoveryCapacity(state, action)
   local slots = {[action] = true}
-  for id in pairs(state.recovery.orders) do slots[id] = true end
+  for id, view in pairs(state.recovery.orders) do if not preparedAbortView(view) then slots[id] = true end end
   for id, item in pairs(state.actions) do if item.attempt ~= cjson.null then slots[id] = true end end
   local count = 0
   for _ in pairs(slots) do count = count + 1 end
@@ -1243,16 +1248,15 @@ if op ~= 'check' and not initializing then
       for otherId, retained in pairs(before.actions) do
         if otherId ~= id and retained.accountKey == account then
           local view = before.recovery.orders[otherId]
-          local predecessor = retained.settledBefore and link[#retained.settledBefore+1]
-          if not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
-              not view or not view.released or view.terminal == cjson.null or view.block ~= cjson.null or
-              #view.remaining ~= 0 or not view.completion or predecessor.digest ~= view.completion.digest or
-              (retained.attempt == cjson.null and (not digest(view.completion.abortWitness) or view.terminal.status ~= 'not_submitted' or
-                view.nativeOrderId ~= cjson.null or #view.fills ~= 0)) or
-              (#view.fills > 0 and not view.allocation) or retained.intent.clientOrderId == order.intent.clientOrderId then
-            return 'rejected'
+          if retained.intent.clientOrderId == order.intent.clientOrderId then return 'rejected' end
+          if not (retained.attempt == cjson.null and preparedAbortView(view)) then
+            local predecessor = retained.settledBefore and link[#retained.settledBefore+1]
+            if retained.attempt == cjson.null or not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
+                not view or not view.released or view.terminal == cjson.null or view.block ~= cjson.null or
+                #view.remaining ~= 0 or not view.completion or predecessor.digest ~= view.completion.digest or
+                (#view.fills > 0 and not view.allocation) then return 'rejected' end
+            predecessors = predecessors + 1
           end
-          predecessors = predecessors + 1
         end
       end
       if predecessors ~= #link then return 'rejected' end
@@ -1478,7 +1482,10 @@ local function width(value)
   return n
 end
 if width(next) ~= 4 or width(book) ~= 3 or width(grant) ~= 12 or
-    width(book.orders) < 1 or width(book.orders) > ${MAX_SETTLED_ORDERS} then return false end
+    width(book.orders) < 1 or width(book.orders) > ${MAX_RECOVERY_GRANTS} then return false end
+local economicOrders = 0
+for _, item in pairs(book.orders) do if not preparedAbortView(item) then economicOrders = economicOrders + 1 end end
+if economicOrders > ${MAX_SETTLED_ORDERS} then return false end
 local proof = grant.proof
 if width(proof) ~= 3 or proof.version ~= 1 or not digest(proof.priorRootDigest) then return false end
 local approved = proof.approval
@@ -1539,10 +1546,7 @@ else
     for _, link in ipairs(order.settledBefore or {}) do
       local predecessor = old.orders[link.actionId]
       local retained = before.actions[link.actionId]
-      if not retained or not predecessor or not predecessor.completion or
-          (retained.attempt == cjson.null and (not digest(predecessor.completion.abortWitness) or
-            predecessor.terminal == cjson.null or predecessor.terminal.status ~= 'not_submitted' or
-            predecessor.nativeOrderId ~= cjson.null or #predecessor.fills ~= 0)) or
+      if not retained or retained.attempt == cjson.null or not predecessor or not predecessor.completion or
           predecessor.completion.digest ~= link.digest or
           not predecessor.released or predecessor.terminal == cjson.null or predecessor.block ~= cjson.null or
           #predecessor.remaining ~= 0 then return false end

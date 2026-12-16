@@ -30,7 +30,7 @@ export const ORDERED_ADOPTION_MS: number;
 export const ISOLATED_FINANCIAL_RENEWAL_MS: number;
 export const ISOLATED_FINANCIAL_SCHEDULING_MS: number;
 export const ISOLATED_FINANCIAL_RUNWAY_MS: number;
-export function isolatedFinancialHasRunway(remainingMs: number): boolean;
+export function isolatedFinancialHasRunway(remainingMs: number, remainingExecutionMs?: number): boolean;
 export const ISOLATED_FINANCIAL_IDLE_RUNWAY_MS: number;
 export const ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS: number;
 export function isolatedFinancialSuccessorHasRunway(remainingMs: number, demand: boolean): boolean;

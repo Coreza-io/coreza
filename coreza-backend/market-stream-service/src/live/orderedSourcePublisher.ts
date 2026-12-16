@@ -374,7 +374,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       // A request arriving during idle renewal can use the adopted grant if
       // ready, or receive one demand renewal. A demanded late grant fails
       // above, so it cannot spin through revisions.
-      if (financialTiming && isolatedFinancialHasRunway(remainingGrant())) financialDemand = false;
+      if (financialTiming && (demanded || isolatedFinancialHasRunway(remainingGrant()))) financialDemand = false;
       schedule(nextRenewalDelay());
     })().catch(() => pause("uncertain")).finally(() => {
       clearTimeout(timeout);
@@ -387,8 +387,8 @@ export async function openOrderedSourcePublisher(options: Options) {
     startRenewal(request: ProducerRenewal) {
       if (renew || sourceVersion === 1 || stopped || draining || !withinGrant()) throw new Error("Producer cannot renew");
       renew = request;
-      // Do not consume a finite revision immediately when the initial grant
-      // already has sufficient runway. The normal route is unchanged.
+      // Idle continuity is independent of unused financial admission runway.
+      // The normal route is unchanged.
       schedule(financialTiming ? nextRenewalDelay() : 0);
     },
     /** The reader requests renewal only for an independently observed unread row. */

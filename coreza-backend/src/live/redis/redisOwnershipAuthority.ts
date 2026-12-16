@@ -743,6 +743,7 @@ class RedisOwnershipAuthority {
   private workflow: ProtectedOutcomeWorkflow | undefined;
   private outcomeBusy = false;
   private financialRenewalRequest?: () => void;
+  private financialRenewalRequestedFor?: RedisEntryId;
   private outcomeStopRequested = false;
   private outcomeWork?: Promise<unknown>;
   private liveVariables?: { checkpoint: Sha256Digest; restore: NonNullable<Parameters<typeof runOutcomeWorkflow>[3]> };
@@ -785,6 +786,7 @@ class RedisOwnershipAuthority {
       this.closed.abort();
       this.liveVariables = undefined;
       this.financialRenewalRequest = undefined;
+      this.financialRenewalRequestedFor = undefined;
       this.permits.clear();
       this.scan = undefined;
       this.clearOrderEffects();
@@ -2277,12 +2279,12 @@ class RedisOwnershipAuthority {
       let attempt: NonNullable<Awaited<ReturnType<IsolatedOwnershipJournal["reserveRenewal"]>>>;
       if (fresh) {
         if (approval.kind !== "renew" || current.raw !== control) return uncertain;
-        if (old.version === 3 && (old.lease?.revision ?? 0) > 2)
+        const isolated = old.timingProfile === ISOLATED_FINANCIAL_TIMING;
+        if (isolated && old.version === 3 && (old.lease?.revision ?? 0) > 2)
           await this.journal.pruneContinuous(scope, "lease", old.lease!.revision - 2);
         // Sample the isolated successor only after the frontier and journal
         // status checks. Once reserved, its exact bytes and expiry are immutable.
-        const sample = old.timingProfile === ISOLATED_FINANCIAL_TIMING
-          ? await this.writer.readProducerClock(current.keys, control, false, true) : snap.prior;
+        const sample = isolated ? await this.writer.readProducerClock(current.keys, control, false, true) : snap.prior;
         if (!sample || !live() || performance.now() >= deadline) return uncertain;
         const next = { ...old, expiresAtMs: sample.now + outcomeLeaseCeiling(scope), lease: { revision, binding } };
         bytes = JSON.stringify(next);
@@ -2293,6 +2295,8 @@ class RedisOwnershipAuthority {
             next.expiresAtMs - conservativeAuthorityTime(snap.prior, sample)));
           if (now + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return defer;
         }
+        if (!isolated && old.version === 3 && (old.lease?.revision ?? 0) > 2)
+          await this.journal.pruneContinuous(scope, "lease", old.lease!.revision - 2);
         const reserved = await this.journal.reserveRenewal(scope, slot, control, bytes, frontier);
         if (!reserved) return uncertain;
         attempt = reserved;
@@ -3013,10 +3017,17 @@ class RedisOwnershipAuthority {
       // An already admitted event retains its original deadline, and a frozen
       // drain needs no subsequent renewal.
       if (isolatedFinancial && stopDeadline === Infinity &&
-          !isolatedFinancialHasRunway(control.record.expiresAtMs - authorityNow)) {
-        // A new attempt must still fit the original event-age window. Never
-        // spend a revision on an event already too old for another attempt.
-        if (ageDeadline - authorityNow > timing.totalMs) this.financialRenewalRequest?.();
+          !isolatedFinancialHasRunway(control.record.expiresAtMs - authorityNow,
+            Math.max(0, outerDeadline - sampledAt))) {
+        // The original deadline charges elapsed admission work once. A new
+        // attempt must fit the original event-age window, and this exact row
+        // may request at most one early renewal. No revision-spending loop
+        // when a successor proves too late for the next admission attempt.
+        if (ageDeadline - authorityNow > timing.totalMs && this.financialRenewalRequest &&
+            this.financialRenewalRequestedFor !== row.id) {
+          this.financialRenewalRequestedFor = row.id;
+          this.financialRenewalRequest();
+        }
         return rejected();
       }
       const executionDeadline = slot ? Math.min(outerDeadline, sampledAt + remaining) : outerDeadline;

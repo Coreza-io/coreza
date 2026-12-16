@@ -65,6 +65,11 @@ describe("isolated financial timing contract", () => {
     expect(isolatedFinancialSuccessorHasRunway(runway, true)).toBe(false);
     expect(isolatedFinancialSuccessorHasRunway(runway + 1, true)).toBe(true);
     expect(isolatedFinancialSuccessorHasRunway(idle, false)).toBe(false);
+    // At admission's clock sample, already elapsed work is not reserved twice.
+    expect(isolatedFinancialHasRunway(runway - 1_999, PUBLISHER_TIMING.totalMs - 2_000)).toBe(true);
+    expect(isolatedFinancialHasRunway(runway - 2_000, PUBLISHER_TIMING.totalMs - 2_000)).toBe(false);
+    expect(isolatedFinancialHasRunway(runway + 1, PUBLISHER_TIMING.totalMs + 1)).toBe(false);
+    expect(isolatedFinancialHasRunway(runway + 1, -1)).toBe(false);
     const remainingAfterFullEventAndAck = runway - PUBLISHER_TIMING.totalMs - OUTCOME_ACK_BUDGET_MS;
     expect(remainingAfterFullEventAndAck).toBeGreaterThan(ISOLATED_FINANCIAL_RENEWAL_MS);
   });

@@ -43,8 +43,10 @@ const ISOLATED_FINANCIAL_RENEWAL_MS = 3 * ORDERED_TIMING.commandMs +
 const ISOLATED_FINANCIAL_SCHEDULING_MS = 2_000;
 const ISOLATED_FINANCIAL_RUNWAY_MS = FINANCIAL_OUTCOME_TIMING.totalMs + OUTCOME_ACK_BUDGET_MS +
   ISOLATED_FINANCIAL_RENEWAL_MS + ISOLATED_FINANCIAL_SCHEDULING_MS + ORDERED_TIMING.clockToleranceMs;
-function isolatedFinancialHasRunway(remainingMs) {
-  return Number.isFinite(remainingMs) && remainingMs > ISOLATED_FINANCIAL_RUNWAY_MS;
+function isolatedFinancialHasRunway(remainingMs, remainingExecutionMs = FINANCIAL_OUTCOME_TIMING.totalMs) {
+  return Number.isFinite(remainingMs) && Number.isFinite(remainingExecutionMs) &&
+    remainingExecutionMs >= 0 && remainingExecutionMs <= FINANCIAL_OUTCOME_TIMING.totalMs &&
+    remainingMs > ISOLATED_FINANCIAL_RUNWAY_MS - FINANCIAL_OUTCOME_TIMING.totalMs + remainingExecutionMs;
 }
 // Idle continuity does not need to reserve a financial event that has not
 // arrived. Admission still reserves execution, independent ACK and renewal.

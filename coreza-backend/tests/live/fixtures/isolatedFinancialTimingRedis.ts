@@ -139,7 +139,7 @@ async function run() {
     const revision = "2" as ActivationRevision;
     const fence = "2" as Fence;
     const prior = await root(server, fixture.root);
-    const admit = async (overlong: boolean) => {
+    const admit = async (overlong: boolean, expiredDeadline = false) => {
       assert.ok(server);
       const observed = await clock(server);
       const expiry = Math.min(observed + ISOLATED_FINANCIAL_LEASE_MS, marked.record.expiresAtMs,
@@ -150,8 +150,11 @@ async function run() {
         admittedAt: observed, status: "executing", graph: orderDigest("timing-fixture-graph"), financialNode: "broker" }]);
       return server.oracle.eval(changeOutcomeScript, marked.redisKeys.length, ...marked.redisKeys,
         fixture.quota, ...prior, "admit", marked.bytes, entry, raw, fixture.consumer, ownerId, state, ledger,
-        text(observed + 10_000), text(observed), FSYNC_MS + CLOCK_TOLERANCE_MS, "");
+        text(expiredDeadline ? observed : observed + 10_000), text(observed), FSYNC_MS + CLOCK_TOLERANCE_MS, "");
     };
+    assert.equal(await admit(false, true), "rejected");
+    assert.deepEqual(await root(server, fixture.root), prior);
+    assert.equal((await server.oracle.xpending(fixture.keys.stream, fixture.source.provenance.consumerGroup) as unknown[])[0], 0);
     assert.equal(await admit(true), "conflict");
     assert.deepEqual(await root(server, fixture.root), prior);
     assert.equal((await server.oracle.xpending(fixture.keys.stream, fixture.source.provenance.consumerGroup) as unknown[])[0], 0);

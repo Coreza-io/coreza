@@ -324,6 +324,7 @@ export function preparedAbortEvidence(order: RetainedOrder, view: RecoveredOrder
   const terminal = view.terminal;
   if (!order.settledBefore || order.attempt || order.unknown || !terminal || terminal.status !== "not_submitted" ||
       terminal.clientOrderId !== order.intent.clientOrderId || orderAccountKey(terminal.account) !== order.accountKey ||
+      view.accountKey !== order.accountKey || terminal.observedAtMs < order.preparedAtMs ||
       terminal.nativeOrderId !== null || view.nativeOrderId !== null || view.block || view.fills.length ||
       view.projection !== null || view.allocation || view.lifecycle !== "not_submitted" ||
       terminal.quantity !== "0" || terminal.notional !== "0" || terminal.fee !== "0" ||

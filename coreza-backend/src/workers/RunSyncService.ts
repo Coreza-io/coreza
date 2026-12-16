@@ -350,12 +350,16 @@ export class RunSyncService {
         const previous = orders.findIndex(item => item.order.intent.action.actionId === this.lastFinancialOrder.get(root));
         const candidate = orders.length ? orders[(previous + 1) % orders.length] : undefined;
         if (inventory && candidate) {
-          const { order, observed } = candidate;
+          const { order, observed, pendingAbortRelease } = candidate;
           const preparedOnly = order.settledBefore !== undefined && order.attempt === null;
           this.lastFinancialOrder.set(root, order.intent.action.actionId);
           const scopedSignal = financial.recovery.signal ? AbortSignal.any([signal, financial.recovery.signal]) : signal;
           scopedSignal.throwIfAborted();
-          const raw = await financial.observe(order, scopedSignal);
+          // A staged release needs exact durable reaffirmation, not a fresh
+          // broker observation or new strategy action. Independent approval
+          // below still binds the retained terminal digest and current root.
+          const raw = pendingAbortRelease && order.recovery?.terminal
+            ? [order.recovery.terminal] : await financial.observe(order, scopedSignal);
           scopedSignal.throwIfAborted();
           if (Array.isArray(raw) && raw.length > 0 && raw.length <= MAX_RECOVERY_EVENTS) {
             const pending = new Map(raw.map((value: unknown) => {
@@ -364,14 +368,14 @@ export class RunSyncService {
             }));
             // Never discard contradictory evidence and then release on the
             // remaining subset. Prepared abort accepts one exact terminal only.
-            if (preparedOnly && (order.recovery?.released || pending.size !== 1 ||
+            if (preparedOnly && ((order.recovery?.released && !pendingAbortRelease) || pending.size !== 1 ||
                 [...pending.values()].some(observation => observation.kind !== "terminal" ||
                   observation.status !== "not_submitted" || observation.nativeOrderId !== null ||
                   observation.clientOrderId !== order.intent.clientOrderId || observation.quantity !== "0" ||
                   observation.notional !== "0" || observation.fee !== "0"))) pending.clear();
             // A grant that can complete the order must evaluate its terminal evidence again.
             for (const [digest, observation] of pending) {
-              if ((order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) pending.delete(digest);
+              if (!pendingAbortRelease && (order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) pending.delete(digest);
             }
             const observations = [...pending.values()].sort(compareRecoveryObservations);
             const evidence = { actionId: order.intent.action.actionId, attemptId: order.attempt?.attemptId ?? null,

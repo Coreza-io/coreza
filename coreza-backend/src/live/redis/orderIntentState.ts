@@ -246,7 +246,8 @@ export function accountHasAttempt(state: FinancialState, accountKey: string): bo
 
 export function hasRecoveryCapacity(state: FinancialState, actionId: string): boolean {
   if (!state.recovery) return true;
-  const obligations = new Set([...Object.entries(state.recovery.orders).filter(([, view]) => !isPreparedAbort(view)).map(([id]) => id), actionId]);
+  const obligations = new Set(Object.entries(state.recovery.orders).filter(([, view]) => !isPreparedAbort(view)).map(([id]) => id));
+  if (!isPreparedAbort(state.recovery.orders[actionId])) obligations.add(actionId);
   for (const order of Object.values(state.actions)) if (order.attempt) obligations.add(order.intent.action.actionId);
   return obligations.size <= MAX_SETTLED_ORDERS;
 }

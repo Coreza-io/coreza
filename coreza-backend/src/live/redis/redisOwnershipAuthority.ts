@@ -158,7 +158,7 @@ type FinancialSession = Readonly<{ approval: FinancialApproval; root: FinancialR
 type FinancialReceipt = Readonly<{ financialRevision: string; rootDigest: Sha256Digest }>;
 type FinancialInventory = FinancialReceipt & Readonly<{
   generation: string;
-  orders: readonly Readonly<{ order: OrderEvidence; observed: readonly Sha256Digest[] }>[];
+  orders: readonly Readonly<{ order: OrderEvidence; observed: readonly Sha256Digest[]; pendingAbortRelease?: true }>[];
 }>;
 type FinancialResult = Failure | Readonly<{
   kind: "prepared" | "existing" | "reconcile";
@@ -176,7 +176,7 @@ type FinancialInitialization = Failure | (FinancialReceipt & Readonly<{ kind: "i
 type FinancialRead = Failure | Readonly<{ kind: "absent" }> | Readonly<{ kind: "present"; order: OrderEvidence }>;
 type DispatchConsumption = Failure | Readonly<{ kind: "synthetic_consumed"; attemptId: string }>;
 type DispatchHandle = { permit: DispatchPermit; effect: Effect; receipt: FinancialReceipt };
-type VerifiedFinancial = { root: FinancialSnapshot; state: FinancialState; receipt: FinancialReceipt };
+type VerifiedFinancial = { root: FinancialSnapshot; state: FinancialState; receipt: FinancialReceipt; pendingAbortReleases?: readonly string[] };
 type RecoverySlot = `financial_recovery_${1 | 2 | 3 | 4}`;
 type LocalRecovery = Readonly<{ grant: RecoveryGrant }>;
 type ReconciliationResult = Failure | Readonly<{ kind: "ineligible"; reason: "evidence" | "capacity" | "projection" }> |
@@ -1192,7 +1192,7 @@ class RedisOwnershipAuthority {
       if (recorded.kind !== "fresh" || (await this.writer.readFinancial(root)).fields) throw new OwnershipUncertain("journal");
       return;
     }
-    const retained = await this.readFinancialState();
+    const retained = await this.readFinancialState(inspection ? "inspect" : this.mode === "financialRecovery" ? "repair" : undefined);
     if (retained.receipt.rootDigest !== approval.rootDigest) throw new OwnershipUncertain("journal");
   }
 
@@ -1226,7 +1226,8 @@ class RedisOwnershipAuthority {
     return { root, state, receipt };
   }
 
-  private async verifyPreparedAbortWitnesses(state: FinancialState): Promise<void> {
+  private async verifyPreparedAbortWitnesses(state: FinancialState, pendingMode?: "inspect" | "repair"): Promise<string[]> {
+    const pending: string[] = [];
     const registration = this.journal.financialJournalScope;
     const generation = this.journal.financial?.reconciliationGeneration;
     for (const order of Object.values(state.actions)) {
@@ -1244,16 +1245,27 @@ class RedisOwnershipAuthority {
       // witnessed AFTER its own durability barrier and exact readback.
       const release = await this.journal.status(registration, `financial_abort_release_${actionId}`, true);
       const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", generation, actionId, view.completion]);
-      if (release.kind !== "known" || release.attempt.bootstrapSha256 !== sha256(releaseEvidence))
+      const digest = sha256(releaseEvidence);
+      if (release.kind !== "fresh" && release.attempt.bootstrapSha256 !== digest)
         throw new OwnershipUncertain("journal");
+      if (release.kind !== "known") {
+        // Only an explicitly approved inspection or a recovery session for
+        // this exact action may see staged evidence. Never admit/authorize
+        // or project spendable balances from this state.
+        if ((pendingMode === "inspect" && this.mode === "financialInspection") ||
+            (pendingMode === "repair" && this.mode === "financialRecovery" &&
+              this.financial?.recovery?.approval.actionId === actionId)) pending.push(actionId);
+        else throw new OwnershipUncertain("journal");
+      }
     }
+    return pending;
   }
 
-  private async readFinancialState(): Promise<VerifiedFinancial> {
+  private async readFinancialState(pendingMode?: "inspect" | "repair"): Promise<VerifiedFinancial> {
     await this.financialJournal();
     const verified = this.observeFinancial(await this.writer.readFinancial(this.financial!.root));
-    await this.verifyPreparedAbortWitnesses(verified.state);
-    return verified;
+    const pending = await this.verifyPreparedAbortWitnesses(verified.state, pendingMode);
+    return pending.length ? { ...verified, pendingAbortReleases: pending } : verified;
   }
 
   async initializeFinancialDomain(): Promise<FinancialInitialization> {
@@ -1340,7 +1352,7 @@ class RedisOwnershipAuthority {
     const approval = session?.recovery?.approval;
     if (!scope || !registration || !enrollment || !session || !approval || this.recovery) return rejected();
     return this.writer.run<ReconciliationResult>(async (deadline) => {
-      const before = await this.readFinancialState();
+      const before = await this.readFinancialState("repair");
       const book = before.state.recovery;
       const order = before.state.actions[approval.actionId];
       const terms = order && recoveryTerms(enrollment, scope, order, before.state);
@@ -1349,7 +1361,10 @@ class RedisOwnershipAuthority {
           (book.grant && before.root.now < book.grant.expiresAtMs)) return rejected();
       if (book.grant && !book.grant.proof) return { kind: "ineligible", reason: "evidence" };
       if (order.settledBefore && !order.attempt &&
-          (order.unknown || before.state.blocks[order.accountKey] || book.orders[approval.actionId]?.released ||
+          (order.unknown || before.state.blocks[order.accountKey] ||
+            (book.orders[approval.actionId]?.released && (!before.pendingAbortReleases?.includes(approval.actionId) ||
+              !book.orders[approval.actionId].terminal ||
+              approval.observations[0] !== orderDigest(encodeRecord(book.orders[approval.actionId].terminal)))) ||
             approval.observations.length !== 1)) return { kind: "ineligible", reason: "evidence" };
       await this.verifyRecoveryJournal(book);
       const fence = (book.grant?.fence ?? 0) + 1;
@@ -1372,7 +1387,7 @@ class RedisOwnershipAuthority {
       }
       const reserved = await this.journal.reserve(registration, bootstrap, slot);
       if (!reserved) return rejected("revision_conflict");
-      const current = await this.readFinancialState();
+      const current = await this.readFinancialState("repair");
       if (current.receipt.rootDigest !== before.receipt.rootDigest) throw new OwnershipUncertain("journal");
       await this.verifyRecoveryJournal(book, { fence, ...reserved });
       const fresh = await this.refreshRecoverySample(current);
@@ -1402,7 +1417,7 @@ class RedisOwnershipAuthority {
     const confirmed = this.observeFinancial(written);
     if (operation === "grant") return confirmed; // The independent journal is confirmed by the grant caller.
     await this.verifyRecoveryJournal(recovery);
-    if (operation === "complete") {
+    if (operation === "complete" || (operation === "observe" && verified.pendingAbortReleases?.includes(grant.actionId))) {
       const order = confirmed.state.actions[grant.actionId];
       const view = recovery.orders[grant.actionId];
       if (order?.settledBefore && !order.attempt) {
@@ -1426,7 +1441,7 @@ class RedisOwnershipAuthority {
     const scope = this.reconciliationScope();
     const enrollment = this.journal.financial;
     if (!scope || !enrollment) return null;
-    const verified = await this.readFinancialState();
+    const verified = await this.readFinancialState("repair");
     const book = verified.state.recovery;
     const { grant } = local;
     const order = verified.state.actions[grant.actionId];
@@ -1479,7 +1494,10 @@ class RedisOwnershipAuthority {
         operation = "capacity";
         next = appendRecovery(book, { kind: operation, actionId, at: verified.root.now, evidence: digest }, terms);
       }
-      if (next === book) return this.recoveryResult("observed", verified, scope, order);
+      if (next === book) {
+        if (verified.pendingAbortReleases?.includes(actionId)) return { kind: "ineligible", reason: "evidence" };
+        return this.recoveryResult("observed", verified, scope, order);
+      }
       const written = await this.writeRecovery(verified, next, operation, local.grant, deadline);
       if ("kind" in written) return written;
       if (preparedOnly && operation === "observe") {
@@ -1563,6 +1581,7 @@ class RedisOwnershipAuthority {
       const { order, terms, book, scope, verified } = current;
       const actionId = local.grant.actionId;
       const preparedOnly = !!order.settledBefore && !order.attempt;
+      if (verified.pendingAbortReleases?.length) return { kind: "ineligible", reason: "evidence" };
       if (preparedOnly) {
         const registration = this.journal.financialJournalScope;
         const view = book.orders[actionId];
@@ -1598,18 +1617,19 @@ class RedisOwnershipAuthority {
     if (this.mode !== "financialInspection" || !scope || !enrollment || !this.financial) return null;
     return this.writer.run<FinancialInventory | null>(async () => {
       await this.writer.verify();
-      const verified = await this.readFinancialState();
+      const verified = await this.readFinancialState("inspect");
       const { state, receipt } = verified;
       const book = state.recovery;
       if (receipt.rootDigest !== this.financial?.approval.rootDigest || !book) return null;
       await this.verifyRecoveryJournal(book);
-      this.applyProtectedPortfolio(scope, verified);
+      if (!verified.pendingAbortReleases?.length) this.applyProtectedPortfolio(scope, verified);
       const orders = Object.values(state.actions).flatMap(retained => {
         const order = scopedOrderEvidence(state, scope, retained);
         if (!order || order.recovery?.block) return [];
         const observed = book.events.flatMap(event => event.kind === "observe" &&
           event.actionId === order.intent.action.actionId && event.digest ? [event.digest] : []);
-        return [{ order, observed }];
+        const pendingAbortRelease = verified.pendingAbortReleases?.includes(order.intent.action.actionId);
+        return [{ order, observed, ...(pendingAbortRelease && { pendingAbortRelease: true as const }) }];
       });
       return freezeClaim({ ...receipt, generation: enrollment.reconciliationGeneration, orders });
     }, null, null, CONSUMPTION_WORK_MS);

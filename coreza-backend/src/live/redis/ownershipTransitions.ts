@@ -1171,7 +1171,8 @@ local function preparedAbortView(view)
     view.nativeOrderId == cjson.null and #view.remaining == 0 and #view.fills == 0
 end
 local function hasRecoveryCapacity(state, action)
-  local slots = {[action] = true}
+  local slots = {}
+  if not preparedAbortView(state.recovery.orders[action]) then slots[action] = true end
   for id, view in pairs(state.recovery.orders) do if not preparedAbortView(view) then slots[id] = true end end
   for id, item in pairs(state.actions) do if item.attempt ~= cjson.null then slots[id] = true end end
   local count = 0
@@ -1501,6 +1502,8 @@ end
 if op == 'grant' then
   local previousFence = old.grant ~= cjson.null and old.grant.fence or 0
   if not hasRecoveryCapacity(before, id) then return 'rejected' end
+  if order.settledBefore and order.attempt == cjson.null and
+      (order.unknown ~= cjson.null or before.blocks[order.accountKey] or #approved.observations ~= 1) then return 'rejected' end
   if width(event) ~= 2 or not same(event.grant, grant) or proof.priorRootDigest ~= ARGV[17] or
       grant.fence ~= previousFence + 1 or grant.fence > ${MAX_RECOVERY_GRANTS} or
       grant.openedAtMs ~= sample or grant.expiresAtMs ~= sample + ${RECOVERY_LEASE_MS} or
@@ -1566,6 +1569,11 @@ else
         not same(view.completion, beforeView.completion) or
         view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
         (beforeView.nativeOrderId ~= cjson.null and beforeView.nativeOrderId ~= view.nativeOrderId) then return false end
+    if order.settledBefore and order.attempt == cjson.null and
+        (before.blocks[order.accountKey] or event.observation.kind ~= 'terminal' or
+          event.observation.status ~= 'not_submitted' or event.observation.nativeOrderId ~= cjson.null or
+          event.observation.clientOrderId ~= order.intent.clientOrderId or event.observation.quantity ~= '0' or
+          event.observation.notional ~= '0' or event.observation.fee ~= '0') then return 'rejected' end
     if order.settledBefore and event.observation.kind == 'fill' then
       if event.positionRealized ~= 1 then return false end
     elseif event.positionRealized ~= nil then return false end

@@ -498,11 +498,14 @@ export async function openOrderedSourcePublisher(options: Options) {
       }
       pending = true;
       entryId = null;
-      const deadline = performance.now() + 10_000;
-      const timer = setTimeout(() => pause("uncertain"), 10_000);
+      // An already running isolated renewal can have a longer watchdog than
+      // the ordinary append. Bound the wait plus append separately; neither
+      // extends the old grant and the append still has its original 10 s limit.
+      const waiting = renewal;
+      let deadline = performance.now() + 10_000 + (financialTiming && waiting ? renewalMs : 0);
+      let timer = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
       try {
-        if (renewal) {
-          const waiting = renewal;
+        if (waiting) {
           await new Promise<void>(resolve => {
             const done = () => {
               lifetime.signal.removeEventListener("abort", done);
@@ -511,6 +514,12 @@ export async function openOrderedSourcePublisher(options: Options) {
             lifetime.signal.addEventListener("abort", done, { once: true });
             void waiting.then(done, done);
           });
+          if (financialTiming) {
+            if (stopped || performance.now() >= deadline) throw new Error("Ordered renewal wait expired");
+            deadline = Math.min(deadline, performance.now() + 10_000);
+            clearTimeout(timer);
+            timer = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
+          }
         }
         await verify();
         if (performance.now() >= deadline) throw new Error("Ordered append deadline elapsed");

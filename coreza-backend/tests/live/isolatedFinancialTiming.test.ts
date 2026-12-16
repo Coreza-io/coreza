@@ -1,3 +1,10 @@
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { enrollIsolatedOwnershipJournal, IsolatedOwnershipJournal } from "../../src/live/redis/isolatedOwnershipJournal";
+import { controlRecord, decodeControl, orderedScope } from "../../src/live/redis/orderedSourceRecovery";
+import { financialTimingEnrollment } from "./fixtures/isolatedFinancialTimingEnrollment";
 import {
   ORDERED_LEASE_MS, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS,
   ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
@@ -51,4 +58,39 @@ describe("isolated financial timing contract", () => {
     const remainingAfterFullEventAndAck = runway - PUBLISHER_TIMING.totalMs - OUTCOME_ACK_BUDGET_MS;
     expect(remainingAfterFullEventAndAck).toBeGreaterThan(ISOLATED_FINANCIAL_RENEWAL_MS);
   });
+});
+
+const linuxTest = process.platform === "linux" ? test : test.skip;
+linuxTest("the real journal binds the timing marker to exact financial enrollment and source control", async () => {
+  const { manifest, source } = financialTimingEnrollment();
+  const parent = await mkdtemp(join(await realpath(tmpdir()), "coreza-timing-test-"));
+  try {
+    await expect(enrollIsolatedOwnershipJournal(join(parent, "missing-financial"), { ...manifest, financial: undefined }))
+      .rejects.toThrow("Isolated financial timing requires approved terminal financial enrollment");
+    const directory = join(parent, "journal");
+    const digest = await enrollIsolatedOwnershipJournal(directory, manifest);
+    const journal = await IsolatedOwnershipJournal.open(directory, manifest, digest);
+    const scope = journal.lookup(source);
+    if (!scope || !orderedScope(scope)) throw new Error("Missing enrolled timing scope");
+    const base = controlRecord(scope, digest, randomUUID());
+    expect(base.timingProfile).toBe(ISOLATED_FINANCIAL_TIMING);
+    const granted = { ...base, revision: "3" as const, lifecycle: "publishing" as const,
+      producerFence: "1" as const, expiresAtMs: Date.now() + ISOLATED_FINANCIAL_LEASE_MS };
+    expect(decodeControl(JSON.stringify(granted), base)).toEqual(granted);
+    const { timingProfile, ...stripped } = granted;
+    expect(decodeControl(JSON.stringify(stripped), base)).toBeNull();
+    expect(decodeControl(JSON.stringify({ ...granted, maxAgeMs: 120_001 }), base)).toBeNull();
+    const ordinary = financialTimingEnrollment(false);
+    const ordinaryDir = join(parent, "ordinary");
+    const ordinaryDigest = await enrollIsolatedOwnershipJournal(ordinaryDir, ordinary.manifest);
+    const ordinaryJournal = await IsolatedOwnershipJournal.open(ordinaryDir, ordinary.manifest, ordinaryDigest);
+    const ordinaryScope = ordinaryJournal.lookup(ordinary.source);
+    if (!ordinaryScope || !orderedScope(ordinaryScope)) throw new Error("Missing ordinary scope");
+    const ordinaryBase = controlRecord(ordinaryScope, ordinaryDigest, randomUUID());
+    expect(ordinaryBase.timingProfile).toBeUndefined();
+    expect(orderedLeaseCeiling(ordinaryBase.timingProfile, ordinaryBase.maxAgeMs)).toBe(30_000);
+    expect(decodeControl(JSON.stringify({ ...ordinaryBase, timingProfile }), ordinaryBase)).toBeNull();
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
 });

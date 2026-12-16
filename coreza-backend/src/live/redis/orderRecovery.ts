@@ -456,12 +456,13 @@ export function isPreparedAbort(view: RecoveredOrder | undefined): boolean {
 
 /** An approved post-release contradiction fences the account even if the
  * recovery writer stops before recording the observation itself. */
-export function hasPreparedAbortDispute(book: RecoveryBook, accountKey: string): boolean {
+export function hasPreparedAbortDispute(book: RecoveryBook, accountKey: string, actionId?: string): boolean {
   const released = new Map<string, Sha256Digest>();
   for (const event of book.events) {
     if (event.kind === "complete" && event.receipt?.abortWitness) {
       released.set(event.actionId, event.receipt.terminal);
-    } else if (event.kind === "grant" && event.grant.accountKey === accountKey) {
+    } else if (event.kind === "grant" && event.grant.accountKey === accountKey &&
+        (actionId === undefined || event.grant.actionId === actionId)) {
       const terminal = released.get(event.grant.actionId);
       if (terminal && event.grant.proof?.approval.observations.some(digest => digest !== terminal)) return true;
     }

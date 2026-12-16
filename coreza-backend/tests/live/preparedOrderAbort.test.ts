@@ -12,6 +12,7 @@ import { approvedOrderAction, decodeFinancialState, financialAllocation, fitsSeq
 import { appendRecovery, EMPTY_RECOVERY_BOOK, isPreparedAbort, preparedAbortEvidence, preparedAbortOutcomeBinding, readRecoveryObservation,
   RECOVERY_LEASE_MS, recoveryApprovalDigest, recoveryCompletionReceipt, type RecoveryGrant } from "../../src/live/redis/orderRecovery";
 import { encodeRecord } from "../../src/live/redis/recordBytes";
+import { projectProtectedPortfolio } from "../../src/live/redis/protectedPortfolioProjection";
 import { decodeActivationBootstrap } from "../../src/live/redis/activationBootstrap";
 import { completeOutcome, outcomeBootstrapCheckpoint, outcomeGraphDigest, outcomeInput, encodeOutcomeState,
   encodeOutcomeLedger, readOutcomeLedger, type OutcomeRecord } from "../../src/live/redis/outcomeLedger";
@@ -95,6 +96,42 @@ describe("protected prepared-order abort", () => {
     expect(hasRecoveryCapacity(decoded, successor.intent.action.actionId)).toBe(true);
     expect(hasRecoveryCapacity(nextFinancialState(decoded, successor), orderDigest("second economic slot"))).toBe(true);
     expect(appendRecovery(completed, { kind: "complete", actionId, at: 12002, receipt }, terms)).toBe(completed);
+  });
+
+  test("protected portfolio retains the hold and blocks a disputed released abort from its grant onward", () => {
+    const { order, state, terms, actionId, grant, observed, enrollment, scope, observation } = preparedFixture();
+    const prepared = projectProtectedPortfolio(enrollment, scope, state);
+    expect(prepared).toMatchObject({ cash: "10000", position: null, realized: "0", fees: "0",
+      available: { base: "0", quote: "6000" }, ready: false, readinessReason: "reservation_pending",
+      orders: [{ actionId, status: "prepared", released: false, hold: order.intent.reservation.debits }] });
+    expect(projectProtectedPortfolio(enrollment, scope, { ...state, recovery: observed })).toMatchObject({
+      cash: "10000", available: { base: "0", quote: "6000" }, ready: false });
+    const receipt = recoveryCompletionReceipt(observed, actionId, 12002, order);
+    if (!receipt || observation.kind !== "terminal") throw new Error("Missing abort proof");
+    const completed = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt }, terms);
+    const released = { ...state, recovery: completed };
+    expect(projectProtectedPortfolio(enrollment, scope, released)).toMatchObject({
+      cash: "10000", position: null, realized: "0", fees: "0", available: { base: "0", quote: "10000" },
+      orders: [{ actionId, status: "not_submitted", released: true, hold: [] }] });
+    const late = readRecoveryObservation({ ...observation, status: "canceled", observedAtMs: grant.expiresAtMs });
+    const digest = orderDigest(encodeRecord(late));
+    if (!grant.proof) throw new Error("Missing recovery approval");
+    const approval = { ...grant.proof.approval, observations: [digest] };
+    const priorRootDigest = orderDigest("released financial root");
+    const dispute: RecoveryGrant = { ...grant, fence: 2, ownerId: randomUUID(), journalId: randomUUID(),
+      openedAtMs: grant.expiresAtMs, expiresAtMs: grant.expiresAtMs + RECOVERY_LEASE_MS,
+      approval: recoveryApprovalDigest(priorRootDigest, scope.root, order.accountKey, approval),
+      proof: { version: 1, priorRootDigest, approval } };
+    const disputed = appendRecovery(completed, { kind: "grant", grant: dispute }, terms);
+    expect(settledOrderPredecessors({ ...state, recovery: disputed }, order.accountKey)).toBeNull();
+    expect(projectProtectedPortfolio(enrollment, scope, { ...state, recovery: disputed })).toMatchObject({
+      cash: "10000", position: null, realized: "0", fees: "0", available: null,
+      ready: false, readinessReason: "account_blocked",
+      orders: [{ actionId, status: "blocked", released: true, hold: [] }] });
+    const recorded = appendRecovery(disputed, { kind: "observe", actionId,
+      at: dispute.openedAtMs + 1, observation: late, digest }, terms);
+    expect(recorded.orders[actionId]).toMatchObject({ released: true, remaining: [], completion: receipt,
+      block: { reason: "conflicting_order", evidence: digest }, fills: [] });
   });
 
   test("missing or altered witness, unknown attempt and non-zero economics cannot be prepared aborts", () => {

@@ -95,7 +95,8 @@ export function projectProtectedPortfolio(enrollment: FinancialEnrollment, scope
     ready: readinessReason === null, readinessReason, available, orders: orders.map(order => {
       const { actionId } = order.intent.action;
       const view = book.orders[actionId];
-      const blocked = !!view?.block || (accountBlock?.reason === "identity_conflict" && accountBlock.actionId === actionId);
+      const blocked = !!view?.block || hasPreparedAbortDispute(book, allocation.accountKey, actionId) ||
+        (accountBlock?.reason === "identity_conflict" && accountBlock.actionId === actionId);
       const status = blocked ? "blocked" : order.unknown ? "unknown" :
         isPreparedAbort(view) ? "not_submitted" : !order.attempt ? "prepared" : view?.lifecycle ?? "authorized";
       return { actionId, attemptId: order.attempt?.attemptId ?? null, clientOrderId: order.intent.clientOrderId,

@@ -1569,6 +1569,7 @@ else
     view.projection = beforeView.projection
     if not same(beforeView, view) then return false end
   elseif op == 'complete' then
+    if hasPreparedAbortDispute(old, order.accountKey) then return 'rejected' end
     local receipt, projection = event.receipt, beforeView.projection
     local preparedAbort = order.settledBefore and order.attempt == cjson.null
     if preparedAbort then

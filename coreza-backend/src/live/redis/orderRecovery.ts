@@ -316,6 +316,14 @@ function currentGrantEvents(book: RecoveryBook): readonly RecoveryEvent[] {
   return book.events.slice(index + 1);
 }
 
+/** Stable identity shared by the staged FULL and the independently durable
+ * reservation release. The complete receipt is separately witnessed; this
+ * link never authorizes dispatch or substitutes for that receipt. */
+export function preparedAbortOutcomeBinding(order: RetainedOrder, generation: string): Buffer | null {
+  if (!order.settledBefore || order.attempt || order.unknown) return null;
+  return encodeRecord(["coreza.live.prepared-abort-outcome.v1", generation, order]);
+}
+
 /** A retained prepared action has never crossed the durable authorization boundary.
  * This evidence is stable across independently approved recovery grants. The
  * journal must witness it AFTER durable terminal observation, BEFORE release.

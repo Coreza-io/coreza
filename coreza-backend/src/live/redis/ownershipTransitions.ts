@@ -1410,9 +1410,26 @@ if not lease or lease.id ~= ownerId or lease.fence ~= fence or state.revision ~=
     current.owner ~= ownerId or current.fence ~= fence or current.graph ~= graph or not current.financialNode or current.status ~= 'executing' then return 'conflict' end
 local financialNode = current.financialNode
 if current.completion ~= cjson.null then return 'conflict' end
-if op == 'closeNoEffect' then
+if op == 'closeNoEffect' or op == 'closePreparedAbort' then
   local financialState = cjson.decode(financialRow[3])
-  if not digest(id) or financialState.actions[id] then return 'conflict' end
+  if not digest(id) then return 'conflict' end
+  local retained = financialState.actions[id]
+  if op == 'closeNoEffect' then
+    if retained then return 'conflict' end
+  else
+    -- The exact financial CAS and pending event are checked above. A staged
+    -- FULL permanently closes this execution capability without authorizing
+    -- a send. The independent financial release remains separately gated.
+    if not retained or not retained.settledBefore or retained.attempt ~= cjson.null or
+        retained.unknown ~= cjson.null or financialState.blocks[retained.accountKey] or
+        retained.activationRoot ~= key or retained.entryId ~= entry or
+        retained.preparedAtMs < current.admittedAt or retained.preparedAtMs > sample or
+        retained.intent.action.actionId ~= id or retained.intent.action.eventId ~= eventId or
+        retained.intent.action.nodeId ~= financialNode or retained.intent.action.effectSlot ~= 0 or
+        #retained.intent.action.invocationPath ~= 0 then return 'conflict' end
+    local view = financialState.recovery.orders[id]
+    if view and (view.block ~= cjson.null or view.nativeOrderId ~= cjson.null or #view.fills ~= 0) then return 'conflict' end
+  end
   if #nextBytes < 1 or #nextBytes > quota or #revision > ${OUTCOME_STATE_LIMIT} then return false end
   local closedState, closedWire = cjson.decode(revision), cjson.decode(nextBytes)
   if closedState.revision ~= increment(state.revision) then return 'conflict' end
@@ -1423,6 +1440,11 @@ if op == 'closeNoEffect' then
       closed.completion.noEffect.actionId ~= id or closed.completion.noEffect.nodeId ~= financialNode or
       closed.completion.noEffect.financialRevision ~= financialRow[4] or closed.completion.failed ~= true or
       closed.completion.effect then return 'conflict' end
+  local evidence = closed.completion.noEffect
+  if op == 'closePreparedAbort' then
+    if evidence.reason ~= 'prepared_aborted' or not digest(evidence.preparedAbort) or
+        evidence.fingerprint ~= retained.intent.fingerprint then return 'conflict' end
+  elseif evidence.preparedAbort ~= nil or evidence.reason == 'prepared_aborted' then return 'conflict' end
   closed.completion = cjson.null
   if not same(state, closedState) or not same(wire, closedWire) then return 'conflict' end
   local final = clock()

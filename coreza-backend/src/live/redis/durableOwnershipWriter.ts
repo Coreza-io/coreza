@@ -794,12 +794,12 @@ class DurableOwnershipWriter {
   }
 
   private financialArguments(root: FinancialRoot, prior: FinancialSnapshot, proof: FinancialProof | undefined,
-    margin: number, state?: Buffer, change?: FinancialChange, deadline = Infinity, closure?: Readonly<{ state: Buffer; ledger: Buffer; actionId: string }>) {
+    margin: number, state?: Buffer, change?: FinancialChange, deadline = Infinity, closure?: Readonly<{ state: Buffer; ledger: Buffer; actionId: string; preparedAbort?: true }>) {
     const sample = proof?.prior ?? prior;
     const financialFields = prior.fields?.slice(2) ?? ["", "", "", ""];
     const prefix: Arg[] = [proof?.quota ?? 0, root.quota, root.anchor, sample.now];
     const operation = change?.operation ?? (state ? "initialize" : "check");
-    const candidate = closure ? ["closeNoEffect", closure.ledger, closure.state, closure.actionId, ""] :
+    const candidate = closure ? [closure.preparedAbort ? "closePreparedAbort" : "closeNoEffect", closure.ledger, closure.state, closure.actionId, ""] :
       [operation, state ?? "", change?.state.revision ?? (state ? "1" : ""), change?.actionId ?? "", change?.accountKey ?? ""];
     if (proof?.kind === "outcome") {
       const [activation, stream, control, projection] = proof.keys;
@@ -845,7 +845,7 @@ class DurableOwnershipWriter {
   }
 
   async closeOutcomeWithoutOrder(root: FinancialRoot, expected: FinancialSnapshot, proof: OutcomeFinancialProof,
-    closure: Readonly<{ state: Buffer; ledger: Buffer; actionId: string }>, deadline: number): Promise<MutationReply> {
+    closure: Readonly<{ state: Buffer; ledger: Buffer; actionId: string; preparedAbort?: true }>, deadline: number): Promise<MutationReply> {
     if (!expected.fields) throw new OwnershipUncertain("snapshot");
     const margin = FSYNC_MS + CLOCK_TOLERANCE_MS;
     const { keys, args, script, sample } = this.financialArguments(root, expected, proof, margin, undefined, undefined, deadline, closure);

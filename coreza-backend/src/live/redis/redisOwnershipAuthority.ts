@@ -44,7 +44,7 @@ import {
   type FinancialState, type OrderEvidence, type RetainedOrder,
 } from "./orderIntentState";
 import { appendRecovery, MAX_RECOVERY_GRANTS, preflightRecoveryGrant, readRecoveryApproval, readRecoveryObservation,
-  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, preparedAbortEvidence, isPreparedAbort, recoveryOpenPosition, recoveryProjectionHead, RecoveryWaiting,
+  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, preparedAbortEvidence, preparedAbortOutcomeBinding, isPreparedAbort, recoveryOpenPosition, recoveryProjectionHead, RecoveryWaiting,
   type RecoveryApproval, type RecoveryBook, type RecoveryGrant } from "./orderRecovery";
 import { PortfolioManager, type ProtectedPortfolioSettlement, type ProtectedPortfolioView } from "../../simulation/PortfolioManager";
 import {
@@ -877,7 +877,13 @@ class RedisOwnershipAuthority {
         for (const [index, delivery] of ledger.deliveries.entries()) {
           if (delivery.kind !== "committed") continue;
           const completion = ledger.records[index].completion;
-          if (completion?.noEffect) continue; // Uses the exact independently witnessed FULL.
+          if (completion?.noEffect) {
+            // A prepared abort is not an ordinary no-intent failure. Its
+            // stable link is published only after independent durable release.
+            if (!await this.preparedAbortClosureReleased(completion.noEffect))
+              throw new OwnershipUncertain("journal");
+            continue; // Uses the exact independently witnessed FULL.
+          }
           const effect = completion?.effect;
           if (!effect) throw new OwnershipUncertain("journal");
           const digest = sha256(outcomeAttemptEvidence(delivery.claim, effect,
@@ -1248,7 +1254,12 @@ class RedisOwnershipAuthority {
       const digest = sha256(releaseEvidence);
       if (release.kind !== "fresh" && release.attempt.bootstrapSha256 !== digest)
         throw new OwnershipUncertain("journal");
-      if (release.kind !== "known") {
+      const binding = preparedAbortOutcomeBinding(order, generation);
+      if (!binding) throw new OwnershipUncertain("journal");
+      const link = await this.journal.status(registration, `financial_abort_link_${actionId}`, true);
+      if (link.kind !== "fresh" && link.attempt.bootstrapSha256 !== sha256(binding))
+        throw new OwnershipUncertain("journal");
+      if (release.kind !== "known" || link.kind !== "known") {
         // Only an explicitly approved inspection or a recovery session for
         // this exact action may see staged evidence. Never admit/authorize
         // or project spendable balances from this state.
@@ -1426,6 +1437,9 @@ class RedisOwnershipAuthority {
           throw new OwnershipUncertain("journal");
         const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", grant.generation, grant.actionId, view.completion]);
         await this.journal.confirmPreparedAbort(registration, `financial_abort_release_${grant.actionId}`, releaseEvidence);
+        const binding = preparedAbortOutcomeBinding(order, grant.generation);
+        if (!binding || performance.now() >= deadline) throw new OwnershipUncertain("journal");
+        await this.journal.confirmPreparedAbort(registration, `financial_abort_link_${grant.actionId}`, binding);
       }
     }
     await this.verifyPreparedAbortWitnesses(confirmed.state);
@@ -2872,6 +2886,20 @@ class RedisOwnershipAuthority {
       ...(delivery.outcome.actionIds.length && { actionIds: delivery.outcome.actionIds }) });
   }
 
+  /** ACK/reporting principals cannot read the financial root. They instead
+   * check this immutable release link, plus the exact existing FULL witness.
+   * Missing evidence is a deferral, not a reason to block or replay the row.
+   */
+  private async preparedAbortClosureReleased(evidence: FinancialNoEffect): Promise<boolean> {
+    if (evidence.reason !== "prepared_aborted") return evidence.preparedAbort === undefined;
+    const registration = this.journal.financialJournalScope;
+    if (!registration || !evidence.preparedAbort) throw new OwnershipUncertain("journal");
+    const link = await this.journal.status(registration, `financial_abort_link_${evidence.actionId}`, true);
+    if (link.kind === "fresh") return false;
+    if (link.attempt.bootstrapSha256 !== evidence.preparedAbort) throw new OwnershipUncertain("journal");
+    return link.kind === "known";
+  }
+
   /** Requires an exact committed root or staged no-effect closure confirmed on its writing socket. */
   private async confirmOutcomeWitness(scope: RegisteredScope, ordinal: number, delivery: Extract<DeliveryRecord, { kind: "committed" }>) {
     const slot = `outcome_${ordinal}` as const;
@@ -3247,12 +3275,23 @@ class RedisOwnershipAuthority {
           const current = await this.currentEffect(effect);
           const closedRevision = incrementOwnershipCounter(revision) as ActivationRevision | null;
           const { decisionRootDigest, ...disposition } = decision;
-          if (current?.kind !== "outcome" || !closedRevision || financial.state.actions[disposition.actionId] ||
+          if (current?.kind !== "outcome" || !closedRevision ||
               (decisionRootDigest && decisionRootDigest !== financial.receipt.rootDigest)) return null;
+          const retained = financial.state.actions[disposition.actionId];
+          const prepared = disposition.reason === "prepared_aborted";
+          let preparedAbort: Sha256Digest | undefined;
+          if (prepared) {
+            const generation = this.journal.financial?.reconciliationGeneration;
+            const binding = retained && generation && preparedAbortOutcomeBinding(retained, generation);
+            if (!retained || !binding || retained.activationRoot !== scope.root || retained.entryId !== row.id ||
+                retained.intent.action.eventId !== claim.identity.eventId || retained.intent.action.nodeId !== disposition.nodeId ||
+                retained.intent.fingerprint !== disposition.fingerprint || financial.state.blocks[retained.accountKey]) return null;
+            preparedAbort = orderDigest(binding);
+          } else if (retained) return null;
           // The local callback has finished. An earlier remote mutation can still win the Redis CAS.
           this.clearOrderEffects(scope.root);
-          const evidence = { ...disposition, financialRevision: financial.receipt.financialRevision,
-            financialRootDigest: financial.receipt.rootDigest };
+          const evidence: FinancialNoEffect = { ...disposition, financialRevision: financial.receipt.financialRevision,
+            financialRootDigest: financial.receipt.rootDigest, ...(preparedAbort && { preparedAbort }) };
           const completed = completeOutcome(claim, ordinal, completedAt, result.result, result.graph,
             result.variableRevision, result.sections, undefined, evidence);
           if (!completed) return null;
@@ -3261,7 +3300,7 @@ class RedisOwnershipAuthority {
             checkpoint: completed.checkpoint.state, full: completed.payload, failed: true, noEffect: evidence } };
           const written = await this.writer.closeOutcomeWithoutOrder(financialRoot, financial.root, current,
             { state: encodeOutcomeState(stagedState), ledger: encodeOutcomeLedger([...ledger.records, stagedRecord], ledger.prefix),
-              actionId: decision.actionId }, deadline);
+              actionId: decision.actionId, ...(prepared && { preparedAbort: true as const }) }, deadline);
           if (typeof written === "string") return null;
           await this.confirmOutcomeWitness(scope, ordinal, { kind: "committed", claim, outcome: completed.outcome, receipt: null });
           return { written, stagedState, evidence };
@@ -3270,6 +3309,9 @@ class RedisOwnershipAuthority {
         prior = staged.written;
         outcomeState = staged.stagedState;
         noEffect = staged.evidence;
+        // The failed FULL is durable and dispatch is fenced. Do not expose
+        // a committed result/ACK while the independent abort release is pending.
+        if (!await this.preparedAbortClosureReleased(noEffect)) throw new OwnershipUncertain("journal");
       }
       if (decision && !noEffect) throw new OwnershipUncertain("revalidation");
       const complete = workflow ? result && completeOutcome(claim, ordinal, completedAt, result.result, result.graph,
@@ -3383,6 +3425,13 @@ class RedisOwnershipAuthority {
       const authorized = await this.authorizeOrderDispatch(handle, slot, resolved.request,
         financialStageDeadline(deadline, timing.authorizeMs, timing.consumeMs));
       const receipt = this.dispatch?.receipt;
+      if (authorized.kind === "rejected" || authorized.kind === "ineligible") {
+        // Only definitive non-dispatch results reach the failed FULL stage.
+        // The joint CAS independently checks the exact retained prepared
+        // action and absence of authorization; an uncertain write never
+        // becomes a definitive abort based on this local result.
+        return rejectOrder("prepared_aborted", resolved.fingerprint);
+      }
       if (authorized.kind !== "dispatch" || !receipt) throw new OwnershipUncertain("revalidation");
       const consumed = await this.consumeDispatchPermit(authorized.permit, financialStageDeadline(deadline, timing.consumeMs));
       const { actionId, fingerprint } = authorized.permit.attempt;
@@ -3552,6 +3601,7 @@ class RedisOwnershipAuthority {
         disposed: outcomeDisposed(ledger).map(item => Buffer.from(item.raw, "base64")),
       };
       if (!drain && delivery.kind === "executing" && last.completion?.noEffect) {
+        if (!await this.preparedAbortClosureReleased(last.completion.noEffect)) return rejected();
         const revision = incrementOwnershipCounter(ledger.state.revision) as ActivationRevision | null;
         if (!revision) return rejected();
         const records = [...priorRecords, { ...last, status: "committed" as const }];

@@ -332,7 +332,8 @@ function readFinancialEffect(claim: EventClaim, nodeId: string, effect: unknown,
 }
 
 function readFinancialNoEffect(claim: EventClaim, nodeId: string, evidence: unknown, result: unknown): FinancialNoEffect | null {
-  if (!hasExactFields(evidence, ["nodeId", "actionId", "reason", "fingerprint", "financialRevision", "financialRootDigest"]) ||
+  const fields = ["nodeId", "actionId", "reason", "fingerprint", "financialRevision", "financialRootDigest"] as const;
+  if ((!hasExactFields(evidence, fields) && !hasExactFields(evidence, [...fields, "preparedAbort"])) ||
       evidence.nodeId !== nodeId || !digest(evidence.actionId) || !counter(evidence.financialRevision) ||
       !digest(evidence.financialRootDigest) || (evidence.fingerprint !== null && !digest(evidence.fingerprint)) ||
       typeof evidence.reason !== "string" || !Object.prototype.hasOwnProperty.call(FINANCIAL_REJECTIONS, evidence.reason) ||
@@ -343,10 +344,13 @@ function readFinancialNoEffect(claim: EventClaim, nodeId: string, evidence: unkn
   const { actionId } = deriveOrderAction(claim.identity.eventId, { nodeId, invocationPath: [], effectSlot: 0 });
   const node = (result.nodeResults as Record<string, unknown>)[nodeId];
   const reason = evidence.reason as FinancialNoEffect["reason"];
+  const preparedAbort = "preparedAbort" in evidence ? evidence.preparedAbort : undefined;
+  if (reason === "prepared_aborted" ? !digest(preparedAbort) : preparedAbort !== undefined) return null;
   if (String(actionId) !== String(evidence.actionId) || !isNodeResult(node) || node.status !== "error" || node.data !== null ||
       node.error !== FINANCIAL_REJECTIONS[reason] || (reason === "invalid_request") !== (evidence.fingerprint === null)) return null;
   return { nodeId, actionId, reason, fingerprint: evidence.fingerprint,
-    financialRevision: evidence.financialRevision, financialRootDigest: evidence.financialRootDigest };
+    financialRevision: evidence.financialRevision, financialRootDigest: evidence.financialRootDigest,
+    ...(digest(preparedAbort) && { preparedAbort }) };
 }
 
 export function completeOutcome(claim: EventClaim, count: number, completedAt: number,

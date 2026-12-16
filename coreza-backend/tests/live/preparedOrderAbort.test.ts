@@ -113,7 +113,7 @@ describe("protected prepared-order abort", () => {
     expect(projectProtectedPortfolio(enrollment, scope, released)).toMatchObject({
       cash: "10000", position: null, realized: "0", fees: "0", available: { base: "0", quote: "10000" },
       orders: [{ actionId, status: "not_submitted", released: true, hold: [] }] });
-    const late = readRecoveryObservation({ ...observation, status: "canceled", observedAtMs: grant.expiresAtMs });
+    const late = readRecoveryObservation({ ...observation, status: "cancelled", observedAtMs: grant.expiresAtMs });
     const digest = orderDigest(encodeRecord(late));
     if (!grant.proof) throw new Error("Missing recovery approval");
     const approval = { ...grant.proof.approval, observations: [digest] };

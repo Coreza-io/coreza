@@ -24,7 +24,7 @@ import type { SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, RunnerApproval, OutcomeDrainAck } from "../live/redis/redisOwnershipAuthority";
 
 import { financialAllocation, type OrderEvidence } from "../live/redis/orderIntentState";
-import { contradictsPreparedAbort, isPreparedAbortObservation, MAX_RECOVERY_EVENTS, readRecoveryObservation } from "../live/redis/orderRecovery";
+import { MAX_RECOVERY_EVENTS, readRecoveryObservation } from "../live/redis/orderRecovery";
 import { PortfolioManager } from "../simulation/PortfolioManager";
 import { orderDigest } from "../live/orderIdentity";
 import { durableFillId } from "../live/fillIdentity";
@@ -279,7 +279,7 @@ export class RunSyncService {
   private async syncNextProtectedScope(root: string, options: IsolatedOwnershipOptions, signal: AbortSignal,
     retention: IsolatedOwnershipOptions | undefined, lifecycle: ProtectedLifecycleOptions | undefined,
     historyFirst: boolean): Promise<void> {
-    const { openIsolatedRedisOwnershipAuthority, matchesOutcomeStop, deferInspectedPortfolioDispute } = await import("../live/redis/redisOwnershipAuthority");
+    const { openIsolatedRedisOwnershipAuthority, matchesOutcomeStop } = await import("../live/redis/redisOwnershipAuthority");
     signal.throwIfAborted();
     const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
     signal.throwIfAborted();
@@ -386,21 +386,13 @@ export class RunSyncService {
               const observation = readRecoveryObservation(value);
               return [orderDigest(encodeRecord(observation)), observation] as const;
             }));
-            if (preparedOnly && order.recovery?.released && !pendingAbortRelease) {
-              // Approved recovery records a late contradiction without changing the
-              // historical zero-effect release or applying an economic fill.
-              const contradiction = [...pending].find(([, observation]) => contradictsPreparedAbort(order, observation));
-              pending.clear();
-              if (contradiction && !observed.includes(contradiction[0])) {
-                deferInspectedPortfolioDispute(inventory, order.intent.action.actionId, contradiction[1]);
-                pending.set(...contradiction);
-                logger.warn("Protected prepared abort has contradictory recovery evidence");
-              }
-            } else if (preparedOnly && (pending.size !== 1 ||
-                [...pending.values()].some(observation => !isPreparedAbortObservation(order, observation)))) {
-              // Before release, a contradictory sample prevents zero-effect completion.
-              pending.clear();
-            }
+            // Never discard contradictory evidence and then release on the
+            // remaining subset. Prepared abort accepts one exact terminal only.
+            if (preparedOnly && ((order.recovery?.released && !pendingAbortRelease) || pending.size !== 1 ||
+                [...pending.values()].some(observation => observation.kind !== "terminal" ||
+                  observation.status !== "not_submitted" || observation.nativeOrderId !== null ||
+                  observation.clientOrderId !== order.intent.clientOrderId || observation.quantity !== "0" ||
+                  observation.notional !== "0" || observation.fee !== "0"))) pending.clear();
             // A grant that can complete the order must evaluate its terminal evidence again.
             for (const [digest, observation] of pending) {
               if (!pendingAbortRelease && (order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) pending.delete(digest);
@@ -412,8 +404,7 @@ export class RunSyncService {
               this.financialPasses.add(key);
               await withAuthority(financial.recovery, "financialRecovery", "reconcileFinancial", reportingApproval,
                 async (authority, recoverySignal) => {
-                  const lateObservation = preparedOnly && order.recovery?.released && !pendingAbortRelease ? observations[0] : undefined;
-                  const grant = await authority.beginFinancialRecovery(lateObservation);
+                  const grant = await authority.beginFinancialRecovery();
                   if (grant.kind !== "granted") {
                     if (grant.kind === "ineligible") logger.info({ reason: grant.reason }, "Protected financial recovery ineligible");
                     return;

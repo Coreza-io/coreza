@@ -1167,24 +1167,8 @@ local function usedBytes(stateLength, revisionLength, timeLength)
 end
 local function preparedAbortView(view)
   return view and view.released and view.completion and digest(view.completion.abortWitness) and
-    view.terminal ~= cjson.null and view.terminal.status == 'not_submitted' and
+    view.terminal ~= cjson.null and view.terminal.status == 'not_submitted' and view.block == cjson.null and
     view.nativeOrderId == cjson.null and #view.remaining == 0 and #view.fills == 0
-end
-local function hasPreparedAbortDispute(book, account)
-  local released = {}
-  for _, event in ipairs(book.events) do
-    if event.kind == 'complete' and event.receipt and event.receipt.abortWitness then
-      released[event.actionId] = event.receipt.terminal
-    elseif event.kind == 'grant' and event.grant.accountKey == account and event.grant.proof then
-      local terminal = released[event.grant.actionId]
-      if terminal then
-        for _, observation in ipairs(event.grant.proof.approval.observations) do
-          if observation ~= terminal then return true end
-        end
-      end
-    end
-  end
-  return false
 end
 local function hasRecoveryCapacity(state, action)
   local slots = {}
@@ -1260,14 +1244,13 @@ if op ~= 'check' and not initializing then
     if financialNode then
       local link = order.settledBefore
       if type(link) ~= 'table' or #link >= ${MAX_SETTLED_ORDERS} or count(link) ~= #link or
-          not hasRecoveryCapacity(before, id) or hasPreparedAbortDispute(before.recovery, account) or
-          before.recovery.orders[id] then return 'rejected' end
+          not hasRecoveryCapacity(before, id) or before.recovery.orders[id] then return 'rejected' end
       local predecessors = 0
       for otherId, retained in pairs(before.actions) do
         if otherId ~= id and retained.accountKey == account then
           local view = before.recovery.orders[otherId]
           if retained.intent.clientOrderId == order.intent.clientOrderId then return 'rejected' end
-          if not (retained.attempt == cjson.null and preparedAbortView(view) and view.block == cjson.null) then
+          if not (retained.attempt == cjson.null and preparedAbortView(view)) then
             local predecessor = retained.settledBefore and link[#retained.settledBefore+1]
             if retained.attempt == cjson.null or not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
                 not view or not view.released or view.terminal == cjson.null or view.block ~= cjson.null or
@@ -1569,7 +1552,6 @@ else
     view.projection = beforeView.projection
     if not same(beforeView, view) then return false end
   elseif op == 'complete' then
-    if hasPreparedAbortDispute(old, order.accountKey) then return 'rejected' end
     local receipt, projection = event.receipt, beforeView.projection
     local preparedAbort = order.settledBefore and order.attempt == cjson.null
     if preparedAbort then
@@ -1610,16 +1592,11 @@ else
         not same(view.completion, beforeView.completion) or
         view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
         (beforeView.nativeOrderId ~= cjson.null and beforeView.nativeOrderId ~= view.nativeOrderId) then return false end
-    if order.settledBefore and order.attempt == cjson.null then
-      local observation = event.observation
-      local zeroEffect = observation.kind == 'terminal' and observation.status == 'not_submitted' and
-        observation.nativeOrderId == cjson.null and observation.quantity == '0' and
-        observation.notional == '0' and observation.fee == '0'
-      if before.blocks[order.accountKey] or observation.clientOrderId ~= order.intent.clientOrderId then return 'rejected' end
-      if not zeroEffect and (not preparedAbortView(beforeView) or view.block == cjson.null or
-          view.block.evidence ~= event.digest or
-          view.block.reason ~= (observation.kind == 'fill' and 'conflicting_fill' or 'conflicting_order')) then return 'rejected' end
-    end
+    if order.settledBefore and order.attempt == cjson.null and
+        (before.blocks[order.accountKey] or event.observation.kind ~= 'terminal' or
+          event.observation.status ~= 'not_submitted' or event.observation.nativeOrderId ~= cjson.null or
+          event.observation.clientOrderId ~= order.intent.clientOrderId or event.observation.quantity ~= '0' or
+          event.observation.notional ~= '0' or event.observation.fee ~= '0') then return 'rejected' end
     if order.settledBefore and event.observation.kind == 'fill' then
       if event.positionRealized ~= 1 then return false end
     elseif event.positionRealized ~= nil then return false end

@@ -106,8 +106,8 @@ describe("protected prepared-order abort", () => {
     expect(appendRecovery(completed, { kind: "complete", actionId, at: 12002, receipt }, terms)).toBe(completed);
   });
 
-  test("protected portfolio retains the hold and blocks a disputed released abort from its grant onward", () => {
-    const { order, state, terms, actionId, grant, observed, enrollment, scope, observation } = preparedFixture();
+  test("protected portfolio retains the hold and restores availability after confirmed zero-effect release", () => {
+    const { order, state, terms, actionId, observed, enrollment, scope } = preparedFixture();
     const prepared = projectProtectedPortfolio(enrollment, scope, state);
     expect(prepared).toMatchObject({ cash: "10000", position: null, realized: "0", fees: "0",
       available: { base: "0", quote: "6000" }, ready: false, readinessReason: "reservation_pending",
@@ -115,31 +115,13 @@ describe("protected prepared-order abort", () => {
     expect(projectProtectedPortfolio(enrollment, scope, { ...state, recovery: observed })).toMatchObject({
       cash: "10000", available: { base: "0", quote: "6000" }, ready: false });
     const receipt = recoveryCompletionReceipt(observed, actionId, 12002, order);
-    if (!receipt || observation.kind !== "terminal") throw new Error("Missing abort proof");
+    if (!receipt) throw new Error("Missing abort proof");
     const completed = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt }, terms);
     const released = { ...state, recovery: completed };
     expect(projectProtectedPortfolio(enrollment, scope, released)).toMatchObject({
       cash: "10000", position: null, realized: "0", fees: "0", available: { base: "0", quote: "10000" },
       orders: [{ actionId, status: "not_submitted", released: true, hold: [] }] });
-    const late = readRecoveryObservation({ ...observation, status: "cancelled", observedAtMs: grant.expiresAtMs });
-    const digest = orderDigest(encodeRecord(late));
-    if (!grant.proof) throw new Error("Missing recovery approval");
-    const approval = { ...grant.proof.approval, observations: [digest] };
-    const priorRootDigest = orderDigest("released financial root");
-    const dispute: RecoveryGrant = { ...grant, fence: 2, ownerId: randomUUID(), journalId: randomUUID(),
-      openedAtMs: grant.expiresAtMs, expiresAtMs: grant.expiresAtMs + RECOVERY_LEASE_MS,
-      approval: recoveryApprovalDigest(priorRootDigest, scope.root, order.accountKey, approval),
-      proof: { version: 1, priorRootDigest, approval } };
-    const disputed = appendRecovery(completed, { kind: "grant", grant: dispute }, terms);
-    expect(settledOrderPredecessors({ ...state, recovery: disputed }, order.accountKey)).toBeNull();
-    expect(projectProtectedPortfolio(enrollment, scope, { ...state, recovery: disputed })).toMatchObject({
-      cash: "10000", position: null, realized: "0", fees: "0", available: null,
-      ready: false, readinessReason: "account_blocked",
-      orders: [{ actionId, status: "blocked", released: true, hold: [] }] });
-    const recorded = appendRecovery(disputed, { kind: "observe", actionId,
-      at: dispute.openedAtMs + 1, observation: late, digest }, terms);
-    expect(recorded.orders[actionId]).toMatchObject({ released: true, remaining: [], completion: receipt,
-      block: { reason: "conflicting_order", evidence: digest }, fills: [] });
+    expect(settledOrderPredecessors(released, order.accountKey)).toEqual([]);
   });
 
   test("mixed market evidence remains unavailable when a released abort is outside the selected market", () => {
@@ -162,8 +144,8 @@ describe("protected prepared-order abort", () => {
     expect(projectProtectedPortfolio(enrollment, scope, decoded)).toBeNull();
   });
 
-  test("a verified revision advances current eligibility and a local dispute fences a recreated portfolio", () => {
-    const { order, state, enrollment, scope, actionId } = preparedFixture();
+  test("a verified revision advances current eligibility and a recreated portfolio rejects stale snapshots", () => {
+    const { order, state, enrollment, scope } = preparedFixture();
     const economics = projectProtectedPortfolio(enrollment, scope, state);
     if (!economics) throw new Error("Missing prepared projection");
     const source = scope.evidence.source;
@@ -191,16 +173,13 @@ describe("protected prepared-order abort", () => {
       expect(manager.applyProtectedSettlement(original, manager.protectedReadValidity())).toBeNull();
 
       const unrelatedValidity = other.validity;
-      const beforeDispute = manager.protectedReadValidity();
-      account.defer(actionId);
-      expect(other.validity).toBe(unrelatedValidity);
-      expect(PortfolioManager.isVerifiedProtectedView(originalView)).toBe(false);
-      continuity.observe(next, { ...state, revision: "3" });
-      const latest = { ...original, revision: next.financialRevision, digest: next.rootDigest };
-      expect(manager.applyProtectedSettlement(latest, beforeDispute)).toBeNull();
       PortfolioManager.removeInstance(tenantId, activationId);
+      expect(PortfolioManager.isVerifiedProtectedView(originalView)).toBe(false);
       const replacement = PortfolioManager.protectedInstance(identity, enrolled().account(identity.accountKey)!)!;
-      expect(replacement.applyProtectedSettlement(latest, replacement.protectedReadValidity())).toBeNull();
+      expect(replacement.applyProtectedSettlement(original, replacement.protectedReadValidity())).toBeNull();
+      const latest = { ...original, revision: next.financialRevision, digest: next.rootDigest };
+      expect(replacement.applyProtectedSettlement(latest, replacement.protectedReadValidity())).not.toBeNull();
+      expect(other.validity).toBe(unrelatedValidity);
     } finally {
       PortfolioManager.removeInstance(tenantId, activationId);
     }
@@ -307,7 +286,7 @@ describe("protected prepared-order abort", () => {
       expect(account.validity).toBe(restoredValidity);
       continuity.inspectSafety({ financialRevision: "6", rootDigest: orderDigest("ordinary successor") }, { ...released, revision: "6" });
       expect(account.validity).toBe(restoredValidity);
-      const rebound = [first, second].map(({ portfolio, settlement, event }, index) => {
+      [first, second].forEach(({ portfolio, settlement, event }, index) => {
         const economics = projectProtectedPortfolio(enrollment, scopes[index], decoded)!;
         const latest = { ...settlement, ...economics, revision: next.financialRevision, digest: next.rootDigest };
         const view = portfolio.applyProtectedSettlement(latest, portfolio.protectedReadValidity());
@@ -315,10 +294,7 @@ describe("protected prepared-order abort", () => {
         const reader = bindProtectedPortfolioRead(view, latest, claim, boundary);
         if (!view || !reader) throw new Error("Missing reverified event read");
         expect(readProtectedPortfolioEvent(reader, claim)).toBe(view);
-        return { reader, claim };
       });
-      account.defer(actionId);
-      for (const { reader, claim } of rebound) expect(readProtectedPortfolioEvent(reader, claim)).toBeNull();
       expect(readProtectedPortfolioEvent(independent.reader, independent.event)).toBe(independent.view);
     } finally {
       for (const { evidence: { source } } of scopes) {
@@ -343,26 +319,19 @@ describe("protected prepared-order abort", () => {
     expect(enroll().account(order.accountKey)!.isCurrent(next.financialRevision, next.rootDigest)).toBe(false);
   });
 
-  test("decoded order blocks and late grants revoke a shared account without revoking other allocations", () => {
-    const { order, state, terms, actionId, grant, observed, enrollment, scope, observation } = preparedFixture();
+  test("decoded ordinary order blocks revoke a shared account without revoking other allocations", () => {
+    const { order, state, terms, actionId, grant, observed, enrollment, scope } = preparedFixture();
     const complete = recoveryCompletionReceipt(observed, actionId, 12002, order);
-    if (!complete || !grant.proof || observation.kind !== "terminal") throw new Error("Missing abort fixture");
+    if (!complete) throw new Error("Missing abort fixture");
     const released = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt: complete }, terms);
-    const late = readRecoveryObservation({ ...observation, status: "cancelled", observedAtMs: grant.expiresAtMs });
-    const approval = { ...grant.proof.approval, observations: [orderDigest(encodeRecord(late))] };
     const priorRootDigest = orderDigest("original release");
-    const dispute: RecoveryGrant = { ...grant, fence: 2, ownerId: randomUUID(), journalId: randomUUID(),
-      openedAtMs: grant.expiresAtMs, expiresAtMs: grant.expiresAtMs + RECOVERY_LEASE_MS,
-      approval: recoveryApprovalDigest(priorRootDigest, scope.root, order.accountKey, approval),
-      proof: { version: 1, priorRootDigest, approval } };
     const digest = orderDigest("identity conflict");
     const unrelated = orderDigest("unrelated");
     const releaseState = { ...state, recovery: released, revision: "5" };
     const conflictState = nextFinancialState(releaseState, order, {
       actionId: order.intent.action.actionId, evidence: digest, reason: "identity_conflict", recordedAtMs: 12002,
     });
-    const disputed = { ...releaseState, revision: "6", recovery: appendRecovery(released, { kind: "grant", grant: dispute }, terms) };
-    for (const sample of [conflictState, disputed]) {
+    for (const sample of [conflictState]) {
       const continuity = ProtectedPortfolioContinuity.forEnrollment(orderDigest(randomUUID()), enrollment.reconciliationGeneration,
         [order.accountKey, unrelated])!;
       const account = continuity.account(order.accountKey)!;
@@ -397,12 +366,12 @@ describe("protected prepared-order abort", () => {
         expect(reserve(0, ["other", "account"])).toBe(tracked[0]);
         expect(reserve(0, ["account"])).toBeUndefined();
         expect(reserve(0, ["account", "other", "extra"])).toBeUndefined();
-        tracked[0].account("account")!.defer("disputed action");
+        tracked[0].markConflict();
         tracked[3].markConflict();
         expired.add(tracked[0]);
         expired.add(tracked[3]);
         expect(reserve(MAX_SCOPES)).toBeUndefined();
-        expect(reserve(0)?.account("account")?.hasPendingDispute).toBe(true);
+        expect(reserve(0)).toBe(tracked[0]);
         expect(reserve(3)).toBe(tracked[3]);
         expired.add(tracked[1]);
         expect(reserve(MAX_SCOPES)).toBeDefined();

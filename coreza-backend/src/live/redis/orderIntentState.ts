@@ -13,7 +13,7 @@ import {
 import { sameSourceBinding } from "../protectedDelivery";
 import { incrementOwnershipCounter } from "./activationState";
 import { decodeRecord, encodeRecord } from "./recordBytes";
-import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, preparedAbortEvidence, isPreparedAbort, hasPreparedAbortDispute, type RecoveredOrder, type RecoveryBook,
+import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, preparedAbortEvidence, isPreparedAbort, type RecoveredOrder, type RecoveryBook,
   type RecoveryTerms } from "./orderRecovery";
 
 // One domain per independently approved standalone target/DB, even across journals and epochs.
@@ -254,7 +254,6 @@ export function hasRecoveryCapacity(state: FinancialState, actionId?: string): b
 
 /** A historical attempt stops blocking only after its exact independent release receipt. */
 export function settledOrderPredecessors(state: FinancialState, accountKey: string, except?: ActionId): SettledPredecessor[] | null {
-  if (state.recovery && hasPreparedAbortDispute(state.recovery, accountKey)) return null;
   const predecessors: SettledPredecessor[] = [];
   let count = 0;
   for (const order of Object.values(state.actions)) {

@@ -2,7 +2,6 @@ import { createLogger } from "../../utils/logger";
 import { orderDigest } from "../orderIdentity";
 import { MAX_SCOPES } from "./isolatedOwnershipJournal";
 import type { FinancialState } from "./orderIntentState";
-import { hasPreparedAbortDispute } from "./orderRecovery";
 import { encodeRecord } from "./recordBytes";
 
 type Receipt = Readonly<{ financialRevision: string; rootDigest: string }>;
@@ -14,23 +13,15 @@ export function financialAuthorityAnchor(manifestDigest: string, domainId: strin
 }
 
 export class ProtectedPortfolioAccount {
-  private readonly pending = new Set<string>();
   private unsafeAt?: Receipt;
   private epoch = {};
 
   constructor(private readonly domain: ProtectedPortfolioContinuity) {}
 
   get validity(): object { return this.epoch; }
-  get hasPendingDispute(): boolean { return this.pending.size !== 0; }
 
   invalidate(expected = this.epoch): void {
     if (this.epoch === expected) this.epoch = {};
-  }
-
-  defer(actionId: string): void {
-    this.pending.add(actionId);
-    this.domain.retainDisputes();
-    this.invalidate();
   }
 
   private permitsReceipt(receipt: Receipt): boolean {
@@ -45,26 +36,25 @@ export class ProtectedPortfolioAccount {
     this.unsafeAt = receipt;
   }
 
-  observe(receipt: Receipt, unsafe: boolean, recorded: (actionId: string) => boolean): void {
+  observe(receipt: Receipt, unsafe: boolean): void {
     if (!this.permitsReceipt(receipt)) return;
     if (unsafe) this.markUnsafe(receipt);
     else this.unsafeAt = undefined;
-    for (const actionId of this.pending) if (recorded(actionId)) this.pending.delete(actionId);
   }
 
   isCurrent(revision: string, digest: string, diagnostic = false): boolean {
-    return !this.hasPendingDispute && this.domain.isCurrent(revision, digest) &&
+    return this.domain.isCurrent(revision, digest) &&
       (!this.unsafeAt || (diagnostic && this.permitsReceipt({ financialRevision: revision, rootDigest: digest })));
   }
 }
 
 /** Bounded process-local read fencing for one independently enrolled financial root.
- * Live sessions/views retain ordinary entries. Unresolved disputes and receipt conflicts
- * retain their enrollment across session closure and PM eviction.
+ * Live sessions/views retain ordinary entries. Receipt conflicts retain their
+ * enrollment across session closure and PM eviction.
  */
 export class ProtectedPortfolioContinuity {
   private static readonly enrollments = new Map<string, WeakRef<ProtectedPortfolioContinuity>>();
-  private static readonly disputes = new Map<string, ProtectedPortfolioContinuity>();
+  private static readonly conflicts = new Map<string, ProtectedPortfolioContinuity>();
   private static trackingLost = false;
   private readonly accounts = new Map<string, ProtectedPortfolioAccount>();
   // Decoding bounds the revision by the retained actions, blocks and recovery events.
@@ -80,16 +70,16 @@ export class ProtectedPortfolioContinuity {
   static forEnrollment(anchor: string, generation: string, accountKeys: readonly string[]): ProtectedPortfolioContinuity | undefined {
     const key = JSON.stringify([anchor, generation]);
     const accounts = new Set(accountKeys);
-    const existing = this.disputes.get(key) ?? this.enrollments.get(key)?.deref();
+    const existing = this.conflicts.get(key) ?? this.enrollments.get(key)?.deref();
     if (existing && accounts.size === existing.accounts.size && [...accounts].every(account => existing.accounts.has(account)))
       return existing;
     for (const [identity, entry] of this.enrollments) {
-      if (!this.disputes.has(identity) && !entry.deref()) this.enrollments.delete(identity);
+      if (!this.conflicts.has(identity) && !entry.deref()) this.enrollments.delete(identity);
     }
     const reason = existing || !accounts.size || accounts.size > MAX_SCOPES ? "account_membership" :
       this.trackingLost ? "untracked_observation" : this.enrollments.size >= MAX_SCOPES ? "capacity" : undefined;
     if (reason) {
-      logger.debug({ reason, registrations: this.enrollments.size, retained: this.disputes.size }, "Protected portfolio registration refused");
+      logger.debug({ reason, registrations: this.enrollments.size, retained: this.conflicts.size }, "Protected portfolio registration refused");
       return undefined;
     }
     const continuity = new ProtectedPortfolioContinuity(key, [...accounts]);
@@ -100,9 +90,9 @@ export class ProtectedPortfolioContinuity {
   static noteUntrackedObservation(): void {
     if (this.trackingLost) return;
     // Financial inspection and recovery can proceed without a portfolio capability.
-    // Reclaiming RAM cannot prove that such an observation missed no dispute.
+    // Reclaiming RAM cannot prove that such an observation missed no receipt conflict.
     this.trackingLost = true;
-    logger.warn({ registrations: this.enrollments.size, retained: this.disputes.size }, "Protected portfolio tracking unavailable");
+    logger.warn({ registrations: this.enrollments.size, retained: this.conflicts.size }, "Protected portfolio tracking unavailable");
   }
 
   account(accountKey: string): ProtectedPortfolioAccount | undefined {
@@ -122,13 +112,13 @@ export class ProtectedPortfolioContinuity {
     };
   }
 
-  retainDisputes(): void {
-    ProtectedPortfolioContinuity.disputes.set(this.key, this);
+  retainConflict(): void {
+    ProtectedPortfolioContinuity.conflicts.set(this.key, this);
   }
 
   markConflict(): void {
     this.conflict = true;
-    this.retainDisputes();
+    this.retainConflict();
     this.invalidate();
   }
 
@@ -140,8 +130,6 @@ export class ProtectedPortfolioContinuity {
     if (!this.acceptDecoded(receipt)) return;
     this.receipt = receipt;
     this.checkAccounts(receipt, state, pendingReleases);
-    if (![...this.accounts.values()].some(account => account.hasPendingDispute))
-      ProtectedPortfolioContinuity.disputes.delete(this.key);
   }
 
   inspectSafety(receipt: Receipt, state: FinancialState): void {
@@ -169,12 +157,11 @@ export class ProtectedPortfolioContinuity {
     const confirmedReleases = pendingReleases && new Map<string, string>();
     for (const [key, account] of this.accounts) {
       const retained = orders.filter(order => order.accountKey === key);
-      const dispute = (id: string) => !!book && hasPreparedAbortDispute(book, key, id);
       let unsafe = !!state.blocks[key];
       for (const order of retained) {
         const id = order.intent.action.actionId;
         const view = book?.orders[id];
-        if (order.unknown || view?.block || dispute(id)) unsafe = true;
+        if (order.unknown || view?.block) unsafe = true;
         if (order.settledBefore && !order.attempt && view?.terminal) {
           if (!view.released) unsafe = true;
           else {
@@ -186,7 +173,7 @@ export class ProtectedPortfolioContinuity {
           }
         }
       }
-      if (pendingReleases) account.observe(receipt, unsafe, dispute);
+      if (pendingReleases) account.observe(receipt, unsafe);
       else if (unsafe) account.markUnsafe(receipt);
     }
     if (confirmedReleases) this.verifiedReleases = confirmedReleases;

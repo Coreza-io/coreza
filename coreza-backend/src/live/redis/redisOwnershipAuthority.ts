@@ -45,7 +45,7 @@ import {
   type FinancialState, type OrderEvidence, type RetainedOrder,
 } from "./orderIntentState";
 import { appendRecovery, MAX_RECOVERY_GRANTS, preflightRecoveryGrant, readRecoveryApproval, readRecoveryObservation,
-  contradictsPreparedAbort, isPreparedAbortObservation, RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, preparedAbortEvidence, preparedAbortOutcomeBinding, isPreparedAbort, recoveryProjectionHead, RecoveryWaiting,
+  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, preparedAbortEvidence, preparedAbortOutcomeBinding, isPreparedAbort, recoveryProjectionHead, RecoveryWaiting,
   type RecoveryApproval, type RecoveryBook, type RecoveryGrant } from "./orderRecovery";
 import { PortfolioManager, type ProtectedPortfolioScope, type ProtectedPortfolioView } from "../../simulation/PortfolioManager";
 import { createLogger } from "../../utils/logger";
@@ -168,17 +168,6 @@ type FinancialInventory = FinancialReceipt & Readonly<{
   generation: string;
   orders: readonly Readonly<{ order: OrderEvidence; observed: readonly Sha256Digest[]; pendingAbortRelease?: true }>[];
 }>;
-const portfolioInventories = new WeakMap<FinancialInventory, ProtectedPortfolioContinuity>();
-
-/** The scheduler can retain uncertainty only from an exact independently inspected order. */
-export function deferInspectedPortfolioDispute(inventory: FinancialInventory, actionId: string,
-  observation: ReturnType<typeof readRecoveryObservation>): void {
-  const retained = inventory.orders.find(item => item.order.intent.action.actionId === actionId);
-  if (!retained || retained.pendingAbortRelease || retained.order.attempt || !isPreparedAbort(retained.order.recovery) ||
-      !contradictsPreparedAbort(retained.order, observation)) return;
-  portfolioInventories.get(inventory)?.account(retained.order.accountKey)?.defer(actionId);
-}
-
 type FinancialResult = Failure | Readonly<{
   kind: "prepared" | "existing" | "reconcile";
   order: OrderEvidence;
@@ -363,7 +352,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   openProtectedPortfolioEvent(delivery: DeliveryLocator, view: ProtectedPortfolioView | null,
     expected: PortfolioEventSnapshot): PortfolioEventAccess | null;
   readOrderIntent(source: SourceBinding, lookup: unknown): Promise<FinancialRead>;
-  beginFinancialRecovery(lateObservation?: unknown): Promise<ReconciliationResult>;
+  beginFinancialRecovery(): Promise<ReconciliationResult>;
   reconcileOrderObservation(observation: unknown): Promise<ReconciliationResult>;
   projectRecoveredOrder(): Promise<ReconciliationResult>;
   completeFinancialRecovery(): Promise<ReconciliationResult>;
@@ -1451,7 +1440,7 @@ class RedisOwnershipAuthority {
     this.portfolioContinuity?.observe(receipt, state, pendingAbortReleases);
   }
 
-  async beginFinancialRecovery(lateObservation?: unknown): Promise<ReconciliationResult> {
+  async beginFinancialRecovery(): Promise<ReconciliationResult> {
     const scope = this.reconciliationScope();
     const registration = this.journal.financialJournalScope;
     const enrollment = this.journal.financial;
@@ -1471,19 +1460,11 @@ class RedisOwnershipAuthority {
           return { kind: "ineligible", reason: "evidence" };
         if (view?.released) {
           if (!view.terminal) return { kind: "ineligible", reason: "evidence" };
-          const exact = approval.observations[0] === orderDigest(encodeRecord(view.terminal));
-          if (exact !== !!before.pendingAbortReleases?.includes(approval.actionId))
+          // A completed abort is final in this isolated profile. Only an
+          // interrupted release/link witness may be reaffirmed.
+          if (!before.pendingAbortReleases?.includes(approval.actionId) ||
+              approval.observations[0] !== orderDigest(encodeRecord(view.terminal)))
             return { kind: "ineligible", reason: "evidence" };
-          if (!exact) {
-            try {
-              const observation = readRecoveryObservation(lateObservation);
-              if (!contradictsPreparedAbort(order, observation) ||
-                  approval.observations[0] !== orderDigest(encodeRecord(observation))) return { kind: "ineligible", reason: "evidence" };
-            } catch {
-              return { kind: "ineligible", reason: "evidence" };
-            }
-            this.portfolioContinuity?.account(order.accountKey)?.defer(approval.actionId);
-          }
         }
       }
       if (book.grant && !book.grant.proof) return { kind: "ineligible", reason: "evidence" };
@@ -1620,9 +1601,11 @@ class RedisOwnershipAuthority {
       const { verified, book, terms, scope, order } = current;
       const preparedOnly = !!order.settledBefore && !order.attempt;
       const released = book.orders[order.intent.action.actionId]?.released;
-      const lateAbortEvidence = preparedOnly && released && !verified.pendingAbortReleases?.includes(order.intent.action.actionId);
       if (preparedOnly && (order.unknown || verified.state.blocks[order.accountKey] ||
-          !(lateAbortEvidence ? contradictsPreparedAbort(order, observation) : isPreparedAbortObservation(order, observation))))
+          (released && !verified.pendingAbortReleases?.includes(order.intent.action.actionId)) ||
+          observation.kind !== "terminal" || observation.status !== "not_submitted" ||
+          observation.nativeOrderId !== null || observation.clientOrderId !== order.intent.clientOrderId ||
+          observation.quantity !== "0" || observation.notional !== "0" || observation.fee !== "0"))
         return { kind: "ineligible", reason: "evidence" };
       let next;
       let operation: "observe" | "capacity" = "observe";
@@ -1646,7 +1629,7 @@ class RedisOwnershipAuthority {
       }
       const written = await this.writeRecovery(verified, next, operation, local.grant, deadline);
       if ("kind" in written) return written;
-      if (preparedOnly && !lateAbortEvidence && operation === "observe") {
+      if (preparedOnly && operation === "observe") {
         const registration = this.journal.financialJournalScope;
         const view = written.state.recovery?.orders[actionId];
         const evidence = view && preparedAbortEvidence(order, view, local.grant.generation);
@@ -1864,7 +1847,6 @@ class RedisOwnershipAuthority {
       return [{ order, observed, ...(pendingAbortRelease && { pendingAbortRelease: true as const }) }];
     });
     const inventory = freezeClaim({ ...receipt, generation: enrollment.reconciliationGeneration, orders });
-    if (this.portfolioContinuity) portfolioInventories.set(inventory, this.portfolioContinuity);
     return inventory;
   }
 

@@ -224,18 +224,6 @@ function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: Fil
     fees: decimal(before?.fees ?? terms.settlement.fees).add(fee).toString(), realized };
 }
 
-export function isPreparedAbortObservation(order: RetainedOrder, observation: Observation): boolean {
-  return observation.kind === "terminal" && observation.status === "not_submitted" && observation.nativeOrderId === null &&
-    observation.clientOrderId === order.intent.clientOrderId && observation.quantity === "0" &&
-    observation.notional === "0" && observation.fee === "0";
-}
-
-export function contradictsPreparedAbort(order: RetainedOrder, observation: Observation): boolean {
-  const account = observation.kind === "fill" ? observation.identity.account : observation.account;
-  return orderAccountKey(account) === order.accountKey && observation.clientOrderId === order.intent.clientOrderId &&
-    !isPreparedAbortObservation(order, observation);
-}
-
 function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observation, book: RecoveryBook,
   proofBearing: boolean, positionRealized: boolean): RecoveredOrder | "waiting" {
   const { order, request, quote } = terms;
@@ -244,9 +232,6 @@ function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observ
   const { nativeOrderId, clientOrderId } = observation;
   const account = observation.kind === "fill" ? observation.identity.account : observation.account;
   demand(orderAccountKey(account) === order.accountKey);
-  if (!order.attempt && isPreparedAbort(prior) && contradictsPreparedAbort(order, observation)) {
-    return block(observation.kind === "fill" ? "conflicting_fill" : "conflicting_order");
-  }
   if (order.settledBefore && nativeOrderId && Object.entries(book.orders).some(([id, item]) =>
     id !== order.intent.action.actionId && item.accountKey === order.accountKey && item.nativeOrderId === nativeOrderId))
     return block("conflicting_order");
@@ -348,7 +333,7 @@ export function preparedAbortEvidence(order: RetainedOrder, view: RecoveredOrder
   if (!order.settledBefore || order.attempt || order.unknown || !terminal || terminal.status !== "not_submitted" ||
       terminal.clientOrderId !== order.intent.clientOrderId || orderAccountKey(terminal.account) !== order.accountKey ||
       view.accountKey !== order.accountKey || terminal.observedAtMs < order.preparedAtMs ||
-      terminal.nativeOrderId !== null || view.nativeOrderId !== null || (view.block && !isPreparedAbort(view)) || view.fills.length ||
+      terminal.nativeOrderId !== null || view.nativeOrderId !== null || view.block || view.fills.length ||
       view.projection !== null || view.allocation || view.lifecycle !== "not_submitted" ||
       terminal.quantity !== "0" || terminal.notional !== "0" || terminal.fee !== "0" ||
       view.totals.quantity !== "0" || view.totals.notional !== "0" || view.totals.fee !== "0" ||
@@ -447,27 +432,11 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
   return next;
 }
 
-/** A historical abort receipt stays outside the economic chain after a
- * dispute. Callers that authorize successors must also require no block. */
+/** Structurally valid abort receipts are not economic orders. Authority reads
+ * additionally verify their independent release witnesses before reuse. */
 export function isPreparedAbort(view: RecoveredOrder | undefined): boolean {
   return !!view?.released && !!view.completion?.abortWitness && view.terminal?.status === "not_submitted" &&
-    !view.remaining.length && !view.fills.length && view.nativeOrderId === null;
-}
-
-/** An approved post-release contradiction fences the account even if the
- * recovery writer stops before recording the observation itself. */
-export function hasPreparedAbortDispute(book: RecoveryBook, accountKey: string, actionId?: string): boolean {
-  const released = new Map<string, Sha256Digest>();
-  for (const event of book.events) {
-    if (event.kind === "complete" && event.receipt?.abortWitness) {
-      released.set(event.actionId, event.receipt.terminal);
-    } else if (event.kind === "grant" && event.grant.accountKey === accountKey &&
-        (actionId === undefined || event.grant.actionId === actionId)) {
-      const terminal = released.get(event.grant.actionId);
-      if (terminal && event.grant.proof?.approval.observations.some(digest => digest !== terminal)) return true;
-    }
-  }
-  return false;
+    !view.block && !view.remaining.length && !view.fills.length && view.nativeOrderId === null;
 }
 
 function checkRecoveryCapacity(book: RecoveryBook, actionId: string, order: RecoveredOrder, pendingEvents = 0, pendingBytes = 0): void {

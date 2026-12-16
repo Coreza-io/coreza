@@ -3,7 +3,7 @@ import { calculatePositionFill, cashAfterQuoteFill, type OpenCost } from "../../
 import type { ProtectedPortfolioSettlement } from "../../simulation/PortfolioManager";
 import { financialAllocation, hasRecoveryCapacity, MAX_FINANCIAL_ACTIONS, orderInstrument, settledOrderPredecessors,
   type FinancialEnrollment, type FinancialScope, type FinancialState } from "./orderIntentState";
-import { hasPreparedAbortDispute, isPreparedAbort, MAX_RECOVERY_EVENTS, MAX_RECOVERY_GRANTS } from "./orderRecovery";
+import { isPreparedAbort, MAX_RECOVERY_EVENTS, MAX_RECOVERY_GRANTS } from "./orderRecovery";
 
 type Economics = Pick<ProtectedPortfolioSettlement,
   "instrument" | "venue" | "base" | "quote" | "cash" | "position" | "realized" | "fees" | "ready" |
@@ -63,7 +63,7 @@ export function projectProtectedPortfolio(enrollment: FinancialEnrollment, scope
   }
 
   const accountBlock = state.blocks[allocation.accountKey];
-  const accountBlocked = !!accountBlock || hasPreparedAbortDispute(book, allocation.accountKey) || accountOrders.some(order =>
+  const accountBlocked = !!accountBlock || accountOrders.some(order =>
     order.unknown || book.orders[order.intent.action.actionId]?.block);
   const hold = (order: typeof accountOrders[number]) =>
     book.orders[order.intent.action.actionId]?.remaining ?? order.intent.reservation.debits;
@@ -93,7 +93,7 @@ export function projectProtectedPortfolio(enrollment: FinancialEnrollment, scope
     ready: readinessReason === null, readinessReason, available, orders: orders.map(order => {
       const { actionId } = order.intent.action;
       const view = book.orders[actionId];
-      const blocked = !!view?.block || hasPreparedAbortDispute(book, allocation.accountKey, actionId) ||
+      const blocked = !!view?.block ||
         (accountBlock?.reason === "identity_conflict" && accountBlock.actionId === actionId);
       const status = blocked ? "blocked" : order.unknown ? "unknown" :
         isPreparedAbort(view) ? "not_submitted" : !order.attempt ? "prepared" : view?.lifecycle ?? "authorized";

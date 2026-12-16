@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_RUNWAY_MS,
   OUTCOME_ACK_BUDGET_MS } from "../../../market-stream-service/ordered-source.cjs";
 import type { openOrderedSourcePublisher } from "../../../market-stream-service/src/live/orderedSourcePublisher";
-import type { DeliveryRecord, EventClaim, SourceBinding } from "../../../src/live/eventLedger";
+import type { DeliveryLocator, DeliveryRecord, SourceBinding } from "../../../src/live/eventLedger";
 import { sameSourceBinding } from "../../../src/live/protectedDelivery";
 import { openIsolatedRedisOwnershipAuthority, type IsolatedOwnershipOptions,
   type IsolatedRedisOwnershipAuthority } from "../../../src/live/redis/redisOwnershipAuthority";
@@ -125,20 +125,19 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
   }
 }
 
-/** Invoke read-only Portfolio operations in an already admitted isolated event.
- * The fixture owner supplies a separately approved financial inspection session
- * and the original claim boundary. This performs no workflow or broker dispatch.
+/** Invoke Portfolio reads while the isolated outcome owner holds this exact delivery.
+ * The caller supplies a separately approved financial inspection. The outcome owner
+ * supplies the admitted claim and its original execution boundary.
  */
 export async function exerciseIsolatedProtectedPortfolioReads(
   inspection: IsolatedRedisOwnershipAuthority,
-  claim: EventClaim,
-  expected: Pick<ProtectedPortfolioView, "authorityAnchor" | "revision" | "digest">,
-  boundary: Readonly<{ deadline: number; signal: AbortSignal; live: () => boolean }>,
+  owner: IsolatedRedisOwnershipAuthority,
+  delivery: DeliveryLocator,
+  expected: Pick<ProtectedPortfolioView, "revision" | "digest">,
   operations: readonly string[],
 ) {
-  const { bindProtectedPortfolioRead } = await import("../../../src/live/protectedPortfolioRead");
   const { PortfolioExecutor } = await import("../../../src/nodes/executors/PortfolioExecutor");
-  const view = await inspection.readProtectedPortfolio(claim.delivery.source);
-  const reader = bindProtectedPortfolioRead(view, expected, claim, boundary);
-  return reader ? operations.map(operation => PortfolioExecutor.executeProtectedRead(reader, claim, operation)) : null;
+  const view = await inspection.readProtectedPortfolio(delivery.source);
+  const access = owner.openProtectedPortfolioEvent(delivery, view, expected);
+  return access ? operations.map(operation => PortfolioExecutor.executeProtectedRead(access.reader, access.claim, operation)) : null;
 }

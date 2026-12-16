@@ -12,6 +12,7 @@ import type {
   DispatchResult, EventClaim, EventId, Sha256Digest, SourceBinding, TransitionResult,
 } from "../eventLedger";
 import { readProtectedEnvelope } from "../protectedJson";
+import { bindProtectedPortfolioRead, type ProtectedPortfolioEventRead } from "../protectedPortfolioRead";
 import { copySourceBinding, isSourceBinding, protectedHistoryClaimArguments, sameSourceBinding } from "../protectedDelivery";
 import {
   actualEventInput, decodeAdmissionClaim, encodeAdmissionClaim, matchesClaimOwnership,
@@ -160,6 +161,8 @@ type FinancialApproval = Readonly<{
 type FinancialSession = Readonly<{ approval: FinancialApproval; root: FinancialRoot;
   recovery?: Readonly<{ approval: RecoveryApproval; scope: FinancialRecoveryScope }> }>;
 type FinancialReceipt = Readonly<{ financialRevision: string; rootDigest: Sha256Digest }>;
+type PortfolioEventSnapshot = Pick<ProtectedPortfolioView, "revision" | "digest">;
+type PortfolioEventAccess = Readonly<{ claim: EventClaim; reader: ProtectedPortfolioEventRead }>;
 type FinancialInventory = FinancialReceipt & Readonly<{
   generation: string;
   orders: readonly Readonly<{ order: OrderEvidence; observed: readonly Sha256Digest[]; pendingAbortRelease?: true }>[];
@@ -337,6 +340,8 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   recordUnknownOrder(context: SyntheticOrderEffects, actionId: ActionId, attempt: string): Promise<Failure | FinancialBlockResult>;
   readFinancialInventory(source: SourceBinding): Promise<FinancialInventory | null>;
   readProtectedPortfolio(source: SourceBinding): Promise<ProtectedPortfolioView | null>;
+  openProtectedPortfolioEvent(delivery: DeliveryLocator, view: ProtectedPortfolioView | null,
+    expected: PortfolioEventSnapshot): PortfolioEventAccess | null;
   readOrderIntent(source: SourceBinding, lookup: unknown): Promise<FinancialRead>;
   beginFinancialRecovery(lateObservation?: unknown): Promise<ReconciliationResult>;
   reconcileOrderObservation(observation: unknown): Promise<ReconciliationResult>;
@@ -704,6 +709,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     recordUnknownOrder: authority.recordUnknownOrder.bind(authority),
     readFinancialInventory: authority.readFinancialInventory.bind(authority),
     readProtectedPortfolio: authority.readProtectedPortfolio.bind(authority),
+    openProtectedPortfolioEvent: authority.openProtectedPortfolioEvent.bind(authority),
     readOrderIntent: authority.readOrderIntent.bind(authority),
     beginFinancialRecovery: authority.beginFinancialRecovery.bind(authority),
     reconcileOrderObservation: authority.reconcileOrderObservation.bind(authority),
@@ -1381,7 +1387,7 @@ class RedisOwnershipAuthority {
     const session = this.financial;
     const approval = session?.recovery?.approval;
     if (!scope || !registration || !enrollment || !session || !approval || this.recovery) return rejected();
-    return this.writer.run<ReconciliationResult>(async (deadline) => {
+    return this.runRecoveryWrite(async (deadline) => {
       const before = await this.readFinancialState("repair");
       const book = before.state.recovery;
       const order = before.state.actions[approval.actionId];
@@ -1447,7 +1453,7 @@ class RedisOwnershipAuthority {
       if (!confirmed || confirmed.verified.receipt.rootDigest !== written.receipt.rootDigest) throw new OwnershipUncertain("journal");
       this.recovery = local;
       return this.recoveryResult("granted", confirmed.verified, scope, order);
-    }, rejected(), uncertain, ADMISSION_WORK_MS);
+    });
   }
 
   private async writeRecovery(verified: VerifiedFinancial, recovery: NonNullable<FinancialState["recovery"]>,
@@ -1457,41 +1463,42 @@ class RedisOwnershipAuthority {
     const state: FinancialState = { ...verified.state, revision, recovery };
     const { root, recovery: session } = this.financial!;
     if (!session) throw new OwnershipUncertain("journal");
-    const publication = operation !== "grant" && this.recoveryPortfolio ? this.protectedPublication(this.recoveryPortfolio) : undefined;
-    try {
-      const written = await this.writer.recoverFinancial(root, verified.root, state, operation, grant, session.scope, deadline);
-      if (typeof written === "string") {
-        publication?.invalidate();
-        return rejected(written === "conflict" ? "revision_conflict" : "precondition_failed");
+    const written = await this.writer.recoverFinancial(root, verified.root, state, operation, grant, session.scope, deadline);
+    if (typeof written === "string") return rejected(written === "conflict" ? "revision_conflict" : "precondition_failed");
+    const confirmed = this.observeFinancial(written);
+    if (operation === "grant") return confirmed; // The independent journal is confirmed by the grant caller.
+    await this.verifyRecoveryJournal(recovery);
+    if (operation === "complete" || (operation === "observe" && verified.pendingAbortReleases?.includes(grant.actionId))) {
+      const order = confirmed.state.actions[grant.actionId];
+      const view = recovery.orders[grant.actionId];
+      if (order?.settledBefore && !order.attempt) {
+        const registration = this.journal.financialJournalScope;
+        if (!registration || !isPreparedAbort(view) || !view.completion || performance.now() >= deadline)
+          throw new OwnershipUncertain("journal");
+        const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", grant.generation, grant.actionId, view.completion]);
+        await this.journal.confirmPreparedAbort(registration, `financial_abort_release_${grant.actionId}`, releaseEvidence);
+        const binding = preparedAbortOutcomeBinding(order, grant.generation);
+        if (!binding || performance.now() >= deadline) throw new OwnershipUncertain("journal");
+        await this.journal.confirmPreparedAbort(registration, `financial_abort_link_${grant.actionId}`, binding);
       }
-      const confirmed = this.observeFinancial(written);
-      if (operation === "grant") return confirmed; // The independent journal is confirmed by the grant caller.
-      await this.verifyRecoveryJournal(recovery);
-      if (operation === "complete" || (operation === "observe" && verified.pendingAbortReleases?.includes(grant.actionId))) {
-        const order = confirmed.state.actions[grant.actionId];
-        const view = recovery.orders[grant.actionId];
-        if (order?.settledBefore && !order.attempt) {
-          const registration = this.journal.financialJournalScope;
-          if (!registration || !isPreparedAbort(view) || !view.completion || performance.now() >= deadline)
-            throw new OwnershipUncertain("journal");
-          const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", grant.generation, grant.actionId, view.completion]);
-          await this.journal.confirmPreparedAbort(registration, `financial_abort_release_${grant.actionId}`, releaseEvidence);
-          const binding = preparedAbortOutcomeBinding(order, grant.generation);
-          if (!binding || performance.now() >= deadline) throw new OwnershipUncertain("journal");
-          await this.journal.confirmPreparedAbort(registration, `financial_abort_link_${grant.actionId}`, binding);
-        }
-      }
-      await this.verifyPreparedAbortWitnesses(confirmed.state);
-      const fresh = await this.refreshRecoverySample(confirmed);
-      if (!fresh || conservativeAuthorityTime(verified.root, fresh.root) >= grant.expiresAtMs)
-        throw new OwnershipUncertain("revalidation");
-      if (!this.closed.signal.aborted && performance.now() < deadline) publication?.publish(fresh);
-      else publication?.invalidate();
-      return fresh;
-    } catch (error) {
-      publication?.invalidate();
-      throw error;
     }
+    await this.verifyPreparedAbortWitnesses(confirmed.state);
+    const fresh = await this.refreshRecoverySample(confirmed);
+    if (!fresh || conservativeAuthorityTime(verified.root, fresh.root) >= grant.expiresAtMs)
+      throw new OwnershipUncertain("revalidation");
+    return fresh;
+  }
+
+  private async runRecoveryWrite(work: (deadline: number) =>
+    Promise<ReconciliationResult | { result: ReconciliationResult; verified: VerifiedFinancial }>): Promise<ReconciliationResult> {
+    const publication = this.recoveryPortfolio && this.protectedPublication(this.recoveryPortfolio);
+    const outcome = await this.writer.run(work, rejected(), uncertain, ADMISSION_WORK_MS);
+    if ("verified" in outcome) {
+      publication?.publish(outcome.verified);
+      return outcome.result;
+    }
+    if (outcome.kind === "rejected" || outcome.kind === "uncertain") publication?.invalidate();
+    return outcome;
   }
 
   private async currentRecovery(local: LocalRecovery) {
@@ -1525,7 +1532,7 @@ class RedisOwnershipAuthority {
     }
     const digest = orderDigest(encodeRecord(observation));
     if (!approval.observations.includes(digest)) return rejected();
-    return this.writer.run<ReconciliationResult>(async (deadline) => {
+    return this.runRecoveryWrite(async (deadline) => {
       const current = await this.currentRecovery(local);
       if (!current) return rejected("stale_owner");
       const { verified, book, terms, scope, order } = current;
@@ -1568,17 +1575,21 @@ class RedisOwnershipAuthority {
         await this.journal.confirmPreparedAbort(registration, `financial_abort_${actionId}`, evidence);
         if (performance.now() >= deadline) throw new OwnershipUncertain("journal");
       }
-      return this.recoveryResult("reconciled", written, scope, order);
-    }, rejected(), uncertain, ADMISSION_WORK_MS);
+      return { result: this.recoveryResult("reconciled", written, scope, order), verified: written };
+    });
   }
 
   async projectRecoveredOrder(): Promise<ReconciliationResult> {
     const local = this.recovery;
     if (!local) return rejected();
+    const portfolio = this.recoveryPortfolio?.portfolio;
+    const validity = portfolio?.protectedReadValidity();
     const snapshot = await this.writer.run<Awaited<ReturnType<RedisOwnershipAuthority["currentRecovery"]>> | Failure>(
       () => this.currentRecovery(local), rejected(), uncertain, CONSUMPTION_WORK_MS);
-    if (!snapshot) return rejected("stale_owner");
-    if ("kind" in snapshot) return snapshot;
+    if (!snapshot || "kind" in snapshot) {
+      portfolio?.invalidateProtectedSettlement(validity);
+      return snapshot ?? rejected("stale_owner");
+    }
     const { terms, order, book } = snapshot;
     const evidence = book.orders[local.grant.actionId];
     if (!evidence || evidence.block || !evidence.fills.length || !evidence.nativeOrderId || !order.intent.clientOrderId ||
@@ -1612,7 +1623,7 @@ class RedisOwnershipAuthority {
     } catch {
       return { kind: "ineligible", reason: "projection" };
     }
-    return this.writer.run<ReconciliationResult>(async (deadline) => {
+    return this.runRecoveryWrite(async (deadline) => {
       const current = await this.currentRecovery(local);
       if (!current || current.verified.receipt.rootDigest !== snapshot.verified.receipt.rootDigest) return rejected("revision_conflict");
       const { verified, scope } = current;
@@ -1625,14 +1636,14 @@ class RedisOwnershipAuthority {
       }
       if (next === book) return this.recoveryResult("observed", verified, scope, order);
       const written = await this.writeRecovery(verified, next, "project", local.grant, deadline);
-      return "kind" in written ? written : this.recoveryResult("reconciled", written, scope, order);
-    }, rejected(), uncertain, ADMISSION_WORK_MS);
+      return "kind" in written ? written : { result: this.recoveryResult("reconciled", written, scope, order), verified: written };
+    });
   }
 
   async completeFinancialRecovery(): Promise<ReconciliationResult> {
     const local = this.recovery;
     if (!local) return rejected();
-    return this.writer.run<ReconciliationResult>(async (deadline) => {
+    return this.runRecoveryWrite(async (deadline) => {
       const current = await this.currentRecovery(local);
       if (!current) return rejected("stale_owner");
       const { order, terms, book, scope, verified } = current;
@@ -1664,8 +1675,8 @@ class RedisOwnershipAuthority {
       }
       if (next === book) return this.recoveryResult("observed", verified, scope, order);
       const written = await this.writeRecovery(verified, next, "complete", local.grant, deadline);
-      return "kind" in written ? written : this.recoveryResult("reconciled", written, scope, order);
-    }, rejected(), uncertain, ADMISSION_WORK_MS);
+      return "kind" in written ? written : { result: this.recoveryResult("reconciled", written, scope, order), verified: written };
+    });
   }
 
   private retireProtectedPortfolio(scope: RegisteredScope): void {
@@ -1778,6 +1789,26 @@ class RedisOwnershipAuthority {
     else publication.invalidate();
     portfolioLogger.debug({ reason: sample ? "stopped" : "revalidation" }, "Protected portfolio unavailable");
     return null;
+  }
+
+  /** Read-only fixture seam for the exact claim currently owned by the isolated runner. */
+  openProtectedPortfolioEvent(delivery: DeliveryLocator, view: ProtectedPortfolioView | null,
+    expected: PortfolioEventSnapshot): PortfolioEventAccess | null {
+    const effect = this.effect;
+    const proof = effect?.outcome?.proof;
+    const scope = effect?.binding.scope;
+    const enrollment = this.journal.financial;
+    const anchor = this.financial?.root.anchor;
+    if (this.mode !== "outcomeExecution" || !hasExactFields(delivery, ["source", "entryId"]) || !effect || !proof ||
+        !scope || !orderedScope(scope) || scope.admission.timingProfile !== ISOLATED_FINANCIAL_TIMING ||
+        scope !== this.scope(delivery.source) || delivery.entryId !== proof.entry || !view || !enrollment || !anchor ||
+        view.accountKey !== financialAllocation(enrollment, scope)?.accountKey ||
+        view.generation !== enrollment.reconciliationGeneration) return null;
+    const live = () => this.effect === effect && !this.outcomeStopRequested && proof.live();
+    const claim = freezeClaim(effect.claim);
+    const reader = bindProtectedPortfolioRead(view, { ...expected, authorityAnchor: anchor }, claim,
+      { deadline: proof.deadline, signal: this.closed.signal, live });
+    return reader && { claim, reader };
   }
 
   async readOrderIntent(source: SourceBinding, lookup: unknown): Promise<FinancialRead> {

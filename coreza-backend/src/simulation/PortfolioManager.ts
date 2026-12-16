@@ -69,7 +69,7 @@ export type ProtectedPortfolioSettlement = ProtectedPortfolioScope & Readonly<{
     fee: string;
   }>[];
 }>;
-export type ProtectedPortfolioView = ProtectedPortfolioSettlement & Readonly<{ cashBook: Readonly<Record<string, number>> }>;
+export type ProtectedPortfolioView = ProtectedPortfolioSettlement & Readonly<{ cashBook: Readonly<Record<string, number>> | null }>;
 
 function freezeProtectedView<T>(value: T): T {
   if (value !== null && typeof value === "object") {
@@ -621,7 +621,14 @@ export class PortfolioManager {
       const blocked = settlement.readinessReason === "account_blocked";
       if (this.protectedDisputePending && !blocked) return null;
       if (prior?.revision === revision && PortfolioManager.isVerifiedProtectedView(prior)) return prior;
-      const view = freezeProtectedView(structuredClone({ ...settlement, cashBook: { [quote]: decimal(cash).toNumber() } }));
+      const exactCash = decimal(cash);
+      let cashBook: ProtectedPortfolioView["cashBook"] = null;
+      try {
+        cashBook = { [quote]: exactCash.toNumber() };
+      } catch {
+        // The exact snapshot remains usable when cash exceeds the numeric getter's range.
+      }
+      const view = freezeProtectedView(structuredClone({ ...settlement, cashBook }));
       if (blocked && prior?.readinessReason !== "account_blocked") this.invalidateProtectedSettlement(validity);
       this.protectedDisputePending = false;
       this.protectedView = view;

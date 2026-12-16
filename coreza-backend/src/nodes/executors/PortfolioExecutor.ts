@@ -257,6 +257,7 @@ export class PortfolioExecutor implements INodeExecutor {
     if (operation === "get_position") return resultFailure("Protected position valuation requires a verified event mark");
     if (operation !== "get_cash") return resultFailure("Operation is unavailable for the protected portfolio");
     if (currency !== undefined && currency !== view.quote) return resultFailure("Currency is outside the protected portfolio scope");
+    if (!view.cashBook) return resultFailure("Settled cash exceeds the supported numeric range");
     return createSuccessOutput({ cash: { ...view.cashBook } });
   }
 

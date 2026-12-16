@@ -237,6 +237,7 @@ export type OutcomeLifecycleInspection = Readonly<{
 export type IsolatedPortfolioFixtureBarrier = Readonly<{
   entryId: RedisEntryId;
   admitted: (boundary: Readonly<{ deadline: number; signal: AbortSignal }>) => void;
+  decisionStarted?: () => void;
   released: Promise<void>;
 }>;
 
@@ -1227,14 +1228,13 @@ class RedisOwnershipAuthority {
     const binding = this.scopes.get(scope.root);
     const keys = this.orderedKeys(scope);
     if (inspection && !binding) throw new OwnershipUncertain("session");
-    const allocation = enrollment && financialAllocation(enrollment, scope);
-    const account = allocation && this.portfolioContinuity?.account(allocation.accountKey);
+    const invalidate = this.captureFinancialInvalidation(scope);
     try {
       await this.writer.checkFinancialRole(root, keys, this.mode !== "recovery" && !inspection,
         recovery?.scope ?? (inspection && binding ? { keys, group: scope.evidence.source.provenance.consumerGroup,
           consumer: binding.consumerId } : undefined));
     } catch (error) {
-      account?.invalidate();
+      invalidate?.();
       throw error;
     }
     if (approval.journal === "fresh") {
@@ -1244,7 +1244,7 @@ class RedisOwnershipAuthority {
     }
     const retained = await this.readFinancialState(inspection ? "inspect" : this.mode === "financialRecovery" ? "repair" : undefined);
     if (retained.receipt.rootDigest !== approval.rootDigest) {
-      account?.invalidate();
+      invalidate?.();
       throw new OwnershipUncertain("journal");
     }
     if (this.mode === "financialRecovery" && !await this.protectedPortfolioStopped(scope).catch(() => true) &&
@@ -1280,10 +1280,11 @@ class RedisOwnershipAuthority {
     const state = decodeFinancialState(fields[2], receipt.financialRevision, readAuthorityTime(fields[4]),
       this.journal.financial!, (key) => this.journal.scopeByRoot(key));
     this.observedFinancial = receipt;
+    this.portfolioContinuity?.inspectSafety(receipt, state);
     return { root, state, receipt };
   }
 
-  private async verifyPreparedAbortWitnesses(state: FinancialState, pendingMode?: "inspect" | "repair"): Promise<string[]> {
+  private async verifyPreparedAbortWitnesses({ state, receipt }: VerifiedFinancial, pendingMode?: "inspect" | "repair"): Promise<string[]> {
     const pending: string[] = [];
     const registration = this.journal.financialJournalScope;
     const generation = this.journal.financial?.reconciliationGeneration;
@@ -1329,11 +1330,13 @@ class RedisOwnershipAuthority {
           // or project spendable balances from this state.
           if ((pendingMode === "inspect" && this.mode === "financialInspection") ||
               (pendingMode === "repair" && this.mode === "financialRecovery" &&
-                this.financial?.recovery?.approval.actionId === actionId)) pending.push(actionId);
-          else throw new OwnershipUncertain("journal");
+                this.financial?.recovery?.approval.actionId === actionId)) {
+            this.portfolioContinuity?.markAccountUnsafe(receipt, order.accountKey);
+            pending.push(actionId);
+          } else throw new OwnershipUncertain("journal");
         }
       } catch (error) {
-        this.portfolioContinuity?.account(order.accountKey)?.invalidate();
+        this.portfolioContinuity?.markAccountUnsafe(receipt, order.accountKey);
         throw error;
       }
     }
@@ -1342,15 +1345,17 @@ class RedisOwnershipAuthority {
 
   private async readFinancialState(pendingMode?: "inspect" | "repair"): Promise<VerifiedFinancial> {
     let verified: VerifiedFinancial;
+    const invalidate = this.portfolioContinuity?.captureInvalidation();
     try {
       await this.financialJournal();
+      if (this.financial?.root.schema === 2 && !this.portfolioContinuity)
+        ProtectedPortfolioContinuity.noteUntrackedObservation();
       verified = this.observeFinancial(await this.writer.readFinancial(this.financial!.root));
     } catch (error) {
-      this.portfolioContinuity?.invalidate();
+      invalidate?.();
       throw error;
     }
-    const pending = await this.verifyPreparedAbortWitnesses(verified.state, pendingMode);
-    this.portfolioContinuity?.inspectSafety(verified.receipt, verified.state, pending);
+    const pending = await this.verifyPreparedAbortWitnesses(verified, pendingMode);
     return pending.length ? { ...verified, pendingAbortReleases: pending } : verified;
   }
 
@@ -1399,15 +1404,17 @@ class RedisOwnershipAuthority {
     const registration = this.journal.financialJournalScope;
     const financial = this.financial;
     const grants = book.events.flatMap((event) => event.kind === "grant" ? [event.grant] : []);
-    if (!registration || !financial || grants.length > MAX_RECOVERY_GRANTS ||
-        !isDeepStrictEqual(book.grant, grants.at(-1) ?? null) ||
-        (pending && (pending.fence !== grants.length + 1 || pending.fence > MAX_RECOVERY_GRANTS))) {
-      throw new OwnershipUncertain("journal");
-    }
+    const invalidate = this.portfolioContinuity?.captureInvalidation();
+    let accountKey: string | undefined;
     try {
+      if (!registration || !financial || grants.length > MAX_RECOVERY_GRANTS ||
+          !isDeepStrictEqual(book.grant, grants.at(-1) ?? null) ||
+          (pending && (pending.fence !== grants.length + 1 || pending.fence > MAX_RECOVERY_GRANTS)))
+        throw new OwnershipUncertain("journal");
       for (let fence = 1; fence <= MAX_RECOVERY_GRANTS; fence++) {
-        const recorded = await this.journal.status(registration, recoverySlot(fence));
         const grant = grants[fence - 1];
+        accountKey = grant?.accountKey;
+        const recorded = await this.journal.status(registration, recoverySlot(fence));
         if (grant) {
           if (grant.fence !== fence || recorded.kind !== "known" || recorded.attempt.id !== grant.journalId ||
               recorded.attempt.bootstrapSha256 !== sha256(encodeRecord([financial.root.anchor, grant.approval, fence, grant.ownerId]))) {
@@ -1419,20 +1426,25 @@ class RedisOwnershipAuthority {
         } else if (recorded.kind !== "fresh") throw new OwnershipUncertain("journal");
       }
     } catch {
-      this.portfolioContinuity?.invalidate();
+      invalidate?.(accountKey);
       throw new OwnershipUncertain("journal");
     }
   }
 
   private async refreshRecoverySample(verified: VerifiedFinancial): Promise<VerifiedFinancial | null> {
-    const root = await this.writer.readFinancial(this.financial!.root, true);
-    if (financialSnapshotDigest(root) === verified.receipt.rootDigest) {
-      this.noteVerifiedPortfolio(verified);
-      return { ...verified, root };
+    const invalidate = this.portfolioContinuity?.captureInvalidation();
+    try {
+      const root = await this.writer.readFinancial(this.financial!.root, true);
+      if (financialSnapshotDigest(root) === verified.receipt.rootDigest) {
+        this.noteVerifiedPortfolio(verified);
+        return { ...verified, root };
+      }
+      this.observeFinancial(root);
+      return null;
+    } catch (error) {
+      invalidate?.();
+      throw error;
     }
-    this.portfolioContinuity?.invalidate();
-    this.observeFinancial(root);
-    return null;
   }
 
   private noteVerifiedPortfolio({ receipt, state, pendingAbortReleases }: VerifiedFinancial): void {
@@ -1522,8 +1534,13 @@ class RedisOwnershipAuthority {
     const state: FinancialState = { ...verified.state, revision, recovery };
     const { root, recovery: session } = this.financial!;
     if (!session) throw new OwnershipUncertain("journal");
+    const scope = this.reconciliationScope();
+    const invalidate = scope && this.captureFinancialInvalidation(scope);
     const written = await this.writer.recoverFinancial(root, verified.root, state, operation, grant, session.scope, deadline);
-    if (typeof written === "string") return rejected(written === "conflict" ? "revision_conflict" : "precondition_failed");
+    if (typeof written === "string") {
+      invalidate?.();
+      return rejected(written === "conflict" ? "revision_conflict" : "precondition_failed");
+    }
     const confirmed = this.observeFinancial(written);
     if (operation === "grant") return confirmed; // The independent journal is confirmed by the grant caller.
     await this.verifyRecoveryJournal(recovery);
@@ -1541,7 +1558,7 @@ class RedisOwnershipAuthority {
         await this.journal.confirmPreparedAbort(registration, `financial_abort_link_${grant.actionId}`, binding);
       }
     }
-    await this.verifyPreparedAbortWitnesses(confirmed.state);
+    await this.verifyPreparedAbortWitnesses(confirmed);
     const fresh = await this.refreshRecoverySample(confirmed);
     if (!fresh || conservativeAuthorityTime(verified.root, fresh.root) >= grant.expiresAtMs)
       throw new OwnershipUncertain("revalidation");
@@ -1646,13 +1663,13 @@ class RedisOwnershipAuthority {
 
   async projectRecoveredOrder(): Promise<ReconciliationResult> {
     const local = this.recovery;
-    if (!local) return rejected();
-    const portfolio = this.recoveryPortfolio?.portfolio;
-    const validity = portfolio?.protectedReadValidity();
+    const scope = this.reconciliationScope();
+    if (!local || !scope) return rejected();
+    const invalidate = this.captureFinancialInvalidation(scope);
     const snapshot = await this.writer.run<Awaited<ReturnType<RedisOwnershipAuthority["currentRecovery"]>> | Failure>(
       () => this.currentRecovery(local), rejected(), uncertain, CONSUMPTION_WORK_MS);
     if (!snapshot || "kind" in snapshot) {
-      portfolio?.invalidateProtectedSettlement(validity);
+      invalidate?.();
       return snapshot ?? rejected("stale_owner");
     }
     const { terms, order, book } = snapshot;
@@ -1878,7 +1895,7 @@ class RedisOwnershipAuthority {
     if (this.mode !== "outcomeExecution" || !hasExactFields(delivery, ["source", "entryId"]) || !effect || !outcome || !proof ||
         !scope || !orderedScope(scope) || scope.admission.timingProfile !== ISOLATED_FINANCIAL_TIMING ||
         scope !== this.scope(delivery.source) || delivery.entryId !== proof.entry || !view || !enrollment || !anchor ||
-        view.accountKey !== financialAllocation(enrollment, scope)?.accountKey ||
+        view.accountKey !== financialAllocation(enrollment, scope)?.accountKey || !this.portfolioContinuity?.account(view.accountKey) ||
         view.generation !== enrollment.reconciliationGeneration) return null;
     const live = () => this.effect === effect && !this.outcomeStopRequested && outcome.decisionOpen() && proof.live();
     const claim = freezeClaim(effect.claim);
@@ -1970,19 +1987,29 @@ class RedisOwnershipAuthority {
     return order.intent.fingerprint === resolved.fingerprint && isDeepStrictEqual(order.intent.request, resolved.artifact);
   }
 
+  private captureFinancialInvalidation(scope: RegisteredScope) {
+    const enrollment = this.journal.financial;
+    const allocation = enrollment && financialAllocation(enrollment, scope);
+    if (!allocation) return this.portfolioContinuity?.captureInvalidation();
+    const account = this.portfolioContinuity?.account(allocation.accountKey);
+    const validity = account?.validity;
+    return () => account?.invalidate(validity);
+  }
+
   private async changeOrder(verified: VerifiedFinancial, proof: FinancialProof, operation: FinancialChange["operation"],
     order: RetainedOrder, deadline: number, block?: Parameters<typeof nextFinancialState>[2]) {
     const state = nextFinancialState(verified.state, order, block);
+    const account = this.portfolioContinuity?.account(order.accountKey);
+    const validity = account?.validity;
     const current = await this.writer.changeFinancial(this.financial!.root, verified.root, proof,
       { operation, state, actionId: order.intent.action.actionId, accountKey: order.accountKey }, deadline);
     if (typeof current === "string") {
-      if (current === "conflict") this.portfolioContinuity?.account(order.accountKey)?.invalidate();
+      account?.invalidate(validity);
       return rejected(current === "conflict" ? "revision_conflict" : "precondition_failed");
     }
-    await this.financialJournal();
     const confirmed = this.observeFinancial(current);
-    if (block) this.portfolioContinuity?.account(order.accountKey)?.markUnsafe(confirmed.receipt);
-    else if (operation === "prepare") this.noteVerifiedPortfolio(confirmed);
+    await this.financialJournal();
+    if (operation === "prepare") this.noteVerifiedPortfolio(confirmed);
     if (conservativeAuthorityTime(proof.prior, current) + (operation === "authorize" ? CONSUMPTION_MARGIN_MS : 0) >=
         proof.expiresAtMs || !(proof.kind === "outcome" ? proof.live() : proof.ordered.live())) throw new OwnershipUncertain("revalidation");
     return confirmed;
@@ -2020,6 +2047,7 @@ class RedisOwnershipAuthority {
     if (!proposal) return rejected();
     const { effect, allocation, action, resolved } = proposal;
     const scope = effect.binding.scope;
+    const invalidate = this.captureFinancialInvalidation(scope);
     const result = await this.writer.run<FinancialResult | PendingFinancialBlock>(async (deadline) => {
       const verified = await this.readFinancialState();
       const { state } = verified;
@@ -2067,7 +2095,8 @@ class RedisOwnershipAuthority {
       effect.prepareRetries.delete(action.actionId);
       return { kind: "prepared", order: freezeClaim(scopedOrderEvidence(changed.state, scope, order)!) };
     }, rejected(), uncertain, ADMISSION_WORK_MS, phaseDeadline);
-    if (result.kind === "uncertain") this.portfolioContinuity?.account(allocation.accountKey)?.invalidate();
+    if (result.kind === "uncertain" || (result.kind === "rejected" &&
+        (result.reason === "revision_conflict" || result.reason === "stale_owner"))) invalidate?.();
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
@@ -2075,7 +2104,8 @@ class RedisOwnershipAuthority {
     phaseDeadline?: number): Promise<DispatchAuthorization> {
     const proposal = this.orderRequest(context, slot, request);
     if (!proposal) return rejected();
-    const { effect, action, allocation, resolved } = proposal;
+    const { effect, action, resolved } = proposal;
+    const invalidate = this.captureFinancialInvalidation(effect.binding.scope);
     const result = await this.writer.run<Exclude<DispatchAuthorization, FinancialBlockResult> | PendingFinancialBlock>(async (deadline) => {
       const verified = await this.readFinancialState();
       const proof = await this.currentEffect(effect);
@@ -2124,13 +2154,15 @@ class RedisOwnershipAuthority {
       this.dispatch = { permit, effect, receipt: changed.receipt };
       return { kind: "dispatch", permit };
     }, rejected(), uncertain, ADMISSION_WORK_MS, phaseDeadline);
-    if (result.kind === "uncertain") this.portfolioContinuity?.account(allocation.accountKey)?.invalidate();
+    if (result.kind === "uncertain" || (result.kind === "rejected" &&
+        (result.reason === "revision_conflict" || result.reason === "stale_owner"))) invalidate?.();
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
   async consumeDispatchPermit(permit: DispatchPermit, phaseDeadline?: number): Promise<DispatchConsumption> {
     const issued = this.dispatch;
     if (!issued || issued.permit !== permit) return rejected();
+    const invalidate = this.captureFinancialInvalidation(issued.effect.binding.scope);
     // Burn before the queue can yield. No retained record can recreate this object.
     this.dispatch = undefined;
     const result = await this.writer.run<DispatchConsumption>(async deadline => {
@@ -2153,6 +2185,7 @@ class RedisOwnershipAuthority {
       if (typeof current === "string") throw new OwnershipUncertain("revalidation");
       return { kind: "synthetic_consumed", attemptId: issued.permit.attempt.attemptId };
     }, rejected(), uncertain, CONSUMPTION_WORK_MS, phaseDeadline);
+    if (result.kind !== "synthetic_consumed") invalidate?.();
     if (result.kind === "rejected") {
       this.writer.latch("revalidation");
       return uncertain;
@@ -2166,6 +2199,7 @@ class RedisOwnershipAuthority {
     const approval = this.financial?.approval.uncertainty;
     if (!effect || effect.handle !== context || !approval || approval.actionId !== actionId ||
         attempt !== attemptId(actionId)) return rejected();
+    const invalidate = this.captureFinancialInvalidation(effect.binding.scope);
     const result = await this.writer.run<Failure | PendingFinancialBlock>(async (deadline) => {
       const verified = await this.readFinancialState();
       const proof = await this.currentEffect(effect);
@@ -2180,6 +2214,8 @@ class RedisOwnershipAuthority {
       this.clearOrderEffects(proof.root);
       return { kind: "blocked", reason: "unknown_effect" };
     }, rejected(), uncertain, ADMISSION_WORK_MS);
+    if (result.kind === "uncertain" || (result.kind === "rejected" &&
+        (result.reason === "revision_conflict" || result.reason === "stale_owner"))) invalidate?.();
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
@@ -3429,7 +3465,7 @@ class RedisOwnershipAuthority {
         evidence => {
           if ("reason" in evidence) noEffectDecision = evidence;
           else effectEvidence = evidence;
-        });
+        }, fixture?.decisionStarted);
       if (slot && !submit) throw new OwnershipUncertain("revalidation");
       if (fixture) {
         const decisionDeadline = this.effect?.outcome?.decisionDeadline;
@@ -3558,7 +3594,8 @@ class RedisOwnershipAuthority {
     admitted: TimedSnapshot, control: NonNullable<Awaited<ReturnType<RedisOwnershipAuthority["sourceControl"]>>>,
     row: { id: RedisEntryId; raw: Buffer | null }, graph: Sha256Digest, disposed: readonly Buffer[],
     revision: ActivationRevision, expiry: number,
-    deadline: number, live: () => boolean, recordEffect: (effect: FinancialOutcomeEffect | FinancialNoEffectDecision) => void) {
+    deadline: number, live: () => boolean, recordEffect: (effect: FinancialOutcomeEffect | FinancialNoEffectDecision) => void,
+    decisionStarted?: () => void) {
     const timing = FINANCIAL_OUTCOME_TIMING;
     const decisionDeadline = Math.min(deadline - timing.beforePrepareMs, performance.now() + OUTCOME_WORKFLOW_MS);
     const enrollment = this.journal.financial;
@@ -3583,6 +3620,7 @@ class RedisOwnershipAuthority {
       if (spent || this.effect !== effect || nodeId !== slot.nodeId || !live() || performance.now() >= decisionDeadline)
         throw new OwnershipUncertain("revalidation");
       spent = true;
+      decisionStarted?.();
       const rejectOrder = (reason: FinancialRejectionReason, fingerprint: Sha256Digest | null = null,
         decisionRootDigest?: Sha256Digest) => {
         if (reason === "invalid_request" && performance.now() >= decisionDeadline) throw new OwnershipUncertain("revalidation");

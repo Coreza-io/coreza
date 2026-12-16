@@ -1,3 +1,4 @@
+import { createLogger } from "../../utils/logger";
 import { orderDigest } from "../orderIdentity";
 import { MAX_SCOPES } from "./isolatedOwnershipJournal";
 import type { FinancialState } from "./orderIntentState";
@@ -5,6 +6,7 @@ import { hasPreparedAbortDispute } from "./orderRecovery";
 import { encodeRecord } from "./recordBytes";
 
 type Receipt = Readonly<{ financialRevision: string; rootDigest: string }>;
+const logger = createLogger("live.protectedPortfolio");
 
 export function financialAuthorityAnchor(manifestDigest: string, domainId: string,
   target: Readonly<{ database: number; dataDirectory: string }>): string {
@@ -50,9 +52,9 @@ export class ProtectedPortfolioAccount {
     for (const actionId of this.pending) if (recorded(actionId)) this.pending.delete(actionId);
   }
 
-  isCurrent(revision: string, digest: string): boolean {
+  isCurrent(revision: string, digest: string, diagnostic = false): boolean {
     return !this.hasPendingDispute && this.domain.isCurrent(revision, digest) &&
-      this.permitsReceipt({ financialRevision: revision, rootDigest: digest });
+      (!this.unsafeAt || (diagnostic && this.permitsReceipt({ financialRevision: revision, rootDigest: digest })));
   }
 }
 
@@ -63,8 +65,11 @@ export class ProtectedPortfolioAccount {
 export class ProtectedPortfolioContinuity {
   private static readonly enrollments = new Map<string, WeakRef<ProtectedPortfolioContinuity>>();
   private static readonly disputes = new Map<string, ProtectedPortfolioContinuity>();
-  private static registrationExhausted = false;
+  private static trackingLost = false;
   private readonly accounts = new Map<string, ProtectedPortfolioAccount>();
+  // Decoding bounds the revision by the retained actions, blocks and recovery events.
+  private readonly decodedDigests = new Map<string, string>();
+  private verifiedReleases = new Map<string, string>();
   private receipt?: Receipt;
   private conflict = false;
 
@@ -74,19 +79,30 @@ export class ProtectedPortfolioContinuity {
 
   static forEnrollment(anchor: string, generation: string, accountKeys: readonly string[]): ProtectedPortfolioContinuity | undefined {
     const key = JSON.stringify([anchor, generation]);
-    const existing = this.enrollments.get(key)?.deref();
-    if (existing) return existing;
-    if (this.registrationExhausted) return undefined;
-    for (const [identity, entry] of this.enrollments) if (!entry.deref()) this.enrollments.delete(identity);
-    if (this.enrollments.size >= MAX_SCOPES) {
-      // Preserve existing registrations and refuse new read capabilities for
-      // enrollments whose local disputes can no longer be tracked.
-      this.registrationExhausted = true;
+    const accounts = new Set(accountKeys);
+    const existing = this.disputes.get(key) ?? this.enrollments.get(key)?.deref();
+    if (existing && accounts.size === existing.accounts.size && [...accounts].every(account => existing.accounts.has(account)))
+      return existing;
+    for (const [identity, entry] of this.enrollments) {
+      if (!this.disputes.has(identity) && !entry.deref()) this.enrollments.delete(identity);
+    }
+    const reason = existing || !accounts.size || accounts.size > MAX_SCOPES ? "account_membership" :
+      this.trackingLost ? "untracked_observation" : this.enrollments.size >= MAX_SCOPES ? "capacity" : undefined;
+    if (reason) {
+      logger.debug({ reason, registrations: this.enrollments.size, retained: this.disputes.size }, "Protected portfolio registration refused");
       return undefined;
     }
-    const continuity = new ProtectedPortfolioContinuity(key, accountKeys);
+    const continuity = new ProtectedPortfolioContinuity(key, [...accounts]);
     this.enrollments.set(key, new WeakRef(continuity));
     return continuity;
+  }
+
+  static noteUntrackedObservation(): void {
+    if (this.trackingLost) return;
+    // Financial inspection and recovery can proceed without a portfolio capability.
+    // Reclaiming RAM cannot prove that such an observation missed no dispute.
+    this.trackingLost = true;
+    logger.warn({ registrations: this.enrollments.size, retained: this.disputes.size }, "Protected portfolio tracking unavailable");
   }
 
   account(accountKey: string): ProtectedPortfolioAccount | undefined {
@@ -95,6 +111,15 @@ export class ProtectedPortfolioContinuity {
 
   invalidate(): void {
     for (const account of this.accounts.values()) account.invalidate();
+  }
+
+  captureInvalidation(): (accountKey?: string) => void {
+    const accounts = [...this.accounts].map(([key, account]) => ({ key, account, validity: account.validity }));
+    return (accountKey) => {
+      for (const { key, account, validity } of accounts) {
+        if (accountKey === undefined || accountKey === key) account.invalidate(validity);
+      }
+    };
   }
 
   retainDisputes(): void {
@@ -112,35 +137,58 @@ export class ProtectedPortfolioContinuity {
   }
 
   observe(receipt: Receipt, state: FinancialState, pendingReleases: readonly string[] = []): void {
-    if (this.conflict) return;
-    if (this.receipt) {
-      if (BigInt(receipt.financialRevision) < BigInt(this.receipt.financialRevision)) return;
-      if (receipt.financialRevision === this.receipt.financialRevision && receipt.rootDigest !== this.receipt.rootDigest) {
-        this.markConflict();
-        return;
-      }
-    }
+    if (!this.acceptDecoded(receipt)) return;
     this.receipt = receipt;
-    this.inspectSafety(receipt, state, pendingReleases, true);
+    this.checkAccounts(receipt, state, pendingReleases);
     if (![...this.accounts.values()].some(account => account.hasPendingDispute))
       ProtectedPortfolioContinuity.disputes.delete(this.key);
   }
 
-  inspectSafety(receipt: Receipt, state: FinancialState, pendingReleases: readonly string[], verified = false): void {
-    if (this.conflict || (this.receipt && BigInt(receipt.financialRevision) < BigInt(this.receipt.financialRevision))) return;
+  inspectSafety(receipt: Receipt, state: FinancialState): void {
+    if (this.acceptDecoded(receipt)) this.checkAccounts(receipt, state);
+  }
+
+  markAccountUnsafe(receipt: Receipt, accountKey: string): void {
+    if (this.acceptDecoded(receipt)) this.account(accountKey)?.markUnsafe(receipt);
+  }
+
+  private acceptDecoded(receipt: Receipt): boolean {
+    if (this.conflict) return false;
+    const previous = this.decodedDigests.get(receipt.financialRevision);
+    if (previous !== undefined && previous !== receipt.rootDigest) {
+      this.markConflict();
+      return false;
+    }
+    this.decodedDigests.set(receipt.financialRevision, receipt.rootDigest);
+    return !this.receipt || BigInt(receipt.financialRevision) >= BigInt(this.receipt.financialRevision);
+  }
+
+  private checkAccounts(receipt: Receipt, state: FinancialState, pendingReleases?: readonly string[]): void {
     const orders = Object.values(state.actions);
     const book = state.recovery;
+    const confirmedReleases = pendingReleases && new Map<string, string>();
     for (const [key, account] of this.accounts) {
       const retained = orders.filter(order => order.accountKey === key);
       const dispute = (id: string) => !!book && hasPreparedAbortDispute(book, key, id);
-      const unsafe = !!state.blocks[key] || retained.some(order => {
+      let unsafe = !!state.blocks[key];
+      for (const order of retained) {
         const id = order.intent.action.actionId;
         const view = book?.orders[id];
-        return !!order.unknown || !!view?.block || dispute(id) || pendingReleases.includes(id) ||
-          (!!order.settledBefore && !order.attempt && !!view?.terminal && !view.released);
-      });
-      if (verified) account.observe(receipt, unsafe, dispute);
+        if (order.unknown || view?.block || dispute(id)) unsafe = true;
+        if (order.settledBefore && !order.attempt && view?.terminal) {
+          if (!view.released) unsafe = true;
+          else {
+            // Both independent witnesses bind these exact bytes, under this enrollment's generation.
+            const evidence = orderDigest(encodeRecord([order, view.completion]));
+            const confirmed = pendingReleases ? !pendingReleases.includes(id) : this.verifiedReleases.get(id) === evidence;
+            if (confirmed) confirmedReleases?.set(id, evidence);
+            else unsafe = true;
+          }
+        }
+      }
+      if (pendingReleases) account.observe(receipt, unsafe, dispute);
       else if (unsafe) account.markUnsafe(receipt);
     }
+    if (confirmedReleases) this.verifiedReleases = confirmedReleases;
   }
 }

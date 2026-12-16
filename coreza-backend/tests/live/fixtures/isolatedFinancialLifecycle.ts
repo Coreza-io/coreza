@@ -147,14 +147,25 @@ async function stepWithPortfolio(manager: WorkflowRunnerManager, owner: Isolated
   let release!: () => void;
   const admitted = new Promise<Parameters<IsolatedPortfolioFixtureBarrier["admitted"]>[0]>(resolve => { admit = resolve; });
   const released = new Promise<void>(resolve => { release = resolve; });
-  const step = manager.stepIsolatedStrategy(owner, delivery.source, { entryId: delivery.entryId, admitted: admit, released });
   let portfolioMs: number | undefined;
   let portfolioFailure: { error: unknown } | undefined;
+  let assertRevoked: ((atDecision?: boolean) => void) | undefined;
+  let checkedAtDecision = false;
+  const step = manager.stepIsolatedStrategy(owner, delivery.source, { entryId: delivery.entryId, admitted: admit, released,
+    decisionStarted: () => {
+      try {
+        assertRevoked?.(true);
+        checkedAtDecision = !!assertRevoked;
+      } catch (error) {
+        portfolioFailure ??= { error };
+      }
+    },
+  });
   try {
     const boundary = await Promise.race([admitted, step.then(() => null)]);
     if (boundary) {
       const started = performance.now();
-      await exerciseIsolatedProtectedPortfolioReads(owner, delivery, exercise, boundary);
+      assertRevoked = await exerciseIsolatedProtectedPortfolioReads(owner, delivery, exercise, boundary);
       portfolioMs = performance.now() - started;
     }
   } catch (error) {
@@ -163,8 +174,12 @@ async function stepWithPortfolio(manager: WorkflowRunnerManager, owner: Isolated
     release();
   }
   const result = await step;
-  if (result.kind === "applied" && portfolioMs === undefined && !portfolioFailure)
-    portfolioFailure = { error: new Error("A committed fixture step did not exercise portfolio reads") };
+  try {
+    assertRevoked?.();
+    if (result.kind === "applied") assert.ok(checkedAtDecision, "A committed fixture step must check revocation at the Broker decision");
+  } catch (error) {
+    portfolioFailure ??= { error };
+  }
   return { result, portfolioMs, portfolioFailure };
 }
 
@@ -208,6 +223,11 @@ async function exerciseIsolatedProtectedPortfolioReads(owner: IsolatedRedisOwner
     for (const operation of ["get_position", "get_equity", "get_portfolio", "get_trades", "update_mtm", "sync_order_event", "create_portfolio"])
       assert.equal(PortfolioExecutor.executeProtectedRead(reader, claim, operation).status, "error");
     assert.equal(owner.openProtectedPortfolioEvent(delivery, view, expected), null);
+    return (atDecision = false) => {
+      if (atDecision) assert.ok(performance.now() < boundary.deadline && !signal.aborted);
+      assert.equal(PortfolioExecutor.executeProtectedRead(reader, claim, "get_cash").status, "error");
+      assert.equal(owner.openProtectedPortfolioEvent(delivery, view, expected), null);
+    };
   } finally {
     await authority.closeAndDrain();
   }

@@ -610,7 +610,7 @@ export class PortfolioManager {
   applyProtectedSettlement(settlement: ProtectedPortfolioSettlement, validity: ProtectedPortfolioValidity): ProtectedPortfolioView | null {
     const { tenantId, workflowId, activationId, activationRoot, source, accountKey, authorityAnchor, generation,
       revision, digest, instrument, venue, base, quote, cash } = settlement;
-    if (!this.acceptsProtectedRead(validity) || !this.protectedAccount?.isCurrent(revision, digest) ||
+    if (!this.acceptsProtectedRead(validity) || !this.protectedAccount?.isCurrent(revision, digest, settlement.readinessReason === "account_blocked") ||
         !isDeepStrictEqual(this.protectedScope, { tenantId, workflowId, activationId, activationRoot, source, accountKey, authorityAnchor, generation })) return null;
     const prior = this.protectedView;
     try {

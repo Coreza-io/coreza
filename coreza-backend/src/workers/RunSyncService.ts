@@ -354,10 +354,15 @@ export class RunSyncService {
     }
 
     const reportingApproval = (ordered: OrderedApproval) => ordered.kind === "inspect" && !ordered.recovery;
-    const allocation = journal.financial && financialAllocation(journal.financial, scope);
+    const enrollment = journal.financial;
+    const allocation = enrollment && financialAllocation(enrollment, scope);
     const financial = lifecycle?.financial;
-    if (allocation && financial && historyFirst && !this.financialPasses.has(allocation.accountKey)) {
+    if (allocation && enrollment && financial && historyFirst && !this.financialPasses.has(allocation.accountKey)) {
       const key = allocation.accountKey;
+      const { manifestSha256, target } = financial.inspection;
+      const anchor = financialAuthorityAnchor(manifestSha256, enrollment.domainId, target);
+      const portfolio = PortfolioManager.existingProtectedInstance(source, enrollment.reconciliationGeneration, anchor);
+      const validity = portfolio?.protectedReadValidity();
       try {
         const inventory = await withAuthority(financial.inspection, "financialInspection", "inspectFinancial", reportingApproval,
           authority => authority.readFinancialInventory(source));
@@ -435,12 +440,7 @@ export class RunSyncService {
           }
         }
       } catch {
-        const enrollment = journal.financial;
-        if (enrollment) {
-          const { manifestSha256, target } = financial.inspection;
-          const anchor = financialAuthorityAnchor(manifestSha256, enrollment.domainId, target);
-          PortfolioManager.existingProtectedInstance(source, enrollment.reconciliationGeneration, anchor)?.invalidateProtectedSettlement();
-        }
+        portfolio?.invalidateProtectedSettlement(validity);
         logger.warn("Protected financial recovery deferred");
       }
       signal.throwIfAborted();

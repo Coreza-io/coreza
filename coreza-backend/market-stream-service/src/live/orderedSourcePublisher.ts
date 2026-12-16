@@ -6,8 +6,9 @@ import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
-  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RENEWAL_MS, ISOLATED_FINANCIAL_RUNWAY_MS,
-  isolatedFinancialHasRunway, isolatedFinancialRenewalDelay, ORDERED_TIMING, orderedLeaseCeiling,
+  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RENEWAL_MS,
+  isolatedFinancialHasRunway, isolatedFinancialSuccessorHasRunway, isolatedFinancialRenewalDelay,
+  ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ORDERED_TIMING, orderedLeaseCeiling,
   type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
@@ -134,6 +135,7 @@ export async function openOrderedSourcePublisher(options: Options) {
   let renewal: Promise<void> | undefined;
   let renew: ProducerRenewal | undefined;
   let renewalDue = false;
+  let financialDemand = false;
   let draining = false;
   let wake: ReturnType<typeof setTimeout> | undefined;
   const lifetime = new AbortController();
@@ -297,7 +299,7 @@ export async function openOrderedSourcePublisher(options: Options) {
   // The real isolated workflow envelope is 23 s; maintain that runway,
   // rather than spending a lease revision at an arbitrary fixed cadence.
   const renewalMs = financialTiming ? ISOLATED_FINANCIAL_RENEWAL_MS : ORDERED_TIMING.ordinaryRenewalMs;
-  const nextRenewalDelay = () => financialTiming ? isolatedFinancialRenewalDelay(remainingGrant()) :
+  const nextRenewalDelay = () => financialTiming ? (financialDemand ? 0 : isolatedFinancialRenewalDelay(remainingGrant())) :
     continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
   const beginRenewal = (): void => {
     const request = renew;
@@ -308,6 +310,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       return;
     }
     renewalDue = false;
+    const demanded = financialTiming && financialDemand;
     if (lease?.revision === (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS)) return pause("capacity");
     const now = performance.now();
     const conservativeNow = Math.max(firstClock!.now + now - firstClock!.started,
@@ -344,15 +347,17 @@ export async function openOrderedSourcePublisher(options: Options) {
         signal?.throwIfAborted();
         if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
             next.expiresAtMs - Number(reply) > leaseCeiling) throw new Error("Unconfirmed producer adoption");
-        // A late but durable successor is retained for independent recovery,
-        // not used to spin through finite grant revisions with no admission runway.
+        // Idle renewal needs continuity only. An unread event's requested
+        // renewal must also leave the full admission runway. A late demanded
+        // candidate is retained for recovery, never replaced by another one.
         if (financialTiming) {
           const sampledNow = performance.now();
           const successorRemaining = next.expiresAtMs - Math.max(
             firstClock!.now + sampledNow - firstClock!.started,
             lastClock!.now + sampledNow - lastClock!.started,
           ) - CLOCK_TOLERANCE_MS;
-          if (!isolatedFinancialHasRunway(successorRemaining)) throw new Error("Financial renewal lacks admission runway");
+          if (!isolatedFinancialSuccessorHasRunway(successorRemaining, demanded))
+            throw new Error("Financial renewal lacks required successor runway");
         }
         lease = { revision: next.lease.revision, binding: next.lease.binding };
         grantExpiry = next.expiresAtMs;
@@ -361,11 +366,15 @@ export async function openOrderedSourcePublisher(options: Options) {
         adopted = bytes;
         return bytes;
       };
-      const bytes = await request(opening, identity, lifetime.signal, deadline, adopt);
+      const bytes = await request(opening, identity, lifetime.signal, deadline, adopt, demanded);
       if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket)
         return pause("uncertain");
       if (bytes === null && !adopting && !adopted) return schedule(250);
       if (!adopted || bytes !== adopted || control !== adopted) return pause("uncertain");
+      // A request arriving during idle renewal can use the adopted grant if
+      // ready, or receive one demand renewal. A demanded late grant fails
+      // above, so it cannot spin through revisions.
+      if (financialTiming && isolatedFinancialHasRunway(remainingGrant())) financialDemand = false;
       schedule(nextRenewalDelay());
     })().catch(() => pause("uncertain")).finally(() => {
       clearTimeout(timeout);
@@ -382,6 +391,12 @@ export async function openOrderedSourcePublisher(options: Options) {
       // already has sufficient runway. The normal route is unchanged.
       schedule(financialTiming ? nextRenewalDelay() : 0);
     },
+    /** The reader requests renewal only for an independently observed unread row. */
+    requestFinancialRenewal() {
+      if (!financialTiming || !renew || stopped || draining || !withinGrant() || financialDemand) return;
+      financialDemand = true;
+      if (!renewal) schedule(0);
+    },
     /** The same lane gates appends, renewal and reclamation. At most one
      * input may wait in the existing append path; overflow is a source gap. */
     async requestMaintenance(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain"> {
@@ -390,7 +405,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       // Reserve the next existing 10 s renewal watchdog, without extending
       // the current grant. Renew first if the remaining interval is too short.
       if (remainingGrant() <= Math.max(10_000 + renewalMs + CLOCK_TOLERANCE_MS,
-          financialTiming ? ISOLATED_FINANCIAL_RUNWAY_MS : 0)) {
+          financialTiming ? ISOLATED_FINANCIAL_IDLE_RUNWAY_MS : 0) || financialDemand) {
         schedule(0);
         return "deferred";
       }

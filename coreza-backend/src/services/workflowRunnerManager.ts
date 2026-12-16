@@ -6,7 +6,7 @@ import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { RunSyncService, type ProtectedLifecycleOptions } from "../workers/RunSyncService";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
-import { ORDERED_ADOPTION_MS, type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
+import { ISOLATED_FINANCIAL_TIMING, ORDERED_ADOPTION_MS, type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import { parseRedisEntryId } from "../live/eventIdentity";
 import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, OutcomeDrainBoundary } from "../live/redis/redisOwnershipAuthority";
@@ -58,13 +58,17 @@ export class WorkflowRunnerManager {
   startIsolatedProducerRenewal(options: IsolatedOwnershipOptions, source: SourceBinding,
     reader: IsolatedRedisOwnershipAuthority, publisher: {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
+      requestFinancialRenewal?(): void;
       requestMaintenance?(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain">;
     }, reaffirmation?: IsolatedOwnershipOptions) {
     const requestMaintenance = publisher.requestMaintenance?.bind(publisher);
     const original = publisher.continuity();
     if (original && JSON.parse(original.control).version === 3 && !requestMaintenance)
       throw new Error("Continuous publisher maintenance required");
-    publisher.startRenewal((opening, current, publisherSignal, deadline, adopt) => reader.withOutcomeMaintenance(source, async () => {
+    if (original && JSON.parse(original.control).timingProfile === ISOLATED_FINANCIAL_TIMING &&
+        (!publisher.requestFinancialRenewal || !reader.bindFinancialRenewal(source, publisher.requestFinancialRenewal.bind(publisher))))
+      throw new Error("Isolated financial renewal requires a bound reader and publisher");
+    publisher.startRenewal((opening, current, publisherSignal, deadline, adopt, financialDemand) => reader.withOutcomeMaintenance(source, async () => {
       // Leave the existing command timeout and clock tolerance for publisher adoption.
       const cutoff = deadline - ORDERED_ADOPTION_MS;
       if (performance.now() >= cutoff) return null;
@@ -97,7 +101,7 @@ export class WorkflowRunnerManager {
         scopedSignal.addEventListener("abort", close, { once: true });
         try {
           scopedSignal.throwIfAborted();
-          return await authority.renewProducerGrant(binding, cutoff);
+          return await authority.renewProducerGrant(binding, cutoff, financialDemand);
         } finally {
           scopedSignal.removeEventListener("abort", close);
           close();

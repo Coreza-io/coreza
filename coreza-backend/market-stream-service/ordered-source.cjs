@@ -46,8 +46,22 @@ const ISOLATED_FINANCIAL_RUNWAY_MS = FINANCIAL_OUTCOME_TIMING.totalMs + OUTCOME_
 function isolatedFinancialHasRunway(remainingMs) {
   return Number.isFinite(remainingMs) && remainingMs > ISOLATED_FINANCIAL_RUNWAY_MS;
 }
+// Idle continuity does not need to reserve a financial event that has not
+// arrived. Admission still reserves execution, independent ACK and renewal.
+const ISOLATED_FINANCIAL_IDLE_RUNWAY_MS = ISOLATED_FINANCIAL_RENEWAL_MS +
+  ISOLATED_FINANCIAL_SCHEDULING_MS + ORDERED_TIMING.clockToleranceMs;
+const ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS = ISOLATED_FINANCIAL_LEASE_MS - ISOLATED_FINANCIAL_RUNWAY_MS;
+function isolatedFinancialSuccessorHasRunway(remainingMs, demand) {
+  return Number.isFinite(remainingMs) && remainingMs >
+    (demand ? ISOLATED_FINANCIAL_RUNWAY_MS : ISOLATED_FINANCIAL_IDLE_RUNWAY_MS);
+}
 function isolatedFinancialRenewalDelay(remainingMs) {
-  return isolatedFinancialHasRunway(remainingMs) ? Math.floor(remainingMs - ISOLATED_FINANCIAL_RUNWAY_MS) : 0;
+  return Number.isFinite(remainingMs) ? Math.max(0, Math.floor(remainingMs - ISOLATED_FINANCIAL_IDLE_RUNWAY_MS)) : 0;
+}
+// Reserve adoption and clock uncertainty after the immutable candidate's
+// sample. This is a hard eligibility cutoff, not a claim that the work fits.
+function isolatedFinancialCandidateCutoff(now, remainingMs) {
+  return now + remainingMs - ISOLATED_FINANCIAL_RUNWAY_MS - ORDERED_ADOPTION_MS;
 }
 function orderedLeaseCeiling(timingProfile, maxAgeMs) {
   if (timingProfile === undefined) return ORDERED_LEASE_MS;
@@ -342,5 +356,6 @@ return string.format('%.0f', now)
 module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, decodeRetentionProjection, orderedProvenanceDigest,
   ORDERED_LEASE_MS, ORDERED_TIMING, FINANCIAL_OUTCOME_TIMING, OUTCOME_ACK_BUDGET_MS, ORDERED_ADOPTION_MS,
   ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
-  ISOLATED_FINANCIAL_SCHEDULING_MS, ISOLATED_FINANCIAL_RUNWAY_MS, isolatedFinancialHasRunway, isolatedFinancialRenewalDelay, orderedLeaseCeiling,
+  ISOLATED_FINANCIAL_SCHEDULING_MS, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS,
+  isolatedFinancialHasRunway, isolatedFinancialSuccessorHasRunway, isolatedFinancialRenewalDelay, isolatedFinancialCandidateCutoff, orderedLeaseCeiling,
   controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

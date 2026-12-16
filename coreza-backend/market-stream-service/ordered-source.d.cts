@@ -31,7 +31,11 @@ export const ISOLATED_FINANCIAL_RENEWAL_MS: number;
 export const ISOLATED_FINANCIAL_SCHEDULING_MS: number;
 export const ISOLATED_FINANCIAL_RUNWAY_MS: number;
 export function isolatedFinancialHasRunway(remainingMs: number): boolean;
+export const ISOLATED_FINANCIAL_IDLE_RUNWAY_MS: number;
+export const ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS: number;
+export function isolatedFinancialSuccessorHasRunway(remainingMs: number, demand: boolean): boolean;
 export function isolatedFinancialRenewalDelay(remainingMs: number): number;
+export function isolatedFinancialCandidateCutoff(now: number, remainingMs: number): number;
 export function orderedLeaseCeiling(timingProfile: unknown, maxAgeMs: unknown): number;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
 export function orderedProvenanceDigest(provenance: Readonly<{
@@ -110,7 +114,8 @@ export type PublisherIdentity = Readonly<{
 }>;
 
 export type ProducerRenewal = (opening: PublisherIdentity, current: PublisherIdentity,
-  signal: AbortSignal, deadline: number, adopt: (candidate: string, signal?: AbortSignal) => Promise<string>) => Promise<string | null>;
+  signal: AbortSignal, deadline: number, adopt: (candidate: string, signal?: AbortSignal) => Promise<string>,
+  financialDemand?: boolean) => Promise<string | null>;
 
 export type ProducerMaintenance = (opening: PublisherIdentity, current: PublisherIdentity,
   signal: AbortSignal, deadline: number, adopt: (projection: string, signal?: AbortSignal) => Promise<string>) => Promise<string | null>;

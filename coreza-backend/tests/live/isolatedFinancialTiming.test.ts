@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -9,6 +9,8 @@ import {
   ORDERED_LEASE_MS, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS,
   ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
   ISOLATED_FINANCIAL_SCHEDULING_MS, ORDERED_ADOPTION_MS, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS,
+  ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS, isolatedFinancialSuccessorHasRunway,
+  isolatedFinancialCandidateCutoff,
   FINANCIAL_OUTCOME_TIMING as PUBLISHER_TIMING, isolatedFinancialHasRunway, isolatedFinancialRenewalDelay, orderedLeaseCeiling,
 } from "../../market-stream-service/ordered-source.cjs";
 import {
@@ -46,17 +48,33 @@ describe("isolated financial timing contract", () => {
       ISOLATED_FINANCIAL_RENEWAL_MS + ISOLATED_FINANCIAL_SCHEDULING_MS + CLOCK_TOLERANCE_MS);
     expect(ISOLATED_FINANCIAL_RUNWAY_MS).toBeLessThan(ISOLATED_FINANCIAL_LEASE_MS);
   });
-  test("admission and renewal use the same strict boundary", () => {
+  test("idle renewal does not consume revisions merely to maintain unused admission runway", () => {
     const runway = ISOLATED_FINANCIAL_RUNWAY_MS;
+    const idle = ISOLATED_FINANCIAL_IDLE_RUNWAY_MS;
+    expect(idle).toBe(ISOLATED_FINANCIAL_RENEWAL_MS + ISOLATED_FINANCIAL_SCHEDULING_MS + CLOCK_TOLERANCE_MS);
+    expect(idle).toBe(25_500);
+    expect(isolatedFinancialRenewalDelay(120_000)).toBe(94_500);
+    expect(isolatedFinancialRenewalDelay(idle + 1)).toBe(1);
+    expect(isolatedFinancialRenewalDelay(idle)).toBe(0);
+    for (const remaining of [0, -1, Infinity, NaN]) expect(isolatedFinancialRenewalDelay(remaining)).toBe(0);
     expect(isolatedFinancialHasRunway(runway + 1)).toBe(true);
-    expect(isolatedFinancialRenewalDelay(runway + 1)).toBe(1);
-    for (const remaining of [runway, runway - 1, 0, -1, Infinity, NaN]) {
+    for (const remaining of [runway, runway - 1, 0, -1, Infinity, NaN])
       expect(isolatedFinancialHasRunway(remaining)).toBe(false);
-      expect(isolatedFinancialRenewalDelay(remaining)).toBe(0);
-    }
-    expect(isolatedFinancialRenewalDelay(120_000)).toBe(120_000 - runway);
+    expect(isolatedFinancialSuccessorHasRunway(111_000, false)).toBe(true);
+    expect(isolatedFinancialSuccessorHasRunway(111_000, true)).toBe(false);
+    expect(isolatedFinancialSuccessorHasRunway(runway, true)).toBe(false);
+    expect(isolatedFinancialSuccessorHasRunway(runway + 1, true)).toBe(true);
+    expect(isolatedFinancialSuccessorHasRunway(idle, false)).toBe(false);
     const remainingAfterFullEventAndAck = runway - PUBLISHER_TIMING.totalMs - OUTCOME_ACK_BUDGET_MS;
     expect(remainingAfterFullEventAndAck).toBeGreaterThan(ISOLATED_FINANCIAL_RENEWAL_MS);
+  });
+  test("a demanded successor has a fixed post-sample cutoff, not a second full renewal budget", () => {
+    expect(ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS).toBe(8_500);
+    const cutoff = isolatedFinancialCandidateCutoff(10_000, 120_000 - CLOCK_TOLERANCE_MS);
+    expect(cutoff).toBe(15_000);
+    // Same immutable expiry sampled later: the absolute cutoff is unchanged.
+    expect(isolatedFinancialCandidateCutoff(12_000, 118_000 - CLOCK_TOLERANCE_MS)).toBe(cutoff);
+    expect(isolatedFinancialCandidateCutoff(20_000, 110_000 - CLOCK_TOLERANCE_MS)).toBe(cutoff);
   });
 });
 

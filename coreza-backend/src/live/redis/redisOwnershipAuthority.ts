@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, isolatedFinancialHasRunway, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, isolatedFinancialHasRunway, isolatedFinancialCandidateCutoff, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { createHash, randomUUID } from "node:crypto";
 import Redis from "ioredis";
 import { sep } from "node:path";
@@ -288,7 +288,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   initializeOutcomeRuntime(source: SourceBinding, checkpoint: Checkpoint): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   initializeOrderedSource(source: SourceBinding, checkpoint: Checkpoint): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   authorizeOrderedPublisher(source: SourceBinding, identity: PublisherIdentity): Promise<Readonly<{ connectionId: string }> | null>;
-  renewProducerGrant(source: SourceBinding, deadline: number): Promise<RenewalResult>;
+  renewProducerGrant(source: SourceBinding, deadline: number, financialDemand?: boolean): Promise<RenewalResult>;
   inspectInterruptedRenewal(source: SourceBinding): Promise<RenewalInspection>;
   changeOrderedSource(source: SourceBinding, reason?: SourceGap, possibleEntryId?: string | null): Promise<SourceChangeResult | Rejection | typeof uncertain>;
   /**
@@ -302,6 +302,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   inspectOutcomeLifecycle(source: SourceBinding): Promise<OutcomeLifecycleInspection>;
   resumeOutcomeInitialization(source: SourceBinding): Promise<OutcomeInitializationResult>;
   executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>>;
+  bindFinancialRenewal(source: SourceBinding, request: () => void): boolean;
   withOutcomeMaintenance(source: SourceBinding, work: () => Promise<string | null>): Promise<string | null>;
   drainOutcome(source: SourceBinding, begin: () => Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null,
     stop: () => OutcomeStopBoundary | null, ack: (expected: OutcomeDrainAck) => Promise<boolean>): Promise<OutcomeStopBoundary | null>;
@@ -711,6 +712,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     inspectOutcomeLifecycle: authority.inspectOutcomeLifecycle.bind(authority),
     resumeOutcomeInitialization: authority.resumeOutcomeInitialization.bind(authority),
     executeOutcomeEvent: authority.executeOutcomeEvent.bind(authority),
+    bindFinancialRenewal: authority.bindFinancialRenewal.bind(authority),
     drainOutcome: authority.drainOutcome.bind(authority),
     withOutcomeMaintenance: authority.withOutcomeMaintenance.bind(authority),
     recoverOutcome: authority.recoverOutcome.bind(authority),
@@ -740,6 +742,7 @@ class RedisOwnershipAuthority {
   private readonly closed = new AbortController();
   private workflow: ProtectedOutcomeWorkflow | undefined;
   private outcomeBusy = false;
+  private financialRenewalRequest?: () => void;
   private outcomeStopRequested = false;
   private outcomeWork?: Promise<unknown>;
   private liveVariables?: { checkpoint: Sha256Digest; restore: NonNullable<Parameters<typeof runOutcomeWorkflow>[3]> };
@@ -781,6 +784,7 @@ class RedisOwnershipAuthority {
       signal?.removeEventListener("abort", cancel);
       this.closed.abort();
       this.liveVariables = undefined;
+      this.financialRenewalRequest = undefined;
       this.permits.clear();
       this.scan = undefined;
       this.clearOrderEffects();
@@ -2214,16 +2218,18 @@ class RedisOwnershipAuthority {
     }, uncertain, uncertain, ADMISSION_WORK_MS);
   }
 
-  async renewProducerGrant(source: SourceBinding, outerDeadline: number): Promise<RenewalResult> {
+  async renewProducerGrant(source: SourceBinding, outerDeadline: number, financialDemand = false): Promise<RenewalResult> {
     const scope = this.scope(source);
     const approval = scope && this.scopes.get(scope.root)?.ordered;
     if (!scope || !orderedScope(scope) || !approval ||
         (approval.kind !== "renew" && approval.kind !== "recoverRenewal" && approval.kind !== "reaffirmRenewal") ||
-        !Number.isFinite(outerDeadline)) return uncertain;
-    return this.renewProducer(scope, approval, outerDeadline);
+        !Number.isFinite(outerDeadline) ||
+        (financialDemand && scope.admission.timingProfile !== ISOLATED_FINANCIAL_TIMING)) return uncertain;
+    return this.renewProducer(scope, approval, outerDeadline, financialDemand);
   }
 
-  private async renewProducer(scope: OrderedScope, approval: RenewalApproval, outerDeadline: number): Promise<RenewalResult> {
+  private async renewProducer(scope: OrderedScope, approval: RenewalApproval, outerDeadline: number,
+    financialDemand = false): Promise<RenewalResult> {
     const consumer = this.scopes.get(scope.root)?.consumerId;
     const reaffirm = approval.kind === "reaffirmRenewal";
     if (!consumer || this.mode !== (reaffirm ? "outcomeReporting" : "outcomeControl") ||
@@ -2271,11 +2277,22 @@ class RedisOwnershipAuthority {
       let attempt: NonNullable<Awaited<ReturnType<IsolatedOwnershipJournal["reserveRenewal"]>>>;
       if (fresh) {
         if (approval.kind !== "renew" || current.raw !== control) return uncertain;
-        const next = { ...old, expiresAtMs: snap.prior.now + outcomeLeaseCeiling(scope), lease: { revision, binding } };
-        bytes = JSON.stringify(next);
-        if (next.expiresAtMs <= old.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES || !live()) return defer;
         if (old.version === 3 && (old.lease?.revision ?? 0) > 2)
           await this.journal.pruneContinuous(scope, "lease", old.lease!.revision - 2);
+        // Sample the isolated successor only after the frontier and journal
+        // status checks. Once reserved, its exact bytes and expiry are immutable.
+        const sample = old.timingProfile === ISOLATED_FINANCIAL_TIMING
+          ? await this.writer.readProducerClock(current.keys, control, false, true) : snap.prior;
+        if (!sample || !live() || performance.now() >= deadline) return uncertain;
+        const next = { ...old, expiresAtMs: sample.now + outcomeLeaseCeiling(scope), lease: { revision, binding } };
+        bytes = JSON.stringify(next);
+        if (next.expiresAtMs <= old.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES || !live()) return defer;
+        if (financialDemand) {
+          const now = performance.now();
+          deadline = Math.min(deadline, isolatedFinancialCandidateCutoff(now,
+            next.expiresAtMs - conservativeAuthorityTime(snap.prior, sample)));
+          if (now + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return defer;
+        }
         const reserved = await this.journal.reserveRenewal(scope, slot, control, bytes, frontier);
         if (!reserved) return uncertain;
         attempt = reserved;
@@ -2301,6 +2318,15 @@ class RedisOwnershipAuthority {
       } else if (current.raw === control) {
         if (reaffirm || stored.kind === "known" || (!fresh && approval.kind !== "recoverRenewal")) return uncertain;
         const fields = snap.prior.fields!;
+        if (financialDemand && !fresh) {
+          // Retrying an uncommitted exact candidate cannot reset its age.
+          const next = decodeControl(bytes, controlRecord(scope, this.journal.manifestSha256, approval.reservationId));
+          if (!next) return uncertain;
+          const now = performance.now();
+          deadline = Math.min(deadline, isolatedFinancialCandidateCutoff(now,
+            next.expiresAtMs - conservativeAuthorityTime(snap.prior, snap.prior)));
+          if (now + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return uncertain;
+        }
         // A false reply is definitive no-write for this invocation. A previous unknown
         // invocation might still apply; only the exact same candidate is ever retried.
         const changed = await this.writer.changeRenewal(current.keys, control, bytes, old.group, fields[1], fields[2],
@@ -2815,6 +2841,15 @@ class RedisOwnershipAuthority {
     }
   }
 
+  bindFinancialRenewal(source: SourceBinding, request: () => void): boolean {
+    const scope = this.scope(source);
+    if (!scope || !orderedScope(scope) || scope.admission.timingProfile !== ISOLATED_FINANCIAL_TIMING ||
+        this.mode !== "outcomeExecution" || this.status !== "ready" || this.financialRenewalRequest ||
+        this.outcomeStopRequested) return false;
+    this.financialRenewalRequest = request;
+    return true;
+  }
+
   async executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>> {
     if (this.outcomeBusy || this.outcomeStopRequested) return rejected();
     this.outcomeBusy = true;
@@ -2889,7 +2924,8 @@ class RedisOwnershipAuthority {
               !stopEvidence(opening.reservationId, captured, next.stateSha256).equals(evidence)) return null;
           await this.journal.confirm(scope, attempt, "stop");
           const retained = await this.journal.status(scope, "stop", true);
-          if (retained.kind !== "known" || retained.attempt.bootstrapSha256 !== sha256(evidence)) return null;
+          if (retained.kind !== "known" || retained.attempt.bootstrapSha256 !== sha256(evidence) ||
+              performance.now() >= boundary.deadline) return null;
           return captured;
         }
         if (next.kind === "ack") {
@@ -2972,11 +3008,17 @@ class RedisOwnershipAuthority {
       const remaining = expiry - authorityNow;
       // Renewal cannot overlap an executing outcome or an unacknowledged row.
       // Preserve producer runway independently of the original event-age bound.
-      // The same boundary that makes renewal due also closes ordinary financial
-      // admission. An already admitted event retains its original deadline.
-      // A frozen drain needs no subsequent renewal; its ACK is reserved separately.
+      // Only a real unread, still eligible event requests early renewal.
+      // The timer otherwise maintains idle continuity at a much lower cadence.
+      // An already admitted event retains its original deadline, and a frozen
+      // drain needs no subsequent renewal.
       if (isolatedFinancial && stopDeadline === Infinity &&
-          !isolatedFinancialHasRunway(control.record.expiresAtMs - authorityNow)) return rejected();
+          !isolatedFinancialHasRunway(control.record.expiresAtMs - authorityNow)) {
+        // A new attempt must still fit the original event-age window. Never
+        // spend a revision on an event already too old for another attempt.
+        if (ageDeadline - authorityNow > timing.totalMs) this.financialRenewalRequest?.();
+        return rejected();
+      }
       const executionDeadline = slot ? Math.min(outerDeadline, sampledAt + remaining) : outerDeadline;
       // The current writer job already has an admission deadline. Reserve its
       // remaining time plus the longest reachable suffix from admission.

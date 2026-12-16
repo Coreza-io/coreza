@@ -1243,16 +1243,20 @@ class RedisOwnershipAuthority {
       if (!registration || !generation) throw new OwnershipUncertain("journal");
       // A restored pre-release root must not resurrect the authority to
       // authorize a previously aborted action.
+      const witness = await this.journal.status(registration, `financial_abort_${actionId}`, !!view?.released);
       if (order.attempt || !view?.released) {
         const release = await this.journal.status(registration, `financial_abort_release_${actionId}`);
         const link = await this.journal.status(registration, `financial_abort_link_${actionId}`);
         if (release.kind !== "fresh" || link.kind !== "fresh") throw new OwnershipUncertain("journal");
+        if (witness.kind !== "fresh") {
+          const staged = view && preparedAbortEvidence(order, view, generation);
+          if (!staged || witness.attempt.bootstrapSha256 !== orderDigest(staged)) throw new OwnershipUncertain("journal");
+        }
         continue;
       }
       const evidence = preparedAbortEvidence(order, view, generation);
       if (!evidence || view.completion?.abortWitness !== orderDigest(evidence))
         throw new OwnershipUncertain("journal");
-      const witness = await this.journal.status(registration, `financial_abort_${actionId}`, true);
       if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== view.completion.abortWitness)
         throw new OwnershipUncertain("journal");
       // A visible complete mutation is not spendable until independently
@@ -1939,6 +1943,10 @@ class RedisOwnershipAuthority {
         return { kind: "ineligible", reason: "account_blocked" };
       }
       if (!hasRecoveryCapacity(verified.state, action.actionId)) return { kind: "ineligible", reason: "capacity" };
+      if (proof.kind === "outcome") {
+        if (!verified.state.recovery) throw new OwnershipUncertain("journal");
+        await this.verifyRecoveryJournal(verified.state.recovery);
+      }
       if (this.dispatch) return rejected();
       const attempt = { attemptId: attemptId(action.actionId), owner: effect.claim.admittedBy,
         actionId: action.actionId, fingerprint: retained.intent.fingerprint, revision: effect.revision,

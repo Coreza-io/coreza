@@ -1443,6 +1443,7 @@ if op == 'closeNoEffect' or op == 'closePreparedAbort' then
   local evidence = closed.completion.noEffect
   if op == 'closePreparedAbort' then
     if evidence.reason ~= 'prepared_aborted' or not digest(evidence.preparedAbort) or
+        not digest(evidence.financialRootDigest) or
         evidence.fingerprint ~= retained.intent.fingerprint then return 'conflict' end
   elseif evidence.preparedAbort ~= nil or evidence.reason == 'prepared_aborted' then return 'conflict' end
   closed.completion = cjson.null

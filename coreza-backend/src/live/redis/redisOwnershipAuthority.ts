@@ -50,6 +50,7 @@ import { appendRecovery, MAX_RECOVERY_GRANTS, preflightRecoveryGrant, readRecove
 import { PortfolioManager, type ProtectedPortfolioScope, type ProtectedPortfolioView } from "../../simulation/PortfolioManager";
 import { createLogger } from "../../utils/logger";
 import { projectProtectedPortfolio } from "./protectedPortfolioProjection";
+import { ProtectedPortfolioContinuity } from "./protectedPortfolioContinuity";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_RENEW_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS,
   CONSUMPTION_WORK_MS, fitsBootstrapQuota, LEASE_MS, readAuthorityTime, RENEW_MS, type OwnershipOperation,
@@ -149,7 +150,7 @@ type Effect = {
   expiresAtMs: number;
   prepareRetries: Map<ActionId, ResolvedOrder>;
 } & ({ claimDigest: string; outcome?: undefined } |
-  { outcome: Readonly<{ slot: OrderSlot; proof: OutcomeFinancialProof }> });
+  { outcome: Readonly<{ slot: OrderSlot; proof: OutcomeFinancialProof; decisionDeadline: number }> });
 type FinancialApproval = Readonly<{
   domainId: string;
   isolation: "exclusive_synthetic_storage_continuity";
@@ -167,6 +168,17 @@ type FinancialInventory = FinancialReceipt & Readonly<{
   generation: string;
   orders: readonly Readonly<{ order: OrderEvidence; observed: readonly Sha256Digest[]; pendingAbortRelease?: true }>[];
 }>;
+const portfolioInventories = new WeakMap<FinancialInventory, ProtectedPortfolioContinuity>();
+
+/** The scheduler can retain uncertainty only from an exact independently inspected order. */
+export function deferInspectedPortfolioDispute(inventory: FinancialInventory, actionId: string,
+  observation: ReturnType<typeof readRecoveryObservation>): void {
+  const retained = inventory.orders.find(item => item.order.intent.action.actionId === actionId);
+  if (!retained || retained.pendingAbortRelease || retained.order.attempt || !isPreparedAbort(retained.order.recovery) ||
+      !contradictsPreparedAbort(retained.order, observation)) return;
+  portfolioInventories.get(inventory)?.account(retained.order.accountKey)?.defer(actionId);
+}
+
 type FinancialResult = Failure | Readonly<{
   kind: "prepared" | "existing" | "reconcile";
   order: OrderEvidence;
@@ -221,6 +233,13 @@ export type OutcomeLifecycleInspection = Readonly<{
 }> | Readonly<{ kind: "repair_required" }> | typeof uncertain;
 // An unread row is not an admitted delivery. The caller must await adoption
 // and explicitly request another step; this result never authorizes replay.
+/** Opt-in barrier for the independently provisioned isolated financial fixture. */
+export type IsolatedPortfolioFixtureBarrier = Readonly<{
+  entryId: RedisEntryId;
+  admitted: (boundary: Readonly<{ deadline: number; signal: AbortSignal }>) => void;
+  released: Promise<void>;
+}>;
+
 export type OutcomeStepResult = TransitionResult<DeliveryRecord> | Readonly<{
   kind: "renewal_deferred"; entryId: RedisEntryId; completion: Promise<"adopted" | "unavailable">;
 }>;
@@ -313,7 +332,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   inspectOrderedSource(source: SourceBinding): Promise<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain>;
   inspectOutcomeLifecycle(source: SourceBinding): Promise<OutcomeLifecycleInspection>;
   resumeOutcomeInitialization(source: SourceBinding): Promise<OutcomeInitializationResult>;
-  executeOutcomeEvent(source: SourceBinding): Promise<OutcomeStepResult>;
+  executeOutcomeEvent(source: SourceBinding, fixture?: IsolatedPortfolioFixtureBarrier): Promise<OutcomeStepResult>;
   bindFinancialRenewal(source: SourceBinding, request: (deadline: number) => Promise<string | null> | null): boolean;
   withOutcomeMaintenance(source: SourceBinding, work: () => Promise<string | null>): Promise<string | null>;
   drainOutcome(source: SourceBinding, begin: () => Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null,
@@ -357,9 +376,9 @@ export function consumeIsolatedBrokerDispatch(authority: IsolatedRedisOwnershipA
   return isolatedOrderAuthorities.has(authority) ? authority.consumeDispatchPermit(permit) : Promise.resolve(rejected());
 }
 
-export function executeIsolatedOutcomeEvent(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding):
-  Promise<OutcomeStepResult> {
-  return isolatedOrderAuthorities.has(authority) ? authority.executeOutcomeEvent(source) : Promise.resolve(rejected());
+export function executeIsolatedOutcomeEvent(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding,
+  fixture?: IsolatedPortfolioFixtureBarrier): Promise<OutcomeStepResult> {
+  return isolatedOrderAuthorities.has(authority) ? authority.executeOutcomeEvent(source, fixture) : Promise.resolve(rejected());
 }
 
 export function initializeIsolatedOutcome(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding, checkpoint: Checkpoint):
@@ -793,6 +812,7 @@ class RedisOwnershipAuthority {
   private dispatch?: DispatchHandle;
   private observedFinancial?: FinancialReceipt;
   private recovery?: LocalRecovery;
+  private portfolioContinuity?: ProtectedPortfolioContinuity;
   private recoveryPortfolio?: ReturnType<RedisOwnershipAuthority["protectedPortfolio"]>;
 
   constructor(private readonly writer: DurableOwnershipWriter, private readonly journal: IsolatedOwnershipJournal,
@@ -1195,22 +1215,38 @@ class RedisOwnershipAuthority {
   }
 
   async approveFinancialSession(scope: RegisteredScope): Promise<void> {
-    const { root, approval, recovery } = this.financial!;
+    const { root } = this.financial!;
     if (!orderedScope(scope)) throw new OwnershipUncertain("journal");
+    const enrollment = this.journal.financial;
+    if (enrollment && scope.admission.kind === "ordered_synthetic_v2") {
+      this.portfolioContinuity = ProtectedPortfolioContinuity.forEnrollment(root.anchor, enrollment.reconciliationGeneration,
+        enrollment.allocations.map(item => item.accountKey));
+    }
+    const { approval, recovery } = this.financial!;
     const inspection = this.mode === "financialInspection";
     const binding = this.scopes.get(scope.root);
     const keys = this.orderedKeys(scope);
     if (inspection && !binding) throw new OwnershipUncertain("session");
-    await this.writer.checkFinancialRole(root, keys, this.mode !== "recovery" && !inspection,
-      recovery?.scope ?? (inspection && binding ? { keys, group: scope.evidence.source.provenance.consumerGroup,
-        consumer: binding.consumerId } : undefined));
+    const allocation = enrollment && financialAllocation(enrollment, scope);
+    const account = allocation && this.portfolioContinuity?.account(allocation.accountKey);
+    try {
+      await this.writer.checkFinancialRole(root, keys, this.mode !== "recovery" && !inspection,
+        recovery?.scope ?? (inspection && binding ? { keys, group: scope.evidence.source.provenance.consumerGroup,
+          consumer: binding.consumerId } : undefined));
+    } catch (error) {
+      account?.invalidate();
+      throw error;
+    }
     if (approval.journal === "fresh") {
       const recorded = await this.financialJournal();
       if (recorded.kind !== "fresh" || (await this.writer.readFinancial(root)).fields) throw new OwnershipUncertain("journal");
       return;
     }
     const retained = await this.readFinancialState(inspection ? "inspect" : this.mode === "financialRecovery" ? "repair" : undefined);
-    if (retained.receipt.rootDigest !== approval.rootDigest) throw new OwnershipUncertain("journal");
+    if (retained.receipt.rootDigest !== approval.rootDigest) {
+      account?.invalidate();
+      throw new OwnershipUncertain("journal");
+    }
     if (this.mode === "financialRecovery" && !await this.protectedPortfolioStopped(scope).catch(() => true) &&
         !this.closed.signal.aborted) this.recoveryPortfolio = this.protectedPortfolio(scope);
   }
@@ -1235,10 +1271,12 @@ class RedisOwnershipAuthority {
     if (!fields) throw new OwnershipUncertain("journal");
     const receipt = financialReceipt(root);
     const previous = this.observedFinancial;
-    if (previous && (!atMostCounter(previous.financialRevision, receipt.financialRevision) ||
-        (previous.financialRevision === receipt.financialRevision && previous.rootDigest !== receipt.rootDigest))) {
+    if (previous?.financialRevision === receipt.financialRevision && previous.rootDigest !== receipt.rootDigest) {
+      this.portfolioContinuity?.markConflict();
       throw new OwnershipUncertain("journal");
     }
+    if (previous && !atMostCounter(previous.financialRevision, receipt.financialRevision))
+      throw new OwnershipUncertain("journal");
     const state = decodeFinancialState(fields[2], receipt.financialRevision, readAuthorityTime(fields[4]),
       this.journal.financial!, (key) => this.journal.scopeByRoot(key));
     this.observedFinancial = receipt;
@@ -1256,51 +1294,63 @@ class RedisOwnershipAuthority {
       if (!registration || !generation) throw new OwnershipUncertain("journal");
       // A restored pre-release root must not resurrect the authority to
       // authorize a previously aborted action.
-      const witness = await this.journal.status(registration, `financial_abort_${actionId}`, !!view?.released);
-      if (order.attempt || !view?.released) {
-        const release = await this.journal.status(registration, `financial_abort_release_${actionId}`);
-        const link = await this.journal.status(registration, `financial_abort_link_${actionId}`);
-        if (release.kind !== "fresh" || link.kind !== "fresh") throw new OwnershipUncertain("journal");
-        if (witness.kind !== "fresh") {
-          const staged = view && preparedAbortEvidence(order, view, generation);
-          if (!staged || witness.attempt.bootstrapSha256 !== orderDigest(staged)) throw new OwnershipUncertain("journal");
+      try {
+        const witness = await this.journal.status(registration, `financial_abort_${actionId}`, !!view?.released);
+        if (order.attempt || !view?.released) {
+          const release = await this.journal.status(registration, `financial_abort_release_${actionId}`);
+          const link = await this.journal.status(registration, `financial_abort_link_${actionId}`);
+          if (release.kind !== "fresh" || link.kind !== "fresh") throw new OwnershipUncertain("journal");
+          if (witness.kind !== "fresh") {
+            const staged = view && preparedAbortEvidence(order, view, generation);
+            if (!staged || witness.attempt.bootstrapSha256 !== orderDigest(staged)) throw new OwnershipUncertain("journal");
+          }
+          continue;
         }
-        continue;
-      }
-      const evidence = preparedAbortEvidence(order, view, generation);
-      if (!evidence || view.completion?.abortWitness !== orderDigest(evidence))
-        throw new OwnershipUncertain("journal");
-      if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== view.completion.abortWitness)
-        throw new OwnershipUncertain("journal");
-      // A visible complete mutation is not spendable until independently
-      // witnessed AFTER its own durability barrier and exact readback.
-      const release = await this.journal.status(registration, `financial_abort_release_${actionId}`, true);
-      const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", generation, actionId, view.completion]);
-      const digest = sha256(releaseEvidence);
-      if (release.kind !== "fresh" && release.attempt.bootstrapSha256 !== digest)
-        throw new OwnershipUncertain("journal");
-      const binding = preparedAbortOutcomeBinding(order, generation);
-      if (!binding) throw new OwnershipUncertain("journal");
-      const link = await this.journal.status(registration, `financial_abort_link_${actionId}`, true);
-      if (link.kind !== "fresh" && link.attempt.bootstrapSha256 !== sha256(binding))
-        throw new OwnershipUncertain("journal");
-      if (release.kind !== "known" || link.kind !== "known") {
-        // Only an explicitly approved inspection or a recovery session for
-        // this exact action may see staged evidence. Never admit/authorize
-        // or project spendable balances from this state.
-        if ((pendingMode === "inspect" && this.mode === "financialInspection") ||
-            (pendingMode === "repair" && this.mode === "financialRecovery" &&
-              this.financial?.recovery?.approval.actionId === actionId)) pending.push(actionId);
-        else throw new OwnershipUncertain("journal");
+        const evidence = preparedAbortEvidence(order, view, generation);
+        if (!evidence || view.completion?.abortWitness !== orderDigest(evidence))
+          throw new OwnershipUncertain("journal");
+        if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== view.completion.abortWitness)
+          throw new OwnershipUncertain("journal");
+        // A visible complete mutation is not spendable until independently
+        // witnessed AFTER its own durability barrier and exact readback.
+        const release = await this.journal.status(registration, `financial_abort_release_${actionId}`, true);
+        const releaseEvidence = encodeRecord(["coreza.live.prepared-abort-release.v1", generation, actionId, view.completion]);
+        const digest = sha256(releaseEvidence);
+        if (release.kind !== "fresh" && release.attempt.bootstrapSha256 !== digest)
+          throw new OwnershipUncertain("journal");
+        const binding = preparedAbortOutcomeBinding(order, generation);
+        if (!binding) throw new OwnershipUncertain("journal");
+        const link = await this.journal.status(registration, `financial_abort_link_${actionId}`, true);
+        if (link.kind !== "fresh" && link.attempt.bootstrapSha256 !== sha256(binding))
+          throw new OwnershipUncertain("journal");
+        if (release.kind !== "known" || link.kind !== "known") {
+          // Only an explicitly approved inspection or a recovery session for
+          // this exact action may see staged evidence. Never admit/authorize
+          // or project spendable balances from this state.
+          if ((pendingMode === "inspect" && this.mode === "financialInspection") ||
+              (pendingMode === "repair" && this.mode === "financialRecovery" &&
+                this.financial?.recovery?.approval.actionId === actionId)) pending.push(actionId);
+          else throw new OwnershipUncertain("journal");
+        }
+      } catch (error) {
+        this.portfolioContinuity?.account(order.accountKey)?.invalidate();
+        throw error;
       }
     }
     return pending;
   }
 
   private async readFinancialState(pendingMode?: "inspect" | "repair"): Promise<VerifiedFinancial> {
-    await this.financialJournal();
-    const verified = this.observeFinancial(await this.writer.readFinancial(this.financial!.root));
+    let verified: VerifiedFinancial;
+    try {
+      await this.financialJournal();
+      verified = this.observeFinancial(await this.writer.readFinancial(this.financial!.root));
+    } catch (error) {
+      this.portfolioContinuity?.invalidate();
+      throw error;
+    }
     const pending = await this.verifyPreparedAbortWitnesses(verified.state, pendingMode);
+    this.portfolioContinuity?.inspectSafety(verified.receipt, verified.state, pending);
     return pending.length ? { ...verified, pendingAbortReleases: pending } : verified;
   }
 
@@ -1369,15 +1419,24 @@ class RedisOwnershipAuthority {
         } else if (recorded.kind !== "fresh") throw new OwnershipUncertain("journal");
       }
     } catch {
+      this.portfolioContinuity?.invalidate();
       throw new OwnershipUncertain("journal");
     }
   }
 
   private async refreshRecoverySample(verified: VerifiedFinancial): Promise<VerifiedFinancial | null> {
     const root = await this.writer.readFinancial(this.financial!.root, true);
-    if (financialSnapshotDigest(root) === verified.receipt.rootDigest) return { ...verified, root };
+    if (financialSnapshotDigest(root) === verified.receipt.rootDigest) {
+      this.noteVerifiedPortfolio(verified);
+      return { ...verified, root };
+    }
+    this.portfolioContinuity?.invalidate();
     this.observeFinancial(root);
     return null;
+  }
+
+  private noteVerifiedPortfolio({ receipt, state, pendingAbortReleases }: VerifiedFinancial): void {
+    this.portfolioContinuity?.observe(receipt, state, pendingAbortReleases);
   }
 
   async beginFinancialRecovery(lateObservation?: unknown): Promise<ReconciliationResult> {
@@ -1392,10 +1451,8 @@ class RedisOwnershipAuthority {
       const book = before.state.recovery;
       const order = before.state.actions[approval.actionId];
       const terms = order && recoveryTerms(enrollment, scope, order, before.state);
-      if (this.recovery || !book || !order || !terms || before.receipt.rootDigest !== session.approval.rootDigest ||
-          (order.attempt?.attemptId ?? null) !== approval.attemptId ||
-          (book.grant && before.root.now < book.grant.expiresAtMs)) return rejected();
-      if (book.grant && !book.grant.proof) return { kind: "ineligible", reason: "evidence" };
+      if (before.receipt.rootDigest !== session.approval.rootDigest) return rejected("revision_conflict");
+      if (this.recovery || !book || !order || !terms || (order.attempt?.attemptId ?? null) !== approval.attemptId) return rejected();
       if (order.settledBefore && !order.attempt) {
         const view = book.orders[approval.actionId];
         if (order.unknown || before.state.blocks[order.accountKey] || view?.block || approval.observations.length !== 1)
@@ -1413,10 +1470,12 @@ class RedisOwnershipAuthority {
             } catch {
               return { kind: "ineligible", reason: "evidence" };
             }
-            this.recoveryPortfolio?.portfolio.deferProtectedSettlement();
+            this.portfolioContinuity?.account(order.accountKey)?.defer(approval.actionId);
           }
         }
       }
+      if (book.grant && !book.grant.proof) return { kind: "ineligible", reason: "evidence" };
+      if (book.grant && before.root.now < book.grant.expiresAtMs) return rejected();
       await this.verifyRecoveryJournal(book);
       const fence = (book.grant?.fence ?? 0) + 1;
       if (fence > MAX_RECOVERY_GRANTS || !hasRecoveryCapacity(before.state, approval.actionId))
@@ -1452,7 +1511,7 @@ class RedisOwnershipAuthority {
       const confirmed = await this.currentRecovery(local);
       if (!confirmed || confirmed.verified.receipt.rootDigest !== written.receipt.rootDigest) throw new OwnershipUncertain("journal");
       this.recovery = local;
-      return this.recoveryResult("granted", confirmed.verified, scope, order);
+      return { result: this.recoveryResult("granted", confirmed.verified, scope, order), verified: confirmed.verified };
     });
   }
 
@@ -1492,12 +1551,18 @@ class RedisOwnershipAuthority {
   private async runRecoveryWrite(work: (deadline: number) =>
     Promise<ReconciliationResult | { result: ReconciliationResult; verified: VerifiedFinancial }>): Promise<ReconciliationResult> {
     const publication = this.recoveryPortfolio && this.protectedPublication(this.recoveryPortfolio);
+    const scope = this.reconciliationScope();
+    const enrollment = this.journal.financial;
+    const allocation = scope && enrollment && financialAllocation(enrollment, scope);
+    const account = allocation && this.portfolioContinuity?.account(allocation.accountKey);
+    const validity = account?.validity;
     const outcome = await this.writer.run(work, rejected(), uncertain, ADMISSION_WORK_MS);
     if ("verified" in outcome) {
       publication?.publish(outcome.verified);
       return outcome.result;
     }
-    if (outcome.kind === "rejected" || outcome.kind === "uncertain") publication?.invalidate();
+    if (outcome.kind === "uncertain" || (outcome.kind === "rejected" &&
+        (outcome.reason === "stale_owner" || outcome.reason === "revision_conflict"))) account?.invalidate(validity);
     return outcome;
   }
 
@@ -1680,9 +1745,12 @@ class RedisOwnershipAuthority {
   }
 
   private retireProtectedPortfolio(scope: RegisteredScope): void {
-    const { tenantId, reportingActivationId } = scope.evidence.source.provenance.activation;
-    if (PortfolioManager.existingInstance(tenantId, reportingActivationId)?.isProtectedSettlement())
+    const source = scope.evidence.source;
+    const generation = this.journal.financial?.reconciliationGeneration;
+    if (generation && PortfolioManager.existingProtectedInstance(source, generation)) {
+      const { tenantId, reportingActivationId } = source.provenance.activation;
       PortfolioManager.retireInstance(tenantId, reportingActivationId);
+    }
   }
 
   private protectedPortfolio(scope: RegisteredScope) {
@@ -1694,7 +1762,8 @@ class RedisOwnershipAuthority {
     const identity: ProtectedPortfolioScope = { tenantId, workflowId, activationId: reportingActivationId,
       activationRoot: scope.root, source: scope.evidence.source, accountKey: allocation.accountKey,
       authorityAnchor, generation: enrollment.reconciliationGeneration };
-    const portfolio = PortfolioManager.protectedInstance(identity);
+    const account = this.portfolioContinuity?.account(allocation.accountKey);
+    const portfolio = account && PortfolioManager.protectedInstance(identity, account);
     return portfolio && { scope, identity, portfolio, enrollment, accountKey: allocation.accountKey };
   }
 
@@ -1717,15 +1786,16 @@ class RedisOwnershipAuthority {
             return order.accountKey === accountKey && order.settledBefore && !order.attempt &&
               recovery?.terminal && !recovery.released;
           });
-          if (!this.closed.signal.aborted && !verified.pendingAbortReleases?.length && !incompleteAbort) {
+          const pendingRelease = verified.pendingAbortReleases?.some(id => verified.state.actions[id].accountKey === accountKey);
+          if (!this.closed.signal.aborted && !pendingRelease && !incompleteAbort) {
             const economics = projectProtectedPortfolio(enrollment, scope, verified.state);
             if (economics) {
               view = portfolio.applyProtectedSettlement({ ...identity, ...economics,
                 revision: verified.receipt.financialRevision, digest: verified.receipt.rootDigest }, validity);
-            } else portfolio.invalidateProtectedSettlement(validity);
-          } else portfolio.invalidateProtectedSettlement(validity);
+            }
+          }
         } catch {
-          portfolio.invalidateProtectedSettlement(validity);
+          // A verified revision still advances the floor when its RAM projection fails.
         }
         portfolioLogger.debug({ status: view ? "verified" : "unavailable", durationMs: performance.now() - started },
           "Protected portfolio publication");
@@ -1745,8 +1815,9 @@ class RedisOwnershipAuthority {
     const book = verified.state.recovery;
     if (!book || verified.receipt.rootDigest !== this.financial?.approval.rootDigest) return null;
     await this.verifyRecoveryJournal(book);
-    const stopped = await this.protectedPortfolioStopped(scope);
-    const fresh = await this.refreshRecoverySample(verified);
+    const [stopped, fresh] = await Promise.all([
+      this.protectedPortfolioStopped(scope), this.refreshRecoverySample(verified),
+    ]);
     return fresh && { verified: fresh, book, stopped };
   }
 
@@ -1773,7 +1844,9 @@ class RedisOwnershipAuthority {
       const pendingAbortRelease = verified.pendingAbortReleases?.includes(order.intent.action.actionId);
       return [{ order, observed, ...(pendingAbortRelease && { pendingAbortRelease: true as const }) }];
     });
-    return freezeClaim({ ...receipt, generation: enrollment.reconciliationGeneration, orders });
+    const inventory = freezeClaim({ ...receipt, generation: enrollment.reconciliationGeneration, orders });
+    if (this.portfolioContinuity) portfolioInventories.set(inventory, this.portfolioContinuity);
+    return inventory;
   }
 
   /** An approved as-of snapshot for internal protected reads. Ordinary graph getters stay gated. */
@@ -1795,11 +1868,12 @@ class RedisOwnershipAuthority {
   openProtectedPortfolioEvent(delivery: DeliveryLocator, view: ProtectedPortfolioView | null,
     expected: PortfolioEventSnapshot): PortfolioEventAccess | null {
     const effect = this.effect;
-    const proof = effect?.outcome?.proof;
+    const outcome = effect?.outcome;
+    const proof = outcome?.proof;
     const scope = effect?.binding.scope;
     const enrollment = this.journal.financial;
     const anchor = this.financial?.root.anchor;
-    if (this.mode !== "outcomeExecution" || !hasExactFields(delivery, ["source", "entryId"]) || !effect || !proof ||
+    if (this.mode !== "outcomeExecution" || !hasExactFields(delivery, ["source", "entryId"]) || !effect || !outcome || !proof ||
         !scope || !orderedScope(scope) || scope.admission.timingProfile !== ISOLATED_FINANCIAL_TIMING ||
         scope !== this.scope(delivery.source) || delivery.entryId !== proof.entry || !view || !enrollment || !anchor ||
         view.accountKey !== financialAllocation(enrollment, scope)?.accountKey ||
@@ -1807,7 +1881,7 @@ class RedisOwnershipAuthority {
     const live = () => this.effect === effect && !this.outcomeStopRequested && proof.live();
     const claim = freezeClaim(effect.claim);
     const reader = bindProtectedPortfolioRead(view, { ...expected, authorityAnchor: anchor }, claim,
-      { deadline: proof.deadline, signal: this.closed.signal, live });
+      { deadline: outcome.decisionDeadline, signal: this.closed.signal, live });
     return reader && { claim, reader };
   }
 
@@ -1899,10 +1973,14 @@ class RedisOwnershipAuthority {
     const state = nextFinancialState(verified.state, order, block);
     const current = await this.writer.changeFinancial(this.financial!.root, verified.root, proof,
       { operation, state, actionId: order.intent.action.actionId, accountKey: order.accountKey }, deadline);
-    if (current === "conflict") return rejected("revision_conflict");
-    if (current === "rejected") return rejected();
+    if (typeof current === "string") {
+      if (current === "conflict") this.portfolioContinuity?.account(order.accountKey)?.invalidate();
+      return rejected(current === "conflict" ? "revision_conflict" : "precondition_failed");
+    }
     await this.financialJournal();
     const confirmed = this.observeFinancial(current);
+    if (block) this.portfolioContinuity?.account(order.accountKey)?.invalidate();
+    else if (operation === "prepare") this.noteVerifiedPortfolio(confirmed);
     if (conservativeAuthorityTime(proof.prior, current) + (operation === "authorize" ? CONSUMPTION_MARGIN_MS : 0) >=
         proof.expiresAtMs || !(proof.kind === "outcome" ? proof.live() : proof.ordered.live())) throw new OwnershipUncertain("revalidation");
     return confirmed;
@@ -1987,6 +2065,7 @@ class RedisOwnershipAuthority {
       effect.prepareRetries.delete(action.actionId);
       return { kind: "prepared", order: freezeClaim(scopedOrderEvidence(changed.state, scope, order)!) };
     }, rejected(), uncertain, ADMISSION_WORK_MS, phaseDeadline);
+    if (result.kind === "uncertain") this.portfolioContinuity?.account(allocation.accountKey)?.invalidate();
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
@@ -1994,7 +2073,7 @@ class RedisOwnershipAuthority {
     phaseDeadline?: number): Promise<DispatchAuthorization> {
     const proposal = this.orderRequest(context, slot, request);
     if (!proposal) return rejected();
-    const { effect, action, resolved } = proposal;
+    const { effect, action, allocation, resolved } = proposal;
     const result = await this.writer.run<Exclude<DispatchAuthorization, FinancialBlockResult> | PendingFinancialBlock>(async (deadline) => {
       const verified = await this.readFinancialState();
       const proof = await this.currentEffect(effect);
@@ -2038,10 +2117,12 @@ class RedisOwnershipAuthority {
             this.effect !== effect || !proof.live() || performance.now() >= Math.min(proof.deadline, deadline))
           throw new OwnershipUncertain("journal");
       }
+      if (proof.kind === "outcome") this.noteVerifiedPortfolio(changed);
       const permit: DispatchPermit = freezeClaim({ attempt, token: randomUUID() as DispatchPermit["token"] });
       this.dispatch = { permit, effect, receipt: changed.receipt };
       return { kind: "dispatch", permit };
     }, rejected(), uncertain, ADMISSION_WORK_MS, phaseDeadline);
+    if (result.kind === "uncertain") this.portfolioContinuity?.account(allocation.accountKey)?.invalidate();
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
@@ -3070,7 +3151,10 @@ class RedisOwnershipAuthority {
     return true;
   }
 
-  async executeOutcomeEvent(source: SourceBinding): Promise<OutcomeStepResult> {
+  async executeOutcomeEvent(source: SourceBinding, fixture?: IsolatedPortfolioFixtureBarrier): Promise<OutcomeStepResult> {
+    const scope = fixture && this.scope(source);
+    if (fixture && (!parseRedisEntryId(fixture.entryId) || scope?.admission?.kind !== "ordered_synthetic_v2" ||
+        scope.admission.timingProfile !== ISOLATED_FINANCIAL_TIMING || !this.workflow?.financialSlot)) return rejected();
     if (this.outcomeStopRequested || this.status !== "ready") return rejected();
     const wait = this.financialRenewalWait;
     if (wait && this.scope(source)?.root !== wait.root) return rejected("source_mismatch");
@@ -3081,7 +3165,8 @@ class RedisOwnershipAuthority {
     if (wait && !wait.control) return rejected();
     this.outcomeBusy = true;
     try {
-      const pending = this.runOutcomeEvent(source, Infinity, wait?.entryId, wait?.control ?? undefined);
+      if (wait && fixture && wait.entryId !== fixture.entryId) return rejected();
+      const pending = this.runOutcomeEvent(source, Infinity, wait?.entryId ?? fixture?.entryId, wait?.control ?? undefined, fixture);
       this.outcomeWork = pending;
       const result = await pending;
       // A failed exact-row continuation remains terminal for this reader.
@@ -3188,7 +3273,7 @@ class RedisOwnershipAuthority {
   }
 
   private async runOutcomeEvent(source: SourceBinding, stopDeadline = Infinity,
-    stopEntry?: RedisEntryId, adoptedControl?: string): Promise<OutcomeStepResult> {
+    stopEntry?: RedisEntryId, adoptedControl?: string, fixture?: IsolatedPortfolioFixtureBarrier): Promise<OutcomeStepResult> {
     const started = performance.now();
     const scope = this.scope(source);
     const binding = scope && this.scopes.get(scope.root);
@@ -3344,6 +3429,23 @@ class RedisOwnershipAuthority {
           else effectEvidence = evidence;
         });
       if (slot && !submit) throw new OwnershipUncertain("revalidation");
+      if (fixture) {
+        const decisionDeadline = this.effect?.outcome?.decisionDeadline;
+        if (!decisionDeadline || controller.signal.aborted || performance.now() >= decisionDeadline)
+          throw new OwnershipUncertain("revalidation");
+        const cutoff = AbortSignal.timeout(Math.max(0, Math.floor(decisionDeadline - performance.now())));
+        const signal = AbortSignal.any([controller.signal, cutoff]);
+        let releaseWait!: () => void;
+        const abort = new Promise<void>(resolve => { releaseWait = resolve; });
+        signal.addEventListener("abort", releaseWait, { once: true });
+        try {
+          fixture.admitted({ deadline: decisionDeadline, signal });
+          await Promise.race([fixture.released, abort]);
+        } finally {
+          signal.removeEventListener("abort", releaseWait);
+        }
+        if (signal.aborted || performance.now() >= decisionDeadline) throw new OwnershipUncertain("revalidation");
+      }
       const result = workflow && await Promise.race([
         runOutcomeWorkflow(workflow, claim, controller.signal, this.liveVariables?.restore, engineDeadline, submit || undefined), expired,
       ]);
@@ -3470,7 +3572,7 @@ class RedisOwnershipAuthority {
       revision, eventId: claim.identity.eventId, graph, expiresAtMs: expiry, deadline, live };
     const handle: SyntheticOrderEffects = Object.freeze({ eventId: claim.identity.eventId, [effectSession]: true });
     const effect: Effect = { handle, binding, claim, revision, prior: admitted, expiresAtMs: expiry,
-      prepareRetries: new Map(), outcome: { slot, proof } };
+      prepareRetries: new Map(), outcome: { slot, proof, decisionDeadline } };
     this.effect = effect;
     const action = approvedOrderAction(allocation, claim.identity.eventId, slot);
     if (!action) return null;

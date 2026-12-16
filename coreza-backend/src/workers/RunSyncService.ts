@@ -158,9 +158,11 @@ export class RunSyncService {
       this.syncInterval = null;
       logger.info("RunSyncService stopped");
     }
-    for (const { evidence } of this.protectedOptions?.manifest.scopes ?? []) {
+    const manifest = this.protectedOptions?.manifest;
+    const generation = manifest?.financial?.reconciliationGeneration;
+    if (manifest && generation) for (const { evidence } of manifest.scopes) {
       const { tenantId, reportingActivationId } = evidence.source.provenance.activation;
-      if (PortfolioManager.existingInstance(tenantId, reportingActivationId)?.isProtectedSettlement())
+      if (PortfolioManager.existingProtectedInstance(evidence.source, generation))
         PortfolioManager.retireInstance(tenantId, reportingActivationId);
     }
     this.protectedOptions = undefined;
@@ -270,7 +272,7 @@ export class RunSyncService {
   private async syncNextProtectedScope(root: string, options: IsolatedOwnershipOptions, signal: AbortSignal,
     retention: IsolatedOwnershipOptions | undefined, lifecycle: ProtectedLifecycleOptions | undefined,
     historyFirst: boolean): Promise<void> {
-    const { openIsolatedRedisOwnershipAuthority, matchesOutcomeStop } = await import("../live/redis/redisOwnershipAuthority");
+    const { openIsolatedRedisOwnershipAuthority, matchesOutcomeStop, deferInspectedPortfolioDispute } = await import("../live/redis/redisOwnershipAuthority");
     signal.throwIfAborted();
     const journal = await IsolatedOwnershipJournal.open(options.journalDirectory, options.manifest, options.manifestSha256);
     signal.throwIfAborted();
@@ -349,10 +351,6 @@ export class RunSyncService {
     const financial = lifecycle?.financial;
     if (allocation && financial && historyFirst && !this.financialPasses.has(allocation.accountKey)) {
       const key = allocation.accountKey;
-      const invalidate = (binding: SourceBinding) => {
-        const { tenantId, reportingActivationId } = binding.provenance.activation;
-        PortfolioManager.existingInstance(tenantId, reportingActivationId)?.invalidateProtectedSettlement();
-      };
       try {
         const inventory = await withAuthority(financial.inspection, "financialInspection", "inspectFinancial", reportingApproval,
           authority => authority.readFinancialInventory(source));
@@ -382,12 +380,7 @@ export class RunSyncService {
               const contradiction = [...pending].find(([, observation]) => contradictsPreparedAbort(order, observation));
               pending.clear();
               if (contradiction && !observed.includes(contradiction[0])) {
-                for (const participant of journal.financial?.allocations ?? []) {
-                  const enrolled = journal.scopeByRoot(participant.activationRoot);
-                  if (participant.accountKey !== key || !enrolled) continue;
-                  const { tenantId, reportingActivationId } = enrolled.evidence.source.provenance.activation;
-                  PortfolioManager.existingInstance(tenantId, reportingActivationId)?.deferProtectedSettlement();
-                }
+                deferInspectedPortfolioDispute(inventory, order.intent.action.actionId, contradiction[1]);
                 pending.set(...contradiction);
                 logger.warn("Protected prepared abort has contradictory recovery evidence");
               }
@@ -435,7 +428,8 @@ export class RunSyncService {
           }
         }
       } catch {
-        invalidate(source);
+        const generation = journal.financial?.reconciliationGeneration;
+        if (generation) PortfolioManager.existingProtectedInstance(source, generation)?.invalidateProtectedSettlement();
         logger.warn("Protected financial recovery deferred");
       }
       signal.throwIfAborted();

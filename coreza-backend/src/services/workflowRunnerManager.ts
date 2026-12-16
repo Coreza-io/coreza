@@ -9,7 +9,7 @@ import { WorkflowRunner } from "./WorkflowRunner";
 import { ISOLATED_FINANCIAL_TIMING, ORDERED_ADOPTION_MS, type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import { parseRedisEntryId } from "../live/eventIdentity";
 import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
-import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, OutcomeDrainBoundary } from "../live/redis/redisOwnershipAuthority";
+import type { IsolatedPortfolioFixtureBarrier, IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, OutcomeDrainBoundary } from "../live/redis/redisOwnershipAuthority";
 
 type IsolatedPublisherStop = Readonly<{ publisher: PublisherIdentity; control: string; lastEntryId: RedisEntryId | null }>;
 
@@ -49,9 +49,9 @@ export class WorkflowRunnerManager {
     return initializeIsolatedOutcome(authority, source, checkpoint);
   }
 
-  async stepIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding) {
+  async stepIsolatedStrategy(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding, fixture?: IsolatedPortfolioFixtureBarrier) {
     const { executeIsolatedOutcomeEvent } = await import("../live/redis/redisOwnershipAuthority");
-    return executeIsolatedOutcomeEvent(authority, source);
+    return executeIsolatedOutcomeEvent(authority, source, fixture);
   }
 
   /** Start only after the opening grant and single reader have both been witnessed. */

@@ -1,7 +1,7 @@
 import { decimal } from "../../portfolio/decimal";
 import { calculatePositionFill, cashAfterQuoteFill, type OpenCost } from "../../portfolio/fillAccounting";
 import type { ProtectedPortfolioSettlement } from "../../simulation/PortfolioManager";
-import { financialAllocation, hasRecoveryCapacity, MAX_FINANCIAL_ACTIONS, recoveryTerms, settledOrderPredecessors,
+import { financialAllocation, hasRecoveryCapacity, MAX_FINANCIAL_ACTIONS, orderInstrument, settledOrderPredecessors,
   type FinancialEnrollment, type FinancialScope, type FinancialState } from "./orderIntentState";
 import { hasPreparedAbortDispute, isPreparedAbort, MAX_RECOVERY_EVENTS, MAX_RECOVERY_GRANTS } from "./orderRecovery";
 
@@ -28,12 +28,10 @@ export function projectProtectedPortfolio(enrollment: FinancialEnrollment, scope
     return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
   });
   const economicOrder = orders.find(order => !isPreparedAbort(book.orders[order.intent.action.actionId]));
-  const terms = economicOrder && recoveryTerms(enrollment, scope, economicOrder, state);
-  if (economicOrder && !terms?.settlement) return null;
-  const market = terms ? allocation.account.instruments.find(item =>
-    item.instrument === terms.request.instrument && item.venue === terms.request.venue) :
+  const market = economicOrder ? orderInstrument(allocation, economicOrder)?.instrument :
     allocation.account.instruments.length === 1 ? allocation.account.instruments[0] : undefined;
-  if (!market) return null;
+  // Canonical resolution returns the enrolled instrument object, including venue and assets.
+  if (!market || accountOrders.some(order => orderInstrument(allocation, order)?.instrument !== market)) return null;
   const { instrument, venue, base, quote } = market;
   if (allocation.owned.some(item => item.asset !== base && item.asset !== quote && item.quantity !== "0")) return null;
   const quantity = allocation.owned.find(item => item.asset === base)?.quantity ?? "0";

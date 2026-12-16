@@ -8,15 +8,20 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_RUNWAY_MS,
   OUTCOME_ACK_BUDGET_MS } from "../../../market-stream-service/ordered-source.cjs";
 import type { openOrderedSourcePublisher } from "../../../market-stream-service/src/live/orderedSourcePublisher";
-import type { DeliveryLocator, DeliveryRecord, SourceBinding } from "../../../src/live/eventLedger";
+import type { DeliveryLocator, DeliveryRecord, Sha256Digest, SourceBinding } from "../../../src/live/eventLedger";
+import { parseRedisEntryId } from "../../../src/live/eventIdentity";
 import { sameSourceBinding } from "../../../src/live/protectedDelivery";
 import { openIsolatedRedisOwnershipAuthority, type IsolatedOwnershipOptions,
-  type IsolatedRedisOwnershipAuthority } from "../../../src/live/redis/redisOwnershipAuthority";
-import type { ProtectedPortfolioView } from "../../../src/simulation/PortfolioManager";
+  type IsolatedPortfolioFixtureBarrier, type IsolatedRedisOwnershipAuthority } from "../../../src/live/redis/redisOwnershipAuthority";
 import { WorkflowRunnerManager } from "../../../src/services/workflowRunnerManager";
 
 type Publisher = Awaited<ReturnType<typeof openOrderedSourcePublisher>>;
 type Committed = Extract<DeliveryRecord, { kind: "committed" }>;
+type PortfolioExercise = Readonly<{
+  inspection: IsolatedOwnershipOptions;
+  revision: string;
+  cash: Readonly<Record<string, number>>;
+}>;
 type Scenario = Readonly<{
   source: SourceBinding;
   publisher: Publisher;
@@ -28,6 +33,7 @@ type Scenario = Readonly<{
   // produce ordinary no-effect failure, the second a synthetic submission.
   noEffect: Uint8Array;
   submission: Uint8Array;
+  portfolio?: PortfolioExercise;
   signal?: AbortSignal;
 }>;
 
@@ -47,7 +53,7 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
   const manager = WorkflowRunnerManager.getInstance();
   let demanded = false;
   const acknowledgements: Committed[] = [];
-  const timings: { status: "failed" | "succeeded"; stepMs: number; ackMs: number; renewalMs: number }[] = [];
+  const timings: { status: "failed" | "succeeded"; stepMs: number; ackMs: number; renewalMs: number; portfolioMs?: number }[] = [];
   const cancel = () => { publisher.close(); reader.close(); };
   signal?.addEventListener("abort", cancel, { once: true });
   try {
@@ -60,23 +66,30 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
       const append = await publisher.append(raw);
       assert.equal(append.kind, "appended");
       if (append.kind !== "appended") throw new Error("No confirmed fixture append");
+      const entryId = parseRedisEntryId(append.id);
+      if (!entryId) throw new Error("Invalid fixture stream entry");
       const start = performance.now();
-      let result = await manager.stepIsolatedStrategy(reader, source);
+      const portfolio = index === 0 ? scenario.portfolio : undefined;
+      const step = () => portfolio ? stepWithPortfolio(manager, reader, { source, entryId }, portfolio) :
+        manager.stepIsolatedStrategy(reader, source).then(result => ({ result, portfolioMs: undefined, portfolioFailure: undefined }));
+      let completed = await step();
+      let { result } = completed;
       let renewalMs = 0;
       if (result.kind === "renewal_deferred") {
         demanded = true;
-        assert.equal(result.entryId, append.id);
+        assert.equal(result.entryId, entryId);
         const waiting = performance.now();
         assert.equal(await result.completion, "adopted");
         renewalMs = performance.now() - waiting;
         signal?.throwIfAborted();
         // Only an explicit subsequent call can admit the same retained row.
-        result = await manager.stepIsolatedStrategy(reader, source);
+        completed = await step();
+        result = completed.result;
       }
       assert.equal(result.kind, "applied");
       if (result.kind !== "applied" || result.value.kind !== "committed") throw new Error("No committed fixture outcome");
       const committed = result.value;
-      assert.equal(committed.claim.delivery.entryId, append.id);
+      assert.equal(committed.claim.delivery.entryId, entryId);
       const expected = index === 0 ? "failed" : "succeeded";
       assert.equal(committed.outcome.status, expected);
       assert.equal(committed.receipt, null);
@@ -98,22 +111,24 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
           entry.ordered.recovery?.control === current.control && !entry.ordered.recovery.reclaim ? approval : null;
       } });
       try {
-        const acknowledged = await authority.recoverOutcome(source, { entryId: append.id, deadline });
+        const acknowledged = await authority.recoverOutcome(source, { entryId, deadline });
         assert.equal(acknowledged.kind, "applied");
-        if (acknowledged.kind !== "applied" || acknowledged.value.kind !== "committed" || !acknowledged.value.receipt)
+        if (acknowledged.kind !== "applied" || acknowledged.value.kind !== "committed")
           throw new Error("No independently acknowledged fixture outcome");
         const value = acknowledged.value;
-        assert.equal(value.claim.delivery.entryId, append.id);
+        const receipt = value.receipt;
+        if (!receipt || receipt.target.kind !== "committed") throw new Error("Incorrect ACK target");
+        assert.equal(value.claim.delivery.entryId, entryId);
         assert.equal(value.outcome.status, expected);
-        assert.equal(value.receipt.target.kind, "committed");
-        if (value.receipt.target.kind !== "committed") throw new Error("Incorrect ACK target");
-        assert.deepEqual(value.receipt.target.history, history);
+        assert.deepEqual(receipt.target.history, history);
         assert.deepEqual(value.outcome, committed.outcome);
         acknowledgements.push(value);
       } finally {
         await authority.closeAndDrain();
       }
-      timings.push({ status: expected, stepMs, renewalMs, ackMs: performance.now() - ackStart });
+      if (completed.portfolioFailure) throw completed.portfolioFailure.error;
+      timings.push({ status: expected, stepMs, renewalMs, ackMs: performance.now() - ackStart,
+        ...(completed.portfolioMs !== undefined && { portfolioMs: completed.portfolioMs }) });
     }
     assert.ok(demanded, "Scenario must exercise demand-driven renewal, not only first-grant execution");
     assert.notEqual(acknowledgements[0].claim.identity.eventId, acknowledgements[1].claim.identity.eventId);
@@ -125,19 +140,75 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
   }
 }
 
-/** Invoke Portfolio reads while the isolated outcome owner holds this exact delivery.
- * The caller supplies a separately approved financial inspection. The outcome owner
- * supplies the admitted claim and its original execution boundary.
- */
-export async function exerciseIsolatedProtectedPortfolioReads(
-  inspection: IsolatedRedisOwnershipAuthority,
-  owner: IsolatedRedisOwnershipAuthority,
-  delivery: DeliveryLocator,
-  expected: Pick<ProtectedPortfolioView, "revision" | "digest">,
-  operations: readonly string[],
-) {
+/** Wait for the actual admission barrier and always release it before waiting for FULL. */
+async function stepWithPortfolio(manager: WorkflowRunnerManager, owner: IsolatedRedisOwnershipAuthority,
+  delivery: DeliveryLocator, exercise: PortfolioExercise) {
+  let admit!: IsolatedPortfolioFixtureBarrier["admitted"];
+  let release!: () => void;
+  const admitted = new Promise<Parameters<IsolatedPortfolioFixtureBarrier["admitted"]>[0]>(resolve => { admit = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const step = manager.stepIsolatedStrategy(owner, delivery.source, { entryId: delivery.entryId, admitted: admit, released });
+  let portfolioMs: number | undefined;
+  let portfolioFailure: { error: unknown } | undefined;
+  try {
+    const boundary = await Promise.race([admitted, step.then(() => null)]);
+    if (boundary) {
+      const started = performance.now();
+      await exerciseIsolatedProtectedPortfolioReads(owner, delivery, exercise, boundary);
+      portfolioMs = performance.now() - started;
+    }
+  } catch (error) {
+    portfolioFailure = { error };
+  } finally {
+    release();
+  }
+  const result = await step;
+  if (result.kind === "applied" && portfolioMs === undefined && !portfolioFailure)
+    portfolioFailure = { error: new Error("A committed fixture step did not exercise portfolio reads") };
+  return { result, portfolioMs, portfolioFailure };
+}
+
+async function exerciseIsolatedProtectedPortfolioReads(owner: IsolatedRedisOwnershipAuthority, delivery: DeliveryLocator,
+  { inspection, revision, cash }: PortfolioExercise, boundary: Readonly<{ deadline: number; signal: AbortSignal }>) {
   const { PortfolioExecutor } = await import("../../../src/nodes/executors/PortfolioExecutor");
-  const view = await inspection.readProtectedPortfolio(delivery.source);
-  const access = owner.openProtectedPortfolioEvent(delivery, view, expected);
-  return access ? operations.map(operation => PortfolioExecutor.executeProtectedRead(access.reader, access.claim, operation)) : null;
+  const { source } = delivery;
+  const signal = inspection.signal ? AbortSignal.any([inspection.signal, boundary.signal]) : boundary.signal;
+  const approved: { digest?: Sha256Digest } = {};
+  const authority = await openIsolatedRedisOwnershipAuthority({ ...inspection, signal, authorize: async (identity, openingSignal) => {
+    const approval = await inspection.authorize(identity, openingSignal, source, "inspectFinancial");
+    const binding = approval?.scopes[0];
+    if (approval?.session !== "financialInspection" || !binding || approval.scopes.length !== 1 ||
+        !sameSourceBinding(binding.source, source) || !approval.financial?.rootDigest) return null;
+    approved.digest = approval.financial.rootDigest;
+    return approval;
+  } });
+  try {
+    const view = await authority.readProtectedPortfolio(source);
+    assert.ok(view && approved.digest);
+    const expected = { revision, digest: approved.digest };
+    assert.equal(owner.openProtectedPortfolioEvent(delivery, null, expected), null);
+    assert.equal(owner.openProtectedPortfolioEvent(delivery, view, { ...expected, revision: "0" }), null);
+    assert.equal(owner.openProtectedPortfolioEvent(delivery, view, { ...expected, digest: "" }), null);
+    const wrongEntry = parseRedisEntryId("0-1")!;
+    assert.notEqual(wrongEntry, delivery.entryId);
+    assert.equal(owner.openProtectedPortfolioEvent({ ...delivery, entryId: wrongEntry }, view, expected), null);
+    const wrongSource = { ...source, authority: { ...source.authority, epoch: source.authority.epoch + "-other" } };
+    assert.equal(owner.openProtectedPortfolioEvent({ ...delivery, source: wrongSource }, view, expected), null);
+    assert.ok(performance.now() < boundary.deadline && !signal.aborted);
+    const access = owner.openProtectedPortfolioEvent(delivery, view, expected);
+    assert.ok(access);
+    const { claim, reader } = access;
+    assert.equal(claim.delivery.entryId, delivery.entryId);
+    for (const operation of ["get_cash", "get_cash"]) {
+      const result = PortfolioExecutor.executeProtectedRead(reader, claim, operation);
+      assert.equal(result.status, "success");
+      assert.deepEqual(result.data, { cash });
+    }
+    assert.equal(PortfolioExecutor.executeProtectedRead(reader, claim, "get_cash", view.quote + "-other").status, "error");
+    for (const operation of ["get_position", "get_equity", "get_portfolio", "get_trades", "update_mtm", "sync_order_event", "create_portfolio"])
+      assert.equal(PortfolioExecutor.executeProtectedRead(reader, claim, operation).status, "error");
+    assert.equal(owner.openProtectedPortfolioEvent(delivery, view, expected), null);
+  } finally {
+    await authority.closeAndDrain();
+  }
 }

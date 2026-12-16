@@ -8,6 +8,17 @@ const CONTROL_BYTES = 8192;
 const RETENTION_BYTES = 4096;
 const MAX_CONTINUOUS_COUNT = Number.MAX_SAFE_INTEGER - MAX_ROWS - 1;
 const FIELD = "data";
+const ORDERED_LEASE_MS = 30_000;
+const ISOLATED_FINANCIAL_TIMING = "isolated_financial_v1";
+const ISOLATED_FINANCIAL_LEASE_MS = 120_000;
+const ISOLATED_FINANCIAL_MAX_AGE_MS = 120_000;
+// 70 s event + 16 s ACK + 10 s renewal (including adoption) + clock margin.
+const ISOLATED_FINANCIAL_RUNWAY_MS = 97_000;
+function orderedLeaseCeiling(timingProfile, maxAgeMs) {
+  if (timingProfile === undefined) return ORDERED_LEASE_MS;
+  return timingProfile === ISOLATED_FINANCIAL_TIMING && maxAgeMs === ISOLATED_FINANCIAL_MAX_AGE_MS
+    ? ISOLATED_FINANCIAL_LEASE_MS : 0;
+}
 
 function orderedSourceKeys(root, generation) {
   const control = root + ":ordered:v1";
@@ -68,15 +79,24 @@ local function controlMatches(control, expected)
     and redis.call('TYPE', control).ok == 'string' and redis.call('PTTL', control) == -1
     and redis.call('STRLEN', control) == #expected and redis.call('GET', control) == expected
 end
+local function sourceLeaseCeiling(record)
+  if record.timingProfile == nil then return ${ORDERED_LEASE_MS} end
+  if (record.version == 2 or record.version == 3) and record.timingProfile == '${ISOLATED_FINANCIAL_TIMING}' and
+      record.maxAgeMs == ${ISOLATED_FINANCIAL_MAX_AGE_MS} then return ${ISOLATED_FINANCIAL_LEASE_MS} end
+  return 0
+end
 local function publishing(control, stream, expected, now, allowVersionTwo)
   if not controlMatches(control, expected) then return nil end
   local record = cjson.decode(expected)
-  if (record.version ~= 1 and (not allowVersionTwo or (record.version ~= 2 and record.version ~= 3)))
+  local sampled = now or sourceTime()
+  local ceiling = sourceLeaseCeiling(record)
+  if ceiling == 0 or type(record.expiresAtMs) ~= 'number' or record.expiresAtMs - sampled > ceiling or
+    (record.version ~= 1 and (not allowVersionTwo or (record.version ~= 2 and record.version ~= 3)))
     or record.stream ~= stream or record.lifecycle ~= 'publishing'
     or (record.lease and ((record.version ~= 2 and record.version ~= 3) or type(record.lease) ~= 'table'
       or type(record.lease.revision) ~= 'number' or record.lease.revision % 1 ~= 0
       or record.lease.revision < 1 or record.lease.revision > (record.version == 3 and ${MAX_CONTINUOUS_COUNT} or ${MAX_RENEWALS})))
-    or record.gap ~= cjson.null or record.expiresAtMs <= (now or sourceTime()) then return nil end
+    or record.gap ~= cjson.null or record.expiresAtMs <= sampled then return nil end
   return record
 end
 `;
@@ -285,4 +305,5 @@ return string.format('%.0f', now)
 `;
 
 module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, decodeRetentionProjection, orderedProvenanceDigest,
+  ORDERED_LEASE_MS, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RUNWAY_MS, orderedLeaseCeiling,
   controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

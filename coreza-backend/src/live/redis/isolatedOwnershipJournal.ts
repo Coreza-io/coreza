@@ -8,7 +8,7 @@ import type { SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
 import { activationRootKey, initialBootstrapByteLength, type BootstrapRegistrationEvidence } from "./activationBootstrap";
 import { readInitialCheckpointBinding } from "./inlineRecords";
-import { CONTROL_BYTES, MAX_BYTES, MAX_CONSUMERS, MAX_RENEWALS, MAX_ROWS, MAX_CONTINUOUS_COUNT, RETENTION_BYTES, orderedRetentionKey, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_BYTES, MAX_CONSUMERS, MAX_RENEWALS, MAX_ROWS, MAX_CONTINUOUS_COUNT, RETENTION_BYTES, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_MAX_AGE_MS, orderedRetentionKey, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
 import { ROOT_LIMIT, RECOVERY_RESERVE, OUTCOME_CHECKPOINT_LIMIT, fitsOutcomeBootstrapQuota } from "./ownershipTransitions";
 import { FINANCIAL_ROOT, snapshotFinancialEnrollment, type FinancialEnrollment } from "./orderIntentState";
 
@@ -92,8 +92,10 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
     let registration: AdmissionRegistration | undefined;
     if (admission?.kind === "ordered_synthetic_v1" || admission?.kind === "ordered_synthetic_v2") {
       const continuous = admission.kind === "ordered_synthetic_v2" && admission.profile === "continuous_v1";
+      const financialTiming = admission.timingProfile === ISOLATED_FINANCIAL_TIMING;
       if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart", "producerSession", "consumers",
-          "maxEntries", "maxAgeMs", "sourceBudgetBytes", ...(continuous ? ["profile"] : [])]) ||
+          "maxEntries", "maxAgeMs", "sourceBudgetBytes", ...(continuous ? ["profile"] : []), ...(financialTiming ? ["timingProfile"] : [])]) ||
+          (financialTiming && (admission.kind !== "ordered_synthetic_v2" || admission.maxAgeMs !== ISOLATED_FINANCIAL_MAX_AGE_MS)) ||
           !isCanonicalUuid(admission.producerSession) || !Array.isArray(admission.consumers) ||
           admission.consumers.length < 1 || admission.consumers.length > MAX_CONSUMERS ||
           !admission.consumers.every(isCanonicalUuid) || new Set(admission.consumers).size !== admission.consumers.length ||
@@ -113,7 +115,8 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         throw new Error("Invalid protected outcome allocation");
       }
       registration = { kind, registrationRef, groupStart, producerSession, consumers: [...consumers], maxEntries, maxAgeMs, sourceBudgetBytes,
-        ...(continuous && { profile: "continuous_v1" as const }) };
+        ...(continuous && { profile: "continuous_v1" as const }),
+        ...(financialTiming && { timingProfile: ISOLATED_FINANCIAL_TIMING }) };
     } else if (admission !== undefined) {
       if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart"]) ||
           admission.kind !== "exclusive_synthetic_v1") throw new Error("Invalid isolated admission registration");
@@ -182,6 +185,15 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         [...participants].some((tenant) => tenants.get(tenant)! + financial.quotaBytes > input.tenantBudgetBytes) ||
         [...scopes.values()].some(({ evidence }) => evidence.source.provenance.streamKey === FINANCIAL_ROOT)) {
       throw new Error("Isolated financial allocation exceeds manifest");
+    }
+  }
+  // The longer timing contract is only enrollable for a version-2 protected
+  // terminal Broker slot, never for normal, legacy or arbitrary synthetic graphs.
+  for (const scope of scopes.values()) {
+    if (scope.admission?.kind === "ordered_synthetic_v2" && scope.admission.timingProfile === ISOLATED_FINANCIAL_TIMING &&
+        (financial?.version !== 2 || !financial.allocations.some(allocation => allocation.activationRoot === scope.root &&
+          allocation.slots.length === 1 && isTerminalOrderSlot(allocation.slots[0])))) {
+      throw new Error("Isolated financial timing requires approved terminal financial enrollment");
     }
   }
   const bytes = Buffer.from(JSON.stringify({

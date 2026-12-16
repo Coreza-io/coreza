@@ -1,4 +1,4 @@
-import { controlProof, coverageProof, MAX_ROWS } from "../../../market-stream-service/ordered-source.cjs";
+import { controlProof, coverageProof, MAX_ROWS, ORDERED_LEASE_MS } from "../../../market-stream-service/ordered-source.cjs";
 import {
   ADMISSION_FIELD, claimIndex, MAX_ADMISSION_BYTES, MAX_CLAIM_BYTES, MAX_CLAIM_REF_BYTES, MIN_CLAIM_REF_BYTES,
 } from "./admissionClaim";
@@ -13,7 +13,7 @@ export { EMPTY_OUTCOME_LEDGER, EMPTY_OUTCOME_STATE, OUTCOME_CHECKPOINT_LIMIT, OU
 
 export const ROOT_LIMIT = 3 * 1024 * 1024;
 export const RECOVERY_RESERVE = 64 * 1024;
-export const LEASE_MS = 30_000;
+export const LEASE_MS = ORDERED_LEASE_MS;
 export const RENEW_MS = 10_000;
 export const CLOCK_TOLERANCE_MS = 250;
 export const FSYNC_MS = 1_500;
@@ -404,7 +404,7 @@ const outcomeSource = loadOutcome + controlProof + coverageProof + `
 local function outcomeSource(control, trim)
   if not controlMatches(KEYS[3], control) then return nil end
   local source = cjson.decode(control)
-  if (source.version ~= 2 and source.version ~= 3) or source.stream ~= KEYS[2] then return nil end
+  if (source.version ~= 2 and source.version ~= 3) or source.stream ~= KEYS[2] or sourceLeaseCeiling(source) == 0 then return nil end
   if source.version == 3 and (trim or cjson.decode(redis.call('HMGET', KEYS[1], 'state')[1]).maintenance or not rootRetentionMatches(KEYS[2], source, cjson.decode(redis.call('HMGET', KEYS[1], 'ledger')[1]))) then return nil end
   if trim and source.lifecycle ~= 'retired' then return nil end
   local rows, pending, disposed = sourceCoverage(KEYS[2], source)
@@ -577,6 +577,12 @@ if op ~= 'admit' and op ~= 'orphan' and (not owner or not nextState.owner or nex
     nextState.owner.fence ~= owner.fence or nextState.owner.expiresAtMs ~= owner.expiresAtMs or
     (op ~= 'compact' and #records ~= #nextRecords) or (op ~= 'commit' and op ~= 'commitClosed' and nextState.checkpoint ~= state.checkpoint)) then return false end
 if op == 'admit' then
+  local ceiling = sourceLeaseCeiling(source)
+  local entryMs = tonumber(string.match(entry, '^(%d+)-'))
+  if ceiling == 0 or not entryMs or
+      (source.timingProfile ~= nil and type(next.financialNode) ~= 'string') or
+      not nextState.owner or type(nextState.owner.expiresAtMs) ~= 'number' or
+      nextState.owner.expiresAtMs > math.min(observed + ceiling, source.expiresAtMs, entryMs + source.maxAgeMs) then return 'conflict' end
   if source.lifecycle ~= 'publishing' or not enrolledConsumer(source, consumer) or not firstMatches or #pending ~= 0 or
      disposed ~= disposedCount or (state.block and state.block ~= cjson.null) or (current and current.ack == cjson.null) or
      (owner and owner.id ~= expectedOwner and owner.expiresAtMs > started) or

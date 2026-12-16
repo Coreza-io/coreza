@@ -6,6 +6,7 @@ import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
+  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, orderedLeaseCeiling,
   type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
@@ -88,10 +89,13 @@ export async function openOrderedSourcePublisher(options: Options) {
     throw new Error("Invalid ordered publisher control");
   }
   const continuous = !!record && typeof record === "object" && "version" in record && record.version === 3;
-  if (!hasExactFields(record, ["version", ...(continuous ? ["retentionBinding"] : []), "manifest", "reservation", "registration", "stream", "group", "generation",
+  const financialTiming = !!record && typeof record === "object" && "timingProfile" in record;
+  if (!hasExactFields(record, ["version", ...(continuous ? ["retentionBinding"] : []), ...(financialTiming ? ["timingProfile"] : []), "manifest", "reservation", "registration", "stream", "group", "generation",
       "epoch", "database", "maxEntries", "maxAgeMs", "consumers", "producerSession", "revision", "lifecycle",
       "producerFence", "expiresAtMs", "gap"]) || (record.version !== 1 && record.version !== 2 && record.version !== 3) ||
       (continuous && (typeof record.retentionBinding !== "string" || !/^[0-9a-f]{64}$/.test(record.retentionBinding))) ||
+      (financialTiming && (record.version === 1 || record.timingProfile !== ISOLATED_FINANCIAL_TIMING ||
+        !orderedLeaseCeiling(record.timingProfile, record.maxAgeMs))) ||
       record.manifest !== manifest ||
       record.stream !== keys.stream || keys.stream !== provenance.streamKey || record.group !== provenance.consumerGroup ||
       record.generation !== provenance.generation || record.database !== target.database || record.lifecycle !== "publishing" ||
@@ -100,6 +104,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       !isCanonicalUuid(journalId) || !isCanonicalUuid(record.reservation) || !/^[0-9a-f]{64}$/.test(manifest)) {
     throw new Error("Unapproved ordered publisher control");
   }
+  const leaseCeiling = orderedLeaseCeiling(financialTiming ? ISOLATED_FINANCIAL_TIMING : undefined, record.maxAgeMs);
   let grantExpiry = record.expiresAtMs;
   let lease: { revision: number; binding: string } | undefined;
   const initial = record;
@@ -290,7 +295,8 @@ export async function openOrderedSourcePublisher(options: Options) {
   };
   // The real isolated workflow envelope is 23 s; maintain that runway,
   // rather than spending a lease revision at an arbitrary fixed cadence.
-  const nextRenewalDelay = () => continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
+  const nextRenewalDelay = () => financialTiming ? Math.max(250, Math.floor(remainingGrant() - ISOLATED_FINANCIAL_RUNWAY_MS)) :
+    continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
   const beginRenewal = (): void => {
     const request = renew;
     if (stopped || draining || !request || renewal) return;
@@ -335,7 +341,7 @@ export async function openOrderedSourcePublisher(options: Options) {
         observeClock(reply, started, performance.now());
         signal?.throwIfAborted();
         if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
-            next.expiresAtMs - Number(reply) > 30_000) throw new Error("Unconfirmed producer adoption");
+            next.expiresAtMs - Number(reply) > leaseCeiling) throw new Error("Unconfirmed producer adoption");
         lease = { revision: next.lease.revision, binding: next.lease.binding };
         grantExpiry = next.expiresAtMs;
         control = bytes;

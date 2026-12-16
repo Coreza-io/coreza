@@ -13,6 +13,12 @@ export type RetentionProjection = Readonly<{
 }>;
 export function decodeRetentionProjection(raw: string, binding: string): RetentionProjection | null;
 export const FIELD: string;
+export const ORDERED_LEASE_MS: 30000;
+export const ISOLATED_FINANCIAL_TIMING: "isolated_financial_v1";
+export const ISOLATED_FINANCIAL_LEASE_MS: 120000;
+export const ISOLATED_FINANCIAL_MAX_AGE_MS: 120000;
+export const ISOLATED_FINANCIAL_RUNWAY_MS: 97000;
+export function orderedLeaseCeiling(timingProfile: unknown, maxAgeMs: unknown): number;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
 export function orderedProvenanceDigest(provenance: Readonly<{
   activation: Readonly<{ tenantId: string; workflowId: string; reportingActivationId: string;
@@ -28,6 +34,7 @@ export const confirmAppendScript: string;
 export type OrderedEnrollment = Readonly<{
   kind: "ordered_synthetic_v1" | "ordered_synthetic_v2";
   profile?: "continuous_v1";
+  timingProfile?: typeof ISOLATED_FINANCIAL_TIMING;
   registrationRef: string;
   groupStart: "0-0";
   producerSession: string;
@@ -40,6 +47,7 @@ export type OrderedEnrollment = Readonly<{
 export type SourceControl = Readonly<{
   version: 1 | 2 | 3;
   retentionBinding?: string;
+  timingProfile?: typeof ISOLATED_FINANCIAL_TIMING;
   manifest: string;
   reservation: string;
   registration: string;

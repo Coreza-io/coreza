@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { createHash, randomUUID } from "node:crypto";
 import Redis from "ioredis";
 import { sep } from "node:path";
@@ -111,6 +111,10 @@ const OUTCOME_COMPLETION_MS = 8_000;
 const OUTCOME_JOB_MS = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS + OUTCOME_REDUCER_MS + OUTCOME_COMPLETION_MS;
 const OUTCOME_FOLLOWUP_MS = 15_000;
 const OUTCOME_ACK_BUDGET_MS = OWNERSHIP_QUEUE_MS + OUTCOME_FOLLOWUP_MS;
+
+function outcomeLeaseCeiling(scope: RegisteredScope): number {
+  return orderedScope(scope) ? orderedLeaseCeiling(scope.admission.timingProfile, scope.admission.maxAgeMs) : LEASE_MS;
+}
 
 function outcomeExecutionBudget(workflow?: ProtectedOutcomeWorkflow): number {
   return workflow?.financialSlot ? FINANCIAL_OUTCOME_TIMING.totalMs :
@@ -847,7 +851,7 @@ class RedisOwnershipAuthority {
         throw new OwnershipUncertain("snapshot");
       }
       if (!await this.hasOutcomeReportingClaim(scope)) throw new OwnershipUncertain("journal");
-      const ledger = readOutcomeLedger(bootstrap, prior.fields[2], prior.fields[6], readAuthorityTime(prior.fields[4]), scope.admission?.kind === "ordered_synthetic_v2" && scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
+      const ledger = readOutcomeLedger(bootstrap, prior.fields[2], prior.fields[6], readAuthorityTime(prior.fields[4]), scope.admission?.kind === "ordered_synthetic_v2" && scope.admission.profile === "continuous_v1" ? "continuous" : "finite", outcomeLeaseCeiling(scope));
       if (!ledger) throw new OwnershipUncertain("snapshot");
       const enrollment = this.journal.financial;
       const slot = enrollment && financialAllocation(enrollment, scope)?.slots[0];
@@ -2268,7 +2272,7 @@ class RedisOwnershipAuthority {
       let attempt: NonNullable<Awaited<ReturnType<IsolatedOwnershipJournal["reserveRenewal"]>>>;
       if (fresh) {
         if (approval.kind !== "renew" || current.raw !== control) return uncertain;
-        const next = { ...old, expiresAtMs: snap.prior.now + LEASE_MS, lease: { revision, binding } };
+        const next = { ...old, expiresAtMs: snap.prior.now + outcomeLeaseCeiling(scope), lease: { revision, binding } };
         bytes = JSON.stringify(next);
         if (next.expiresAtMs <= old.expiresAtMs || Buffer.byteLength(bytes) > CONTROL_BYTES || !live()) return defer;
         if (old.version === 3 && (old.lease?.revision ?? 0) > 2)
@@ -2379,7 +2383,7 @@ class RedisOwnershipAuthority {
             reason: "uncertain", recordedAtMs: snap.prior.now, entryId: snap.state.oldestUnresolved?.entryId ?? null,
           } };
       } else if (op === "grant" && lifecycle === "ready" && snap.state.lifecycle === "ready") {
-        next = { ...record, revision: "3", lifecycle: "publishing", producerFence: "1", expiresAtMs: snap.prior.now + LEASE_MS };
+        next = { ...record, revision: "3", lifecycle: "publishing", producerFence: "1", expiresAtMs: snap.prior.now + outcomeLeaseCeiling(scope) };
       } else if (op === "pause" && lifecycle === "publishing") {
         const publisher = approval.evidence.publisher;
         if (publisher) {
@@ -2661,7 +2665,7 @@ class RedisOwnershipAuthority {
         cutoff, currentLive, recovering);
       if (!released || !currentLive()) return uncertain;
       await this.journal.confirmTrimRelease(scope, intent.sequence, attempt);
-      const verified = readOutcomeLedger(snap.bootstrap, released.fields![2], released.fields![6], released.now, "continuous");
+      const verified = readOutcomeLedger(snap.bootstrap, released.fields![2], released.fields![6], released.now, "continuous", outcomeLeaseCeiling(scope));
       if (!verified || !await this.confirmedRetention(scope, verified)) return uncertain;
       // A lost cleanup response is safe: the confirmed head still excludes old
       // slots, and a later maintenance pass can repeat bounded pruning.
@@ -2926,7 +2930,11 @@ class RedisOwnershipAuthority {
     const timing = FINANCIAL_OUTCOME_TIMING;
     // The remaining work after admission alone must fit the approved ceiling.
     // The admission check below also charges the unfinished admission work.
-    if (slot && timing.afterAdmissionMs >= Math.min(LEASE_MS, scope.admission.maxAgeMs)) return rejected();
+    const leaseCeiling = outcomeLeaseCeiling(scope);
+    const isolatedFinancial = scope.admission.timingProfile === ISOLATED_FINANCIAL_TIMING;
+    if (isolatedFinancial && (!slot || !this.financial ||
+        timing.totalMs + OUTCOME_ACK_BUDGET_MS + RENEW_MS + CLOCK_TOLERANCE_MS >= ISOLATED_FINANCIAL_RUNWAY_MS)) return rejected();
+    if (slot && timing.afterAdmissionMs >= Math.min(leaseCeiling, scope.admission.maxAgeMs)) return rejected();
     const reducerMs = workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS;
     const outerDeadline = started + outcomeExecutionBudget(workflow);
     if (outerDeadline > stopDeadline) return rejected();
@@ -2960,9 +2968,15 @@ class RedisOwnershipAuthority {
       const revision = nextFence as ActivationRevision;
       const ageDeadline = entryMs + control.record.maxAgeMs;
       if (!Number.isSafeInteger(ageDeadline)) return rejected();
-      const expiry = Math.min(observed.sample.now + LEASE_MS, control.record.expiresAtMs, ageDeadline);
+      const expiry = Math.min(observed.sample.now + leaseCeiling, control.record.expiresAtMs, ageDeadline);
       const sampledAt = performance.now();
-      const remaining = expiry - conservativeAuthorityTime(snap.prior, observed.sample);
+      const authorityNow = conservativeAuthorityTime(snap.prior, observed.sample);
+      const remaining = expiry - authorityNow;
+      // Renewal cannot overlap an executing outcome or an unacknowledged row.
+      // Preserve producer runway independently of the original event-age bound.
+      if (isolatedFinancial && stopDeadline === Infinity &&
+          control.record.expiresAtMs - authorityNow <= Math.max(0, outerDeadline - sampledAt) +
+            OUTCOME_ACK_BUDGET_MS + RENEW_MS + CLOCK_TOLERANCE_MS) return rejected();
       const executionDeadline = slot ? Math.min(outerDeadline, sampledAt + remaining) : outerDeadline;
       // The current writer job already has an admission deadline. Reserve its
       // remaining time plus the longest reachable suffix from admission.
@@ -2986,7 +3000,7 @@ class RedisOwnershipAuthority {
       }
 
       // Only the confirmed admission returns this one-use execution capability.
-      const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
+      const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite", outcomeLeaseCeiling(scope));
       const delivery = current ? current.deliveries[current.deliveries.length - 1] : null;
       if (delivery?.kind !== "executing") throw new OwnershipUncertain("revalidation");
       return { kind: "claimed" as const, reader, snap, ledger, control, acquired, proof, row, record, state, revision, expiry,
@@ -3090,7 +3104,7 @@ class RedisOwnershipAuthority {
         if (!candidate.live() || !snapNow?.outcome || !sameSnapshotFields(candidate.prior, snapNow.prior)) throw new OwnershipUncertain("revalidation");
         const committed = await this.writer.changeOutcome(control.keys, scope.quotaBytes, candidate, deadline);
         if (typeof committed === "string" || !candidate.live()) throw new OwnershipUncertain("revalidation");
-        const durable = committed.fields && readOutcomeLedger(snap.bootstrap, committed.fields[2], committed.fields[6], committed.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
+        const durable = committed.fields && readOutcomeLedger(snap.bootstrap, committed.fields[2], committed.fields[6], committed.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite", outcomeLeaseCeiling(scope));
         const value = durable?.deliveries[count - 1];
         if (value?.kind !== "committed") throw new OwnershipUncertain("revalidation");
         await this.confirmOutcomeWitness(scope, ordinal, value);
@@ -3354,7 +3368,7 @@ class RedisOwnershipAuthority {
         const finalLedger = encodeOutcomeLedger(records, ledger.prefix);
         const state = encodeOutcomeState({ ...ledger.state, revision, checkpoint: last.entry });
         const profile = scope.admission.profile === "continuous_v1" ? "continuous" : "finite";
-        const candidate = readOutcomeLedger(snap.bootstrap, state, finalLedger, observed.sample.now, profile)?.deliveries.at(-1);
+        const candidate = readOutcomeLedger(snap.bootstrap, state, finalLedger, observed.sample.now, profile, outcomeLeaseCeiling(scope))?.deliveries.at(-1);
         if (candidate?.kind !== "committed") throw new OwnershipUncertain("snapshot");
         const prior = snap.prior;
         if (!await this.verifiedOutcomeWitness(scope, ordinal, candidate)) {
@@ -3400,7 +3414,7 @@ class RedisOwnershipAuthority {
         operation: ack ? "ack" : "block", prior, state: encodeOutcomeState(state),
         ledger: encodeOutcomeLedger([...priorRecords, finalRecord], ledger.prefix) }, deadline);
       if (typeof result === "string") return rejected(result === "conflict" ? "revision_conflict" : "precondition_failed");
-      const durable = result.fields && readOutcomeLedger(snap.bootstrap, result.fields[2], result.fields[6], result.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
+      const durable = result.fields && readOutcomeLedger(snap.bootstrap, result.fields[2], result.fields[6], result.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite", outcomeLeaseCeiling(scope));
       if (!durable) throw new OwnershipUncertain("revalidation");
       if (durable.state.block) {
         if (delivery.kind === "committed") await this.confirmOutcomeWitness(scope, ordinal, delivery);

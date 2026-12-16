@@ -12,7 +12,7 @@ import type { DecodedActivationBootstrap } from "./activationBootstrap";
 import { actualEventInput, MAX_ADMISSION_BYTES } from "./admissionClaim";
 import { CHECKPOINT_ARTIFACT_VERSION, prepareEventInput, readVerifiedInlineArtifact } from "./inlineRecords";
 import { decodeRecord, encodeRecord } from "./recordBytes";
-import { MAX_ROWS, MAX_CONTINUOUS_COUNT } from "../../../market-stream-service/ordered-source.cjs";
+import { MAX_ROWS, MAX_CONTINUOUS_COUNT, ORDERED_LEASE_MS, ISOLATED_FINANCIAL_LEASE_MS } from "../../../market-stream-service/ordered-source.cjs";
 
 export const OUTCOME_RECORD_LIMIT = 4;
 /** One execution budget for every protected event, independent of node type. */
@@ -448,7 +448,7 @@ function readWorkflowCompletion(claim: EventClaim, count: number, at: number, gr
   return { outcome, history: retained, checkpoint, full: payload, effect: financialEffect || undefined, noEffect: financialNoEffect || undefined };
 }
 
-function readState(bytes: Buffer, writtenAt: number, continuous = false): OutcomeState | null {
+function readState(bytes: Buffer, writtenAt: number, continuous: boolean, leaseCeiling: number): OutcomeState | null {
   const value = decodeRecord(bytes, OUTCOME_STATE_LIMIT)?.value;
   const hasTrim = hasExactFields(value, ["revision", "checkpoint", "owner", "block", "trim"]);
   const active = continuous && hasExactFields(value, ["revision", "checkpoint", "owner", "block", "maintenance"]);
@@ -463,7 +463,7 @@ function readState(bytes: Buffer, writtenAt: number, continuous = false): Outcom
   const owner = value.owner;
   if (owner !== null && (!hasExactFields(owner, ["id", "fence", "expiresAtMs"]) ||
       !isCanonicalUuid(owner.id) || !counter(owner.fence) || BigInt(owner.fence) > BigInt(value.revision) ||
-      !time(owner.expiresAtMs) || owner.expiresAtMs - writtenAt > 30_000)) return null;
+      !time(owner.expiresAtMs) || owner.expiresAtMs - writtenAt > leaseCeiling)) return null;
   const checkpoint = value.checkpoint === "bootstrap" ? value.checkpoint : parseRedisEntryId(value.checkpoint);
   if (!checkpoint) return null;
   let block: OutcomeState["block"];
@@ -503,12 +503,13 @@ function readState(bytes: Buffer, writtenAt: number, continuous = false): Outcom
 
 /** Reconstructs every retained record from exact input, predecessor and immutable artifacts. */
 export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBytes: Buffer,
-  ledgerBytes: Buffer, writtenAt: number, profile: "finite" | "continuous" = "finite"): OutcomeLedger | null {
+  ledgerBytes: Buffer, writtenAt: number, profile: "finite" | "continuous" = "finite", leaseCeiling: number = ORDERED_LEASE_MS): OutcomeLedger | null {
+  if (leaseCeiling !== ORDERED_LEASE_MS && leaseCeiling !== ISOLATED_FINANCIAL_LEASE_MS) return null;
   if (stateBytes.equals(Buffer.from(EMPTY_OUTCOME_STATE)) && ledgerBytes.equals(Buffer.from(EMPTY_OUTCOME_LEDGER))) {
     return { state: { revision: "1" as ActivationRevision, checkpoint: "bootstrap" }, records: [], deliveries: [] };
   }
   if (!supportsOutcomeBootstrap(bootstrap)) return null;
-  const state = readState(stateBytes, writtenAt, profile === "continuous");
+  const state = readState(stateBytes, writtenAt, profile === "continuous", leaseCeiling);
   const wire = decodeRecord(ledgerBytes, OUTCOME_ROOT_LIMIT)?.value;
   const source = bootstrap.state.source;
   const finite = hasExactFields(wire, ["version", "entries", "checkpoint", "records"]) ? wire : null;

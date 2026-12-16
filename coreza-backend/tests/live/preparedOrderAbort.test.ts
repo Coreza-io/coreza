@@ -106,6 +106,38 @@ describe("protected prepared-order abort", () => {
     expect(appendRecovery(completed, { kind: "complete", actionId, at: 12002, receipt }, terms)).toBe(completed);
   });
 
+  test("a released prepared abort accepts exact witness repair and rejects retained contradictory grants", () => {
+    const { order, state, terms, actionId, grant, observed, observation, enrollment, scope } = preparedFixture();
+    const receipt = recoveryCompletionReceipt(observed, actionId, 12002, order);
+    if (!receipt?.abortWitness || !grant.proof) throw new Error("Missing prepared abort proof");
+    const released = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt }, terms);
+    const priorRootDigest = orderDigest("released financial root");
+    const approvalFor = (digest: typeof receipt.terminal) => ({ ...grant.proof!.approval, observations: [digest] });
+    const repairApproval = approvalFor(receipt.terminal);
+    const repair: RecoveryGrant = { ...grant, fence: 2, ownerId: randomUUID(), journalId: randomUUID(),
+      openedAtMs: grant.expiresAtMs, expiresAtMs: grant.expiresAtMs + RECOVERY_LEASE_MS,
+      approval: recoveryApprovalDigest(priorRootDigest, scope.root, order.accountKey, repairApproval),
+      proof: { version: 1, priorRootDigest, approval: repairApproval } };
+    const repairing = appendRecovery(released, { kind: "grant", grant: repair }, terms);
+    const reaffirmed = appendRecovery(repairing, { kind: "observe", actionId, at: repair.openedAtMs + 1,
+      observation, digest: receipt.terminal }, terms);
+    expect(reaffirmed.orders[actionId]).toEqual(released.orders[actionId]);
+    expect(decodeFinancialState(encodeRecord({ ...state, revision: "7", recovery: reaffirmed }), "7",
+      repair.openedAtMs + 1, enrollment, root => root === scope.root ? scope : undefined).recovery).toEqual(reaffirmed);
+    expect(() => appendRecovery(repairing, { kind: "capacity", actionId, at: repair.openedAtMs + 1,
+      evidence: receipt.terminal }, terms)).toThrow();
+
+    const retiredApproval = approvalFor(orderDigest("contradictory post-release evidence"));
+    const retired: RecoveryGrant = { ...repair,
+      approval: recoveryApprovalDigest(priorRootDigest, scope.root, order.accountKey, retiredApproval),
+      proof: { version: 1, priorRootDigest, approval: retiredApproval } };
+    const next = { kind: "grant" as const, grant: retired };
+    expect(() => appendRecovery(released, next, terms)).toThrow();
+    const historical = { ...state, revision: "6", recovery: { ...released, grant: retired, events: [...released.events, next] } };
+    expect(() => decodeFinancialState(encodeRecord(historical), "6", retired.openedAtMs, enrollment,
+      root => root === scope.root ? scope : undefined)).toThrow();
+  });
+
   test("protected portfolio retains the hold and restores availability after confirmed zero-effect release", () => {
     const { order, state, terms, actionId, observed, enrollment, scope } = preparedFixture();
     const prepared = projectProtectedPortfolio(enrollment, scope, state);

@@ -386,6 +386,10 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
     if (proof) demand(proof.approval.actionId === id && proof.approval.attemptId === next.attemptId &&
       proof.approval.generation === next.generation && next.approval === recoveryApprovalDigest(
         proof.priorRootDigest, next.activationRoot, next.accountKey, proof.approval));
+    if (prior.released && prior.completion?.abortWitness) {
+      // Retained grants may only reaffirm the terminal evidence in the exact release.
+      demand(proof?.approval.observations.length === 1 && proof.approval.observations[0] === prior.completion.terminal);
+    }
     grant = next;
   } else {
     demand(grant && grant.actionId === id && event.actionId === id && event.at >= grant.openedAtMs && event.at < grant.expiresAtMs);
@@ -404,7 +408,7 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
       if (!proof && prior === settled) return book;
       result = settled;
     } else if (event.kind === "capacity") {
-      demand(!prior.block && (!proof || proof.approval.observations.includes(event.evidence)));
+      demand(!isPreparedAbort(prior) && !prior.block && (!proof || proof.approval.observations.includes(event.evidence)));
       result = { ...prior, block: { reason: "fill_capacity", evidence: event.evidence } };
     } else if (event.kind === "project") {
       demand(prior.fills.length > 0 && !prior.block && event.head === recoveryProjectionHead(prior));
@@ -463,8 +467,9 @@ export function preflightRecoveryGrant(book: RecoveryBook, grant: RecoveryGrant,
   const digest = proof.priorRootDigest;
   const order = next.orders[actionId];
   const observations = proof.approval.observations.length;
-  const observe = encodeRecord({ kind: "observe", actionId, at, observation: {}, digest }).length + 1;
-  // Exact observation bytes are checked incrementally once independently supplied.
+  const observation = isPreparedAbort(order) ? order.terminal : {};
+  const observe = encodeRecord({ kind: "observe", actionId, at, observation, digest }).length + 1;
+  // Other exact observation bytes are checked incrementally once independently supplied.
   if (order.released) {
     checkRecoveryCapacity(next, actionId, order, observations, observations * observe);
     return;

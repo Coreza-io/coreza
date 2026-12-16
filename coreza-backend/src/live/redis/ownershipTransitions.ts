@@ -1495,6 +1495,7 @@ for action, view in pairs(old.orders) do
 end
 for action in pairs(book.orders) do if action ~= id and not old.orders[action] then return false end end
 local grant, event, view = book.grant, book.events[#book.events], book.orders[id]
+local beforeView = old.orders[id]
 if not grant or not view or view.accountKey ~= order.accountKey or grant.actionId ~= id or grant.ownerId ~= owner or
     grant.accountKey ~= order.accountKey or grant.activationRoot ~= order.activationRoot or
     grant.attemptId ~= (order.attempt ~= cjson.null and order.attempt.attemptId or cjson.null) or
@@ -1525,8 +1526,11 @@ end
 if op == 'grant' then
   local previousFence = old.grant ~= cjson.null and old.grant.fence or 0
   if not hasRecoveryCapacity(before, id) then return 'rejected' end
-  if order.settledBefore and order.attempt == cjson.null and
-      (order.unknown ~= cjson.null or before.blocks[order.accountKey] or #approved.observations ~= 1) then return 'rejected' end
+  if order.settledBefore and order.attempt == cjson.null then
+    if order.unknown ~= cjson.null or before.blocks[order.accountKey] or #approved.observations ~= 1 then return 'rejected' end
+    if beforeView and beforeView.released and
+        (not preparedAbortView(beforeView) or approved.observations[1] ~= beforeView.completion.terminal) then return 'rejected' end
+  end
   if width(event) ~= 2 or not same(event.grant, grant) or proof.priorRootDigest ~= ARGV[17] or
       grant.fence ~= previousFence + 1 or grant.fence > ${MAX_RECOVERY_GRANTS} or
       grant.openedAtMs ~= sample or grant.expiresAtMs ~= sample + ${RECOVERY_LEASE_MS} or
@@ -1535,11 +1539,11 @@ if op == 'grant' then
 else
   if not same(grant, old.grant) or event.actionId ~= id or event.at ~= sample or not old.orders[id] or
       (op ~= 'observe' and op ~= 'capacity' and op ~= 'project' and op ~= 'complete') then return false end
-  local beforeView = old.orders[id]
   if beforeView.block ~= cjson.null then return false end
   -- Restore each allowed field only on the decoded candidate for comparison.
   -- The final HSET uses the original, untouched nextBytes.
   if op == 'capacity' then
+    if preparedAbortView(beforeView) then return 'rejected' end
     if width(event) ~= 4 or view.block.reason ~= 'fill_capacity' or not allowed[event.evidence] or
         view.block.evidence ~= event.evidence then return false end
     view.block = cjson.null

@@ -1620,6 +1620,7 @@ class RedisOwnershipAuthority {
           return { kind: "waiting", reason: "execution_evidence", order: freezeClaim(evidence) };
         }
         if (!(error instanceof RecoveryCapacity)) return { kind: "ineligible", reason: "evidence" };
+        if (preparedOnly && released) return { kind: "ineligible", reason: "capacity" };
         operation = "capacity";
         next = appendRecovery(book, { kind: operation, actionId, at: verified.root.now, evidence: digest }, terms);
       }

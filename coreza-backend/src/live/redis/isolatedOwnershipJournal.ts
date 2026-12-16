@@ -8,7 +8,7 @@ import type { SourceBinding } from "../eventLedger";
 import { copySourceBinding, isSourceBinding, sameSourceBinding } from "../protectedDelivery";
 import { activationRootKey, initialBootstrapByteLength, type BootstrapRegistrationEvidence } from "./activationBootstrap";
 import { readInitialCheckpointBinding } from "./inlineRecords";
-import { CONTROL_BYTES, MAX_BYTES, MAX_CONSUMERS, MAX_RENEWALS, MAX_ROWS, MAX_CONTINUOUS_COUNT, RETENTION_BYTES, orderedRetentionKey, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_BYTES, MAX_CONSUMERS, MAX_RENEWALS, MAX_ROWS, MAX_CONTINUOUS_COUNT, RETENTION_BYTES, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_MAX_AGE_MS, orderedRetentionKey, orderedSourceKeys, type OrderedEnrollment } from "../../../market-stream-service/ordered-source.cjs";
 import { ROOT_LIMIT, RECOVERY_RESERVE, OUTCOME_CHECKPOINT_LIMIT, fitsOutcomeBootstrapQuota } from "./ownershipTransitions";
 import { FINANCIAL_ROOT, snapshotFinancialEnrollment, type FinancialEnrollment } from "./orderIntentState";
 
@@ -36,7 +36,7 @@ export type RegisteredScope = Readonly<{
 }>;
 
 type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "stop" | "financial" |
-  `financial_recovery_${1 | 2 | 3 | 4}` | `financial_attempt_${string}` | `outcome_${number}` | `lease_${number}` | `trim_${number}`;
+  `financial_recovery_${1 | 2 | 3 | 4}` | `financial_attempt_${string}` | `financial_abort_${string}` | `financial_abort_release_${string}` | `financial_abort_link_${string}` | `outcome_${number}` | `lease_${number}` | `trim_${number}`;
 type RenewalIntent = Readonly<{ version: 1; previous: string; previousSha256: string; candidate: string; frontier: string }>;
 type Attempt = { id: string; bootstrapSha256: string; renewal?: RenewalIntent; reclamation?: string; stop?: string };
 const TRIM_RECORD_BYTES = 64 * 1024;
@@ -92,8 +92,10 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
     let registration: AdmissionRegistration | undefined;
     if (admission?.kind === "ordered_synthetic_v1" || admission?.kind === "ordered_synthetic_v2") {
       const continuous = admission.kind === "ordered_synthetic_v2" && admission.profile === "continuous_v1";
+      const financialTiming = admission.timingProfile === ISOLATED_FINANCIAL_TIMING;
       if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart", "producerSession", "consumers",
-          "maxEntries", "maxAgeMs", "sourceBudgetBytes", ...(continuous ? ["profile"] : [])]) ||
+          "maxEntries", "maxAgeMs", "sourceBudgetBytes", ...(continuous ? ["profile"] : []), ...(financialTiming ? ["timingProfile"] : [])]) ||
+          (financialTiming && (admission.kind !== "ordered_synthetic_v2" || admission.maxAgeMs !== ISOLATED_FINANCIAL_MAX_AGE_MS)) ||
           !isCanonicalUuid(admission.producerSession) || !Array.isArray(admission.consumers) ||
           admission.consumers.length < 1 || admission.consumers.length > MAX_CONSUMERS ||
           !admission.consumers.every(isCanonicalUuid) || new Set(admission.consumers).size !== admission.consumers.length ||
@@ -113,7 +115,8 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         throw new Error("Invalid protected outcome allocation");
       }
       registration = { kind, registrationRef, groupStart, producerSession, consumers: [...consumers], maxEntries, maxAgeMs, sourceBudgetBytes,
-        ...(continuous && { profile: "continuous_v1" as const }) };
+        ...(continuous && { profile: "continuous_v1" as const }),
+        ...(financialTiming && { timingProfile: ISOLATED_FINANCIAL_TIMING }) };
     } else if (admission !== undefined) {
       if (!hasExactFields(admission, ["kind", "registrationRef", "groupStart"]) ||
           admission.kind !== "exclusive_synthetic_v1") throw new Error("Invalid isolated admission registration");
@@ -182,6 +185,15 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
         [...participants].some((tenant) => tenants.get(tenant)! + financial.quotaBytes > input.tenantBudgetBytes) ||
         [...scopes.values()].some(({ evidence }) => evidence.source.provenance.streamKey === FINANCIAL_ROOT)) {
       throw new Error("Isolated financial allocation exceeds manifest");
+    }
+  }
+  // The longer timing contract is only enrollable for a version-2 protected
+  // terminal Broker slot, never for normal, legacy or arbitrary synthetic graphs.
+  for (const scope of scopes.values()) {
+    if (scope.admission?.kind === "ordered_synthetic_v2" && scope.admission.timingProfile === ISOLATED_FINANCIAL_TIMING &&
+        (financial?.version !== 2 || !financial.allocations.some(allocation => allocation.activationRoot === scope.root &&
+          allocation.slots.length === 1 && isTerminalOrderSlot(allocation.slots[0])))) {
+      throw new Error("Isolated financial timing requires approved terminal financial enrollment");
     }
   }
   const bytes = Buffer.from(JSON.stringify({
@@ -371,7 +383,7 @@ export class IsolatedOwnershipJournal {
     const outcomeOrdinal = slot && /^outcome_([1-9][0-9]{0,15})$/.exec(slot);
     const lease = slot && /^lease_([1-9][0-9]{0,15})$/.exec(slot);
     const trim = slot && /^trim_([1-9][0-9]{0,15})$/.exec(slot);
-    const financialSlot = slot === "financial" || /^financial_(?:recovery_[1-4]|attempt_[a-f0-9]{64})$/.test(slot ?? "");
+    const financialSlot = slot === "financial" || /^financial_(?:recovery_[1-4]|(?:attempt|abort|abort_release|abort_link)_[a-f0-9]{64})$/.test(slot ?? "");
     const enrolledSlot = !slot || (financialSlot && !!this.financial && scope === this.financialJournalScope) || (slot.startsWith("trim_") ? !!trim && continuous && Number(trim[1]) <= MAX_CONTINUOUS_COUNT :
       slot.startsWith("lease_") ? !!lease && kind === "ordered_synthetic_v2" &&
       Number(lease[1]) <= (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS) : outcomeSlot ? !!outcomeOrdinal && admission?.kind === "ordered_synthetic_v2" &&
@@ -679,6 +691,41 @@ export class IsolatedOwnershipJournal {
     const final = await this.status(scope, slot, !written);
     if (final.kind !== "known" || !this.encode(scope, final.attempt, slot).equals(bytes))
       throw new Error("Unconfirmed renewal reservation");
+  }
+
+  /** Read-only bridge for the outcome principal; it never creates release proof. */
+  async verifiedPreparedAbortLink(actionId: string, digest: string): Promise<boolean> {
+    const scope = this.financialJournalScope;
+    if (!scope || !/^[a-f0-9]{64}$/.test(actionId) || !/^[a-f0-9]{64}$/.test(digest))
+      throw new Error("Invalid prepared abort link");
+    const link = await this.status(scope, `financial_abort_link_${actionId}`, true);
+    if (link.kind === "fresh") return false;
+    if (link.attempt.bootstrapSha256 !== digest) throw new Error("Changed prepared abort link");
+    if (link.kind !== "known") return false;
+    const staged = await this.status(scope, `financial_abort_${actionId}`, true);
+    const released = await this.status(scope, `financial_abort_release_${actionId}`, true);
+    if (staged.kind !== "known" || released.kind !== "known") throw new Error("Incomplete prepared abort proof");
+    return true;
+  }
+
+  /** Exact prepared-abort evidence is idempotent after a newly durable
+   * terminal observation; never use this to confirm a dispatch attempt. */
+  async confirmPreparedAbort(scope: RegisteredScope, slot: `financial_abort_${string}`, evidence: Buffer): Promise<void> {
+    const digest = sha256(evidence);
+    let current = await this.status(scope, slot, true);
+    if (current.kind === "fresh") {
+      const reserved = await this.reserve(scope, evidence, slot);
+      if (!reserved) throw new Error("Prepared abort reservation unavailable");
+      current = await this.status(scope, slot, true);
+    }
+    if (current.kind === "fresh" || current.attempt.bootstrapSha256 !== digest)
+      throw new Error("Changed prepared abort evidence");
+    if (current.kind === "attempted") {
+      await writeExclusive(this.directory, this.paths(scope, slot).confirmed, this.encode(scope, current.attempt, slot), this.identity);
+    }
+    const final = await this.status(scope, slot, true);
+    if (final.kind !== "known" || final.attempt.bootstrapSha256 !== digest ||
+        final.attempt.id !== current.attempt.id) throw new Error("Unconfirmed prepared abort");
   }
 
   async confirm(scope: RegisteredScope, attempt: Attempt, slot?: JournalSlot): Promise<void> {

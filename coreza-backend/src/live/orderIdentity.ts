@@ -22,6 +22,7 @@ export const FINANCIAL_REJECTIONS = {
   insufficient_reservation: "Insufficient isolated order balance",
   capacity: "Isolated financial capacity reached",
   account_blocked: "Isolated account has unresolved obligations",
+  prepared_aborted: "Prepared isolated order aborted before submission",
 } as const;
 export type FinancialRejectionReason = keyof typeof FINANCIAL_REJECTIONS;
 export type IsolatedOrderResult = IsolatedSubmission | Readonly<{ status: "no_effect"; reason: FinancialRejectionReason }>;
@@ -32,6 +33,8 @@ export type FinancialNoEffect = Readonly<{
   fingerprint: Sha256Digest | null;
   financialRevision: string;
   financialRootDigest: Sha256Digest;
+  /** Exact prepared identity; finalization requires independent release proof. */
+  preparedAbort?: Sha256Digest;
 }>;
 export type FinancialOutcomeEffect = Readonly<{
   nodeId: string;

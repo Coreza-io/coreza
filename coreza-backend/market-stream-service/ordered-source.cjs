@@ -8,6 +8,75 @@ const CONTROL_BYTES = 8192;
 const RETENTION_BYTES = 4096;
 const MAX_CONTINUOUS_COUNT = Number.MAX_SAFE_INTEGER - MAX_ROWS - 1;
 const FIELD = "data";
+const ORDERED_LEASE_MS = 30_000;
+const ISOLATED_FINANCIAL_TIMING = "isolated_financial_v1";
+const ISOLATED_FINANCIAL_LEASE_MS = 120_000;
+const ISOLATED_FINANCIAL_MAX_AGE_MS = 120_000;
+// The publisher and authority must derive the same branch and runway budgets.
+// Keep the ordinary command, queue, sample, and workflow limits unchanged.
+const ORDERED_TIMING = Object.freeze({
+  commandMs: 3_000, clockToleranceMs: 250, queueMs: 1_000, sampleMs: 1_000,
+  workflowMs: 4_000, outcomeFollowupMs: 15_000, ordinaryRenewalMs: 10_000,
+});
+const admissionWorkMs = ORDERED_TIMING.sampleMs + 3 * ORDERED_TIMING.commandMs;
+const mutationMs = ORDERED_TIMING.queueMs + admissionWorkMs;
+const consumeMs = ORDERED_TIMING.queueMs + 2 * ORDERED_TIMING.commandMs;
+const completionMs = 2 * ORDERED_TIMING.queueMs + 8 * ORDERED_TIMING.commandMs;
+const afterPrepareMs = Math.max(mutationMs + consumeMs, mutationMs);
+const beforePrepareMs = mutationMs + afterPrepareMs;
+const afterAdmissionMs = ORDERED_TIMING.workflowMs + beforePrepareMs + completionMs;
+const FINANCIAL_OUTCOME_TIMING = Object.freeze({
+  admissionMs: mutationMs, prepareMs: mutationMs, authorizeMs: mutationMs,
+  consumeMs, closureMs: mutationMs, completionMs, afterAdmissionMs,
+  beforePrepareMs, afterPrepareMs, totalMs: mutationMs + afterAdmissionMs,
+});
+const OUTCOME_ACK_BUDGET_MS = ORDERED_TIMING.queueMs + ORDERED_TIMING.outcomeFollowupMs;
+const ORDERED_ADOPTION_MS = ORDERED_TIMING.commandMs + ORDERED_TIMING.clockToleranceMs;
+// Isolated candidate only: one publisher verification command allowance, two
+// authority-opening command allowances, the existing full writer queue/work,
+// and publisher adoption. Recovery/reaffirmation share this same hard cutoff;
+// they do not each receive a new budget. Requires runtime qualification.
+const ISOLATED_FINANCIAL_RENEWAL_MS = 3 * ORDERED_TIMING.commandMs +
+  ORDERED_TIMING.queueMs + admissionWorkMs + ORDERED_ADOPTION_MS;
+// Allow the existing 250 ms retry and bounded scheduling/clock headroom.
+// This is a configured margin, not a measured event-loop latency guarantee.
+const ISOLATED_FINANCIAL_SCHEDULING_MS = 2_000;
+const ISOLATED_FINANCIAL_RUNWAY_MS = FINANCIAL_OUTCOME_TIMING.totalMs + OUTCOME_ACK_BUDGET_MS +
+  ISOLATED_FINANCIAL_RENEWAL_MS + ISOLATED_FINANCIAL_SCHEDULING_MS + ORDERED_TIMING.clockToleranceMs;
+function isolatedFinancialHasRunway(remainingMs, remainingExecutionMs = FINANCIAL_OUTCOME_TIMING.totalMs) {
+  return Number.isFinite(remainingMs) && Number.isFinite(remainingExecutionMs) &&
+    remainingExecutionMs >= 0 && remainingExecutionMs <= FINANCIAL_OUTCOME_TIMING.totalMs &&
+    remainingMs > ISOLATED_FINANCIAL_RUNWAY_MS - FINANCIAL_OUTCOME_TIMING.totalMs + remainingExecutionMs;
+}
+// Idle continuity does not need to reserve a financial event that has not
+// arrived. Admission still reserves execution, independent ACK and renewal.
+const ISOLATED_FINANCIAL_IDLE_RUNWAY_MS = ISOLATED_FINANCIAL_RENEWAL_MS +
+  ISOLATED_FINANCIAL_SCHEDULING_MS + ORDERED_TIMING.clockToleranceMs;
+// Renewal demand must leave a full NEW execution attempt on the original row age.
+// A delayed callback/deferral shares the same absolute request deadline.
+function isolatedFinancialDemandDeadline(now, ageRemainingMs) {
+  if (!Number.isFinite(now) || !Number.isFinite(ageRemainingMs) ||
+      ageRemainingMs <= FINANCIAL_OUTCOME_TIMING.totalMs + ISOLATED_FINANCIAL_IDLE_RUNWAY_MS) return null;
+  return now + Math.min(ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ageRemainingMs - FINANCIAL_OUTCOME_TIMING.totalMs);
+}
+const ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS = ISOLATED_FINANCIAL_LEASE_MS - ISOLATED_FINANCIAL_RUNWAY_MS;
+function isolatedFinancialSuccessorHasRunway(remainingMs, demand) {
+  return Number.isFinite(remainingMs) && remainingMs >
+    (demand ? ISOLATED_FINANCIAL_RUNWAY_MS : ISOLATED_FINANCIAL_IDLE_RUNWAY_MS);
+}
+function isolatedFinancialRenewalDelay(remainingMs) {
+  return Number.isFinite(remainingMs) ? Math.max(0, Math.floor(remainingMs - ISOLATED_FINANCIAL_IDLE_RUNWAY_MS)) : 0;
+}
+// Reserve adoption and clock uncertainty after the immutable candidate's
+// sample. This is a hard eligibility cutoff, not a claim that the work fits.
+function isolatedFinancialCandidateCutoff(now, remainingMs) {
+  return now + remainingMs - ISOLATED_FINANCIAL_RUNWAY_MS - ORDERED_ADOPTION_MS;
+}
+function orderedLeaseCeiling(timingProfile, maxAgeMs) {
+  if (timingProfile === undefined) return ORDERED_LEASE_MS;
+  return timingProfile === ISOLATED_FINANCIAL_TIMING && maxAgeMs === ISOLATED_FINANCIAL_MAX_AGE_MS
+    ? ISOLATED_FINANCIAL_LEASE_MS : 0;
+}
 
 function orderedSourceKeys(root, generation) {
   const control = root + ":ordered:v1";
@@ -68,15 +137,24 @@ local function controlMatches(control, expected)
     and redis.call('TYPE', control).ok == 'string' and redis.call('PTTL', control) == -1
     and redis.call('STRLEN', control) == #expected and redis.call('GET', control) == expected
 end
+local function sourceLeaseCeiling(record)
+  if record.timingProfile == nil then return ${ORDERED_LEASE_MS} end
+  if (record.version == 2 or record.version == 3) and record.timingProfile == '${ISOLATED_FINANCIAL_TIMING}' and
+      record.maxAgeMs == ${ISOLATED_FINANCIAL_MAX_AGE_MS} then return ${ISOLATED_FINANCIAL_LEASE_MS} end
+  return 0
+end
 local function publishing(control, stream, expected, now, allowVersionTwo)
   if not controlMatches(control, expected) then return nil end
   local record = cjson.decode(expected)
-  if (record.version ~= 1 and (not allowVersionTwo or (record.version ~= 2 and record.version ~= 3)))
+  local sampled = now or sourceTime()
+  local ceiling = sourceLeaseCeiling(record)
+  if ceiling == 0 or type(record.expiresAtMs) ~= 'number' or record.expiresAtMs - sampled > ceiling or
+    (record.version ~= 1 and (not allowVersionTwo or (record.version ~= 2 and record.version ~= 3)))
     or record.stream ~= stream or record.lifecycle ~= 'publishing'
     or (record.lease and ((record.version ~= 2 and record.version ~= 3) or type(record.lease) ~= 'table'
       or type(record.lease.revision) ~= 'number' or record.lease.revision % 1 ~= 0
       or record.lease.revision < 1 or record.lease.revision > (record.version == 3 and ${MAX_CONTINUOUS_COUNT} or ${MAX_RENEWALS})))
-    or record.gap ~= cjson.null or record.expiresAtMs <= (now or sourceTime()) then return nil end
+    or record.gap ~= cjson.null or record.expiresAtMs <= sampled then return nil end
   return record
 end
 `;
@@ -285,4 +363,9 @@ return string.format('%.0f', now)
 `;
 
 module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, decodeRetentionProjection, orderedProvenanceDigest,
+  ORDERED_LEASE_MS, ORDERED_TIMING, FINANCIAL_OUTCOME_TIMING, OUTCOME_ACK_BUDGET_MS, ORDERED_ADOPTION_MS,
+  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
+  ISOLATED_FINANCIAL_SCHEDULING_MS, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS,
+  isolatedFinancialHasRunway, isolatedFinancialSuccessorHasRunway, isolatedFinancialRenewalDelay, isolatedFinancialCandidateCutoff,
+  isolatedFinancialDemandDeadline, orderedLeaseCeiling,
   controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

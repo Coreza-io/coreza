@@ -24,7 +24,8 @@ export function controlRecord(scope: OrderedScope, manifest: string, reservation
   const binding = continuous ? createHash("sha256").update(JSON.stringify(["coreza/retention/v1", manifest, reservation,
     scope.root, provenance.streamKey, provenance.generation, provenance.consumerGroup, authority.epoch, authority.database])).digest("hex") : undefined;
   return { version: continuous ? 3 : enrollment.kind === "ordered_synthetic_v2" ? 2 : 1,
-    ...(binding && { retentionBinding: binding }), manifest, reservation, registration: enrollment.registrationRef,
+    ...(binding && { retentionBinding: binding }), ...(enrollment.timingProfile && { timingProfile: enrollment.timingProfile }),
+    manifest, reservation, registration: enrollment.registrationRef,
     stream: provenance.streamKey, group: provenance.consumerGroup, generation: provenance.generation,
     epoch: authority.epoch, database: authority.database, maxEntries: enrollment.maxEntries, maxAgeMs: enrollment.maxAgeMs,
     consumers: enrollment.consumers, producerSession: enrollment.producerSession,
@@ -247,6 +248,9 @@ export const sourceScripts = {
     if not rows or #rows ~= 0 or (prior.version == 3 and not rootRetentionMatches(KEYS[2], prior, {})) or
       (prior.version ~= 1 and #redis.call('XINFO', 'CONSUMERS', KEYS[2], prior.group) ~= 0) or
       not withinSourceDeadline() then return 'conflict' end
+    local next = cjson.decode(ARGV[2])
+    if sourceLeaseCeiling(prior) == 0 or next.timingProfile ~= prior.timingProfile or next.maxAgeMs ~= prior.maxAgeMs or
+        next.version ~= prior.version then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,
   grant: controlProof + coverageProof + sourceRoot + `
@@ -257,7 +261,8 @@ export const sourceScripts = {
     local rows = sourceCoverage(KEYS[2], prior)
     local next = cjson.decode(ARGV[2])
     local now = sourceTime()
-    if not rows or #rows ~= 0 or (prior.version == 3 and not rootRetentionMatches(KEYS[2], prior, {})) or next.expiresAtMs <= now or next.expiresAtMs - now > 30000
+    if not rows or #rows ~= 0 or (prior.version == 3 and not rootRetentionMatches(KEYS[2], prior, {})) or next.expiresAtMs <= now or next.expiresAtMs - now > sourceLeaseCeiling(prior) or sourceLeaseCeiling(prior) == 0 or
+      next.timingProfile ~= prior.timingProfile or next.maxAgeMs ~= prior.maxAgeMs
       or next.version ~= prior.version or next.lifecycle ~= 'publishing' or next.revision ~= '3'
       or next.producerFence ~= '1' or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
@@ -281,7 +286,7 @@ export const sourceScripts = {
     if not candidate.lease or candidate.lease.revision ~= sequence + 1 or
       candidate.lease.revision > (prior.version == 3 and ${MAX_CONTINUOUS_COUNT} or ${MAX_RENEWALS}) or
       (prior.lease and prior.lease.binding ~= candidate.lease.binding) or
-      candidate.expiresAtMs <= prior.expiresAtMs or candidate.expiresAtMs - now > 30000 or
+      candidate.expiresAtMs <= prior.expiresAtMs or candidate.expiresAtMs - now > sourceLeaseCeiling(prior) or
       now + ${FSYNC_MS + CLOCK_TOLERANCE_MS} >= prior.expiresAtMs or not withinSourceDeadline() then return 'conflict' end
     return redis.call('SET', KEYS[3], ARGV[2], 'XX').ok
   `,

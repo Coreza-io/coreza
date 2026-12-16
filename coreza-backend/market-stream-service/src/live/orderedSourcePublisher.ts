@@ -6,6 +6,9 @@ import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
+  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RENEWAL_MS,
+  isolatedFinancialHasRunway, isolatedFinancialSuccessorHasRunway, isolatedFinancialRenewalDelay,
+  ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ORDERED_TIMING, orderedLeaseCeiling,
   type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
@@ -43,7 +46,7 @@ type Options = Readonly<{
 }>;
 
 const UNCONFIRMED = { kind: "uncertain" } as const;
-const CLOCK_TOLERANCE_MS = 250;
+const CLOCK_TOLERANCE_MS = ORDERED_TIMING.clockToleranceMs;
 type PublisherClock = Readonly<{ now: number; started: number; ended: number }>;
 
 function socketOf(client: Redis): Socket | undefined {
@@ -88,10 +91,13 @@ export async function openOrderedSourcePublisher(options: Options) {
     throw new Error("Invalid ordered publisher control");
   }
   const continuous = !!record && typeof record === "object" && "version" in record && record.version === 3;
-  if (!hasExactFields(record, ["version", ...(continuous ? ["retentionBinding"] : []), "manifest", "reservation", "registration", "stream", "group", "generation",
+  const financialTiming = !!record && typeof record === "object" && "timingProfile" in record;
+  if (!hasExactFields(record, ["version", ...(continuous ? ["retentionBinding"] : []), ...(financialTiming ? ["timingProfile"] : []), "manifest", "reservation", "registration", "stream", "group", "generation",
       "epoch", "database", "maxEntries", "maxAgeMs", "consumers", "producerSession", "revision", "lifecycle",
       "producerFence", "expiresAtMs", "gap"]) || (record.version !== 1 && record.version !== 2 && record.version !== 3) ||
       (continuous && (typeof record.retentionBinding !== "string" || !/^[0-9a-f]{64}$/.test(record.retentionBinding))) ||
+      (financialTiming && (record.version === 1 || record.timingProfile !== ISOLATED_FINANCIAL_TIMING ||
+        !orderedLeaseCeiling(record.timingProfile, record.maxAgeMs))) ||
       record.manifest !== manifest ||
       record.stream !== keys.stream || keys.stream !== provenance.streamKey || record.group !== provenance.consumerGroup ||
       record.generation !== provenance.generation || record.database !== target.database || record.lifecycle !== "publishing" ||
@@ -100,6 +106,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       !isCanonicalUuid(journalId) || !isCanonicalUuid(record.reservation) || !/^[0-9a-f]{64}$/.test(manifest)) {
     throw new Error("Unapproved ordered publisher control");
   }
+  const leaseCeiling = orderedLeaseCeiling(financialTiming ? ISOLATED_FINANCIAL_TIMING : undefined, record.maxAgeMs);
   let grantExpiry = record.expiresAtMs;
   let lease: { revision: number; binding: string } | undefined;
   const initial = record;
@@ -128,6 +135,14 @@ export async function openOrderedSourcePublisher(options: Options) {
   let renewal: Promise<void> | undefined;
   let renew: ProducerRenewal | undefined;
   let renewalDue = false;
+  let financialDemand: { deadline: number; resolve: (control: string | null) => void; timer: ReturnType<typeof setTimeout> } | undefined;
+  const settleFinancialDemand = (control: string | null) => {
+    const demand = financialDemand;
+    financialDemand = undefined;
+    if (!demand) return;
+    clearTimeout(demand.timer);
+    demand.resolve(performance.now() < demand.deadline ? control : null);
+  };
   let draining = false;
   let wake: ReturnType<typeof setTimeout> | undefined;
   const lifetime = new AbortController();
@@ -167,6 +182,7 @@ export async function openOrderedSourcePublisher(options: Options) {
     if (stopped) return;
     stopped = reason;
     clearTimeout(wake);
+    settleFinancialDemand(null);
     lifetime.abort();
     client.disconnect();
     if (attempted && report) {
@@ -290,7 +306,9 @@ export async function openOrderedSourcePublisher(options: Options) {
   };
   // The real isolated workflow envelope is 23 s; maintain that runway,
   // rather than spending a lease revision at an arbitrary fixed cadence.
-  const nextRenewalDelay = () => continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
+  const renewalMs = financialTiming ? ISOLATED_FINANCIAL_RENEWAL_MS : ORDERED_TIMING.ordinaryRenewalMs;
+  const nextRenewalDelay = () => financialTiming ? (financialDemand ? 0 : isolatedFinancialRenewalDelay(remainingGrant())) :
+    continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
   const beginRenewal = (): void => {
     const request = renew;
     if (stopped || draining || !request || renewal) return;
@@ -300,11 +318,17 @@ export async function openOrderedSourcePublisher(options: Options) {
       return;
     }
     renewalDue = false;
+    const demand = financialTiming ? financialDemand : undefined;
+    const demanded = !!demand;
     if (lease?.revision === (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS)) return pause("capacity");
     const now = performance.now();
     const conservativeNow = Math.max(firstClock!.now + now - firstClock!.started,
       lastClock!.now + now - lastClock!.started) + CLOCK_TOLERANCE_MS;
-    const deadline = now + Math.min(10_000, grantExpiry - conservativeNow);
+    const deadline = Math.min(now + Math.min(renewalMs, grantExpiry - conservativeNow), demand?.deadline ?? Infinity);
+    if (deadline <= now) {
+      settleFinancialDemand(null);
+      return schedule(nextRenewalDelay());
+    }
     const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - now));
     renewal = (async () => {
       await verify();
@@ -335,7 +359,19 @@ export async function openOrderedSourcePublisher(options: Options) {
         observeClock(reply, started, performance.now());
         signal?.throwIfAborted();
         if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket ||
-            next.expiresAtMs - Number(reply) > 30_000) throw new Error("Unconfirmed producer adoption");
+            next.expiresAtMs - Number(reply) > leaseCeiling) throw new Error("Unconfirmed producer adoption");
+        // Idle renewal needs continuity only. An unread event's requested
+        // renewal must also leave the full admission runway. A late demanded
+        // candidate is retained for recovery, never replaced by another one.
+        if (financialTiming) {
+          const sampledNow = performance.now();
+          const successorRemaining = next.expiresAtMs - Math.max(
+            firstClock!.now + sampledNow - firstClock!.started,
+            lastClock!.now + sampledNow - lastClock!.started,
+          ) - CLOCK_TOLERANCE_MS;
+          if (!isolatedFinancialSuccessorHasRunway(successorRemaining, demanded))
+            throw new Error("Financial renewal lacks required successor runway");
+        }
         lease = { revision: next.lease.revision, binding: next.lease.binding };
         grantExpiry = next.expiresAtMs;
         control = bytes;
@@ -343,11 +379,16 @@ export async function openOrderedSourcePublisher(options: Options) {
         adopted = bytes;
         return bytes;
       };
-      const bytes = await request(opening, identity, lifetime.signal, deadline, adopt);
+      const bytes = await request(opening, identity, lifetime.signal, deadline, adopt, demanded);
       if (performance.now() >= deadline || !withinGrant() || stopped || socketOf(client) !== writingSocket)
         return pause("uncertain");
       if (bytes === null && !adopting && !adopted) return schedule(250);
       if (!adopted || bytes !== adopted || control !== adopted) return pause("uncertain");
+      // A request arriving during idle renewal can use the adopted grant if
+      // ready, or receive one demand renewal. A demanded late grant fails
+      // above, so it cannot spin through revisions.
+      if (financialTiming && financialDemand &&
+          (demanded || isolatedFinancialHasRunway(remainingGrant()))) settleFinancialDemand(adopted);
       schedule(nextRenewalDelay());
     })().catch(() => pause("uncertain")).finally(() => {
       clearTimeout(timeout);
@@ -360,7 +401,23 @@ export async function openOrderedSourcePublisher(options: Options) {
     startRenewal(request: ProducerRenewal) {
       if (renew || sourceVersion === 1 || stopped || draining || !withinGrant()) throw new Error("Producer cannot renew");
       renew = request;
-      schedule(0);
+      // Idle continuity is independent of unused financial admission runway.
+      // The normal route is unchanged.
+      schedule(financialTiming ? nextRenewalDelay() : 0);
+    },
+    /** The reader requests renewal only for an independently observed unread row. */
+    requestFinancialRenewal(deadline: number): Promise<string | null> | null {
+      if (!financialTiming || !renew || !authorized || stopped || draining || !withinGrant() || financialDemand ||
+          !Number.isFinite(deadline) || performance.now() >= deadline) return null;
+      const completion = new Promise<string | null>(resolve => {
+        const timer = setTimeout(() => {
+          settleFinancialDemand(null);
+          if (!renewal && !stopped) schedule(nextRenewalDelay());
+        }, Math.max(0, deadline - performance.now()));
+        financialDemand = { deadline, resolve, timer };
+      });
+      if (!renewal) schedule(0);
+      return completion;
     },
     /** The same lane gates appends, renewal and reclamation. At most one
      * input may wait in the existing append path; overflow is a source gap. */
@@ -369,13 +426,14 @@ export async function openOrderedSourcePublisher(options: Options) {
         return "deferred";
       // Reserve the next existing 10 s renewal watchdog, without extending
       // the current grant. Renew first if the remaining interval is too short.
-      if (remainingGrant() <= 20_000 + CLOCK_TOLERANCE_MS) {
+      if (remainingGrant() <= Math.max(10_000 + renewalMs + CLOCK_TOLERANCE_MS,
+          financialTiming ? ISOLATED_FINANCIAL_IDLE_RUNWAY_MS : 0) || financialDemand) {
         schedule(0);
         return "deferred";
       }
       clearTimeout(wake);
       renewalDue = false;
-      const deadline = performance.now() + Math.min(10_000, remainingGrant() - 10_000 - CLOCK_TOLERANCE_MS);
+      const deadline = performance.now() + Math.min(10_000, remainingGrant() - renewalMs - CLOCK_TOLERANCE_MS);
       const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
       const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
       let result: "reclaimed" | "deferred" | "uncertain" = "uncertain";
@@ -427,6 +485,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       if (sourceVersion === 1 || !authorized || stopped || draining || renewal ||
           socketOf(client) !== writingSocket || !withinGrant()) return null;
       draining = true;
+      settleFinancialDemand(null);
       clearTimeout(wake);
       renewalDue = false;
       const deadline = performance.now() + remainingGrant();
@@ -487,11 +546,14 @@ export async function openOrderedSourcePublisher(options: Options) {
       }
       pending = true;
       entryId = null;
-      const deadline = performance.now() + 10_000;
-      const timer = setTimeout(() => pause("uncertain"), 10_000);
+      // An already running isolated renewal can have a longer watchdog than
+      // the ordinary append. Bound the wait plus append separately; neither
+      // extends the old grant and the append still has its original 10 s limit.
+      const waiting = renewal;
+      let deadline = performance.now() + 10_000 + (financialTiming && waiting ? renewalMs : 0);
+      let timer = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
       try {
-        if (renewal) {
-          const waiting = renewal;
+        if (waiting) {
           await new Promise<void>(resolve => {
             const done = () => {
               lifetime.signal.removeEventListener("abort", done);
@@ -500,6 +562,12 @@ export async function openOrderedSourcePublisher(options: Options) {
             lifetime.signal.addEventListener("abort", done, { once: true });
             void waiting.then(done, done);
           });
+          if (financialTiming) {
+            if (stopped || performance.now() >= deadline) throw new Error("Ordered renewal wait expired");
+            deadline = Math.min(deadline, performance.now() + 10_000);
+            clearTimeout(timer);
+            timer = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
+          }
         }
         await verify();
         if (performance.now() >= deadline) throw new Error("Ordered append deadline elapsed");

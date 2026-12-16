@@ -8,12 +8,12 @@ import type {
 } from "../eventLedger";
 import {
   deriveOrderAction, deriveOrderAttemptId, isOrderAlias, isOrderDigest, MAX_ORDER_REQUEST_BYTES, orderAccountKey, orderAmount,
-  readOrderAccount, readOrderSlot, resolveOrderRequest, type OrderSlot, type ResolvedOrder,
+  readOrderAccount, readOrderSlot, resolveOrderRequest, orderDigest, type OrderSlot, type ResolvedOrder,
 } from "../orderIdentity";
 import { sameSourceBinding } from "../protectedDelivery";
 import { incrementOwnershipCounter } from "./activationState";
 import { decodeRecord, encodeRecord } from "./recordBytes";
-import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, type RecoveredOrder, type RecoveryBook,
+import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, preparedAbortEvidence, isPreparedAbort, type RecoveredOrder, type RecoveryBook,
   type RecoveryTerms } from "./orderRecovery";
 
 // One domain per independently approved standalone target/DB, even across journals and epochs.
@@ -246,7 +246,8 @@ export function accountHasAttempt(state: FinancialState, accountKey: string): bo
 
 export function hasRecoveryCapacity(state: FinancialState, actionId: string): boolean {
   if (!state.recovery) return true;
-  const obligations = new Set([...Object.keys(state.recovery.orders), actionId]);
+  const obligations = new Set(Object.entries(state.recovery.orders).filter(([, view]) => !isPreparedAbort(view)).map(([id]) => id));
+  if (!isPreparedAbort(state.recovery.orders[actionId])) obligations.add(actionId);
   for (const order of Object.values(state.actions)) if (order.attempt) obligations.add(order.intent.action.actionId);
   return obligations.size <= MAX_SETTLED_ORDERS;
 }
@@ -259,9 +260,13 @@ export function settledOrderPredecessors(state: FinancialState, accountKey: stri
     const { actionId } = order.intent.action;
     if (order.accountKey !== accountKey || actionId === except) continue;
     const view = state.recovery?.orders[actionId];
-    // Prepared-only actions require a separate, independently witnessed abort.
-    if (!order.settledBefore || !order.attempt || !view?.completion || !view.terminal || !view.released || view.block || view.remaining.length ||
+    // For a prepared-only predecessor the receipt must bind the exact
+    // abort witness. The authority independently verifies the journal slot
+    // before exposing this decoded state or authorizing a successor.
+    if (!order.settledBefore || !view?.completion || !view.terminal || !view.released || view.block || view.remaining.length ||
+        (!order.attempt && !view.completion.abortWitness) ||
         (view.fills.length && !view.allocation)) return null;
+    if (!order.attempt && isPreparedAbort(view)) continue;
     if (predecessors[order.settledBefore.length]) return null;
     predecessors[order.settledBefore.length] = { actionId, digest: view.completion.digest };
     count++;
@@ -449,13 +454,20 @@ export function decodeFinancialState(bytes: Buffer, revision: string, maxTime: n
   for (const order of orders) {
     const settledBefore = order.settledBefore;
     if (!settledBefore) continue;
-    const accountOrders = orders.filter(item => item.accountKey === order.accountKey);
+    const accountOrders = orders.filter(item => item.accountKey === order.accountKey &&
+      (item.attempt || !isPreparedAbort(book?.orders[item.intent.action.actionId])));
     const earlier = accountOrders.filter(item => (item.settledBefore?.length ?? Infinity) < settledBefore.length)
       .sort((left, right) => left.settledBefore!.length - right.settledBefore!.length);
     const scope = scopeFor(order.activationRoot);
     const terms = scope && recoveryTerms(enrollment, scope, order, { actions: state.actions, recovery: book });
+    const view = book?.orders[order.intent.action.actionId];
+    if (!order.attempt && view?.released) {
+      const evidence = preparedAbortEvidence(order, view, enrollment.reconciliationGeneration);
+      requireFinancial(evidence && view.completion?.abortWitness === orderDigest(evidence));
+    }
     requireFinancial(terms && fitsSequentialReservation(terms) && earlier.length === settledBefore.length &&
-      accountOrders.filter(item => item.settledBefore?.length === settledBefore.length).length === 1 &&
+      ((!order.attempt && isPreparedAbort(view)) ||
+        accountOrders.filter(item => item.settledBefore?.length === settledBefore.length).length === 1) &&
       earlier.every((item, index) => item.intent.action.actionId === settledBefore[index].actionId));
   }
   const changes = orders.reduce((count, order) => count + 1n + (order.attempt ? 1n : 0n) + (order.unknown ? 1n : 0n), 1n)

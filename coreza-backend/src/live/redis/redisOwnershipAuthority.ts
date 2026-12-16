@@ -50,7 +50,7 @@ import { appendRecovery, MAX_RECOVERY_GRANTS, preflightRecoveryGrant, readRecove
 import { PortfolioManager, type ProtectedPortfolioScope, type ProtectedPortfolioView } from "../../simulation/PortfolioManager";
 import { createLogger } from "../../utils/logger";
 import { projectProtectedPortfolio } from "./protectedPortfolioProjection";
-import { ProtectedPortfolioContinuity } from "./protectedPortfolioContinuity";
+import { financialAuthorityAnchor, ProtectedPortfolioContinuity } from "./protectedPortfolioContinuity";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_RENEW_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS,
   CONSUMPTION_WORK_MS, fitsBootstrapQuota, LEASE_MS, readAuthorityTime, RENEW_MS, type OwnershipOperation,
@@ -150,7 +150,7 @@ type Effect = {
   expiresAtMs: number;
   prepareRetries: Map<ActionId, ResolvedOrder>;
 } & ({ claimDigest: string; outcome?: undefined } |
-  { outcome: Readonly<{ slot: OrderSlot; proof: OutcomeFinancialProof; decisionDeadline: number }> });
+  { outcome: Readonly<{ slot: OrderSlot; proof: OutcomeFinancialProof; decisionDeadline: number; decisionOpen: () => boolean }> });
 type FinancialApproval = Readonly<{
   domainId: string;
   isolation: "exclusive_synthetic_storage_continuity";
@@ -639,7 +639,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     const orderedKeys = recovery && orderedScope(scope) ? sourceKeys(scope) : undefined;
     financial = {
       approval: { ...grant, uncertainty: grant.uncertainty && { ...grant.uncertainty } },
-      root: { anchor: sha256(encodeRecord([manifestSha256, enrollment.domainId, target.database, target.dataDirectory])),
+      root: { anchor: financialAuthorityAnchor(manifestSha256, enrollment.domainId, target),
         quota: enrollment.quotaBytes, schema: enrollment.version },
       ...(recovery && orderedKeys && { recovery: { approval: recovery, scope: {
         keys: orderedKeys.projection ? [scope.root, orderedKeys.stream, orderedKeys.control, orderedKeys.projection] :
@@ -1746,8 +1746,10 @@ class RedisOwnershipAuthority {
 
   private retireProtectedPortfolio(scope: RegisteredScope): void {
     const source = scope.evidence.source;
-    const generation = this.journal.financial?.reconciliationGeneration;
-    if (generation && PortfolioManager.existingProtectedInstance(source, generation)) {
+    const enrollment = this.journal.financial;
+    if (!enrollment) return;
+    const anchor = financialAuthorityAnchor(this.journal.manifestSha256, enrollment.domainId, this.publisherTarget);
+    if (PortfolioManager.existingProtectedInstance(source, enrollment.reconciliationGeneration, anchor)) {
       const { tenantId, reportingActivationId } = source.provenance.activation;
       PortfolioManager.retireInstance(tenantId, reportingActivationId);
     }
@@ -1878,7 +1880,7 @@ class RedisOwnershipAuthority {
         scope !== this.scope(delivery.source) || delivery.entryId !== proof.entry || !view || !enrollment || !anchor ||
         view.accountKey !== financialAllocation(enrollment, scope)?.accountKey ||
         view.generation !== enrollment.reconciliationGeneration) return null;
-    const live = () => this.effect === effect && !this.outcomeStopRequested && proof.live();
+    const live = () => this.effect === effect && !this.outcomeStopRequested && outcome.decisionOpen() && proof.live();
     const claim = freezeClaim(effect.claim);
     const reader = bindProtectedPortfolioRead(view, { ...expected, authorityAnchor: anchor }, claim,
       { deadline: outcome.decisionDeadline, signal: this.closed.signal, live });
@@ -1979,7 +1981,7 @@ class RedisOwnershipAuthority {
     }
     await this.financialJournal();
     const confirmed = this.observeFinancial(current);
-    if (block) this.portfolioContinuity?.account(order.accountKey)?.invalidate();
+    if (block) this.portfolioContinuity?.account(order.accountKey)?.markUnsafe(confirmed.receipt);
     else if (operation === "prepare") this.noteVerifiedPortfolio(confirmed);
     if (conservativeAuthorityTime(proof.prior, current) + (operation === "authorize" ? CONSUMPTION_MARGIN_MS : 0) >=
         proof.expiresAtMs || !(proof.kind === "outcome" ? proof.live() : proof.ordered.live())) throw new OwnershipUncertain("revalidation");
@@ -3571,12 +3573,12 @@ class RedisOwnershipAuthority {
       consumer: binding.consumerId, entry: row.id, raw: row.raw, disposed, ownerId: this.ownerId, fence: claim.admittedBy.fence,
       revision, eventId: claim.identity.eventId, graph, expiresAtMs: expiry, deadline, live };
     const handle: SyntheticOrderEffects = Object.freeze({ eventId: claim.identity.eventId, [effectSession]: true });
+    let spent = false;
     const effect: Effect = { handle, binding, claim, revision, prior: admitted, expiresAtMs: expiry,
-      prepareRetries: new Map(), outcome: { slot, proof, decisionDeadline } };
+      prepareRetries: new Map(), outcome: { slot, proof, decisionDeadline, decisionOpen: () => !spent } };
     this.effect = effect;
     const action = approvedOrderAction(allocation, claim.identity.eventId, slot);
     if (!action) return null;
-    let spent = false;
     return async (nodeId: string, params: unknown): Promise<IsolatedOrderResult> => {
       if (spent || this.effect !== effect || nodeId !== slot.nodeId || !live() || performance.now() >= decisionDeadline)
         throw new OwnershipUncertain("revalidation");

@@ -1,12 +1,19 @@
+import { orderDigest } from "../orderIdentity";
 import { MAX_SCOPES } from "./isolatedOwnershipJournal";
 import type { FinancialState } from "./orderIntentState";
 import { hasPreparedAbortDispute } from "./orderRecovery";
+import { encodeRecord } from "./recordBytes";
 
 type Receipt = Readonly<{ financialRevision: string; rootDigest: string }>;
 
+export function financialAuthorityAnchor(manifestDigest: string, domainId: string,
+  target: Readonly<{ database: number; dataDirectory: string }>): string {
+  return orderDigest(encodeRecord([manifestDigest, domainId, target.database, target.dataDirectory]));
+}
+
 export class ProtectedPortfolioAccount {
   private readonly pending = new Set<string>();
-  private unsafe = false;
+  private unsafeAt?: Receipt;
   private epoch = {};
 
   constructor(private readonly domain: ProtectedPortfolioContinuity) {}
@@ -24,19 +31,28 @@ export class ProtectedPortfolioAccount {
     this.invalidate();
   }
 
-  markUnsafe(): void {
-    if (!this.unsafe) this.invalidate();
-    this.unsafe = true;
+  private permitsReceipt(receipt: Receipt): boolean {
+    const unsafe = this.unsafeAt;
+    return !unsafe || BigInt(receipt.financialRevision) > BigInt(unsafe.financialRevision) ||
+      (receipt.financialRevision === unsafe.financialRevision && receipt.rootDigest === unsafe.rootDigest);
   }
 
-  observe(unsafe: boolean, recorded: (actionId: string) => boolean): void {
-    if (unsafe) this.markUnsafe();
-    else this.unsafe = false;
+  markUnsafe(receipt: Receipt): void {
+    if (!this.permitsReceipt(receipt)) return;
+    if (!this.unsafeAt) this.invalidate();
+    this.unsafeAt = receipt;
+  }
+
+  observe(receipt: Receipt, unsafe: boolean, recorded: (actionId: string) => boolean): void {
+    if (!this.permitsReceipt(receipt)) return;
+    if (unsafe) this.markUnsafe(receipt);
+    else this.unsafeAt = undefined;
     for (const actionId of this.pending) if (recorded(actionId)) this.pending.delete(actionId);
   }
 
   isCurrent(revision: string, digest: string): boolean {
-    return !this.hasPendingDispute && this.domain.isCurrent(revision, digest);
+    return !this.hasPendingDispute && this.domain.isCurrent(revision, digest) &&
+      this.permitsReceipt({ financialRevision: revision, rootDigest: digest });
   }
 }
 
@@ -123,8 +139,8 @@ export class ProtectedPortfolioContinuity {
         return !!order.unknown || !!view?.block || dispute(id) || pendingReleases.includes(id) ||
           (!!order.settledBefore && !order.attempt && !!view?.terminal && !view.released);
       });
-      if (verified) account.observe(unsafe, dispute);
-      else if (unsafe) account.markUnsafe();
+      if (verified) account.observe(receipt, unsafe, dispute);
+      else if (unsafe) account.markUnsafe(receipt);
     }
   }
 }

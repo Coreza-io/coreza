@@ -18,6 +18,7 @@ import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
 import { IsolatedOwnershipJournal, MAX_SCOPES } from "../live/redis/isolatedOwnershipJournal";
 import { activationRootKey } from "../live/redis/activationBootstrap";
+import { financialAuthorityAnchor } from "../live/redis/protectedPortfolioContinuity";
 import { copySourceBinding, sameSourceBinding } from "../live/protectedDelivery";
 import type { SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, RunnerApproval, OutcomeDrainAck } from "../live/redis/redisOwnershipAuthority";
@@ -159,11 +160,17 @@ export class RunSyncService {
       logger.info("RunSyncService stopped");
     }
     const manifest = this.protectedOptions?.manifest;
-    const generation = manifest?.financial?.reconciliationGeneration;
-    if (manifest && generation) for (const { evidence } of manifest.scopes) {
-      const { tenantId, reportingActivationId } = evidence.source.provenance.activation;
-      if (PortfolioManager.existingProtectedInstance(evidence.source, generation))
-        PortfolioManager.retireInstance(tenantId, reportingActivationId);
+    const enrollment = manifest?.financial;
+    const financial = this.protectedLifecycle?.financial;
+    if (manifest && enrollment && financial) {
+      const anchors = [financial.inspection, financial.recovery].map(role =>
+        financialAuthorityAnchor(role.manifestSha256, enrollment.domainId, role.target));
+      for (const { evidence } of manifest.scopes) {
+        if (anchors.some(anchor => PortfolioManager.existingProtectedInstance(evidence.source, enrollment.reconciliationGeneration, anchor))) {
+          const { tenantId, reportingActivationId } = evidence.source.provenance.activation;
+          PortfolioManager.retireInstance(tenantId, reportingActivationId);
+        }
+      }
     }
     this.protectedOptions = undefined;
     this.retentionOptions = undefined;
@@ -428,8 +435,12 @@ export class RunSyncService {
           }
         }
       } catch {
-        const generation = journal.financial?.reconciliationGeneration;
-        if (generation) PortfolioManager.existingProtectedInstance(source, generation)?.invalidateProtectedSettlement();
+        const enrollment = journal.financial;
+        if (enrollment) {
+          const { manifestSha256, target } = financial.inspection;
+          const anchor = financialAuthorityAnchor(manifestSha256, enrollment.domainId, target);
+          PortfolioManager.existingProtectedInstance(source, enrollment.reconciliationGeneration, anchor)?.invalidateProtectedSettlement();
+        }
         logger.warn("Protected financial recovery deferred");
       }
       signal.throwIfAborted();

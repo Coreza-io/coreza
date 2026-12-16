@@ -577,11 +577,12 @@ export class PortfolioManager {
     return portfolio;
   }
 
-  static existingProtectedInstance(source: SourceBinding, generation: string): PortfolioManager | undefined {
+  static existingProtectedInstance(source: SourceBinding, generation: string, authorityAnchor: string): PortfolioManager | undefined {
     const { tenantId, reportingActivationId } = source.provenance.activation;
     const portfolio = this.existingInstance(tenantId, reportingActivationId);
-    return portfolio?.protectedScope?.generation === generation && isDeepStrictEqual(portfolio.protectedScope.source, source)
-      ? portfolio : undefined;
+    const scope = portfolio?.protectedScope;
+    return scope?.generation === generation && scope.authorityAnchor === authorityAnchor &&
+      isDeepStrictEqual(scope.source, source) ? portfolio : undefined;
   }
 
   protectedReadValidity(): ProtectedPortfolioValidity {

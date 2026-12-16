@@ -3,15 +3,18 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deriveEventIdentity, parseRedisEntryId } from "../../src/live/eventIdentity";
-import type { ActivationRevision, Fence } from "../../src/live/eventLedger";
-import { orderDigest, resolveOrderRequest } from "../../src/live/orderIdentity";
+import type { ActivationRevision, Fence, EventClaim } from "../../src/live/eventLedger";
+import { FINANCIAL_REJECTIONS, orderDigest, resolveOrderRequest, type FinancialNoEffect } from "../../src/live/orderIdentity";
 import { enrollIsolatedOwnershipJournal, IsolatedOwnershipJournal } from "../../src/live/redis/isolatedOwnershipJournal";
 import { approvedOrderAction, decodeFinancialState, financialAllocation, fitsSequentialReservation, hasRecoveryCapacity,
   INITIAL_RECOVERY_STATE, nextFinancialState, orderIntent, recoveryTerms, settledOrderPredecessors,
   snapshotFinancialEnrollment, attemptId, type FinancialState, type RetainedOrder } from "../../src/live/redis/orderIntentState";
-import { appendRecovery, EMPTY_RECOVERY_BOOK, isPreparedAbort, preparedAbortEvidence, readRecoveryObservation,
+import { appendRecovery, EMPTY_RECOVERY_BOOK, isPreparedAbort, preparedAbortEvidence, preparedAbortOutcomeBinding, readRecoveryObservation,
   RECOVERY_LEASE_MS, recoveryApprovalDigest, recoveryCompletionReceipt, type RecoveryGrant } from "../../src/live/redis/orderRecovery";
 import { encodeRecord } from "../../src/live/redis/recordBytes";
+import { decodeActivationBootstrap } from "../../src/live/redis/activationBootstrap";
+import { completeOutcome, outcomeBootstrapCheckpoint, outcomeGraphDigest, outcomeInput, encodeOutcomeState,
+  encodeOutcomeLedger, readOutcomeLedger, type OutcomeRecord } from "../../src/live/redis/outcomeLedger";
 import { financialTimingEnrollment } from "./fixtures/isolatedFinancialTimingEnrollment";
 
 function preparedFixture() {
@@ -114,6 +117,57 @@ describe("protected prepared-order abort", () => {
   });
 });
 
+test("a prepared-abort FULL retains the exact failed event and link without claiming a disposition", () => {
+  const { fixture, order, grant } = preparedFixture();
+  const binding = preparedAbortOutcomeBinding(order, grant.generation);
+  if (!binding) throw new Error("Missing prepared binding");
+  const link = orderDigest(binding);
+  expect(preparedAbortOutcomeBinding(order, randomUUID())).not.toEqual(binding);
+  expect(preparedAbortOutcomeBinding({ ...order, preparedAtMs: order.preparedAtMs + 1 }, grant.generation)).not.toEqual(binding);
+  expect(preparedAbortOutcomeBinding({ ...order, unknown: { evidence: orderDigest("unknown"), recordedAtMs: 11000 } }, grant.generation)).toBeNull();
+  const raw = Buffer.from(JSON.stringify({ version: 1, provenance: fixture.source.provenance, payload: { data: {
+    type: "bar", BarSeries: [{ symbol: "TEST", interval: "1Min", bars: [{ time: 10000, open: 100, high: 101, low: 99, close: 100, volume: 10 }] }],
+  } } }));
+  const input = outcomeInput(fixture.source, order.entryId, raw, true);
+  if (!input) throw new Error("Invalid event input");
+  const owner = { id: randomUUID(), fence: "2" as Fence, expiresAtMs: 40000 };
+  const claim: EventClaim = { ...input, predecessor: outcomeBootstrapCheckpoint(), admittedAtMs: 10000,
+    admittedBy: { source: fixture.source, ownerId: owner.id, fence: owner.fence } };
+  const graph = { nodes: [{ id: "trigger" }, { id: "broker" }], edges: [{ source: "trigger", target: "broker" }], nodeClusters: [] };
+  const reason = FINANCIAL_REJECTIONS.prepared_aborted;
+  const result = { success: false, error: { message: reason }, executionOrder: ["trigger", "broker"],
+    nodeResults: { trigger: { status: "success", data: {} }, broker: { status: "error", data: null, error: reason } } };
+  const evidence: FinancialNoEffect = { nodeId: "broker", actionId: order.intent.action.actionId,
+    reason: "prepared_aborted", fingerprint: order.intent.fingerprint, financialRevision: "2",
+    financialRootDigest: orderDigest("prepared root"), preparedAbort: link };
+  const { preparedAbort, ...missing } = evidence;
+  expect(completeOutcome(claim, 1, 10002, result, graph, "0", undefined, undefined, missing)).toBeNull();
+  expect(completeOutcome(claim, 1, 10002, result, graph, "0", undefined, undefined,
+    { ...evidence, reason: "account_blocked" })).toBeNull();
+  expect(completeOutcome(claim, 1, 10002, { ...result, executionOrder: ["broker", "broker"] }, graph,
+    "0", undefined, undefined, evidence)).toBeNull();
+  const complete = completeOutcome(claim, 1, 10002, result, graph, "0", undefined, undefined, evidence);
+  if (!complete) throw new Error("Missing exact FULL");
+  expect(complete.outcome.actionIds).toEqual([]);
+  expect(complete.outcome.status).toBe("failed");
+  const staged: OutcomeRecord = { entry: order.entryId, raw: raw.toString("base64"), owner: owner.id, fence: owner.fence,
+    admittedAt: claim.admittedAtMs, status: "executing", graph: outcomeGraphDigest(graph), financialNode: "broker",
+    completion: { at: 10002, checkpoint: complete.checkpoint.state, full: complete.payload, failed: true, noEffect: evidence } };
+  const bootstrap = decodeActivationBootstrap(fixture.evidence, fixture.bootstrap);
+  if (!bootstrap) throw new Error("Missing bootstrap");
+  const state = encodeOutcomeState({ revision: "3" as ActivationRevision, checkpoint: "bootstrap", owner });
+  const ledger = readOutcomeLedger(bootstrap, state, encodeOutcomeLedger([staged]), 10003);
+  expect(ledger?.deliveries[0].kind).toBe("executing");
+  expect(ledger?.records[0].ack).toBeUndefined();
+  const changed = { ...staged, completion: { ...staged.completion!, noEffect: { ...evidence, preparedAbort: orderDigest("wrong link") } } };
+  expect(readOutcomeLedger(bootstrap, state, encodeOutcomeLedger([changed]), 10003)).toBeNull();
+  const final = readOutcomeLedger(bootstrap, encodeOutcomeState({ revision: "4" as ActivationRevision, checkpoint: order.entryId, owner }),
+    encodeOutcomeLedger([{ ...staged, status: "committed" }]), 10004);
+  // Decoding is structural only; the authority independently gates commit
+  // and ACK on the release link. Never treat this codec as a release proof.
+  expect(final?.deliveries[0]).toMatchObject({ kind: "committed", receipt: null, outcome: complete.outcome });
+});
+
 const linuxTest = process.platform === "linux" ? test : test.skip;
 linuxTest("abort stage and release witnesses are independent, exact and idempotent", async () => {
   const { fixture, order, actionId, observed, grant } = preparedFixture();
@@ -128,16 +182,26 @@ linuxTest("abort stage and release witnesses are independent, exact and idempote
     if (!registration || !evidence || !receipt) throw new Error("Missing abort fixture proof");
     const stage = `financial_abort_${actionId}` as const;
     const release = `financial_abort_release_${actionId}` as const;
+    const binding = preparedAbortOutcomeBinding(order, grant.generation);
+    if (!binding) throw new Error("Missing outcome link");
+    const link = orderDigest(binding);
+    expect(await journal.verifiedPreparedAbortLink(actionId, link)).toBe(false);
     await journal.confirmPreparedAbort(registration, stage, evidence);
+    expect(await journal.verifiedPreparedAbortLink(actionId, link)).toBe(false);
     expect((await journal.status(registration, stage, true)).kind).toBe("known");
     expect((await journal.status(registration, release, true)).kind).toBe("fresh");
     const bytes = encodeRecord(["coreza.live.prepared-abort-release.v1", grant.generation, actionId, receipt]);
     await journal.confirmPreparedAbort(registration, release, bytes);
     await journal.confirmPreparedAbort(registration, release, bytes);
+    expect(await journal.verifiedPreparedAbortLink(actionId, link)).toBe(false);
+    await journal.confirmPreparedAbort(registration, `financial_abort_link_${actionId}`, binding);
+    expect(await journal.verifiedPreparedAbortLink(actionId, link)).toBe(true);
+    await expect(journal.verifiedPreparedAbortLink(actionId, orderDigest("wrong binding"))).rejects.toThrow();
     const reopened = await IsolatedOwnershipJournal.open(dir, fixture.manifest, digest);
     const registered = reopened.financialJournalScope;
     if (!registered) throw new Error("Missing reopened registration");
     expect((await reopened.status(registered, release, true)).kind).toBe("known");
+    expect(await reopened.verifiedPreparedAbortLink(actionId, link)).toBe(true);
     await expect(reopened.confirmPreparedAbort(registered, release, Buffer.from("different proof"))).rejects.toThrow();
   } finally {
     await rm(parent, { recursive: true, force: true });

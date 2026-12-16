@@ -1237,12 +1237,20 @@ class RedisOwnershipAuthority {
     const registration = this.journal.financialJournalScope;
     const generation = this.journal.financial?.reconciliationGeneration;
     for (const order of Object.values(state.actions)) {
-      if (!order.settledBefore || order.attempt) continue;
+      if (!order.settledBefore) continue;
       const actionId = order.intent.action.actionId;
       const view = state.recovery?.orders[actionId];
-      if (!view?.released) continue;
-      const evidence = generation && preparedAbortEvidence(order, view, generation);
-      if (!registration || !evidence || view.completion?.abortWitness !== orderDigest(evidence))
+      if (!registration || !generation) throw new OwnershipUncertain("journal");
+      // A restored pre-release root must not resurrect the authority to
+      // authorize a previously aborted action.
+      if (order.attempt || !view?.released) {
+        const release = await this.journal.status(registration, `financial_abort_release_${actionId}`);
+        const link = await this.journal.status(registration, `financial_abort_link_${actionId}`);
+        if (release.kind !== "fresh" || link.kind !== "fresh") throw new OwnershipUncertain("journal");
+        continue;
+      }
+      const evidence = preparedAbortEvidence(order, view, generation);
+      if (!evidence || view.completion?.abortWitness !== orderDigest(evidence))
         throw new OwnershipUncertain("journal");
       const witness = await this.journal.status(registration, `financial_abort_${actionId}`, true);
       if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== view.completion.abortWitness)
@@ -2892,12 +2900,8 @@ class RedisOwnershipAuthority {
    */
   private async preparedAbortClosureReleased(evidence: FinancialNoEffect): Promise<boolean> {
     if (evidence.reason !== "prepared_aborted") return evidence.preparedAbort === undefined;
-    const registration = this.journal.financialJournalScope;
-    if (!registration || !evidence.preparedAbort) throw new OwnershipUncertain("journal");
-    const link = await this.journal.status(registration, `financial_abort_link_${evidence.actionId}`, true);
-    if (link.kind === "fresh") return false;
-    if (link.attempt.bootstrapSha256 !== evidence.preparedAbort) throw new OwnershipUncertain("journal");
-    return link.kind === "known";
+    if (!evidence.preparedAbort) throw new OwnershipUncertain("journal");
+    return this.journal.verifiedPreparedAbortLink(evidence.actionId, evidence.preparedAbort);
   }
 
   /** Requires an exact committed root or staged no-effect closure confirmed on its writing socket. */

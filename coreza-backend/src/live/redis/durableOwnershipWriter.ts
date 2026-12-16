@@ -865,6 +865,15 @@ class DurableOwnershipWriter {
         !current.fields[2].equals(closure.state) || !current.fields[6].equals(closure.ledger) ||
         current.fields[4].toString("ascii") !== reply || performance.now() >= deadline || !this.financialLive(proof, current))
       throw new OwnershipUncertain("revalidation");
+    if (closure.preparedAbort) {
+      // The CAS did not mutate the financial root. Confirm its exact bytes
+      // on the same writing connection too. If independent recovery has
+      // already advanced it, retain the staged FULL for independent repair.
+      const retained = await this.readFinancial(root, true);
+      if (!retained.fields?.every((field, i) => field.equals(expected.fields![i])) ||
+          performance.now() >= deadline || !this.financialLive(proof, retained))
+        throw new OwnershipUncertain("revalidation");
+    }
     return current;
   }
 

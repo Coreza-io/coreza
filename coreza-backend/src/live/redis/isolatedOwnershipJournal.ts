@@ -693,6 +693,21 @@ export class IsolatedOwnershipJournal {
       throw new Error("Unconfirmed renewal reservation");
   }
 
+  /** Read-only bridge for the outcome principal; it never creates release proof. */
+  async verifiedPreparedAbortLink(actionId: string, digest: string): Promise<boolean> {
+    const scope = this.financialJournalScope;
+    if (!scope || !/^[a-f0-9]{64}$/.test(actionId) || !/^[a-f0-9]{64}$/.test(digest))
+      throw new Error("Invalid prepared abort link");
+    const link = await this.status(scope, `financial_abort_link_${actionId}`, true);
+    if (link.kind === "fresh") return false;
+    if (link.attempt.bootstrapSha256 !== digest) throw new Error("Changed prepared abort link");
+    if (link.kind !== "known") return false;
+    const staged = await this.status(scope, `financial_abort_${actionId}`, true);
+    const released = await this.status(scope, `financial_abort_release_${actionId}`, true);
+    if (staged.kind !== "known" || released.kind !== "known") throw new Error("Incomplete prepared abort proof");
+    return true;
+  }
+
   /** Exact prepared-abort evidence is idempotent after a newly durable
    * terminal observation; never use this to confirm a dispatch attempt. */
   async confirmPreparedAbort(scope: RegisteredScope, slot: `financial_abort_${string}`, evidence: Buffer): Promise<void> {

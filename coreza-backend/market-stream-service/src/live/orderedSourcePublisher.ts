@@ -135,7 +135,14 @@ export async function openOrderedSourcePublisher(options: Options) {
   let renewal: Promise<void> | undefined;
   let renew: ProducerRenewal | undefined;
   let renewalDue = false;
-  let financialDemand = false;
+  let financialDemand: { deadline: number; resolve: (control: string | null) => void; timer: ReturnType<typeof setTimeout> } | undefined;
+  const settleFinancialDemand = (control: string | null) => {
+    const demand = financialDemand;
+    financialDemand = undefined;
+    if (!demand) return;
+    clearTimeout(demand.timer);
+    demand.resolve(performance.now() < demand.deadline ? control : null);
+  };
   let draining = false;
   let wake: ReturnType<typeof setTimeout> | undefined;
   const lifetime = new AbortController();
@@ -175,6 +182,7 @@ export async function openOrderedSourcePublisher(options: Options) {
     if (stopped) return;
     stopped = reason;
     clearTimeout(wake);
+    settleFinancialDemand(null);
     lifetime.abort();
     client.disconnect();
     if (attempted && report) {
@@ -310,12 +318,17 @@ export async function openOrderedSourcePublisher(options: Options) {
       return;
     }
     renewalDue = false;
-    const demanded = financialTiming && financialDemand;
+    const demand = financialTiming ? financialDemand : undefined;
+    const demanded = !!demand;
     if (lease?.revision === (continuous ? MAX_CONTINUOUS_COUNT : MAX_RENEWALS)) return pause("capacity");
     const now = performance.now();
     const conservativeNow = Math.max(firstClock!.now + now - firstClock!.started,
       lastClock!.now + now - lastClock!.started) + CLOCK_TOLERANCE_MS;
-    const deadline = now + Math.min(renewalMs, grantExpiry - conservativeNow);
+    const deadline = Math.min(now + Math.min(renewalMs, grantExpiry - conservativeNow), demand?.deadline ?? Infinity);
+    if (deadline <= now) {
+      settleFinancialDemand(null);
+      return schedule(nextRenewalDelay());
+    }
     const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - now));
     renewal = (async () => {
       await verify();
@@ -374,7 +387,8 @@ export async function openOrderedSourcePublisher(options: Options) {
       // A request arriving during idle renewal can use the adopted grant if
       // ready, or receive one demand renewal. A demanded late grant fails
       // above, so it cannot spin through revisions.
-      if (financialTiming && (demanded || isolatedFinancialHasRunway(remainingGrant()))) financialDemand = false;
+      if (financialTiming && financialDemand &&
+          (demanded || isolatedFinancialHasRunway(remainingGrant()))) settleFinancialDemand(adopted);
       schedule(nextRenewalDelay());
     })().catch(() => pause("uncertain")).finally(() => {
       clearTimeout(timeout);
@@ -392,10 +406,18 @@ export async function openOrderedSourcePublisher(options: Options) {
       schedule(financialTiming ? nextRenewalDelay() : 0);
     },
     /** The reader requests renewal only for an independently observed unread row. */
-    requestFinancialRenewal() {
-      if (!financialTiming || !renew || stopped || draining || !withinGrant() || financialDemand) return;
-      financialDemand = true;
+    requestFinancialRenewal(deadline: number): Promise<string | null> | null {
+      if (!financialTiming || !renew || !authorized || stopped || draining || !withinGrant() || financialDemand ||
+          !Number.isFinite(deadline) || performance.now() >= deadline) return null;
+      const completion = new Promise<string | null>(resolve => {
+        const timer = setTimeout(() => {
+          settleFinancialDemand(null);
+          if (!renewal && !stopped) schedule(nextRenewalDelay());
+        }, Math.max(0, deadline - performance.now()));
+        financialDemand = { deadline, resolve, timer };
+      });
       if (!renewal) schedule(0);
+      return completion;
     },
     /** The same lane gates appends, renewal and reclamation. At most one
      * input may wait in the existing append path; overflow is a source gap. */
@@ -463,6 +485,7 @@ export async function openOrderedSourcePublisher(options: Options) {
       if (sourceVersion === 1 || !authorized || stopped || draining || renewal ||
           socketOf(client) !== writingSocket || !withinGrant()) return null;
       draining = true;
+      settleFinancialDemand(null);
       clearTimeout(wake);
       renewalDue = false;
       const deadline = performance.now() + remainingGrant();

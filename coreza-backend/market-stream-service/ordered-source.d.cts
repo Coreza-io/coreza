@@ -36,6 +36,7 @@ export const ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS: number;
 export function isolatedFinancialSuccessorHasRunway(remainingMs: number, demand: boolean): boolean;
 export function isolatedFinancialRenewalDelay(remainingMs: number): number;
 export function isolatedFinancialCandidateCutoff(now: number, remainingMs: number): number;
+export function isolatedFinancialDemandDeadline(now: number, ageRemainingMs: number): number | null;
 export function orderedLeaseCeiling(timingProfile: unknown, maxAgeMs: unknown): number;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
 export function orderedProvenanceDigest(provenance: Readonly<{

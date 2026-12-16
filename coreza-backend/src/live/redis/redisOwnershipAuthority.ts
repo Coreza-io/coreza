@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, isolatedFinancialHasRunway, isolatedFinancialCandidateCutoff, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, isolatedFinancialHasRunway, isolatedFinancialCandidateCutoff, isolatedFinancialDemandDeadline, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { createHash, randomUUID } from "node:crypto";
 import Redis from "ioredis";
 import { sep } from "node:path";
@@ -212,6 +212,11 @@ export type OutcomeLifecycleInspection = Readonly<{
   revision: ActivationRevision;
   stateSha256: string;
 }> | Readonly<{ kind: "repair_required" }> | typeof uncertain;
+// An unread row is not an admitted delivery. The caller must await adoption
+// and explicitly request another step; this result never authorizes replay.
+export type OutcomeStepResult = TransitionResult<DeliveryRecord> | Readonly<{
+  kind: "renewal_deferred"; entryId: RedisEntryId; completion: Promise<"adopted" | "unavailable">;
+}>;
 type OutcomeHistoryWork = Readonly<{ kind: "publish" | "clean"; delivery: DeliveryLocator }>;
 type OutcomeHistorySync = "published" | "deferred" | "uncertain" | "conflict" | "ineligible";
 type OutcomeRecovery = TransitionResult<DeliveryRecord> |
@@ -301,8 +306,8 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   inspectOrderedSource(source: SourceBinding): Promise<SourceInspection | Readonly<{ kind: "gap" | "uninitialized" }> | typeof uncertain>;
   inspectOutcomeLifecycle(source: SourceBinding): Promise<OutcomeLifecycleInspection>;
   resumeOutcomeInitialization(source: SourceBinding): Promise<OutcomeInitializationResult>;
-  executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>>;
-  bindFinancialRenewal(source: SourceBinding, request: () => void): boolean;
+  executeOutcomeEvent(source: SourceBinding): Promise<OutcomeStepResult>;
+  bindFinancialRenewal(source: SourceBinding, request: (deadline: number) => Promise<string | null> | null): boolean;
   withOutcomeMaintenance(source: SourceBinding, work: () => Promise<string | null>): Promise<string | null>;
   drainOutcome(source: SourceBinding, begin: () => Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null,
     stop: () => OutcomeStopBoundary | null, ack: (expected: OutcomeDrainAck) => Promise<boolean>): Promise<OutcomeStopBoundary | null>;
@@ -344,7 +349,7 @@ export function consumeIsolatedBrokerDispatch(authority: IsolatedRedisOwnershipA
 }
 
 export function executeIsolatedOutcomeEvent(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding):
-  Promise<TransitionResult<DeliveryRecord>> {
+  Promise<OutcomeStepResult> {
   return isolatedOrderAuthorities.has(authority) ? authority.executeOutcomeEvent(source) : Promise.resolve(rejected());
 }
 
@@ -742,8 +747,12 @@ class RedisOwnershipAuthority {
   private readonly closed = new AbortController();
   private workflow: ProtectedOutcomeWorkflow | undefined;
   private outcomeBusy = false;
-  private financialRenewalRequest?: () => void;
+  private financialRenewalRequest?: (deadline: number) => Promise<string | null> | null;
   private financialRenewalRequestedFor?: RedisEntryId;
+  private financialRenewalWait?: {
+    root: string; entryId: RedisEntryId; control?: string | null;
+    result: Extract<OutcomeStepResult, { kind: "renewal_deferred" }>;
+  };
   private outcomeStopRequested = false;
   private outcomeWork?: Promise<unknown>;
   private liveVariables?: { checkpoint: Sha256Digest; restore: NonNullable<Parameters<typeof runOutcomeWorkflow>[3]> };
@@ -787,6 +796,7 @@ class RedisOwnershipAuthority {
       this.liveVariables = undefined;
       this.financialRenewalRequest = undefined;
       this.financialRenewalRequestedFor = undefined;
+      this.financialRenewalWait = undefined;
       this.permits.clear();
       this.scan = undefined;
       this.clearOrderEffects();
@@ -2268,7 +2278,11 @@ class RedisOwnershipAuthority {
           ledger.deliveries.some(item => item.kind !== "committed" || !item.receipt)) return defer;
       const disposed = outcomeDisposed(ledger);
       const coverage = await this.writer.sourceRows(current.keys, current.raw, snap.prior.fields![2], consumer, "renew");
-      if (!coverage || coverage.pending || coverage.disposed !== disposed.length || (old.version !== 3 && coverage.rows.length >= old.maxEntries) ||
+      // Renewal does not append. At finite capacity a marked financial
+      // source may renew only to dispose an existing unread suffix.
+      if (!coverage || coverage.pending || coverage.disposed !== disposed.length ||
+          (old.version !== 3 && coverage.rows.length >= old.maxEntries &&
+            !(old.timingProfile === ISOLATED_FINANCIAL_TIMING && financialDemand && coverage.disposed < coverage.rows.length)) ||
           disposed.some((item, i) => coverage.rows[i]?.id !== item.entry || coverage.rows[i].raw.toString("base64") !== item.raw))
         return defer;
       const frontier = sha256(encodeRecord([approval.reservationId, sha256(snap.prior.fields![1]), binding,
@@ -2845,7 +2859,7 @@ class RedisOwnershipAuthority {
     }
   }
 
-  bindFinancialRenewal(source: SourceBinding, request: () => void): boolean {
+  bindFinancialRenewal(source: SourceBinding, request: (deadline: number) => Promise<string | null> | null): boolean {
     const scope = this.scope(source);
     if (!scope || !orderedScope(scope) || scope.admission.timingProfile !== ISOLATED_FINANCIAL_TIMING ||
         this.mode !== "outcomeExecution" || this.status !== "ready" || this.financialRenewalRequest ||
@@ -2854,11 +2868,19 @@ class RedisOwnershipAuthority {
     return true;
   }
 
-  async executeOutcomeEvent(source: SourceBinding): Promise<TransitionResult<DeliveryRecord>> {
-    if (this.outcomeBusy || this.outcomeStopRequested) return rejected();
+  async executeOutcomeEvent(source: SourceBinding): Promise<OutcomeStepResult> {
+    if (this.outcomeStopRequested || this.status !== "ready") return rejected();
+    const wait = this.financialRenewalWait;
+    if (wait && this.scope(source)?.root !== wait.root) return rejected("source_mismatch");
+    if (wait && wait.control === undefined) return wait.result;
+    if (this.outcomeBusy) return rejected();
+    // No automatic retry. Only the caller's next explicit step may admit
+    // the exact unread row using the independently verified adopted control.
+    if (wait && !wait.control) return rejected();
+    this.financialRenewalWait = undefined;
     this.outcomeBusy = true;
     try {
-      const pending = this.runOutcomeEvent(source);
+      const pending = this.runOutcomeEvent(source, Infinity, wait?.entryId, wait?.control ?? undefined);
       this.outcomeWork = pending;
       return await pending;
     } finally {
@@ -2957,7 +2979,7 @@ class RedisOwnershipAuthority {
   }
 
   private async runOutcomeEvent(source: SourceBinding, stopDeadline = Infinity,
-    stopEntry?: RedisEntryId): Promise<TransitionResult<DeliveryRecord>> {
+    stopEntry?: RedisEntryId, adoptedControl?: string): Promise<OutcomeStepResult> {
     const started = performance.now();
     const scope = this.scope(source);
     const binding = scope && this.scopes.get(scope.root);
@@ -2982,6 +3004,7 @@ class RedisOwnershipAuthority {
       if (!context) throw new OwnershipUncertain("revalidation");
       if (!supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
       const { snap, ledger, source: control } = context;
+      if (adoptedControl && control.raw !== adoptedControl) return rejected("revision_conflict");
       if (workflow && !outcomeWorkflowPredecessor(workflow, snap.state.checkpoint, scope.evidence.source)) return rejected();
       if (snap.state.checkpoint.variableRevision !== "0" && this.liveVariables?.checkpoint !== snap.state.checkpoint.state.digest)
         throw new OwnershipUncertain("revalidation");
@@ -3023,10 +3046,29 @@ class RedisOwnershipAuthority {
         // attempt must fit the original event-age window, and this exact row
         // may request at most one early renewal. No revision-spending loop
         // when a successor proves too late for the next admission attempt.
-        if (ageDeadline - authorityNow > timing.totalMs && this.financialRenewalRequest &&
+        const requestDeadline = isolatedFinancialDemandDeadline(sampledAt, ageDeadline - authorityNow);
+        if (requestDeadline !== null && this.financialRenewalRequest &&
             this.financialRenewalRequestedFor !== row.id) {
-          this.financialRenewalRequestedFor = row.id;
-          this.financialRenewalRequest();
+          const pending = this.financialRenewalRequest(requestDeadline);
+          if (pending) {
+            this.financialRenewalRequestedFor = row.id;
+            const completion = pending.then(control => {
+              const current = this.financialRenewalWait;
+              if (!current || current.result.entryId !== row.id || this.status !== "ready" ||
+                  this.outcomeStopRequested || performance.now() >= requestDeadline) {
+                if (current?.result.entryId === row.id) current.control = null;
+                return "unavailable" as const;
+              }
+              current.control = control;
+              return control ? "adopted" as const : "unavailable" as const;
+            }, () => {
+              if (this.financialRenewalWait?.result.entryId === row.id) this.financialRenewalWait.control = null;
+              return "unavailable" as const;
+            });
+            const result = { kind: "renewal_deferred" as const, entryId: row.id, completion };
+            this.financialRenewalWait = { root: scope.root, entryId: row.id, result };
+            return result;
+          }
         }
         return rejected();
       }

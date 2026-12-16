@@ -10,7 +10,7 @@ import {
   ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
   ISOLATED_FINANCIAL_SCHEDULING_MS, ORDERED_ADOPTION_MS, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS,
   ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS, isolatedFinancialSuccessorHasRunway,
-  isolatedFinancialCandidateCutoff,
+  isolatedFinancialCandidateCutoff, isolatedFinancialDemandDeadline,
   FINANCIAL_OUTCOME_TIMING as PUBLISHER_TIMING, isolatedFinancialHasRunway, isolatedFinancialRenewalDelay, orderedLeaseCeiling,
 } from "../../market-stream-service/ordered-source.cjs";
 import {
@@ -72,6 +72,16 @@ describe("isolated financial timing contract", () => {
     expect(isolatedFinancialHasRunway(runway + 1, -1)).toBe(false);
     const remainingAfterFullEventAndAck = runway - PUBLISHER_TIMING.totalMs - OUTCOME_ACK_BUDGET_MS;
     expect(remainingAfterFullEventAndAck).toBeGreaterThan(ISOLATED_FINANCIAL_RENEWAL_MS);
+  });
+  test("renewal demand reserves a complete new attempt inside original event freshness", () => {
+    const ageNeeded = PUBLISHER_TIMING.totalMs + ISOLATED_FINANCIAL_IDLE_RUNWAY_MS;
+    expect(ageNeeded).toBe(95_500);
+    expect(isolatedFinancialDemandDeadline(10_000, 80_000)).toBeNull();
+    expect(isolatedFinancialDemandDeadline(10_000, ageNeeded)).toBeNull();
+    expect(isolatedFinancialDemandDeadline(10_000, ageNeeded + 1)).toBe(35_500);
+    expect(isolatedFinancialDemandDeadline(10_000, 120_000)).toBe(35_500);
+    expect(isolatedFinancialDemandDeadline(10_000, Infinity)).toBeNull();
+    expect(isolatedFinancialDemandDeadline(NaN, 120_000)).toBeNull();
   });
   test("a demanded successor has a fixed post-sample cutoff, not a second full renewal budget", () => {
     expect(ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS).toBe(8_500);

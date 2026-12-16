@@ -52,6 +52,13 @@ function isolatedFinancialHasRunway(remainingMs, remainingExecutionMs = FINANCIA
 // arrived. Admission still reserves execution, independent ACK and renewal.
 const ISOLATED_FINANCIAL_IDLE_RUNWAY_MS = ISOLATED_FINANCIAL_RENEWAL_MS +
   ISOLATED_FINANCIAL_SCHEDULING_MS + ORDERED_TIMING.clockToleranceMs;
+// Renewal demand must leave a full NEW execution attempt on the original row age.
+// A delayed callback/deferral shares the same absolute request deadline.
+function isolatedFinancialDemandDeadline(now, ageRemainingMs) {
+  if (!Number.isFinite(now) || !Number.isFinite(ageRemainingMs) ||
+      ageRemainingMs <= FINANCIAL_OUTCOME_TIMING.totalMs + ISOLATED_FINANCIAL_IDLE_RUNWAY_MS) return null;
+  return now + Math.min(ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ageRemainingMs - FINANCIAL_OUTCOME_TIMING.totalMs);
+}
 const ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS = ISOLATED_FINANCIAL_LEASE_MS - ISOLATED_FINANCIAL_RUNWAY_MS;
 function isolatedFinancialSuccessorHasRunway(remainingMs, demand) {
   return Number.isFinite(remainingMs) && remainingMs >
@@ -359,5 +366,6 @@ module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYT
   ORDERED_LEASE_MS, ORDERED_TIMING, FINANCIAL_OUTCOME_TIMING, OUTCOME_ACK_BUDGET_MS, ORDERED_ADOPTION_MS,
   ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
   ISOLATED_FINANCIAL_SCHEDULING_MS, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_IDLE_RUNWAY_MS, ISOLATED_FINANCIAL_SUCCESSOR_WINDOW_MS,
-  isolatedFinancialHasRunway, isolatedFinancialSuccessorHasRunway, isolatedFinancialRenewalDelay, isolatedFinancialCandidateCutoff, orderedLeaseCeiling,
+  isolatedFinancialHasRunway, isolatedFinancialSuccessorHasRunway, isolatedFinancialRenewalDelay, isolatedFinancialCandidateCutoff,
+  isolatedFinancialDemandDeadline, orderedLeaseCeiling,
   controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

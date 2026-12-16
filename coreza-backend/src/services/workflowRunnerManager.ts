@@ -58,7 +58,7 @@ export class WorkflowRunnerManager {
   startIsolatedProducerRenewal(options: IsolatedOwnershipOptions, source: SourceBinding,
     reader: IsolatedRedisOwnershipAuthority, publisher: {
       continuity(): PublisherIdentity | null; startRenewal(request: ProducerRenewal): void;
-      requestFinancialRenewal?(): void;
+      requestFinancialRenewal?(deadline: number): Promise<string | null> | null;
       requestMaintenance?(request: ProducerMaintenance, signal?: AbortSignal): Promise<"reclaimed" | "deferred" | "uncertain">;
     }, reaffirmation?: IsolatedOwnershipOptions) {
     const requestMaintenance = publisher.requestMaintenance?.bind(publisher);

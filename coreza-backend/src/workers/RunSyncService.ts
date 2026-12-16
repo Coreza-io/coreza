@@ -351,6 +351,7 @@ export class RunSyncService {
         const candidate = orders.length ? orders[(previous + 1) % orders.length] : undefined;
         if (inventory && candidate) {
           const { order, observed } = candidate;
+          const preparedOnly = order.settledBefore !== undefined && order.attempt === null;
           this.lastFinancialOrder.set(root, order.intent.action.actionId);
           const scopedSignal = financial.recovery.signal ? AbortSignal.any([signal, financial.recovery.signal]) : signal;
           scopedSignal.throwIfAborted();
@@ -361,9 +362,11 @@ export class RunSyncService {
               const observation = readRecoveryObservation(value);
               return [orderDigest(encodeRecord(observation)), observation] as const;
             }));
-            // Terminal evidence must be evaluated in the grant that completes the order.
+            // A grant that can complete the order must evaluate its terminal evidence again.
             for (const [digest, observation] of pending) {
-              if ((order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) pending.delete(digest);
+              if ((preparedOnly || order.recovery?.released || observation.kind !== "terminal") && observed.includes(digest)) {
+                pending.delete(digest);
+              }
             }
             const observations = [...pending.values()].sort(compareRecoveryObservations);
             const evidence = { actionId: order.intent.action.actionId, attemptId: order.attempt?.attemptId ?? null,
@@ -385,7 +388,7 @@ export class RunSyncService {
                     recovered = result.order.recovery;
                     if (recovered?.block) return;
                   }
-                  if (!recovered?.terminal || recovered.released) return;
+                  if (preparedOnly || !recovered?.terminal || recovered.released) return;
                   if (recovered.fills.length) {
                     const projected = await authority.projectRecoveredOrder();
                     if (projected.kind !== "reconciled" && projected.kind !== "observed") return;

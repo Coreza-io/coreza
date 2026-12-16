@@ -1545,8 +1545,9 @@ else
         not same(view.completion, beforeView.completion) or
         view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
         (beforeView.nativeOrderId ~= cjson.null and beforeView.nativeOrderId ~= view.nativeOrderId) then return false end
-    if event.positionRealized and (event.positionRealized ~= 1 or not order.settledBefore or
-        event.observation.kind ~= 'fill') then return false end
+    if order.settledBefore and event.observation.kind == 'fill' then
+      if event.positionRealized ~= 1 then return false end
+    elseif event.positionRealized ~= nil then return false end
     for i, fill in ipairs(beforeView.fills) do if not same(fill, view.fills[i]) then return false end end
     if #view.fills == #beforeView.fills then
       if not same(beforeView.allocation, view.allocation) then return false end

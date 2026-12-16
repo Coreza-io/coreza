@@ -1519,9 +1519,10 @@ class RedisOwnershipAuthority {
 
   private applyProtectedPortfolio(scope: RegisteredScope, verified: VerifiedFinancial): ProtectedPortfolioView | null {
     const enrollment = this.journal.financial;
+    const authorityAnchor = this.financial?.root.anchor;
     const allocation = enrollment && financialAllocation(enrollment, scope);
     const book = verified.state.recovery;
-    if (!enrollment || !allocation || allocation.account.routes.length !== 1 ||
+    if (!enrollment || !authorityAnchor || !allocation || allocation.account.routes.length !== 1 ||
         !book || scope.admission?.kind !== "ordered_synthetic_v2") return null;
     try {
       const orders = Object.values(verified.state.actions).filter(order => order.activationRoot === scope.root)
@@ -1544,24 +1545,26 @@ class RedisOwnershipAuthority {
       const current = last && book.orders[last.intent.action.actionId];
       if (current?.fills.length && !current.allocation) return null;
       const settled = current?.allocation;
+      const accountBlock = verified.state.blocks[allocation.accountKey];
       const { tenantId, workflowId, reportingActivationId } = scope.evidence.source.provenance.activation;
       const settlement: ProtectedPortfolioSettlement = freezeClaim({
-        tenantId, workflowId, activationId: reportingActivationId, accountKey: allocation.accountKey,
+        tenantId, workflowId, activationId: reportingActivationId, accountKey: allocation.accountKey, authorityAnchor,
         generation: enrollment.reconciliationGeneration, revision: verified.receipt.financialRevision, digest: verified.receipt.rootDigest,
         instrument: instrument.instrument, base, quote,
         cash: settled?.cash ?? terms?.ownedQuote ?? allocation.owned.find(item => item.asset === quote)?.quantity ?? "0",
         position: settled && terms ? recoveryOpenPosition(terms, settled.position) : openingSettlement ? openingSettlement.opening : opening,
         realized: settled?.realized ?? openingSettlement?.realized ?? "0",
         fees: settled?.fees ?? openingSettlement?.fees ?? "0",
-        ready: !verified.state.blocks[allocation.accountKey] &&
-          settledOrderPredecessors(verified.state, allocation.accountKey) !== null,
+        ready: !accountBlock && settledOrderPredecessors(verified.state, allocation.accountKey) !== null,
         orders: orders.map(order => {
           const { actionId } = order.intent.action;
           const view = book.orders[actionId];
           const unprovedRelease = order.settledBefore && !order.attempt && view?.released;
+          const identityConflict = accountBlock?.reason === "identity_conflict" && accountBlock.actionId === actionId;
+          const status = view?.block || identityConflict || unprovedRelease ? "blocked" : order.unknown ? "unknown" :
+            !order.attempt ? "prepared" : view?.lifecycle ?? "authorized";
           return { actionId, attemptId: order.attempt?.attemptId ?? null, clientOrderId: order.intent.clientOrderId,
-            nativeOrderId: view?.nativeOrderId ?? null, status: view?.block || unprovedRelease ? "blocked" : order.unknown ? "unknown" :
-              view?.lifecycle ?? (order.attempt ? "authorized" : "prepared"),
+            nativeOrderId: view?.nativeOrderId ?? null, status,
             released: !unprovedRelease && (view?.released ?? false),
             hold: unprovedRelease ? order.intent.reservation.debits : view?.remaining ?? order.intent.reservation.debits,
             fills: view?.fills.map(({ id }) => id) ?? [], fillHead: view?.fills.at(-1)?.obligation ?? null,

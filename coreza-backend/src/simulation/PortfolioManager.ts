@@ -34,6 +34,7 @@ export type ProtectedPortfolioSettlement = Readonly<{
   workflowId: string;
   activationId: string;
   accountKey: string;
+  authorityAnchor: string;
   generation: string;
   revision: string;
   digest: string;
@@ -542,13 +543,13 @@ export class PortfolioManager {
   }
 
   static applyProtectedSettlement(settlement: ProtectedPortfolioSettlement): ProtectedPortfolioView | null {
-    const { tenantId, workflowId, activationId, accountKey, generation, revision, instrument, quote, cash,
+    const { tenantId, workflowId, activationId, accountKey, authorityAnchor, generation, revision, instrument, quote, cash,
       position, realized, fees } = settlement;
     const key = `${tenantId}:${activationId}`;
     const existing = this.instances.get(key);
     const prior = existing?.protectedSettlement;
     if (existing && (!prior || prior.workflowId !== workflowId || prior.accountKey !== accountKey ||
-        prior.generation !== generation || prior.instrument !== instrument)) return null;
+        prior.authorityAnchor !== authorityAnchor || prior.generation !== generation || prior.instrument !== instrument)) return null;
     if (existing && prior) {
       if (BigInt(prior.revision) > BigInt(revision)) return null;
       if (prior.revision === revision) {

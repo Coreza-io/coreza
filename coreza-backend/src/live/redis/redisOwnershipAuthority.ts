@@ -50,7 +50,7 @@ import { PortfolioManager, type ProtectedPortfolioSettlement, type ProtectedPort
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_RENEW_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS,
   CONSUMPTION_WORK_MS, fitsBootstrapQuota, LEASE_MS, readAuthorityTime, RENEW_MS, type OwnershipOperation,
-  EMPTY_OUTCOME_STATE, fitsOutcomeBootstrapQuota, FSYNC_MS, outcomeBudgetMs, OWNERSHIP_QUEUE_MS,
+  EMPTY_OUTCOME_STATE, FINANCIAL_OUTCOME_TIMING, fitsOutcomeBootstrapQuota, FSYNC_MS, OUTCOME_WORKFLOW_MS, OWNERSHIP_QUEUE_MS,
 } from "./ownershipTransitions";
 
 export type { IsolatedRedisTarget } from "./durableOwnershipWriter";
@@ -107,10 +107,22 @@ type Failure = Exclude<TransitionResult<never>, { kind: "applied" }>;
 const uncertain = Object.freeze({ kind: "uncertain" } as const);
 const INITIAL_FENCE = "1" as Fence;
 const OUTCOME_REDUCER_MS = 1_000;
-const OUTCOME_WORKFLOW_MS = 4_000;
 const OUTCOME_COMPLETION_MS = 8_000;
 const OUTCOME_JOB_MS = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS + OUTCOME_REDUCER_MS + OUTCOME_COMPLETION_MS;
 const OUTCOME_FOLLOWUP_MS = 15_000;
+const OUTCOME_ACK_BUDGET_MS = OWNERSHIP_QUEUE_MS + OUTCOME_FOLLOWUP_MS;
+
+function outcomeExecutionBudget(workflow?: ProtectedOutcomeWorkflow): number {
+  return workflow?.financialSlot ? FINANCIAL_OUTCOME_TIMING.totalMs :
+    OUTCOME_JOB_MS - OUTCOME_REDUCER_MS + (workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS);
+}
+
+function financialStageDeadline(end: number, stageMs: number, downstreamMs = 0): number {
+  const deadline = performance.now() + stageMs;
+  if (deadline + downstreamMs >= end) throw new OwnershipUncertain("revalidation");
+  return deadline;
+}
+
 const confirmationSession = Symbol("isolated ownership confirmation");
 const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
 
@@ -1716,7 +1728,7 @@ class RedisOwnershipAuthority {
     return { kind: "blocked", reason: "identity_conflict" };
   }
 
-  async prepareOrderIntent(context: SyntheticOrderEffects, slot: OrderSlot, request: unknown):
+  async prepareOrderIntent(context: SyntheticOrderEffects, slot: OrderSlot, request: unknown, phaseDeadline?: number):
     Promise<FinancialResult | FinancialBlockResult> {
     const proposal = this.orderRequest(context, slot, request);
     if (!proposal) return rejected();
@@ -1736,7 +1748,8 @@ class RedisOwnershipAuthority {
         if (!this.sameOrder(retained, resolved)) {
           return this.conflictOrder(verified, proof, retained, resolved, deadline);
         }
-        const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
+        const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof, 0,
+          proof.kind === "outcome" ? deadline : undefined);
         if (typeof current === "string") return rejected(current === "conflict" ? "revision_conflict" : "stale_owner");
         const order = freezeClaim(scopedOrderEvidence(state, scope, retained)!);
         return { kind: retained.attempt ? "reconcile" : "existing", order };
@@ -1767,11 +1780,12 @@ class RedisOwnershipAuthority {
       }
       effect.prepareRetries.delete(action.actionId);
       return { kind: "prepared", order: freezeClaim(scopedOrderEvidence(changed.state, scope, order)!) };
-    }, rejected(), uncertain, ADMISSION_WORK_MS);
+    }, rejected(), uncertain, ADMISSION_WORK_MS, phaseDeadline);
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
-  async authorizeOrderDispatch(context: SyntheticOrderEffects, slot: OrderSlot, request: unknown): Promise<DispatchAuthorization> {
+  async authorizeOrderDispatch(context: SyntheticOrderEffects, slot: OrderSlot, request: unknown,
+    phaseDeadline?: number): Promise<DispatchAuthorization> {
     const proposal = this.orderRequest(context, slot, request);
     if (!proposal) return rejected();
     const { effect, action, resolved } = proposal;
@@ -1783,7 +1797,8 @@ class RedisOwnershipAuthority {
       if (!retained || retained.activationRoot !== proof.root) return rejected();
       if (!this.sameOrder(retained, resolved)) return this.conflictOrder(verified, proof, retained, resolved, deadline);
       if (retained.attempt) {
-        const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
+        const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof, 0,
+          proof.kind === "outcome" ? deadline : undefined);
         if (typeof current === "string") return rejected(current === "conflict" ? "revision_conflict" : "stale_owner");
         return { kind: "reconcile", attempt: freezeClaim(retained.attempt) };
       }
@@ -1810,22 +1825,22 @@ class RedisOwnershipAuthority {
         await this.journal.confirm(registration, witness, slot);
         const witnessReadback = await this.journal.status(registration, slot);
         if (witnessReadback.kind !== "known" || witnessReadback.attempt.bootstrapSha256 !== sha256(evidence) ||
-            this.effect !== effect || !proof.live() || performance.now() >= proof.deadline)
+            this.effect !== effect || !proof.live() || performance.now() >= Math.min(proof.deadline, deadline))
           throw new OwnershipUncertain("journal");
       }
       const permit: DispatchPermit = freezeClaim({ attempt, token: randomUUID() as DispatchPermit["token"] });
       this.dispatch = { permit, effect, receipt: changed.receipt };
       return { kind: "dispatch", permit };
-    }, rejected(), uncertain, ADMISSION_WORK_MS);
+    }, rejected(), uncertain, ADMISSION_WORK_MS, phaseDeadline);
     return result.kind === "blocked" ? this.finishFinancialBlock(effect, result) : result;
   }
 
-  async consumeDispatchPermit(permit: DispatchPermit): Promise<DispatchConsumption> {
+  async consumeDispatchPermit(permit: DispatchPermit, phaseDeadline?: number): Promise<DispatchConsumption> {
     const issued = this.dispatch;
     if (!issued || issued.permit !== permit) return rejected();
     // Burn before the queue can yield. No retained record can recreate this object.
     this.dispatch = undefined;
-    const result = await this.writer.run<DispatchConsumption>(async () => {
+    const result = await this.writer.run<DispatchConsumption>(async deadline => {
       const verified = await this.readFinancialState();
       const proof = await this.currentEffect(issued.effect);
       const order = verified.state.actions[issued.permit.attempt.actionId];
@@ -1840,10 +1855,11 @@ class RedisOwnershipAuthority {
         if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== sha256(evidence))
           throw new OwnershipUncertain("journal");
       }
-      const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
+      const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof, 0,
+        proof.kind === "outcome" ? deadline : undefined);
       if (typeof current === "string") throw new OwnershipUncertain("revalidation");
       return { kind: "synthetic_consumed", attemptId: issued.permit.attempt.attemptId };
-    }, rejected(), uncertain, CONSUMPTION_WORK_MS);
+    }, rejected(), uncertain, CONSUMPTION_WORK_MS, phaseDeadline);
     if (result.kind === "rejected") {
       this.writer.latch("revalidation");
       return uncertain;
@@ -2874,15 +2890,15 @@ class RedisOwnershipAuthority {
           return captured;
         }
         if (next.kind === "ack") {
-          if (performance.now() + OUTCOME_FOLLOWUP_MS + OWNERSHIP_QUEUE_MS > boundary.deadline ||
+          if (performance.now() + OUTCOME_ACK_BUDGET_MS > boundary.deadline ||
               !await ack({ control: boundary.control, stateSha256: next.stateSha256, entryId: next.entryId,
                 deadline: boundary.deadline })) return null;
         } else {
-          const budget = OUTCOME_JOB_MS - OUTCOME_REDUCER_MS + (this.workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS);
+          const budget = outcomeExecutionBudget(this.workflow);
           // A new claim must leave the full independently approved ACK budget.
           // With the current lease this may exclude unread rows; retain them
           // for failed retirement instead of starting work we cannot drain.
-          const executionCutoff = boundary.deadline - OUTCOME_FOLLOWUP_MS - OWNERSHIP_QUEUE_MS;
+          const executionCutoff = boundary.deadline - OUTCOME_ACK_BUDGET_MS;
           if (performance.now() + budget > executionCutoff) return null;
           const result = await this.runOutcomeEvent(source, executionCutoff, next.entryId);
           if (result.kind !== "applied") return null;
@@ -2907,16 +2923,14 @@ class RedisOwnershipAuthority {
         opening?.kind !== "reader") return rejected();
     const workflow = this.workflow;
     const slot = workflow?.financialSlot;
-    const closureBudget = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS;
-    const financialBudget = outcomeBudgetMs(true) + closureBudget;
-    // A source renewal cannot change the ownership ceiling or qualify a financial path.
-    if (slot && financialBudget > LEASE_MS) return rejected();
-    const reducerMs = workflow ? OUTCOME_WORKFLOW_MS +
-      (slot ? 3 * OWNERSHIP_QUEUE_MS + 2 * ADMISSION_WORK_MS + CONSUMPTION_WORK_MS + closureBudget : 0) : OUTCOME_REDUCER_MS;
-    const outerDeadline = started + OUTCOME_JOB_MS - OUTCOME_REDUCER_MS + reducerMs;
+    const timing = FINANCIAL_OUTCOME_TIMING;
+    // The remaining work after admission alone must fit the approved ceiling.
+    // The admission check below also charges the unfinished admission work.
+    if (slot && timing.afterAdmissionMs >= Math.min(LEASE_MS, scope.admission.maxAgeMs)) return rejected();
+    const reducerMs = workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS;
+    const outerDeadline = started + outcomeExecutionBudget(workflow);
     if (outerDeadline > stopDeadline) return rejected();
-    const admissionDeadline = outerDeadline - reducerMs - OUTCOME_COMPLETION_MS;
-    const completionStartDeadline = outerDeadline - OUTCOME_COMPLETION_MS;
+    const admissionDeadline = slot ? started + timing.admissionMs : outerDeadline - reducerMs - OUTCOME_COMPLETION_MS;
     const admit = async (deadline: number) => {
       const context = await this.outcomeContext(scope, opening.reservationId);
       if (!context) throw new OwnershipUncertain("revalidation");
@@ -2947,8 +2961,13 @@ class RedisOwnershipAuthority {
       const ageDeadline = entryMs + control.record.maxAgeMs;
       if (!Number.isSafeInteger(ageDeadline)) return rejected();
       const expiry = Math.min(observed.sample.now + LEASE_MS, control.record.expiresAtMs, ageDeadline);
+      const sampledAt = performance.now();
       const remaining = expiry - conservativeAuthorityTime(snap.prior, observed.sample);
-      if (performance.now() + remaining < outerDeadline || (slot && remaining < financialBudget)) return rejected();
+      const executionDeadline = slot ? Math.min(outerDeadline, sampledAt + remaining) : outerDeadline;
+      // The current writer job already has an admission deadline. Reserve its
+      // remaining time plus the longest reachable suffix from admission.
+      if (slot ? deadline + timing.afterAdmissionMs >= executionDeadline : performance.now() + remaining < outerDeadline)
+        return rejected();
       if (performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return rejected();
       const owner = { id: this.ownerId, fence: nextFence as Fence, expiresAtMs: expiry };
       const record: OutcomeRecord = { entry: row.id, raw: row.raw.toString("base64"), owner: owner.id,
@@ -2970,16 +2989,19 @@ class RedisOwnershipAuthority {
       const current = acquired.fields && readOutcomeLedger(snap.bootstrap, acquired.fields[2], acquired.fields[6], acquired.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite");
       const delivery = current ? current.deliveries[current.deliveries.length - 1] : null;
       if (delivery?.kind !== "executing") throw new OwnershipUncertain("revalidation");
-      return { kind: "claimed" as const, reader, snap, ledger, control, acquired, proof, row, record, state, revision, expiry, claim: delivery.claim };
+      return { kind: "claimed" as const, reader, snap, ledger, control, acquired, proof, row, record, state, revision, expiry,
+        executionDeadline, claim: delivery.claim };
     };
     const admission = await this.writer.run<Awaited<ReturnType<typeof admit>> | typeof uncertain>(
       admit, rejected(), uncertain, ADMISSION_WORK_MS, admissionDeadline);
     if (admission.kind !== "claimed") return admission;
 
-    const { reader, snap, ledger, control, acquired, proof, row, record, state, revision, expiry, claim } = admission;
+    const { reader, snap, ledger, control, acquired, proof, row, record, state, revision, expiry, executionDeadline, claim } = admission;
     const count = ledger.records.length + 1;
     const ordinal = outcomeOrdinalBase(ledger) + count;
-    const engineDeadline = Math.min(completionStartDeadline, performance.now() + reducerMs);
+    const completionMs = slot ? timing.completionMs : OUTCOME_COMPLETION_MS;
+    const completionStartDeadline = executionDeadline - completionMs;
+    const engineDeadline = slot ? completionStartDeadline : Math.min(completionStartDeadline, performance.now() + reducerMs);
     const controller = new AbortController();
     const abortExecution = () => controller.abort();
     this.closed.signal.addEventListener("abort", abortExecution, { once: true });
@@ -3039,7 +3061,7 @@ class RedisOwnershipAuthority {
           if (typeof written === "string") return null;
           await this.confirmOutcomeWitness(scope, ordinal, { kind: "committed", claim, outcome: completed.outcome, receipt: null });
           return { written, stagedState, evidence };
-        }, null, null, ADMISSION_WORK_MS, engineDeadline);
+        }, null, null, ADMISSION_WORK_MS, financialStageDeadline(engineDeadline, timing.closureMs));
         if (!staged) throw new OwnershipUncertain("revalidation");
         prior = staged.written;
         outcomeState = staged.stagedState;
@@ -3073,10 +3095,10 @@ class RedisOwnershipAuthority {
         if (value?.kind !== "committed") throw new OwnershipUncertain("revalidation");
         await this.confirmOutcomeWitness(scope, ordinal, value);
         return { kind: "applied", value, revision: nextRevision };
-      }, uncertain, uncertain, OUTCOME_COMPLETION_MS - OWNERSHIP_QUEUE_MS, outerDeadline);
+      }, uncertain, uncertain, completionMs - OWNERSHIP_QUEUE_MS, executionDeadline);
       // A queue timeout after durable admission is not an unused permit.
       if (completion.kind === "applied") {
-        if (this.status !== "ready" || performance.now() >= outerDeadline || !candidate.live()) {
+        if (this.status !== "ready" || performance.now() >= executionDeadline || !candidate.live()) {
           this.writer.close();
           return uncertain;
         }
@@ -3101,13 +3123,15 @@ class RedisOwnershipAuthority {
     row: { id: RedisEntryId; raw: Buffer | null }, graph: Sha256Digest, disposed: readonly Buffer[],
     revision: ActivationRevision, expiry: number,
     deadline: number, live: () => boolean, recordEffect: (effect: FinancialOutcomeEffect | FinancialNoEffectDecision) => void) {
+    const timing = FINANCIAL_OUTCOME_TIMING;
+    const decisionDeadline = Math.min(deadline - timing.beforePrepareMs, performance.now() + OUTCOME_WORKFLOW_MS);
     const enrollment = this.journal.financial;
     const allocation = enrollment && financialAllocation(enrollment, binding.scope);
     if (!this.financial || !allocation || allocation.account.routes.length !== 1 ||
         this.effect || admitted.fields?.length !== 7 || !row.raw || !live()) return null;
     const keys = control.keys;
     const projection = keys[3] ? await this.writer.readSource("projectionRead", keys) : "";
-    if (typeof projection !== "string" || (!!keys[3] && !projection) || !live()) return null;
+    if (typeof projection !== "string" || (!!keys[3] && !projection) || !live() || performance.now() >= decisionDeadline) return null;
     const proof: OutcomeFinancialProof = { kind: "outcome", root: binding.scope.root, quota: binding.scope.quotaBytes,
       keys, prior: { ...admitted, fields: admitted.fields }, control: control.raw, projection, group: control.record.group,
       consumer: binding.consumerId, entry: row.id, raw: row.raw, disposed, ownerId: this.ownerId, fence: claim.admittedBy.fence,
@@ -3120,11 +3144,12 @@ class RedisOwnershipAuthority {
     if (!action) return null;
     let spent = false;
     return async (nodeId: string, params: unknown): Promise<IsolatedOrderResult> => {
-      if (spent || this.effect !== effect || nodeId !== slot.nodeId || !live() || performance.now() >= deadline)
+      if (spent || this.effect !== effect || nodeId !== slot.nodeId || !live() || performance.now() >= decisionDeadline)
         throw new OwnershipUncertain("revalidation");
       spent = true;
       const rejectOrder = (reason: FinancialRejectionReason, fingerprint: Sha256Digest | null = null,
         decisionRootDigest?: Sha256Digest) => {
+        if (reason === "invalid_request" && performance.now() >= decisionDeadline) throw new OwnershipUncertain("revalidation");
         recordEffect({ nodeId, actionId: action.actionId, reason, fingerprint, decisionRootDigest });
         return { status: "no_effect" as const, reason };
       };
@@ -3145,14 +3170,17 @@ class RedisOwnershipAuthority {
       } catch {
         return rejectOrder("invalid_request");
       }
-      const prepared = await this.prepareOrderIntent(handle, slot, resolved.request);
+      if (performance.now() >= decisionDeadline) throw new OwnershipUncertain("revalidation");
+      const prepared = await this.prepareOrderIntent(handle, slot, resolved.request,
+        financialStageDeadline(deadline, timing.prepareMs, timing.afterPrepareMs));
       if (prepared.kind === "ineligible" && prepared.decisionRootDigest)
         return rejectOrder(prepared.reason, resolved.fingerprint, prepared.decisionRootDigest);
       if (prepared.kind !== "prepared" && prepared.kind !== "existing") throw new OwnershipUncertain("revalidation");
-      const authorized = await this.authorizeOrderDispatch(handle, slot, resolved.request);
+      const authorized = await this.authorizeOrderDispatch(handle, slot, resolved.request,
+        financialStageDeadline(deadline, timing.authorizeMs, timing.consumeMs));
       const receipt = this.dispatch?.receipt;
       if (authorized.kind !== "dispatch" || !receipt) throw new OwnershipUncertain("revalidation");
-      const consumed = await this.consumeDispatchPermit(authorized.permit);
+      const consumed = await this.consumeDispatchPermit(authorized.permit, financialStageDeadline(deadline, timing.consumeMs));
       const { actionId, fingerprint } = authorized.permit.attempt;
       if (prepared.order.intent.action.actionId !== actionId) throw new OwnershipUncertain("revalidation");
       const clientOrderId = prepared.order.intent.clientOrderId;

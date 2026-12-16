@@ -825,9 +825,11 @@ class DurableOwnershipWriter {
     return live && conservativeAuthorityTime(proof.prior, now) + margin < proof.expiresAtMs;
   }
 
-  async checkFinancial(root: FinancialRoot, expected: FinancialSnapshot, proof: FinancialProof, margin = 0): Promise<FinancialReply> {
-    const { keys, args, script } = this.financialArguments(root, expected, proof, margin);
-    if (!argumentsFit(keys, args) || !this.financialLive(proof, proof.prior, margin)) return "rejected";
+  async checkFinancial(root: FinancialRoot, expected: FinancialSnapshot, proof: FinancialProof,
+    margin = 0, deadline = Infinity): Promise<FinancialReply> {
+    const { keys, args, script } = this.financialArguments(root, expected, proof, margin, undefined, undefined, deadline);
+    if (!argumentsFit(keys, args) || performance.now() >= deadline ||
+        !this.financialLive(proof, proof.prior, margin)) return "rejected";
     this.checkSockets();
     const started = performance.now();
     const reply: unknown = await this.writer.callBuffer("EVAL", script, keys.length, ...keys, ...args);
@@ -839,7 +841,7 @@ class DurableOwnershipWriter {
     if (!expected.fields || !current.fields?.every((field, i) => field.equals(expected.fields![i]))) {
       throw new OwnershipUncertain("revalidation");
     }
-    return this.financialLive(proof, current, margin) ? current : "rejected";
+    return performance.now() < deadline && this.financialLive(proof, current, margin) ? current : "rejected";
   }
 
   async closeOutcomeWithoutOrder(root: FinancialRoot, expected: FinancialSnapshot, proof: OutcomeFinancialProof,

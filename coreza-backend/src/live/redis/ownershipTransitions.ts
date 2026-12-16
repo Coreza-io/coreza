@@ -28,13 +28,30 @@ export const CONSUMPTION_MARGIN_MS = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS + 
 export const ADMISSION_LEASE_BUDGET_MS = ADMISSION_WORK_MS + CONSUMPTION_MARGIN_MS;
 export const ADMISSION_RENEW_MS = Math.max(RENEW_MS, ADMISSION_LEASE_BUDGET_MS);
 
-/** Conservative budget of the current helpers, before reducer, startup or new C-only work. */
-export function outcomeBudgetMs(financial: boolean): number {
-  const verifyStages = 2; // Target inspection pipeline and its ACL pipeline.
-  const completionStages = 2 * verifyStages + 4; // ACL, mutation, WAITAOF and exact readback.
-  const noEffect = ADMISSION_LEASE_BUDGET_MS + 2 * OWNERSHIP_QUEUE_MS + completionStages * COMMAND_MS;
-  return financial ? noEffect + 3 * OWNERSHIP_QUEUE_MS + 2 * ADMISSION_WORK_MS + CONSUMPTION_WORK_MS : noEffect;
-}
+export const OUTCOME_WORKFLOW_MS = 4_000;
+const financialAdmissionMs = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS;
+const financialMutationMs = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS;
+const financialConsumeMs = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS;
+// Retain the conservative completion allowance for validation, mutation,
+// same-socket durability, exact readback and the independent witness.
+const financialCompletionMs = 2 * OWNERSHIP_QUEUE_MS + 8 * COMMAND_MS;
+const financialAfterPrepareMs = Math.max(financialMutationMs + financialConsumeMs, financialMutationMs);
+const financialBeforePrepareMs = financialMutationMs + financialAfterPrepareMs;
+const financialAfterAdmissionMs = OUTCOME_WORKFLOW_MS + financialBeforePrepareMs + financialCompletionMs;
+
+/** Current bounded source contract. It does not qualify a longer ownership profile. */
+export const FINANCIAL_OUTCOME_TIMING = Object.freeze({
+  admissionMs: financialAdmissionMs,
+  prepareMs: financialMutationMs,
+  authorizeMs: financialMutationMs,
+  consumeMs: financialConsumeMs,
+  closureMs: financialMutationMs,
+  completionMs: financialCompletionMs,
+  afterAdmissionMs: financialAfterAdmissionMs,
+  beforePrepareMs: financialBeforePrepareMs,
+  afterPrepareMs: financialAfterPrepareMs,
+  totalMs: financialAdmissionMs + financialAfterAdmissionMs,
+});
 
 const fields = ["schema", "bootstrap", "state", "reaffirm", "clockMs", "usedBytes"] as const;
 const bootstrapLimit = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);

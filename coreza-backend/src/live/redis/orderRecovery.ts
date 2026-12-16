@@ -58,7 +58,7 @@ type CompletionReceipt = Readonly<{
 }>;
 type RecoveryEvent =
   | Readonly<{ kind: "grant"; grant: RecoveryGrant }>
-  | Readonly<{ kind: "observe"; actionId: string; at: number; observation: Observation; digest?: Sha256Digest }>
+  | Readonly<{ kind: "observe"; actionId: string; at: number; observation: Observation; digest?: Sha256Digest; positionRealized?: 1 }>
   | Readonly<{ kind: "capacity"; actionId: string; at: number; evidence: Sha256Digest }>
   | Readonly<{ kind: "project"; actionId: string; at: number; digest: Sha256Digest; head: Sha256Digest }>
   | Readonly<{ kind: "complete"; actionId: string; at: number; receipt?: CompletionReceipt }>;
@@ -195,8 +195,14 @@ function terminalEconomics(terms: RecoveryTerms, prior: RecoveredOrder, terminal
     (terms.request.side === "buy" ? limit <= 0 : limit >= 0) ? "waiting" : "conflict";
 }
 
+export function recoveryOpenPosition(terms: RecoveryTerms, position: OpenCost | null): OpenCost | null {
+  // An order opened from flat can only buy. Legacy receipts copied aggregate
+  // realized P&L into that new position, which has no realized exits.
+  return position && terms.settlement?.opening === null ? { ...position, realized: "0" } : position;
+}
+
 function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: FillObservation,
-  fillId: Sha256Digest, fillHead: Sha256Digest): AllocationSettlement | undefined {
+  fillId: Sha256Digest, fillHead: Sha256Digest, positionRealized: boolean): AllocationSettlement | undefined {
   if (!terms.settlement) return undefined;
   const priorFill = prior.fills.at(-1);
   // Preserve the applied cost-basis order, including executions in the same millisecond.
@@ -204,7 +210,8 @@ function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: Fil
     (priorFill.fill.executedAtMs < fill.executedAtMs ||
       (priorFill.fill.executedAtMs === fill.executedAtMs && priorFill.id < fillId))));
   const before = prior.allocation;
-  const position = before ? before.position : terms.settlement.opening;
+  const retainedPosition = before ? before.position : terms.settlement.opening;
+  const position = positionRealized ? recoveryOpenPosition(terms, retainedPosition) : retainedPosition;
   demand(position || before || terms.ownedBase === "0");
   const { quantity, notional, fee } = normalizeFill({ ...fill.economics, cumulative: false });
   demand(quantity === fill.economics.quantity && notional === fill.economics.notional && fee === fill.economics.fee);
@@ -212,12 +219,12 @@ function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: Fil
     new Date(fill.executedAtMs).toISOString());
   const realized = decimal(before?.realized ?? terms.settlement.realized).add(applied.realized).toString();
   return { generation: terms.generation, fillHead, cash: cashAfterQuoteFill(before?.cash ?? terms.ownedQuote, fill.side, notional, fee).toString(),
-    position: applied.position ? { ...applied.position, realized } : null,
+    position: applied.position ? (positionRealized ? applied.position : { ...applied.position, realized }) : null,
     fees: decimal(before?.fees ?? terms.settlement.fees).add(fee).toString(), realized };
 }
 
 function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observation, book: RecoveryBook,
-  proofBearing: boolean): RecoveredOrder | "waiting" {
+  proofBearing: boolean, positionRealized: boolean): RecoveredOrder | "waiting" {
   const { order, request, quote } = terms;
   const block = (reason: RecoveryBlock["reason"]): RecoveredOrder => prior.block ? prior :
     { ...prior, block: { reason, evidence: orderDigest(encodeRecord(observation)) } };
@@ -257,7 +264,7 @@ function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observ
     const obligation = orderDigest(encodeRecord([order.intent.action.actionId, predecessor, id, fingerprint, observation.executedAtMs]));
     let allocation: AllocationSettlement | undefined;
     try {
-      allocation = settleAllocation(terms, prior, observation, id, obligation);
+      allocation = settleAllocation(terms, prior, observation, id, obligation, positionRealized);
     } catch {
       return block("unsupported_economics");
     }
@@ -350,6 +357,7 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
     demand(grant && grant.actionId === id && event.actionId === id && event.at >= grant.openedAtMs && event.at < grant.expiresAtMs);
     const proof = grant.proof;
     if (event.kind === "observe") {
+      if (event.positionRealized) demand(proof && terms.settlement && event.observation.kind === "fill");
       const time = event.observation.kind === "fill" ? event.observation.executedAtMs : event.observation.observedAtMs;
       demand(time <= event.at && time >= terms.order.preparedAtMs);
       if (proof) {
@@ -357,7 +365,7 @@ export function appendRecovery(book: RecoveryBook, event: RecoveryEvent, terms: 
         demand(event.digest === digest && proof.approval.observations.includes(digest));
         if (prior.block || currentGrantEvents(book).some((item) => item.kind === "observe" && item.digest === digest)) return book;
       } else demand(event.digest === undefined);
-      const settled = settle(terms, prior, event.observation, book, !!proof);
+      const settled = settle(terms, prior, event.observation, book, !!proof, event.positionRealized === 1);
       if (settled === "waiting") throw new RecoveryWaiting("Additional approved executions are required");
       if (!proof && prior === settled) return book;
       result = settled;
@@ -457,10 +465,16 @@ function readRecoveryEvent(value: unknown, maxTime: number): RecoveryEvent {
   const common = ["kind", "actionId", "at"] as const;
   const observed = [...common, "observation"] as const;
   const observedWithDigest = [...observed, "digest"] as const;
-  if ((hasExactFields(value, observed) || hasExactFields(value, observedWithDigest)) && value.kind === "observe" &&
+  const observedWithPositionRealized = [...observedWithDigest, "positionRealized"] as const;
+  if ((hasExactFields(value, observed) || hasExactFields(value, observedWithDigest) ||
+      hasExactFields(value, observedWithPositionRealized)) && value.kind === "observe" &&
       isOrderDigest(value.actionId) && timestamp(value.at, maxTime)) {
     const event = { kind: "observe" as const, actionId: value.actionId, at: value.at,
       observation: readRecoveryObservation(value.observation) };
+    if (hasExactFields(value, observedWithPositionRealized)) {
+      demand(value.positionRealized === 1 && isOrderDigest(value.digest) && event.observation.kind === "fill");
+      return { ...event, digest: value.digest, positionRealized: 1 };
+    }
     if (!hasExactFields(value, observedWithDigest)) return event;
     demand(isOrderDigest(value.digest));
     return { ...event, digest: value.digest };

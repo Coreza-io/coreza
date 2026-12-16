@@ -44,9 +44,9 @@ import {
   type FinancialState, type OrderEvidence, type RetainedOrder,
 } from "./orderIntentState";
 import { appendRecovery, MAX_RECOVERY_GRANTS, preflightRecoveryGrant, readRecoveryApproval, readRecoveryObservation,
-  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, recoveryProjectionHead, RecoveryWaiting,
+  RECOVERY_LEASE_MS, RecoveryCapacity, recoveryApprovalDigest, recoveryCompletionReceipt, recoveryOpenPosition, recoveryProjectionHead, RecoveryWaiting,
   type RecoveryApproval, type RecoveryBook, type RecoveryGrant } from "./orderRecovery";
-import { PortfolioManager } from "../../simulation/PortfolioManager";
+import { PortfolioManager, type ProtectedPortfolioSettlement, type ProtectedPortfolioView } from "../../simulation/PortfolioManager";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_RENEW_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS,
   CONSUMPTION_WORK_MS, fitsBootstrapQuota, LEASE_MS, readAuthorityTime, RENEW_MS, type OwnershipOperation,
@@ -311,6 +311,7 @@ export interface IsolatedRedisOwnershipAuthority extends OwnershipMethods {
   consumeDispatchPermit(permit: DispatchPermit): Promise<DispatchConsumption>;
   recordUnknownOrder(context: SyntheticOrderEffects, actionId: ActionId, attempt: string): Promise<Failure | FinancialBlockResult>;
   readFinancialInventory(source: SourceBinding): Promise<FinancialInventory | null>;
+  readProtectedPortfolio(source: SourceBinding): Promise<ProtectedPortfolioView | null>;
   readOrderIntent(source: SourceBinding, lookup: unknown): Promise<FinancialRead>;
   beginFinancialRecovery(): Promise<ReconciliationResult>;
   reconcileOrderObservation(observation: unknown): Promise<ReconciliationResult>;
@@ -677,6 +678,7 @@ export async function openIsolatedRedisOwnershipAuthority(options: IsolatedOwner
     consumeDispatchPermit: authority.consumeDispatchPermit.bind(authority),
     recordUnknownOrder: authority.recordUnknownOrder.bind(authority),
     readFinancialInventory: authority.readFinancialInventory.bind(authority),
+    readProtectedPortfolio: authority.readProtectedPortfolio.bind(authority),
     readOrderIntent: authority.readOrderIntent.bind(authority),
     beginFinancialRecovery: authority.beginFinancialRecovery.bind(authority),
     reconcileOrderObservation: authority.reconcileOrderObservation.bind(authority),
@@ -1344,6 +1346,8 @@ class RedisOwnershipAuthority {
     const fresh = await this.refreshRecoverySample(confirmed);
     if (!fresh || conservativeAuthorityTime(verified.root, fresh.root) >= grant.expiresAtMs)
       throw new OwnershipUncertain("revalidation");
+    const scope = this.reconciliationScope();
+    if (scope) this.applyProtectedPortfolio(scope, fresh);
     return fresh;
   }
 
@@ -1386,7 +1390,8 @@ class RedisOwnershipAuthority {
       let operation: "observe" | "capacity" = "observe";
       const { actionId } = local.grant;
       try {
-        next = appendRecovery(book, { kind: "observe", actionId, at: verified.root.now, observation, digest }, terms);
+        next = appendRecovery(book, { kind: "observe", actionId, at: verified.root.now, observation, digest,
+          ...(terms.settlement && observation.kind === "fill" && { positionRealized: 1 as const }) }, terms);
       } catch (error) {
         if (error instanceof RecoveryWaiting) {
           const evidence = scopedOrderEvidence(verified.state, scope, order);
@@ -1468,6 +1473,8 @@ class RedisOwnershipAuthority {
       if (!current) return rejected("stale_owner");
       const { order, terms, book, scope, verified } = current;
       const actionId = local.grant.actionId;
+      // A terminal observation alone does not witness the release of a prepared claim.
+      if (order.settledBefore && !order.attempt) return { kind: "ineligible", reason: "evidence" };
       // A disputed predecessor blocks a new release while recovery can still record evidence.
       if (order.settledBefore && !book.orders[actionId]?.released &&
           !isDeepStrictEqual(order.settledBefore, settledOrderPredecessors(verified.state, order.accountKey, actionId))) {
@@ -1493,10 +1500,12 @@ class RedisOwnershipAuthority {
     if (this.mode !== "financialInspection" || !scope || !enrollment || !this.financial) return null;
     return this.writer.run<FinancialInventory | null>(async () => {
       await this.writer.verify();
-      const { state, receipt } = await this.readFinancialState();
+      const verified = await this.readFinancialState();
+      const { state, receipt } = verified;
       const book = state.recovery;
       if (receipt.rootDigest !== this.financial?.approval.rootDigest || !book) return null;
       await this.verifyRecoveryJournal(book);
+      this.applyProtectedPortfolio(scope, verified);
       const orders = Object.values(state.actions).flatMap(retained => {
         const order = scopedOrderEvidence(state, scope, retained);
         if (!order || order.recovery?.block) return [];
@@ -1505,6 +1514,79 @@ class RedisOwnershipAuthority {
         return [{ order, observed }];
       });
       return freezeClaim({ ...receipt, generation: enrollment.reconciliationGeneration, orders });
+    }, null, null, CONSUMPTION_WORK_MS);
+  }
+
+  private applyProtectedPortfolio(scope: RegisteredScope, verified: VerifiedFinancial): ProtectedPortfolioView | null {
+    const enrollment = this.journal.financial;
+    const allocation = enrollment && financialAllocation(enrollment, scope);
+    const book = verified.state.recovery;
+    if (!enrollment || !allocation || allocation.account.routes.length !== 1 ||
+        !book || scope.admission?.kind !== "ordered_synthetic_v2") return null;
+    try {
+      const orders = Object.values(verified.state.actions).filter(order => order.activationRoot === scope.root)
+        .sort((left, right) => (left.settledBefore?.length ?? 0) - (right.settledBefore?.length ?? 0));
+      const last = orders.at(-1);
+      const terms = last && recoveryTerms(enrollment, scope, last, verified.state);
+      const openingSettlement = terms?.settlement;
+      if (last && !openingSettlement) return null;
+      const instrument = terms ? allocation.account.instruments.find(item =>
+        item.instrument === terms.request.instrument && item.venue === terms.request.venue) :
+        allocation.account.instruments.length === 1 ? allocation.account.instruments[0] : undefined;
+      if (!instrument || allocation.owned.some(({ asset, quantity }) =>
+        asset !== instrument.base && asset !== instrument.quote && quantity !== "0")) return null;
+      const { base, quote } = instrument;
+      const openingQuantity = allocation.owned.find(item => item.asset === base)?.quantity ?? "0";
+      const basis = allocation.openingBasis?.find(item => item.asset === base);
+      if (!terms && openingQuantity !== "0" && !basis) return null;
+      const opening = openingQuantity !== "0" && basis ? { quantity: openingQuantity, cost: basis.cost, entryFees: basis.entryFees,
+        entryOrderId: basis.entryOrderId, entryTime: basis.entryTime, realized: "0" } : null;
+      const current = last && book.orders[last.intent.action.actionId];
+      if (current?.fills.length && !current.allocation) return null;
+      const settled = current?.allocation;
+      const { tenantId, workflowId, reportingActivationId } = scope.evidence.source.provenance.activation;
+      const settlement: ProtectedPortfolioSettlement = freezeClaim({
+        tenantId, workflowId, activationId: reportingActivationId, accountKey: allocation.accountKey,
+        generation: enrollment.reconciliationGeneration, revision: verified.receipt.financialRevision, digest: verified.receipt.rootDigest,
+        instrument: instrument.instrument, base, quote,
+        cash: settled?.cash ?? terms?.ownedQuote ?? allocation.owned.find(item => item.asset === quote)?.quantity ?? "0",
+        position: settled && terms ? recoveryOpenPosition(terms, settled.position) : openingSettlement ? openingSettlement.opening : opening,
+        realized: settled?.realized ?? openingSettlement?.realized ?? "0",
+        fees: settled?.fees ?? openingSettlement?.fees ?? "0",
+        ready: !verified.state.blocks[allocation.accountKey] &&
+          settledOrderPredecessors(verified.state, allocation.accountKey) !== null,
+        orders: orders.map(order => {
+          const { actionId } = order.intent.action;
+          const view = book.orders[actionId];
+          const unprovedRelease = order.settledBefore && !order.attempt && view?.released;
+          return { actionId, attemptId: order.attempt?.attemptId ?? null, clientOrderId: order.intent.clientOrderId,
+            nativeOrderId: view?.nativeOrderId ?? null, status: view?.block || unprovedRelease ? "blocked" : order.unknown ? "unknown" :
+              view?.lifecycle ?? (order.attempt ? "authorized" : "prepared"),
+            released: !unprovedRelease && (view?.released ?? false),
+            hold: unprovedRelease ? order.intent.reservation.debits : view?.remaining ?? order.intent.reservation.debits,
+            fills: view?.fills.map(({ id }) => id) ?? [], fillHead: view?.fills.at(-1)?.obligation ?? null,
+            quantity: view?.totals.quantity ?? "0", notional: view?.totals.notional ?? "0", fee: view?.totals.fee ?? "0" };
+        }),
+      });
+      return PortfolioManager.applyProtectedSettlement(settlement);
+    } catch {
+      // This RAM projection can be retried independently of a committed settlement.
+      return null;
+    }
+  }
+
+  /** An approved as-of snapshot for internal protected reads. Ordinary graph getters stay gated. */
+  async readProtectedPortfolio(source: SourceBinding): Promise<ProtectedPortfolioView | null> {
+    const scope = this.scope(source);
+    const financial = this.financial;
+    if (this.mode !== "financialInspection" || !scope || !financial) return null;
+    return this.writer.run<ProtectedPortfolioView | null>(async () => {
+      await this.writer.verify();
+      const verified = await this.readFinancialState();
+      if (verified.receipt.rootDigest !== financial.approval.rootDigest || !verified.state.recovery) return null;
+      await this.verifyRecoveryJournal(verified.state.recovery);
+      const fresh = await this.refreshRecoverySample(verified);
+      return fresh ? this.applyProtectedPortfolio(scope, fresh) : null;
     }, null, null, CONSUMPTION_WORK_MS);
   }
 

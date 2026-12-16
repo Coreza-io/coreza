@@ -1243,7 +1243,7 @@ if op ~= 'check' and not initializing then
         if otherId ~= id and retained.accountKey == account then
           local view = before.recovery.orders[otherId]
           local predecessor = retained.settledBefore and link[#retained.settledBefore+1]
-          if not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
+          if retained.attempt == cjson.null or not predecessor or count(predecessor) ~= 2 or predecessor.actionId ~= otherId or
               not view or not view.released or view.terminal == cjson.null or view.block ~= cjson.null or
               #view.remaining ~= 0 or not view.completion or predecessor.digest ~= view.completion.digest or
               (#view.fills > 0 and not view.allocation) or retained.intent.clientOrderId == order.intent.clientOrderId then
@@ -1517,13 +1517,16 @@ else
     if not same(beforeView, view) then return false end
   elseif op == 'complete' then
     local receipt, projection = event.receipt, beforeView.projection
+    if order.settledBefore and order.attempt == cjson.null then return 'rejected' end
     if width(event) ~= 4 or width(receipt) ~= 5 or receipt.version ~= 1 or not digest(receipt.digest) or
         not same(view.completion, receipt) or not allowed[receipt.terminal] then return false end
     if beforeView.released or not view.released or #view.remaining ~= 0 or beforeView.terminal == cjson.null or
         not same(evaluated[receipt.terminal], beforeView.terminal) then return false end
     for _, link in ipairs(order.settledBefore or {}) do
       local predecessor = old.orders[link.actionId]
-      if not predecessor or not predecessor.completion or predecessor.completion.digest ~= link.digest or
+      local retained = before.actions[link.actionId]
+      if not retained or retained.attempt == cjson.null or not predecessor or not predecessor.completion or
+          predecessor.completion.digest ~= link.digest or
           not predecessor.released or predecessor.terminal == cjson.null or predecessor.block ~= cjson.null or
           #predecessor.remaining ~= 0 then return false end
     end
@@ -1537,10 +1540,13 @@ else
     view.released, view.remaining, view.completion = beforeView.released, beforeView.remaining, beforeView.completion
     if not same(beforeView, view) then return false end
   else
-    if width(event) ~= 5 or not allowed[event.digest] or evaluated[event.digest] or type(event.observation) ~= 'table' or
+    if width(event) ~= (event.positionRealized and 6 or 5) or
+        not allowed[event.digest] or evaluated[event.digest] or type(event.observation) ~= 'table' or
         not same(view.completion, beforeView.completion) or
         view.released ~= beforeView.released or #view.fills < #beforeView.fills or #view.fills > #beforeView.fills + 1 or
         (beforeView.nativeOrderId ~= cjson.null and beforeView.nativeOrderId ~= view.nativeOrderId) then return false end
+    if event.positionRealized and (event.positionRealized ~= 1 or not order.settledBefore or
+        event.observation.kind ~= 'fill') then return false end
     for i, fill in ipairs(beforeView.fills) do if not same(fill, view.fills[i]) then return false end end
     if #view.fills == #beforeView.fills then
       if not same(beforeView.allocation, view.allocation) then return false end

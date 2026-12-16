@@ -259,7 +259,8 @@ export function settledOrderPredecessors(state: FinancialState, accountKey: stri
     const { actionId } = order.intent.action;
     if (order.accountKey !== accountKey || actionId === except) continue;
     const view = state.recovery?.orders[actionId];
-    if (!order.settledBefore || !view?.completion || !view.terminal || !view.released || view.block || view.remaining.length ||
+    // Prepared-only actions require a separate, independently witnessed abort.
+    if (!order.settledBefore || !order.attempt || !view?.completion || !view.terminal || !view.released || view.block || view.remaining.length ||
         (view.fills.length && !view.allocation)) return null;
     if (predecessors[order.settledBefore.length]) return null;
     predecessors[order.settledBefore.length] = { actionId, digest: view.completion.digest };

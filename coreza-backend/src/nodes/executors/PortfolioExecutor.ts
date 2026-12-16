@@ -382,6 +382,7 @@ export class PortfolioExecutor implements INodeExecutor {
     // Get or create PortfolioManager
     const isPreviousActivation = executionId !== currentActivationId;
     const existing = PortfolioManager.existingInstance(userId, executionId);
+    if (existing?.isProtectedSettlement()) return createErrorOutput("Protected portfolio requires a verified financial snapshot");
     if (isPreviousActivation && !existing) {
       if (params._cumulativeFillValues === true) {
         return createErrorOutput("Prior activation order totals are unavailable; cumulative input cannot be recorded as an incremental fill");

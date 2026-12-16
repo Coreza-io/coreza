@@ -9,8 +9,9 @@ import type { IsolatedOwnershipManifest } from "../../../src/live/redis/isolated
 import { outcomeBootstrapCheckpoint } from "../../../src/live/redis/outcomeLedger";
 
 // Real manifest/checkpoint codecs; no SQL, broker credentials, or mocked journal.
-export function financialTimingEnrollment(marked = true) {
-  const activation = { tenantId: randomUUID(), workflowId: randomUUID(), reportingActivationId: randomUUID(),
+export function financialTimingEnrollment(marked = true, sharedSource?: SourceBinding) {
+  const activation = { tenantId: sharedSource?.provenance.activation.tenantId ?? randomUUID(),
+    workflowId: randomUUID(), reportingActivationId: randomUUID(),
     workflowVersionId: randomUUID(), graphRevision: "1" };
   const root = activationRootKey(activation);
   assert.ok(root);
@@ -19,7 +20,7 @@ export function financialTimingEnrollment(marked = true) {
   const consumer = randomUUID();
   const source: SourceBinding = {
     provenance: { activation, generation, streamKey: keys.stream, consumerGroup: "timing-fixture" },
-    authority: { epoch: randomUUID(), database: 0 },
+    authority: sharedSource?.authority ?? { epoch: randomUUID(), database: 0 },
   };
   const checkpoint = outcomeBootstrapCheckpoint();
   const { version, byteLength, digest } = checkpoint.state;
@@ -32,7 +33,7 @@ export function financialTimingEnrollment(marked = true) {
   const account = { broker: "synthetic", environment: "isolated", accountId: "timing-fixture" };
   const quota = 2 * 1024 * 1024;
   const manifest: IsolatedOwnershipManifest = {
-    journalId: randomUUID(), authorityEpoch: source.authority.epoch, database: 0,
+    journalId: randomUUID(), authorityEpoch: source.authority.epoch, database: source.authority.database,
     authorityBudgetBytes: 3 * 1024 * 1024, tenantBudgetBytes: 3 * 1024 * 1024,
     scopes: [{ quotaBytes: quota, evidence, admission: {
       kind: "ordered_synthetic_v2", registrationRef: randomUUID(), groupStart: "0-0",

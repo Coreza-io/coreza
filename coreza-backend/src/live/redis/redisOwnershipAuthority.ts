@@ -1466,6 +1466,11 @@ class RedisOwnershipAuthority {
       if (!current) return rejected("stale_owner");
       const { order, terms, book, scope, verified } = current;
       const actionId = local.grant.actionId;
+      // A disputed predecessor blocks a new release while recovery can still record evidence.
+      if (order.settledBefore && !book.orders[actionId]?.released &&
+          !isDeepStrictEqual(order.settledBefore, settledOrderPredecessors(verified.state, order.accountKey, actionId))) {
+        return { kind: "ineligible", reason: "evidence" };
+      }
       const receipt = recoveryCompletionReceipt(book, actionId, verified.root.now);
       if (!receipt) return { kind: "ineligible", reason: "evidence" };
       let next;

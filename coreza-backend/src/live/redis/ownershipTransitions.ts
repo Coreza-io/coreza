@@ -1521,6 +1521,12 @@ else
         not same(view.completion, receipt) or not allowed[receipt.terminal] then return false end
     if beforeView.released or not view.released or #view.remaining ~= 0 or beforeView.terminal == cjson.null or
         not same(evaluated[receipt.terminal], beforeView.terminal) then return false end
+    for _, link in ipairs(order.settledBefore or {}) do
+      local predecessor = old.orders[link.actionId]
+      if not predecessor or not predecessor.completion or predecessor.completion.digest ~= link.digest or
+          not predecessor.released or predecessor.terminal == cjson.null or predecessor.block ~= cjson.null or
+          #predecessor.remaining ~= 0 then return false end
+    end
     for evidence in pairs(allowed) do if not evaluated[evidence] then return false end end
     for evidence in pairs(evaluated) do if not allowed[evidence] then return false end end
     local lastFill = beforeView.fills[#beforeView.fills]

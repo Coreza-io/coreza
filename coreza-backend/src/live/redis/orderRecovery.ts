@@ -409,14 +409,19 @@ export function preflightRecoveryGrant(book: RecoveryBook, grant: RecoveryGrant,
   const { actionId } = grant;
   const at = Number.MAX_SAFE_INTEGER;
   const digest = proof.priorRootDigest;
+  const order = next.orders[actionId];
+  const observations = proof.approval.observations.length;
+  const observe = encodeRecord({ kind: "observe", actionId, at, observation: {}, digest }).length + 1;
+  // Exact observation bytes are checked incrementally once independently supplied.
+  if (order.released) {
+    checkRecoveryCapacity(next, actionId, order, observations, observations * observe);
+    return;
+  }
   const projection = { digest, head: digest };
   const receipt: CompletionReceipt = { version: 1, terminal: digest, fillHead: digest, projection, digest };
-  const observe = encodeRecord({ kind: "observe", actionId, at, observation: {}, digest }).length + 1;
   const fixed = encodeRecord([{ kind: "project", actionId, at, ...projection }, { kind: "complete", actionId, at, receipt },
     projection, receipt]).length;
-  // Exact observation bytes are checked incrementally once independently supplied.
-  checkRecoveryCapacity(next, actionId, next.orders[actionId], proof.approval.observations.length + 2,
-    proof.approval.observations.length * observe + fixed);
+  checkRecoveryCapacity(next, actionId, order, observations + 2, observations * observe + fixed);
 }
 
 function readCompletionReceipt(value: unknown): CompletionReceipt {

@@ -343,7 +343,6 @@ export class RunSyncService {
     const financial = lifecycle?.financial;
     if (allocation && financial && historyFirst && !this.financialPasses.has(allocation.accountKey)) {
       const key = allocation.accountKey;
-      this.financialPasses.add(key);
       try {
         const inventory = await withAuthority(financial.inspection, "financialInspection", "inspectFinancial", reportingApproval,
           authority => authority.readFinancialInventory(source));
@@ -369,35 +368,38 @@ export class RunSyncService {
             const observations = [...pending.values()].sort(compareRecoveryObservations);
             const evidence = { actionId: order.intent.action.actionId, attemptId: order.attempt?.attemptId ?? null,
               generation: inventory.generation, rootDigest: inventory.rootDigest, observations: [...pending.keys()] };
-            if (observations.length) await withAuthority(financial.recovery, "financialRecovery", "reconcileFinancial", reportingApproval,
-              async (authority, recoverySignal) => {
-                const grant = await authority.beginFinancialRecovery();
-                if (grant.kind !== "granted") {
-                  if (grant.kind === "ineligible") logger.info({ reason: grant.reason }, "Protected financial recovery ineligible");
-                  return;
-                }
-                let recovered = grant.order.recovery;
-                for (const observation of observations) {
+            if (observations.length && !this.financialPasses.has(key)) {
+              this.financialPasses.add(key);
+              await withAuthority(financial.recovery, "financialRecovery", "reconcileFinancial", reportingApproval,
+                async (authority, recoverySignal) => {
+                  const grant = await authority.beginFinancialRecovery();
+                  if (grant.kind !== "granted") {
+                    if (grant.kind === "ineligible") logger.info({ reason: grant.reason }, "Protected financial recovery ineligible");
+                    return;
+                  }
+                  let recovered = grant.order.recovery;
+                  for (const observation of observations) {
+                    recoverySignal.throwIfAborted();
+                    const result = await authority.reconcileOrderObservation(observation);
+                    if (result.kind !== "reconciled" && result.kind !== "observed") return;
+                    recovered = result.order.recovery;
+                    if (recovered?.block) return;
+                  }
+                  if (!recovered?.terminal || recovered.released) return;
+                  if (recovered.fills.length) {
+                    const projected = await authority.projectRecoveredOrder();
+                    if (projected.kind !== "reconciled" && projected.kind !== "observed") return;
+                  }
                   recoverySignal.throwIfAborted();
-                  const result = await authority.reconcileOrderObservation(observation);
-                  if (result.kind !== "reconciled" && result.kind !== "observed") return;
-                  recovered = result.order.recovery;
-                  if (recovered?.block) return;
-                }
-                if (!recovered?.terminal) return;
-                if (recovered.fills.length) {
-                  const projected = await authority.projectRecoveredOrder();
-                  if (projected.kind !== "reconciled" && projected.kind !== "observed") return;
-                }
-                recoverySignal.throwIfAborted();
-                await authority.completeFinancialRecovery();
-              }, { financial: evidence });
+                  const completed = await authority.completeFinancialRecovery();
+                  if (completed.kind === "ineligible")
+                    logger.info({ reason: completed.reason }, "Protected financial recovery completion ineligible");
+                }, { financial: evidence }).finally(() => { this.financialPasses.delete(key); });
+            }
           }
         }
       } catch {
         logger.warn("Protected financial recovery deferred");
-      } finally {
-        this.financialPasses.delete(key);
       }
       signal.throwIfAborted();
     }

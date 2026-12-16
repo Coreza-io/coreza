@@ -337,11 +337,13 @@ function readFinancialNoEffect(claim: EventClaim, nodeId: string, evidence: unkn
       !digest(evidence.financialRootDigest) || (evidence.fingerprint !== null && !digest(evidence.fingerprint)) ||
       typeof evidence.reason !== "string" || !Object.prototype.hasOwnProperty.call(FINANCIAL_REJECTIONS, evidence.reason) ||
       !result || typeof result !== "object" || !("success" in result) || result.success !== false ||
+      !("executionOrder" in result) || !Array.isArray(result.executionOrder) ||
+      result.executionOrder.filter(id => id === nodeId).length !== 1 ||
       !("nodeResults" in result) || !result.nodeResults || typeof result.nodeResults !== "object" || Array.isArray(result.nodeResults)) return null;
   const { actionId } = deriveOrderAction(claim.identity.eventId, { nodeId, invocationPath: [], effectSlot: 0 });
   const node = (result.nodeResults as Record<string, unknown>)[nodeId];
   const reason = evidence.reason as FinancialNoEffect["reason"];
-  if (String(actionId) !== String(evidence.actionId) || !isNodeResult(node) || node.status !== "error" ||
+  if (String(actionId) !== String(evidence.actionId) || !isNodeResult(node) || node.status !== "error" || node.data !== null ||
       node.error !== FINANCIAL_REJECTIONS[reason] || (reason === "invalid_request") !== (evidence.fingerprint === null)) return null;
   return { nodeId, actionId, reason, fingerprint: evidence.fingerprint,
     financialRevision: evidence.financialRevision, financialRootDigest: evidence.financialRootDigest };

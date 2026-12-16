@@ -735,7 +735,9 @@ class RedisOwnershipAuthority {
     signal.throwIfAborted();
     if (!graph) throw new Error("Protected graph unavailable");
     const scope = this.scope(source);
-    const slot = scope && this.journal.financial && financialAllocation(this.journal.financial, scope)?.slots[0];
+    const allocation = scope && this.journal.financial && financialAllocation(this.journal.financial, scope);
+    const slot = allocation?.slots[0];
+    if (allocation && allocation.account.routes.length !== 1) throw new Error("Unsupported protected financial route profile");
     if (!slot && !graph.nodes.length && !graph.edges.length && !graph.nodeClusters.length) return;
     const workflow = prepareOutcomeWorkflow(graph, slot);
     if (!workflow) throw new Error("Unsupported protected workflow graph");
@@ -1901,7 +1903,9 @@ class RedisOwnershipAuthority {
       const trustedSource = scope.evidence.source;
       const graph = await LiveStrategiesRepository.readOutcomeGraph(trustedSource, false, signal);
       signal.throwIfAborted();
-      const slot = this.journal.financial && financialAllocation(this.journal.financial, scope)?.slots[0];
+      const allocation = this.journal.financial && financialAllocation(this.journal.financial, scope);
+      if (allocation && allocation.account.routes.length !== 1) return rejected();
+      const slot = allocation?.slots[0];
       if (!graph || ((slot || graph.nodes.length || graph.edges.length || graph.nodeClusters.length) &&
           !prepareOutcomeWorkflow(graph, slot))) return rejected();
       const intent = await this.journal.status(scope, "source");
@@ -3014,7 +3018,8 @@ class RedisOwnershipAuthority {
     deadline: number, live: () => boolean, recordEffect: (effect: FinancialOutcomeEffect | FinancialNoEffectDecision) => void) {
     const enrollment = this.journal.financial;
     const allocation = enrollment && financialAllocation(enrollment, binding.scope);
-    if (!this.financial || !allocation || this.effect || admitted.fields?.length !== 7 || !row.raw || !live()) return null;
+    if (!this.financial || !allocation || allocation.account.routes.length !== 1 ||
+        this.effect || admitted.fields?.length !== 7 || !row.raw || !live()) return null;
     const keys = control.keys;
     const projection = keys[3] ? await this.writer.readSource("projectionRead", keys) : "";
     if (typeof projection !== "string" || (!!keys[3] && !projection) || !live()) return null;
@@ -3042,7 +3047,7 @@ class RedisOwnershipAuthority {
           params.operation !== "place_order") return rejectOrder("invalid_request");
       const instrument = allocation.account.instruments.find(item => item.instrument === params.instrument && item.venue === params.venue);
       const route = allocation.account.routes[0];
-      if (!instrument || allocation.account.routes.length !== 1) return rejectOrder("invalid_request");
+      if (!instrument) return rejectOrder("invalid_request");
       const request = {
         account: allocation.account.account, route: route.route, routeVersion: route.version, operation: "submit", targetOrderId: null,
         instrument: instrument.instrument, venue: instrument.venue, side: params.side, segment: "spot", orderType: "limit",

@@ -10,7 +10,8 @@
 
 import { randomUUID } from "crypto";
 import { decimal } from "../portfolio/decimal";
-import { FillInput, FillProgress, OpenCost, InventoryQuantityResolver, normalizeFill, calculatePositionFill } from "../portfolio/fillAccounting";
+import { FillInput, FillProgress, OpenCost, InventoryQuantityResolver, normalizeFill, calculatePositionFill,
+  cashAfterQuoteFill } from "../portfolio/fillAccounting";
 import { finished } from "stream";
 import { Position, Trade } from "../backtest/simBroker/interfaces";
 import {
@@ -392,7 +393,7 @@ export class PortfolioManager {
     const netPositionDelta = decimal(inventoryQty).mul(side === "buy" ? 1 : -1).toNumber();
     const calculated = calculatePositionFill(previousCost, side, inventoryQty, fill.notional, quoteFee, input.orderId, input.timestamp);
     if (input.positionQty != null && decimal(input.positionQty).compare(calculated.position?.quantity ?? 0) !== 0) throw new Error("Broker position differs from the attributed quantity");
-    const cash = decimal(this.exactCash.get(currency) ?? this.cashBook.get(currency) ?? 0).add(side === "buy" ? decimal(fill.notional).neg() : fill.notional).sub(quoteFee);
+    const cash = cashAfterQuoteFill(this.exactCash.get(currency) ?? this.cashBook.get(currency) ?? 0, side, fill.notional, quoteFee);
     if (cash.compare(0) < 0) throw new Error("Execution exceeds allocated cash");
     const cashNumber = cash.toNumber();
     const exactPosition = calculated.position;

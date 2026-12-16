@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { calculatePositionFill, normalizeFill, type OpenCost } from "../../portfolio/fillAccounting";
+import { calculatePositionFill, cashAfterQuoteFill, normalizeFill, type OpenCost } from "../../portfolio/fillAccounting";
 import { encodeIdentity, hasExactFields, isCanonicalUuid, readIdentityList } from "../eventIdentity";
 import type { ActionId, Sha256Digest } from "../eventLedger";
 import { durableFillId, fillScopeParts, isSyntheticNativeId, readFillIdentity, syntheticFillEconomics } from "../fillIdentity";
@@ -156,7 +156,7 @@ function financials(terms: RecoveryTerms, totals: Quantities) {
   const fee = decimal(request.feeCap).sub(totals.fee);
   const buy = request.side === "buy";
   const risk = { base: (buy ? decimal(totals.quantity) : decimal(totals.quantity).neg()).toString(),
-    quote: (buy ? decimal(totals.notional).neg() : decimal(totals.notional)).sub(totals.fee).toString() };
+    quote: cashAfterQuoteFill("0", request.side, totals.notional, totals.fee).toString() };
   if (quantity.compare("0") < 0 || fee.compare("0") < 0 ||
       [terms.ownedBase, terms.accountBase].some((value) => decimal(value).add(risk.base).compare("0") < 0) ||
       [terms.ownedQuote, terms.accountQuote].some((value) => decimal(value).add(risk.quote).compare("0") < 0)) return null;
@@ -210,9 +210,8 @@ function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: Fil
   demand(quantity === fill.economics.quantity && notional === fill.economics.notional && fee === fill.economics.fee);
   const applied = calculatePositionFill(position ?? undefined, fill.side, quantity, notional, fee, fill.nativeOrderId,
     new Date(fill.executedAtMs).toISOString());
-  const quote = fill.side === "buy" ? decimal(notional).neg() : decimal(notional);
   const realized = decimal(before?.realized ?? terms.settlement.realized).add(applied.realized).toString();
-  return { generation: terms.generation, fillHead, cash: decimal(before?.cash ?? terms.ownedQuote).add(quote).sub(fee).toString(),
+  return { generation: terms.generation, fillHead, cash: cashAfterQuoteFill(before?.cash ?? terms.ownedQuote, fill.side, notional, fee).toString(),
     position: applied.position ? { ...applied.position, realized } : null,
     fees: decimal(before?.fees ?? terms.settlement.fees).add(fee).toString(), realized };
 }

@@ -31,6 +31,10 @@ export interface OpenCost {
   entryTime: string;
 }
 
+export function cashAfterQuoteFill(cash: string | number, side: "buy" | "sell", notional: string, quoteFee: string) {
+  return decimal(cash).add(side === "buy" ? decimal(notional).neg() : notional).sub(quoteFee);
+}
+
 /** Normalize only the affected order. No I/O, full-book copies or history scans. */
 export function normalizeFill(input: FillInput, previous?: FillProgress) {
   if (typeof input.cumulative !== "boolean") throw new Error("Cumulative fill setting must be a checkbox value");

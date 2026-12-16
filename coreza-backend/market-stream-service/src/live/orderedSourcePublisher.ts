@@ -6,7 +6,8 @@ import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import Redis from "ioredis";
 import { appendScript, confirmAppendScript, CONTROL_BYTES, FIELD, MAX_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, orderedProvenanceDigest, orderedRetentionKey, orderedSourceKeys, publisherTimeScript,
-  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, orderedLeaseCeiling,
+  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RENEWAL_MS, ISOLATED_FINANCIAL_RUNWAY_MS,
+  isolatedFinancialRenewalDelay, ORDERED_TIMING, orderedLeaseCeiling,
   type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity, type PublisherTarget, type SourceGap } from "../../ordered-source.cjs";
 import { hasExactFields, isBoundedIdentityString, isCanonicalUuid, isStreamProvenance,
   parseRedisEntryId, sameStreamProvenance } from "./eventIdentity";
@@ -44,7 +45,7 @@ type Options = Readonly<{
 }>;
 
 const UNCONFIRMED = { kind: "uncertain" } as const;
-const CLOCK_TOLERANCE_MS = 250;
+const CLOCK_TOLERANCE_MS = ORDERED_TIMING.clockToleranceMs;
 type PublisherClock = Readonly<{ now: number; started: number; ended: number }>;
 
 function socketOf(client: Redis): Socket | undefined {
@@ -295,7 +296,8 @@ export async function openOrderedSourcePublisher(options: Options) {
   };
   // The real isolated workflow envelope is 23 s; maintain that runway,
   // rather than spending a lease revision at an arbitrary fixed cadence.
-  const nextRenewalDelay = () => financialTiming ? Math.max(250, Math.floor(remainingGrant() - ISOLATED_FINANCIAL_RUNWAY_MS)) :
+  const renewalMs = financialTiming ? ISOLATED_FINANCIAL_RENEWAL_MS : ORDERED_TIMING.ordinaryRenewalMs;
+  const nextRenewalDelay = () => financialTiming ? isolatedFinancialRenewalDelay(remainingGrant()) :
     continuous ? Math.max(250, Math.floor(remainingGrant() - 23_000 - CLOCK_TOLERANCE_MS)) : 4_000;
   const beginRenewal = (): void => {
     const request = renew;
@@ -310,7 +312,7 @@ export async function openOrderedSourcePublisher(options: Options) {
     const now = performance.now();
     const conservativeNow = Math.max(firstClock!.now + now - firstClock!.started,
       lastClock!.now + now - lastClock!.started) + CLOCK_TOLERANCE_MS;
-    const deadline = now + Math.min(10_000, grantExpiry - conservativeNow);
+    const deadline = now + Math.min(renewalMs, grantExpiry - conservativeNow);
     const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - now));
     renewal = (async () => {
       await verify();
@@ -366,7 +368,9 @@ export async function openOrderedSourcePublisher(options: Options) {
     startRenewal(request: ProducerRenewal) {
       if (renew || sourceVersion === 1 || stopped || draining || !withinGrant()) throw new Error("Producer cannot renew");
       renew = request;
-      schedule(0);
+      // Do not consume a finite revision immediately when the initial grant
+      // already has sufficient runway. The normal route is unchanged.
+      schedule(financialTiming ? nextRenewalDelay() : 0);
     },
     /** The same lane gates appends, renewal and reclamation. At most one
      * input may wait in the existing append path; overflow is a source gap. */
@@ -375,13 +379,14 @@ export async function openOrderedSourcePublisher(options: Options) {
         return "deferred";
       // Reserve the next existing 10 s renewal watchdog, without extending
       // the current grant. Renew first if the remaining interval is too short.
-      if (remainingGrant() <= 20_000 + CLOCK_TOLERANCE_MS) {
+      if (remainingGrant() <= Math.max(10_000 + renewalMs + CLOCK_TOLERANCE_MS,
+          financialTiming ? ISOLATED_FINANCIAL_RUNWAY_MS : 0)) {
         schedule(0);
         return "deferred";
       }
       clearTimeout(wake);
       renewalDue = false;
-      const deadline = performance.now() + Math.min(10_000, remainingGrant() - 10_000 - CLOCK_TOLERANCE_MS);
+      const deadline = performance.now() + Math.min(10_000, remainingGrant() - renewalMs - CLOCK_TOLERANCE_MS);
       const combined = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
       const timeout = setTimeout(() => pause("uncertain"), Math.max(0, deadline - performance.now()));
       let result: "reclaimed" | "deferred" | "uncertain" = "uncertain";

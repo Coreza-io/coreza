@@ -12,8 +12,43 @@ const ORDERED_LEASE_MS = 30_000;
 const ISOLATED_FINANCIAL_TIMING = "isolated_financial_v1";
 const ISOLATED_FINANCIAL_LEASE_MS = 120_000;
 const ISOLATED_FINANCIAL_MAX_AGE_MS = 120_000;
-// 70 s event + 16 s ACK + 10 s renewal (including adoption) + clock margin.
-const ISOLATED_FINANCIAL_RUNWAY_MS = 97_000;
+// The publisher and authority must derive the same branch and runway budgets.
+// Keep the ordinary command, queue, sample, and workflow limits unchanged.
+const ORDERED_TIMING = Object.freeze({
+  commandMs: 3_000, clockToleranceMs: 250, queueMs: 1_000, sampleMs: 1_000,
+  workflowMs: 4_000, outcomeFollowupMs: 15_000, ordinaryRenewalMs: 10_000,
+});
+const admissionWorkMs = ORDERED_TIMING.sampleMs + 3 * ORDERED_TIMING.commandMs;
+const mutationMs = ORDERED_TIMING.queueMs + admissionWorkMs;
+const consumeMs = ORDERED_TIMING.queueMs + 2 * ORDERED_TIMING.commandMs;
+const completionMs = 2 * ORDERED_TIMING.queueMs + 8 * ORDERED_TIMING.commandMs;
+const afterPrepareMs = Math.max(mutationMs + consumeMs, mutationMs);
+const beforePrepareMs = mutationMs + afterPrepareMs;
+const afterAdmissionMs = ORDERED_TIMING.workflowMs + beforePrepareMs + completionMs;
+const FINANCIAL_OUTCOME_TIMING = Object.freeze({
+  admissionMs: mutationMs, prepareMs: mutationMs, authorizeMs: mutationMs,
+  consumeMs, closureMs: mutationMs, completionMs, afterAdmissionMs,
+  beforePrepareMs, afterPrepareMs, totalMs: mutationMs + afterAdmissionMs,
+});
+const OUTCOME_ACK_BUDGET_MS = ORDERED_TIMING.queueMs + ORDERED_TIMING.outcomeFollowupMs;
+const ORDERED_ADOPTION_MS = ORDERED_TIMING.commandMs + ORDERED_TIMING.clockToleranceMs;
+// Isolated candidate only: one publisher verification command allowance, two
+// authority-opening command allowances, the existing full writer queue/work,
+// and publisher adoption. Recovery/reaffirmation share this same hard cutoff;
+// they do not each receive a new budget. Requires runtime qualification.
+const ISOLATED_FINANCIAL_RENEWAL_MS = 3 * ORDERED_TIMING.commandMs +
+  ORDERED_TIMING.queueMs + admissionWorkMs + ORDERED_ADOPTION_MS;
+// Allow the existing 250 ms retry and bounded scheduling/clock headroom.
+// This is a configured margin, not a measured event-loop latency guarantee.
+const ISOLATED_FINANCIAL_SCHEDULING_MS = 2_000;
+const ISOLATED_FINANCIAL_RUNWAY_MS = FINANCIAL_OUTCOME_TIMING.totalMs + OUTCOME_ACK_BUDGET_MS +
+  ISOLATED_FINANCIAL_RENEWAL_MS + ISOLATED_FINANCIAL_SCHEDULING_MS + ORDERED_TIMING.clockToleranceMs;
+function isolatedFinancialHasRunway(remainingMs) {
+  return Number.isFinite(remainingMs) && remainingMs > ISOLATED_FINANCIAL_RUNWAY_MS;
+}
+function isolatedFinancialRenewalDelay(remainingMs) {
+  return isolatedFinancialHasRunway(remainingMs) ? Math.floor(remainingMs - ISOLATED_FINANCIAL_RUNWAY_MS) : 0;
+}
 function orderedLeaseCeiling(timingProfile, maxAgeMs) {
   if (timingProfile === undefined) return ORDERED_LEASE_MS;
   return timingProfile === ISOLATED_FINANCIAL_TIMING && maxAgeMs === ISOLATED_FINANCIAL_MAX_AGE_MS
@@ -305,5 +340,7 @@ return string.format('%.0f', now)
 `;
 
 module.exports = { MAX_ROWS, MAX_RENEWALS, MAX_BYTES, MAX_CONSUMERS, CONTROL_BYTES, RETENTION_BYTES, MAX_CONTINUOUS_COUNT, FIELD, orderedSourceKeys, orderedRetentionKey, decodeRetentionProjection, orderedProvenanceDigest,
-  ORDERED_LEASE_MS, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RUNWAY_MS, orderedLeaseCeiling,
+  ORDERED_LEASE_MS, ORDERED_TIMING, FINANCIAL_OUTCOME_TIMING, OUTCOME_ACK_BUDGET_MS, ORDERED_ADOPTION_MS,
+  ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
+  ISOLATED_FINANCIAL_SCHEDULING_MS, ISOLATED_FINANCIAL_RUNWAY_MS, isolatedFinancialHasRunway, isolatedFinancialRenewalDelay, orderedLeaseCeiling,
   controlProof, retentionProof, coverageProof, publisherTimeScript, appendScript, confirmAppendScript };

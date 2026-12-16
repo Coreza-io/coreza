@@ -1,4 +1,4 @@
-import { controlProof, coverageProof, MAX_ROWS, ORDERED_LEASE_MS } from "../../../market-stream-service/ordered-source.cjs";
+import { controlProof, coverageProof, MAX_ROWS, ORDERED_LEASE_MS, ORDERED_TIMING } from "../../../market-stream-service/ordered-source.cjs";
 import {
   ADMISSION_FIELD, claimIndex, MAX_ADMISSION_BYTES, MAX_CLAIM_BYTES, MAX_CLAIM_REF_BYTES, MIN_CLAIM_REF_BYTES,
 } from "./admissionClaim";
@@ -14,12 +14,12 @@ export { EMPTY_OUTCOME_LEDGER, EMPTY_OUTCOME_STATE, OUTCOME_CHECKPOINT_LIMIT, OU
 export const ROOT_LIMIT = 3 * 1024 * 1024;
 export const RECOVERY_RESERVE = 64 * 1024;
 export const LEASE_MS = ORDERED_LEASE_MS;
-export const RENEW_MS = 10_000;
-export const CLOCK_TOLERANCE_MS = 250;
+export const RENEW_MS = ORDERED_TIMING.ordinaryRenewalMs;
+export const CLOCK_TOLERANCE_MS = ORDERED_TIMING.clockToleranceMs;
 export const FSYNC_MS = 1_500;
-export const COMMAND_MS = 3_000;
-export const OWNERSHIP_QUEUE_MS = 1_000;
-export const OWNERSHIP_SAMPLE_MS = 1_000;
+export const COMMAND_MS = ORDERED_TIMING.commandMs;
+export const OWNERSHIP_QUEUE_MS = ORDERED_TIMING.queueMs;
+export const OWNERSHIP_SAMPLE_MS = ORDERED_TIMING.sampleMs;
 // EVAL, WAITAOF and post-read share one admission deadline. Consumption has two
 // reads. Target verification and ACL checks also spend the corresponding deadline.
 export const ADMISSION_WORK_MS = OWNERSHIP_SAMPLE_MS + 3 * COMMAND_MS;
@@ -28,30 +28,8 @@ export const CONSUMPTION_MARGIN_MS = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS + 
 export const ADMISSION_LEASE_BUDGET_MS = ADMISSION_WORK_MS + CONSUMPTION_MARGIN_MS;
 export const ADMISSION_RENEW_MS = Math.max(RENEW_MS, ADMISSION_LEASE_BUDGET_MS);
 
-export const OUTCOME_WORKFLOW_MS = 4_000;
-const financialAdmissionMs = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS;
-const financialMutationMs = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS;
-const financialConsumeMs = OWNERSHIP_QUEUE_MS + CONSUMPTION_WORK_MS;
-// Retain the conservative completion allowance for validation, mutation,
-// same-socket durability, exact readback and the independent witness.
-const financialCompletionMs = 2 * OWNERSHIP_QUEUE_MS + 8 * COMMAND_MS;
-const financialAfterPrepareMs = Math.max(financialMutationMs + financialConsumeMs, financialMutationMs);
-const financialBeforePrepareMs = financialMutationMs + financialAfterPrepareMs;
-const financialAfterAdmissionMs = OUTCOME_WORKFLOW_MS + financialBeforePrepareMs + financialCompletionMs;
-
-/** Current bounded source contract. It does not qualify a longer ownership profile. */
-export const FINANCIAL_OUTCOME_TIMING = Object.freeze({
-  admissionMs: financialAdmissionMs,
-  prepareMs: financialMutationMs,
-  authorizeMs: financialMutationMs,
-  consumeMs: financialConsumeMs,
-  closureMs: financialMutationMs,
-  completionMs: financialCompletionMs,
-  afterAdmissionMs: financialAfterAdmissionMs,
-  beforePrepareMs: financialBeforePrepareMs,
-  afterPrepareMs: financialAfterPrepareMs,
-  totalMs: financialAdmissionMs + financialAfterAdmissionMs,
-});
+export const OUTCOME_WORKFLOW_MS = ORDERED_TIMING.workflowMs;
+export { FINANCIAL_OUTCOME_TIMING } from "../../../market-stream-service/ordered-source.cjs";
 
 const fields = ["schema", "bootstrap", "state", "reaffirm", "clockMs", "usedBytes"] as const;
 const bootstrapLimit = inlineRecordByteLimit(MAX_CHECKPOINT_BYTES);
@@ -578,7 +556,7 @@ if op ~= 'admit' and op ~= 'orphan' and (not owner or not nextState.owner or nex
     (op ~= 'compact' and #records ~= #nextRecords) or (op ~= 'commit' and op ~= 'commitClosed' and nextState.checkpoint ~= state.checkpoint)) then return false end
 if op == 'admit' then
   local ceiling = sourceLeaseCeiling(source)
-  local entryMs = tonumber(string.match(entry, '^(%d+)-'))
+  local entryMs = tonumber(string.match(entry, '^(%d+)%-'))
   if ceiling == 0 or not entryMs or
       (source.timingProfile ~= nil and type(next.financialNode) ~= 'string') or
       not nextState.owner or type(nextState.owner.expiresAtMs) ~= 'number' or

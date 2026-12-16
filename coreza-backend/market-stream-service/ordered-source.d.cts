@@ -17,7 +17,21 @@ export const ORDERED_LEASE_MS: 30000;
 export const ISOLATED_FINANCIAL_TIMING: "isolated_financial_v1";
 export const ISOLATED_FINANCIAL_LEASE_MS: 120000;
 export const ISOLATED_FINANCIAL_MAX_AGE_MS: 120000;
-export const ISOLATED_FINANCIAL_RUNWAY_MS: 97000;
+export const ORDERED_TIMING: Readonly<{
+  commandMs: number; clockToleranceMs: number; queueMs: number; sampleMs: number;
+  workflowMs: number; outcomeFollowupMs: number; ordinaryRenewalMs: number;
+}>;
+export const FINANCIAL_OUTCOME_TIMING: Readonly<{
+  admissionMs: number; prepareMs: number; authorizeMs: number; consumeMs: number; closureMs: number;
+  completionMs: number; afterAdmissionMs: number; beforePrepareMs: number; afterPrepareMs: number; totalMs: number;
+}>;
+export const OUTCOME_ACK_BUDGET_MS: number;
+export const ORDERED_ADOPTION_MS: number;
+export const ISOLATED_FINANCIAL_RENEWAL_MS: number;
+export const ISOLATED_FINANCIAL_SCHEDULING_MS: number;
+export const ISOLATED_FINANCIAL_RUNWAY_MS: number;
+export function isolatedFinancialHasRunway(remainingMs: number): boolean;
+export function isolatedFinancialRenewalDelay(remainingMs: number): number;
 export function orderedLeaseCeiling(timingProfile: unknown, maxAgeMs: unknown): number;
 export function orderedSourceKeys(root: string, generation: string): { control: string; stream: string };
 export function orderedProvenanceDigest(provenance: Readonly<{

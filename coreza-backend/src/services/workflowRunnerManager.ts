@@ -6,7 +6,7 @@ import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { RunSyncService, type ProtectedLifecycleOptions } from "../workers/RunSyncService";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
-import type { ProducerRenewal, ProducerMaintenance, PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
+import { ORDERED_ADOPTION_MS, type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import { parseRedisEntryId } from "../live/eventIdentity";
 import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, OutcomeDrainBoundary } from "../live/redis/redisOwnershipAuthority";
@@ -66,7 +66,7 @@ export class WorkflowRunnerManager {
       throw new Error("Continuous publisher maintenance required");
     publisher.startRenewal((opening, current, publisherSignal, deadline, adopt) => reader.withOutcomeMaintenance(source, async () => {
       // Leave the existing command timeout and clock tolerance for publisher adoption.
-      const cutoff = deadline - 3_250;
+      const cutoff = deadline - ORDERED_ADOPTION_MS;
       if (performance.now() >= cutoff) return null;
       const timerController = new AbortController();
       const signal = AbortSignal.any([publisherSignal, timerController.signal, ...(options.signal ? [options.signal] : [])]);
@@ -155,7 +155,7 @@ export class WorkflowRunnerManager {
     const binding = copySourceBinding(source);
     return publisher.requestMaintenance((opening, current, publisherSignal, deadline, adopt) =>
       reader.withOutcomeMaintenance(binding, async () => {
-        const cutoff = deadline - 3_250;
+        const cutoff = deadline - ORDERED_ADOPTION_MS;
         if (performance.now() >= cutoff) return null;
         const timerController = new AbortController();
         const signals = [passSignal, publisherSignal, timerController.signal, controlOptions.signal, retention.signal]

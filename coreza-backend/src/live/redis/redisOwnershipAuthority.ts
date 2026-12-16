@@ -1,5 +1,5 @@
 import { decimal } from "../../portfolio/decimal";
-import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
+import { CONTROL_BYTES, MAX_RENEWALS, MAX_CONTINUOUS_COUNT, decodeRetentionProjection, orderedProvenanceDigest, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_RENEWAL_MS, ISOLATED_FINANCIAL_SCHEDULING_MS, isolatedFinancialHasRunway, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS, orderedLeaseCeiling, type PublisherIdentity, type PublisherTarget, type SourceControl } from "../../../market-stream-service/ordered-source.cjs";
 import { createHash, randomUUID } from "node:crypto";
 import Redis from "ioredis";
 import { sep } from "node:path";
@@ -109,8 +109,7 @@ const INITIAL_FENCE = "1" as Fence;
 const OUTCOME_REDUCER_MS = 1_000;
 const OUTCOME_COMPLETION_MS = 8_000;
 const OUTCOME_JOB_MS = OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS + OUTCOME_REDUCER_MS + OUTCOME_COMPLETION_MS;
-const OUTCOME_FOLLOWUP_MS = 15_000;
-const OUTCOME_ACK_BUDGET_MS = OWNERSHIP_QUEUE_MS + OUTCOME_FOLLOWUP_MS;
+const OUTCOME_FOLLOWUP_MS = ORDERED_TIMING.outcomeFollowupMs;
 
 function outcomeLeaseCeiling(scope: RegisteredScope): number {
   return orderedScope(scope) ? orderedLeaseCeiling(scope.admission.timingProfile, scope.admission.maxAgeMs) : LEASE_MS;
@@ -2933,7 +2932,9 @@ class RedisOwnershipAuthority {
     const leaseCeiling = outcomeLeaseCeiling(scope);
     const isolatedFinancial = scope.admission.timingProfile === ISOLATED_FINANCIAL_TIMING;
     if (isolatedFinancial && (!slot || !this.financial ||
-        timing.totalMs + OUTCOME_ACK_BUDGET_MS + RENEW_MS + CLOCK_TOLERANCE_MS >= ISOLATED_FINANCIAL_RUNWAY_MS)) return rejected();
+        ISOLATED_FINANCIAL_RUNWAY_MS !== timing.totalMs + OUTCOME_ACK_BUDGET_MS + ISOLATED_FINANCIAL_RENEWAL_MS +
+          ISOLATED_FINANCIAL_SCHEDULING_MS + CLOCK_TOLERANCE_MS ||
+        ISOLATED_FINANCIAL_RUNWAY_MS >= leaseCeiling)) return rejected();
     if (slot && timing.afterAdmissionMs >= Math.min(leaseCeiling, scope.admission.maxAgeMs)) return rejected();
     const reducerMs = workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS;
     const outerDeadline = started + outcomeExecutionBudget(workflow);
@@ -2974,9 +2975,11 @@ class RedisOwnershipAuthority {
       const remaining = expiry - authorityNow;
       // Renewal cannot overlap an executing outcome or an unacknowledged row.
       // Preserve producer runway independently of the original event-age bound.
+      // The same boundary that makes renewal due also closes ordinary financial
+      // admission. An already admitted event retains its original deadline.
+      // A frozen drain needs no subsequent renewal; its ACK is reserved separately.
       if (isolatedFinancial && stopDeadline === Infinity &&
-          control.record.expiresAtMs - authorityNow <= Math.max(0, outerDeadline - sampledAt) +
-            OUTCOME_ACK_BUDGET_MS + RENEW_MS + CLOCK_TOLERANCE_MS) return rejected();
+          !isolatedFinancialHasRunway(control.record.expiresAtMs - authorityNow)) return rejected();
       const executionDeadline = slot ? Math.min(outerDeadline, sampledAt + remaining) : outerDeadline;
       // The current writer job already has an admission deadline. Reserve its
       // remaining time plus the longest reachable suffix from admission.

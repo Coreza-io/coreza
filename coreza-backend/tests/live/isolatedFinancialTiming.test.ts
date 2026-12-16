@@ -1,9 +1,11 @@
 import {
   ORDERED_LEASE_MS, ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS,
-  ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RUNWAY_MS, orderedLeaseCeiling,
+  ISOLATED_FINANCIAL_MAX_AGE_MS, ISOLATED_FINANCIAL_RUNWAY_MS, ISOLATED_FINANCIAL_RENEWAL_MS,
+  ISOLATED_FINANCIAL_SCHEDULING_MS, ORDERED_ADOPTION_MS, ORDERED_TIMING, OUTCOME_ACK_BUDGET_MS,
+  FINANCIAL_OUTCOME_TIMING as PUBLISHER_TIMING, isolatedFinancialHasRunway, isolatedFinancialRenewalDelay, orderedLeaseCeiling,
 } from "../../market-stream-service/ordered-source.cjs";
 import {
-  LEASE_MS, RENEW_MS, CLOCK_TOLERANCE_MS, OWNERSHIP_QUEUE_MS, FINANCIAL_OUTCOME_TIMING,
+  LEASE_MS, RENEW_MS, CLOCK_TOLERANCE_MS, OWNERSHIP_QUEUE_MS, ADMISSION_WORK_MS, FINANCIAL_OUTCOME_TIMING,
 } from "../../src/live/redis/ownershipTransitions";
 
 describe("isolated financial timing contract", () => {
@@ -28,8 +30,25 @@ describe("isolated financial timing contract", () => {
     expect(timing.afterAdmissionMs).toBe(59_000);
     expect(timing.totalMs).toBe(70_000);
     expect(timing.afterAdmissionMs).toBeGreaterThan(LEASE_MS);
-    expect(timing.totalMs + OWNERSHIP_QUEUE_MS + 15_000 + RENEW_MS + CLOCK_TOLERANCE_MS)
-      .toBeLessThan(ISOLATED_FINANCIAL_RUNWAY_MS);
+    expect(timing).toBe(PUBLISHER_TIMING);
+    expect(OUTCOME_ACK_BUDGET_MS).toBe(16_000);
+    expect(RENEW_MS).toBe(10_000);
+    expect(ISOLATED_FINANCIAL_RENEWAL_MS - ORDERED_ADOPTION_MS)
+      .toBeGreaterThanOrEqual(3 * ORDERED_TIMING.commandMs + OWNERSHIP_QUEUE_MS + ADMISSION_WORK_MS);
+    expect(ISOLATED_FINANCIAL_RUNWAY_MS).toBe(timing.totalMs + OUTCOME_ACK_BUDGET_MS +
+      ISOLATED_FINANCIAL_RENEWAL_MS + ISOLATED_FINANCIAL_SCHEDULING_MS + CLOCK_TOLERANCE_MS);
     expect(ISOLATED_FINANCIAL_RUNWAY_MS).toBeLessThan(ISOLATED_FINANCIAL_LEASE_MS);
+  });
+  test("admission and renewal use the same strict boundary", () => {
+    const runway = ISOLATED_FINANCIAL_RUNWAY_MS;
+    expect(isolatedFinancialHasRunway(runway + 1)).toBe(true);
+    expect(isolatedFinancialRenewalDelay(runway + 1)).toBe(1);
+    for (const remaining of [runway, runway - 1, 0, -1, Infinity, NaN]) {
+      expect(isolatedFinancialHasRunway(remaining)).toBe(false);
+      expect(isolatedFinancialRenewalDelay(remaining)).toBe(0);
+    }
+    expect(isolatedFinancialRenewalDelay(120_000)).toBe(120_000 - runway);
+    const remainingAfterFullEventAndAck = runway - PUBLISHER_TIMING.totalMs - OUTCOME_ACK_BUDGET_MS;
+    expect(remainingAfterFullEventAndAck).toBeGreaterThan(ISOLATED_FINANCIAL_RENEWAL_MS);
   });
 });

@@ -30,6 +30,7 @@ type NodeResults = NonNullable<WorkflowExecutionResult["nodeResults"]>;
 export interface WorkflowRunOptions {
   executionId: string;
   reportingExecutionId?: string;
+  protectedOutcome?: true;
   workflowId: string;
   userId: string;
   mode?: "best-effort" | "fail-fast";
@@ -167,6 +168,7 @@ export class WorkflowRun {
     const runtimeOptions = {
       executionId: this.options.executionId,
       reportingExecutionId: this.options.reportingExecutionId,
+      protectedOutcome: this.options.protectedOutcome,
       workflowId: this.options.workflowId,
       userId: this.options.userId,
       mode: this.options.mode ?? "best-effort",

@@ -8,10 +8,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ISOLATED_FINANCIAL_TIMING, ISOLATED_FINANCIAL_LEASE_MS, ISOLATED_FINANCIAL_RUNWAY_MS,
   OUTCOME_ACK_BUDGET_MS } from "../../../market-stream-service/ordered-source.cjs";
 import type { openOrderedSourcePublisher } from "../../../market-stream-service/src/live/orderedSourcePublisher";
-import type { DeliveryRecord, SourceBinding } from "../../../src/live/eventLedger";
+import type { DeliveryRecord, EventClaim, SourceBinding } from "../../../src/live/eventLedger";
 import { sameSourceBinding } from "../../../src/live/protectedDelivery";
 import { openIsolatedRedisOwnershipAuthority, type IsolatedOwnershipOptions,
   type IsolatedRedisOwnershipAuthority } from "../../../src/live/redis/redisOwnershipAuthority";
+import type { ProtectedPortfolioView } from "../../../src/simulation/PortfolioManager";
 import { WorkflowRunnerManager } from "../../../src/services/workflowRunnerManager";
 
 type Publisher = Awaited<ReturnType<typeof openOrderedSourcePublisher>>;
@@ -122,4 +123,22 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
     publisher.close();
     await reader.closeAndDrain();
   }
+}
+
+/** Invoke read-only Portfolio operations in an already admitted isolated event.
+ * The fixture owner supplies a separately approved financial inspection session
+ * and the original claim boundary. This performs no workflow or broker dispatch.
+ */
+export async function exerciseIsolatedProtectedPortfolioReads(
+  inspection: IsolatedRedisOwnershipAuthority,
+  claim: EventClaim,
+  expected: Pick<ProtectedPortfolioView, "authorityAnchor" | "revision" | "digest">,
+  boundary: Readonly<{ deadline: number; signal: AbortSignal; live: () => boolean }>,
+  operations: readonly string[],
+) {
+  const { bindProtectedPortfolioRead } = await import("../../../src/live/protectedPortfolioRead");
+  const { PortfolioExecutor } = await import("../../../src/nodes/executors/PortfolioExecutor");
+  const view = await inspection.readProtectedPortfolio(claim.delivery.source);
+  const reader = bindProtectedPortfolioRead(view, expected, claim, boundary);
+  return reader ? operations.map(operation => PortfolioExecutor.executeProtectedRead(reader, claim, operation)) : null;
 }

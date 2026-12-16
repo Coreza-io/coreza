@@ -803,11 +803,14 @@ class DurableOwnershipWriter {
       change?.actionId ?? "", change?.accountKey ?? ""];
     if (proof?.kind === "outcome") {
       const [activation, stream, control, projection] = proof.keys;
+      // The phase deadline stops the current write. Only the wider effect deadline
+      // must leave the full work and permit-consumption allowance available.
+      const cutoff = Math.min(outcomeWriteCutoff(sample, deadline), outcomeWriteCutoff(sample, proof.deadline) - margin);
       return { keys: [activation, stream, control, FINANCIAL_ROOT, ...(projection ? [projection] : [])],
         script: outcomeFinancialOrderScript, sample,
         args: [...prefix, ...proof.prior.fields, proof.control, proof.group, proof.consumer, proof.entry,
           proof.raw, proof.raw.toString("base64"), proof.ownerId, proof.fence, proof.revision, proof.eventId, proof.graph,
-          ...financialFields, proof.projection, outcomeWriteCutoff(sample, Math.min(deadline, proof.deadline)), ...candidate, margin, ...proof.disposed, root.schema] };
+          ...financialFields, proof.projection, cutoff, ...candidate, margin, ...proof.disposed, root.schema] };
     }
     return { keys: proof ? [proof.root, proof.stream, proof.ordered.control, FINANCIAL_ROOT] : [FINANCIAL_ROOT],
       script: financialOrderScript, sample,

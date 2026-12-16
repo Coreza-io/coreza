@@ -7,8 +7,8 @@ import type {
   PhysicalBrokerAccount, RecoveryDurabilityTarget, RedisEntryId, Sha256Digest, SourceBinding,
 } from "../eventLedger";
 import {
-  deriveOrderAction, isOrderAlias, isOrderDigest, MAX_ORDER_REQUEST_BYTES, orderAccountKey, orderAmount,
-  orderDigest, readOrderAccount, readOrderSlot, resolveOrderRequest, type OrderSlot, type ResolvedOrder,
+  deriveOrderAction, deriveOrderAttemptId, isOrderAlias, isOrderDigest, MAX_ORDER_REQUEST_BYTES, orderAccountKey, orderAmount,
+  readOrderAccount, readOrderSlot, resolveOrderRequest, type OrderSlot, type ResolvedOrder,
 } from "../orderIdentity";
 import { sameSourceBinding } from "../protectedDelivery";
 import { incrementOwnershipCounter } from "./activationState";
@@ -285,9 +285,7 @@ export function fitsReservation(state: FinancialState, allocation: RegisteredAll
   });
 }
 
-export function attemptId(actionId: ActionId): string {
-  return orderDigest("coreza.live.order.attempt.v1/" + actionId);
-}
+export { deriveOrderAttemptId as attemptId };
 
 export function isFinancialCounter(value: unknown): value is string {
   return typeof value === "string" && value.length <= 32 && /^[1-9]/.test(value) && !/[^0-9]/.test(value);
@@ -321,7 +319,7 @@ function readOrder(value: unknown, key: string, allocation: RegisteredAllocation
   if (value.attempt !== null) {
     const item = value.attempt;
     requireFinancial(hasExactFields(item, ["attemptId", "owner", "actionId", "fingerprint", "revision", "authorizedAtMs"]) &&
-      item.attemptId === attemptId(action.actionId) && item.actionId === action.actionId && item.fingerprint === rebuilt.fingerprint &&
+      item.attemptId === deriveOrderAttemptId(action.actionId) && item.actionId === action.actionId && item.fingerprint === rebuilt.fingerprint &&
       isFinancialCounter(item.revision) && authorityTime(item.authorizedAtMs, maxTime, preparedAtMs) &&
       hasExactFields(item.owner, ["source", "ownerId", "fence"]) && isCanonicalUuid(item.owner.ownerId) &&
       isFinancialCounter(item.owner.fence) && isDeepStrictEqual(item.owner.source, source));

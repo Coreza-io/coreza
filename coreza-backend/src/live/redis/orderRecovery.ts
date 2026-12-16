@@ -196,11 +196,13 @@ function terminalEconomics(terms: RecoveryTerms, prior: RecoveredOrder, terminal
 }
 
 function settleAllocation(terms: RecoveryTerms, prior: RecoveredOrder, fill: FillObservation,
-  fillHead: Sha256Digest): AllocationSettlement | undefined {
+  fillId: Sha256Digest, fillHead: Sha256Digest): AllocationSettlement | undefined {
   if (!terms.settlement) return undefined;
   const priorFill = prior.fills.at(-1);
-  // Changing the order of cost-basis applications requires an independently approved disposition.
-  demand(!priorFill || (priorFill.fill.executedAtMs < fill.executedAtMs && prior.allocation?.fillHead === priorFill.obligation));
+  // Preserve the applied cost-basis order, including executions in the same millisecond.
+  demand(!priorFill || (prior.allocation?.fillHead === priorFill.obligation &&
+    (priorFill.fill.executedAtMs < fill.executedAtMs ||
+      (priorFill.fill.executedAtMs === fill.executedAtMs && priorFill.id < fillId))));
   const before = prior.allocation;
   const position = before ? before.position : terms.settlement.opening;
   demand(position || before || terms.ownedBase === "0");
@@ -252,7 +254,7 @@ function settle(terms: RecoveryTerms, prior: RecoveredOrder, observation: Observ
     const obligation = orderDigest(encodeRecord([order.intent.action.actionId, predecessor, id, fingerprint, observation.executedAtMs]));
     let allocation: AllocationSettlement | undefined;
     try {
-      allocation = settleAllocation(terms, prior, observation, obligation);
+      allocation = settleAllocation(terms, prior, observation, id, obligation);
     } catch {
       return block("unsupported_economics");
     }

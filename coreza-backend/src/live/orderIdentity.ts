@@ -96,6 +96,10 @@ export function deriveOrderAction(eventId: EventId, value: unknown): ActionIdent
   return { version: 1, actionId, eventId, ...slot };
 }
 
+export function deriveOrderAttemptId(actionId: ActionId): string {
+  return orderDigest("coreza.live.order.attempt.v1/" + actionId);
+}
+
 export function orderAmount(input: unknown, allowZero = false): string {
   if (typeof input !== "string" || input.length > 72 || /[^0-9.eE+-]/.test(input)) throw new TypeError("Expected exact order amount");
   const amount = decimal(input);

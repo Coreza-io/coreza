@@ -4,7 +4,7 @@ import { isNodeResult } from "../../contracts/nodeResult";
 import { isPersistentVariableEdit } from "../../variables/contract";
 import { compareRedisEntryIds, deriveEventIdentity, hasExactFields, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
 import type { ActivationRevision, Checkpoint, DeliveryRecord, EventClaim, EventOutcome, Fence, RedisEntryId, Sha256Digest, SourceBinding } from "../eventLedger";
-import { deriveOrderAction, isOrderAlias, type FinancialOutcomeEffect } from "../orderIdentity";
+import { deriveOrderAction, deriveOrderAttemptId, isOrderAlias, type FinancialOutcomeEffect } from "../orderIdentity";
 import { protectedHistorySourceDigest } from "../protectedDelivery";
 import { isJsonObject, readProtectedEnvelope, readProtectedJson } from "../protectedJson";
 import { STATEFUL_OUTCOME_VERSION, readProtectedStateSections, validProtectedSuccessor, type ProtectedStateSection } from "../protectedOutcomeState";
@@ -316,7 +316,8 @@ function readFinancialEffect(claim: EventClaim, nodeId: string, effect: unknown,
       effect.nodeId !== nodeId || !digest(effect.actionId) || !digest(effect.fingerprint) ||
       !digest(effect.attemptId) || !digest(effect.attemptWitness) || !counter(effect.financialRevision) || !digest(effect.financialRootDigest)) return null;
   const action = deriveOrderAction(claim.identity.eventId, { nodeId, invocationPath: [], effectSlot: 0 });
-  if (String(action.actionId) !== String(effect.actionId) || !result || typeof result !== "object" ||
+  if (String(action.actionId) !== String(effect.actionId) || effect.attemptId !== deriveOrderAttemptId(action.actionId) ||
+      !result || typeof result !== "object" ||
       !("success" in result) || result.success !== true || !("executionOrder" in result) ||
       !Array.isArray(result.executionOrder) || result.executionOrder.filter(id => id === nodeId).length !== 1 ||
       !("nodeResults" in result)) return null;

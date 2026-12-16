@@ -141,7 +141,7 @@ type FinancialSession = Readonly<{ approval: FinancialApproval; root: FinancialR
 type FinancialReceipt = Readonly<{ financialRevision: string; rootDigest: Sha256Digest }>;
 type FinancialInventory = FinancialReceipt & Readonly<{
   generation: string;
-  orders: readonly OrderEvidence[];
+  orders: readonly Readonly<{ order: OrderEvidence; observed: readonly Sha256Digest[] }>[];
 }>;
 type FinancialResult = Failure | Readonly<{
   kind: "prepared" | "existing" | "reconcile";
@@ -164,6 +164,15 @@ type LocalRecovery = Readonly<{ grant: RecoveryGrant }>;
 type ReconciliationResult = Failure | Readonly<{ kind: "ineligible"; reason: "evidence" | "capacity" | "projection" }> |
   Readonly<{ kind: "waiting"; reason: "execution_evidence"; order: OrderEvidence }> |
   (FinancialReceipt & Readonly<{ kind: "granted" | "reconciled" | "observed"; fence: number; order: OrderEvidence }>);
+
+function outcomeAttemptEvidence(claim: EventClaim,
+  attempt: Pick<DispatchPermit["attempt"], "actionId" | "fingerprint" | "attemptId">, receipt: FinancialReceipt) {
+  // The financial digest commits the exact attempt bytes. Bind the outcome fields
+  // separately so a read-only recovery or reporting session can verify them.
+  return encodeRecord(["coreza.live.financial-outcome-attempt.v1", claim.identity.eventId, claim.delivery.entryId,
+    claim.input.digest, claim.admittedBy, attempt.actionId, attempt.fingerprint, attempt.attemptId,
+    receipt.financialRevision, receipt.rootDigest]);
+}
 
 function financialReceipt(root: FinancialSnapshot): FinancialReceipt {
   if (!root.fields) throw new OwnershipUncertain("snapshot");
@@ -825,13 +834,16 @@ class RedisOwnershipAuthority {
       const slot = enrollment && financialAllocation(enrollment, scope)?.slots[0];
       if (ledger.records.some(record => record.financialNode !== slot?.nodeId)) throw new OwnershipUncertain("snapshot");
       if (slot) {
-        for (const record of ledger.records) {
-          if (record.status === "executing") continue;
-          const effect = record.completion?.effect;
-          const registration = this.journal.financialJournalScope;
-          if (!effect || !registration) throw new OwnershipUncertain("journal");
+        const registration = this.journal.financialJournalScope;
+        if (!registration) throw new OwnershipUncertain("journal");
+        for (const [index, delivery] of ledger.deliveries.entries()) {
+          if (delivery.kind !== "committed") continue;
+          const effect = ledger.records[index].completion?.effect;
+          if (!effect) throw new OwnershipUncertain("journal");
+          const digest = sha256(outcomeAttemptEvidence(delivery.claim, effect,
+            { financialRevision: effect.financialRevision, rootDigest: effect.financialRootDigest }));
           const witness = await this.journal.status(registration, `financial_attempt_${effect.actionId}`);
-          if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== effect.attemptWitness)
+          if (effect.attemptWitness !== digest || witness.kind !== "known" || witness.attempt.bootstrapSha256 !== digest)
             throw new OwnershipUncertain("journal");
         }
       }
@@ -1470,11 +1482,15 @@ class RedisOwnershipAuthority {
     return this.writer.run<FinancialInventory | null>(async () => {
       await this.writer.verify();
       const { state, receipt } = await this.readFinancialState();
-      if (receipt.rootDigest !== this.financial?.approval.rootDigest || !state.recovery) return null;
-      await this.verifyRecoveryJournal(state.recovery);
-      const orders = Object.values(state.actions).flatMap(order => {
-        const evidence = scopedOrderEvidence(state, scope, order);
-        return evidence && !evidence.recovery?.released && !evidence.recovery?.block ? [evidence] : [];
+      const book = state.recovery;
+      if (receipt.rootDigest !== this.financial?.approval.rootDigest || !book) return null;
+      await this.verifyRecoveryJournal(book);
+      const orders = Object.values(state.actions).flatMap(retained => {
+        const order = scopedOrderEvidence(state, scope, retained);
+        if (!order || order.recovery?.released || order.recovery?.block) return [];
+        const observed = book.events.flatMap(event => event.kind === "observe" &&
+          event.actionId === order.intent.action.actionId && event.digest ? [event.digest] : []);
+        return [{ order, observed }];
       });
       return freezeClaim({ ...receipt, generation: enrollment.reconciliationGeneration, orders });
     }, null, null, CONSUMPTION_WORK_MS);
@@ -1679,7 +1695,7 @@ class RedisOwnershipAuthority {
         const registration = this.journal.financialJournalScope;
         if (!registration) throw new OwnershipUncertain("journal");
         const slot = `financial_attempt_${action.actionId}` as const;
-        const evidence = encodeRecord([attempt, changed.receipt]);
+        const evidence = outcomeAttemptEvidence(effect.claim, attempt, changed.receipt);
         const witness = await this.journal.reserve(registration, evidence, slot);
         if (!witness) throw new OwnershipUncertain("journal");
         await this.journal.confirm(registration, witness, slot);
@@ -1711,7 +1727,8 @@ class RedisOwnershipAuthority {
         const registration = this.journal.financialJournalScope;
         if (!registration) throw new OwnershipUncertain("journal");
         const witness = await this.journal.status(registration, `financial_attempt_${order.intent.action.actionId}`);
-        if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== sha256(encodeRecord([order.attempt, issued.receipt])))
+        const evidence = outcomeAttemptEvidence(issued.effect.claim, issued.permit.attempt, issued.receipt);
+        if (witness.kind !== "known" || witness.attempt.bootstrapSha256 !== sha256(evidence))
           throw new OwnershipUncertain("journal");
       }
       const current = await this.writer.checkFinancial(this.financial!.root, verified.root, proof);
@@ -2968,7 +2985,8 @@ class RedisOwnershipAuthority {
       if (consumed.kind !== "synthetic_consumed" || !clientOrderId || !live() || performance.now() >= deadline)
         throw new OwnershipUncertain("revalidation");
       recordEffect({ nodeId, actionId, fingerprint, attemptId: consumed.attemptId,
-        attemptWitness: orderDigest(encodeRecord([authorized.permit.attempt, receipt])), financialRevision: receipt.financialRevision, financialRootDigest: receipt.rootDigest });
+        attemptWitness: orderDigest(outcomeAttemptEvidence(claim, authorized.permit.attempt, receipt)),
+        financialRevision: receipt.financialRevision, financialRootDigest: receipt.rootDigest });
       return { status: "simulated_submission", actionId, clientOrderId, attemptId: consumed.attemptId };
     };
   }

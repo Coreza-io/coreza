@@ -1259,7 +1259,7 @@ end
 
 local final = clock()
 if final < now or final > 9007199254740991 then return false end
-if lease and (final >= math.min(cutoff, lease.expiresAtMs, source.expiresAtMs) - margin or
+if lease and (final >= cutoff or final >= math.min(lease.expiresAtMs, source.expiresAtMs) - margin or
     aged(entry, final, source.maxAgeMs - margin)) then
   return 'rejected'
 end
@@ -1333,7 +1333,7 @@ local op, nextBytes, revision, id, account = ARGV[29], ARGV[30], ARGV[31], ARGV[
 local margin = tonumber(ARGV[34])
 if not positive(sampleBytes, 16, '9007199254740991') or not cutoff or now < sample or
     not margin or margin < 0 or margin > ${ADMISSION_LEASE_BUDGET_MS} or op == 'initialize' then return false end
-if now >= cutoff - margin or (op ~= 'check' and now - sample > ${OWNERSHIP_SAMPLE_MS}) then return 'rejected' end
+if now >= cutoff or (op ~= 'check' and now - sample > ${OWNERSHIP_SAMPLE_MS}) then return 'rejected' end
 local root = loadOutcome(now)
 if not root then return 'conflict' end
 for i = 1, 7 do if root[i] ~= ARGV[4+i] then return 'conflict' end end

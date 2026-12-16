@@ -366,7 +366,10 @@ export class RunSyncService {
       try {
         const inventory = await withAuthority(financial.inspection, "financialInspection", "inspectFinancial", reportingApproval,
           authority => authority.readFinancialInventory(source));
-        const orders = inventory?.orders ?? [];
+        // A fully witnessed prepared abort is terminal for this profile.
+        // Retain staged releases until their independent witnesses are repaired.
+        const orders = (inventory?.orders ?? []).filter(({ order, pendingAbortRelease }) =>
+          !(order.settledBefore !== undefined && order.attempt === null && order.recovery?.released && !pendingAbortRelease));
         const previous = orders.findIndex(item => item.order.intent.action.actionId === this.lastFinancialOrder.get(root));
         const candidate = orders.length ? orders[(previous + 1) % orders.length] : undefined;
         if (inventory && candidate) {

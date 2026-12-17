@@ -613,7 +613,12 @@ export class RunSyncService {
         if (error || !data || data.id !== runId || data.initiated_by !== userId) { unresolved++; continue; }
         if (!terminal.has(data.status)) continue;
         try {
-          const reference = data.graph_storage_mode !== undefined;
+          // A damaged reference discriminator must not turn reference history into inline history.
+          const reference = data.graph_storage_mode !== undefined || data.workflow_version_id !== undefined ||
+            data.source_workflow_revision !== undefined;
+          if (!reference && data.source === "stream" && (data.nodes === undefined || data.edges === undefined)) {
+            unresolved++; continue;
+          }
           if (reference && (!validLiveGraphReference({ graph_storage_mode: data.graph_storage_mode,
               workflow_version_id: data.workflow_version_id, source_workflow_revision: data.source_workflow_revision }) || data.source !== "stream" ||
               !data.execution_id || !data.workflow_id || data.nodes !== undefined || data.edges !== undefined ||

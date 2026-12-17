@@ -11,9 +11,10 @@
   <main>
     <p class="product">Coreza setup</p>
     <ol aria-label="Setup steps">
-      <li aria-current="step">Install dependencies</li><li>Install Redis</li><li>Connect Supabase</li><li>Choose project</li><li>Configure database</li><li>Finish setup</li>
+      <li aria-current="step">Install dependencies</li><li>Install Redis</li><li>Connect Supabase</li><li>Finish setup</li>
     </ol>
     <h1 id="heading">Install dependencies</h1>
+    <p id="supabase-stage" hidden></p>
     <p id="status" role="status">Connecting to the local installer…</p>
     <section id="dependency-progress" aria-label="Dependency installation progress">
       <progress id="dependency-meter" value="0" max="4" aria-label="Completed dependency installation tasks"></progress>
@@ -38,7 +39,6 @@
       </ul>
       <ul id="redis-log" aria-label="Redis installation activity"></ul>
     </section>
-    <p id="token-revocation" hidden><span></span><a target="_blank" rel="noopener noreferrer">Supabase access tokens</a></p>
     <form id="prompt" hidden></form>
     <footer><button id="cancel" type="button" class="secondary">Cancel setup</button></footer>
     <details><summary>Terminal or headless setup</summary><p>Run <code>node setup/setup.js</code> to install with a manual PAT from the terminal.</p></details>

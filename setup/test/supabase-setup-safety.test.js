@@ -820,8 +820,8 @@ test("existing project wizard recovers denied database access with a new PAT and
   });
   let inspected = 0;
   setup.inspectDatabase = async ref => { assert.equal(ref, project); inspected++; return { missing: [] }; };
-  const prompts = [];
-  setup.ui = { signal: new AbortController().signal, progress() {}, ask: async (label, options) => {
+  const prompts = [], stages = [];
+  setup.ui = { signal: new AbortController().signal, progress(step) { stages.push(step); }, ask: async (label, options) => {
     prompts.push(options.kind);
     assert.doesNotMatch(label, /sbp_denied|sbp_replacement|synthetic-secret/);
     if (options.kind === "select") {
@@ -829,10 +829,12 @@ test("existing project wizard recovers denied database access with a new PAT and
       return "pat";
     }
     assert.equal(options.kind, "password");
+    assert.equal(stages.at(-1), 2, "PAT retry must display account connection stage");
     return "sbp_replacement";
   }};
   await setup.verifyExistingProjectAuthorization(project);
   assert.deepEqual(prompts, ["select", "password"]);
+  assert.deepEqual(stages, [3, 2, 3]);
   assert.equal(inspected, 1);
   assert.equal(requests.length, 3);
   assert.equal(setup.authMode, "pat");
@@ -1127,12 +1129,27 @@ test("failed or cancelled dependency installation does not advance to later pack
   }
 });
 
-test("setup page has five matching navigation steps and renders actual dependency task states", () => {
+test("setup page has four navigation steps with grouped Supabase stages and actual dependency task states", () => {
   const vm = require("node:vm");
   const html = fs.readFileSync(path.join(__dirname, "../ui/index.html"), "utf8");
+  const client = fs.readFileSync(path.join(__dirname, "../ui/setup-client.js"), "utf8");
+  const server = fs.readFileSync(path.join(__dirname, "../setup-ui.js"), "utf8");
+  const installer = fs.readFileSync(path.join(__dirname, "../setup.js"), "utf8");
+  // CLI-generated token cleanup guidance stays in the terminal, not in the
+  // browser or its state payload. Remote revocation is still manual.
+  assert.doesNotMatch(html, /token-revocation/);
+  assert.doesNotMatch(client, /tokenRevocation|renderRevocation|token-revocation/);
+  assert.doesNotMatch(server, /showTokenRevocation|tokenRevocation/);
+  assert.doesNotMatch(installer, /showTokenRevocation/);
+  assert.match(installer, /After setup or failed sign-in, revoke/);
   const nav = html.match(/<ol aria-label="Setup steps">([\s\S]*?)<\/ol>/)[1];
   assert.deepEqual([...nav.matchAll(/<li[^>]*>([^<]+)<\/li>/g)].map(match => match[1]),
-    ["Install dependencies", "Connect Supabase", "Choose project", "Configure database", "Finish setup"]);
+    ["Install dependencies", "Install Redis", "Connect Supabase", "Finish setup"]);
+  const navSteps = [...nav.matchAll(/<li[^>]*>([^<]+)<\/li>/g)].map(match => ({
+    textContent: match[1],
+    setAttribute(name, value) { this[name] = value; },
+    removeAttribute(name) { delete this[name]; },
+  }));
   const tasks = Array.from({ length: 4 }, () => {
     const span = {};
     return { dataset: {}, span, querySelector: () => span };
@@ -1144,12 +1161,41 @@ test("setup page has five matching navigation steps and renders actual dependenc
         if (!elements.has(selector)) elements.set(selector, {});
         return elements.get(selector);
       },
-      querySelectorAll: selector => selector === "#dependency-tasks li" ? tasks : [],
+      querySelectorAll: selector => selector === "#dependency-tasks li" ? tasks :
+        selector === 'ol[aria-label="Setup steps"] li' ? navSteps : [],
     },
     location: { hash: "" },
     history: { replaceState() {} },
   });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "../ui/setup-client.js"), "utf8"), context);
+  vm.runInContext(client, context);
+  for (const [step, index, substage] of [
+    [1, 0, ""], [2, 1, ""], [3, 2, "Connect account"], [4, 2, "Choose project"],
+    [5, 2, "Configure database"], [6, 3, ""],
+  ]) {
+    context.renderStep({ step });
+    assert.equal(elements.get("#heading").textContent, navSteps[index].textContent);
+    assert.deepEqual(navSteps.map(item => item["aria-current"]), navSteps.map((_, i) => i === index ? "step" : undefined));
+    assert.equal(elements.get("#supabase-stage").textContent, substage);
+    assert.equal(elements.get("#supabase-stage").hidden, !substage);
+  }
+  // Reauthentication after project selection stays in the same top-level step.
+  context.renderStep({ step: 4 });
+  context.renderStep({ step: 3 });
+  assert.equal(navSteps[2]["aria-current"], "step");
+  assert.equal(elements.get("#supabase-stage").textContent, "Connect account");
+  for (const [step, substage] of [[3, "Connect account"], [4, "Choose project"], [5, "Configure database"]]) {
+    context.renderStep({ step, finished: true, success: false });
+    assert.equal(elements.get("#heading").textContent, "Setup stopped");
+    assert.equal(elements.get("#supabase-stage").hidden, false);
+    assert.equal(elements.get("#supabase-stage").textContent, substage);
+    assert.equal(navSteps[2]["aria-current"], "step");
+  }
+  for (const step of [0, 7, 2.5, "3", undefined]) {
+    assert.throws(() => context.renderStep({ step }), /Invalid setup step/);
+  }
+  context.renderStep({ step: 6, finished: true, success: true });
+  assert.equal(elements.get("#heading").textContent, "Setup complete");
+  assert.equal(navSteps[3]["aria-current"], "step");
   context.renderDependencies({ step: 1, dependencyCompleted: 2, finished: false });
   assert.equal(elements.get("#dependency-meter").value, 2);
   assert.deepEqual(tasks.map(task => task.span.textContent), ["Done", "Done", "In progress", "Pending"]);

@@ -4,8 +4,8 @@ const status = document.querySelector("#status");
 const heading = document.querySelector("#heading");
 const form = document.querySelector("#prompt");
 const cancel = document.querySelector("#cancel");
-const tokenRevocation = document.querySelector("#token-revocation");
-const steps = [...document.querySelectorAll("ol li")];
+const steps = [...document.querySelectorAll('ol[aria-label="Setup steps"] li')];
+const supabaseStage = document.querySelector("#supabase-stage");
 const dependencyProgress = document.querySelector("#dependency-progress");
 const dependencyMeter = document.querySelector("#dependency-meter");
 const dependencyCount = document.querySelector("#dependency-count");
@@ -107,13 +107,6 @@ function renderPrompt(prompt) {
   };
 }
 
-function renderRevocation(revocation) {
-  if (!revocation) return;
-  tokenRevocation.hidden = false;
-  tokenRevocation.firstChild.textContent = `After setup, revoke any of these tokens that were created: ${revocation.names.join(", ")}. `;
-  tokenRevocation.querySelector("a").href = revocation.url;
-}
-
 function renderDependencies(state) {
   dependencyProgress.hidden = state.step !== 1;
   if (dependencyProgress.hidden) return;
@@ -152,19 +145,32 @@ function renderRedis(state) {
   redisLog.replaceChildren(...rows);
 }
 
+function renderStep(state) {
+  // The installer retains its six internal states; group the three
+  // Supabase states into a single navigation item without changing prompts.
+  const index = [0, 1, 2, 2, 2, 3][state.step - 1];
+  if (!Number.isInteger(state.step) || index === undefined || !steps[index]) {
+    throw new Error("Invalid setup step.");
+  }
+  const substage = { 3: "Connect account", 4: "Choose project", 5: "Configure database" }[state.step];
+  heading.textContent = state.finished ? (state.success ? "Setup complete" : "Setup stopped") : steps[index].textContent;
+  steps.forEach((step, i) => i === index ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
+  // Retain the failed/cancelled substage so the stopped screen identifies
+  // which part of Supabase setup was interrupted.
+  supabaseStage.hidden = !substage || Boolean(state.finished && state.success);
+  supabaseStage.textContent = substage || "";
+}
+
 async function poll() {
   if (stopped) return;
   try {
     const response = await fetch("/state", { cache: "no-store", headers: { "X-Coreza-Setup": session } });
     if (!response.ok) throw new Error();
     const state = await response.json();
-    heading.textContent = state.finished ? (state.success ? "Setup complete" : "Setup stopped")
-      : steps[state.step - 1].textContent;
-    steps.forEach((step, i) => i === state.step - 1 ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
+    renderStep(state);
     status.textContent = state.message;
     renderDependencies(state);
     renderRedis(state);
-    renderRevocation(state.tokenRevocation);
     renderPrompt(state.prompt);
     if (state.finished) {
       stopped = true;

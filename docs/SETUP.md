@@ -10,8 +10,9 @@ one is configured.
 ### Install dependencies
 
 The wizard begins with **Install dependencies**, then moves through
-**Connect Supabase**, **Choose project**, **Configure database**, and
-**Finish setup**. The first step checks prerequisites (including the pinned
+**Install Redis**, **Connect Supabase**, and **Finish setup**. Account connection,
+project selection and database configuration (including migrations and verification)
+are internal stages of **Connect Supabase**, not separate navigation items. The first step checks prerequisites (including the pinned
 Supabase CLI) and installs the frontend, backend and market-stream npm
 dependencies in order. Its progress meter counts completed tasks out of four,
 not elapsed time or individual npm packages. A task is marked done only after
@@ -152,7 +153,7 @@ existing runtime keys, database password and encryption key are retained.
 A PAT must be scoped to the same project and have any additional permissions
 required for CLI linking and setup. Only known permission identifiers from
 provider error responses are displayed; raw error bodies are never shown.
-Revoke any CLI-generated tokens named in the wizard after setup or failure.
+Revoke any CLI-generated tokens named in the terminal after setup or failure.
 
 Explicit process PATs, OAuth grants, unattended runs and automatic provisioning
 do not switch authorization silently. For these modes, or if authorization
@@ -202,7 +203,7 @@ dashboard links with your project reference.
 
 The CLI login PAT is used for setup only, with an isolated CLI home and keyring
 access disabled. The installer removes the local CLI token after authentication.
-Revoke the named `Coreza-…` token listed in the wizard or terminal at
+Revoke the named `Coreza-…` token listed in the terminal at
 [Supabase access tokens](https://supabase.com/dashboard/account/tokens) after
 setup, cancellation or failed sign-in. Local cleanup leaves the remote token
 active. A later setup run may need new browser authorization. Normal Coreza

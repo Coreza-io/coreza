@@ -82,10 +82,14 @@ BEGIN
     RAISE EXCEPTION 'Reference history is immutable; clear requires verified disposition' USING ERRCODE = '40001';
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  IF TG_OP = 'UPDATE' AND NEW.execution_id IS NOT DISTINCT FROM OLD.execution_id
+      AND NEW.graph_storage_mode IS NULL THEN RETURN NEW; END IF;
   IF NEW.execution_id IS NOT NULL THEN
-    -- Same advisory -> activation lock order as the existing protected publisher.
+    -- The claim uses this advisory key before pinning mode. Verified publishers
+    -- already hold the scoped activation row lock; do not lock unrelated legacy
+    -- reporting rows on their existing insert/update path.
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('protected-live-history:' || NEW.execution_id::text, 0));
-    SELECT * INTO activation FROM public.live_strategies WHERE execution_id = NEW.execution_id FOR SHARE;
+    SELECT * INTO activation FROM public.live_strategies WHERE execution_id = NEW.execution_id;
   END IF;
   IF NEW.graph_storage_mode IS NOT NULL OR activation.graph_storage_mode IS NOT NULL THEN
     IF TG_OP <> 'INSERT' OR NEW.graph_storage_mode IS DISTINCT FROM 'version_ref_v1'
@@ -112,7 +116,8 @@ CREATE FUNCTION public.claim_reference_live_activation(
 ) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE pinned uuid;
 BEGIN
-  IF p_expected_revision IS NULL OR p_expected_revision < 0 OR p_expected_revision > 9007199254740991
+  IF p_user_id IS NULL OR p_workflow_id IS NULL OR p_execution_id IS NULL
+     OR p_expected_revision IS NULL OR p_expected_revision < 0 OR p_expected_revision > 9007199254740991
      OR NOT public.live_graph_references_ready() THEN
     RAISE EXCEPTION 'Live graph reference capability unavailable' USING ERRCODE = '40001';
   END IF;
@@ -144,7 +149,7 @@ END $$;
 CREATE FUNCTION public.publish_reference_live_runs(p_rows jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE item jsonb; candidate public.workflow_runs; existing public.workflow_runs;
-  activation public.live_strategies; graph public.workflow_versions;
+  activation public.live_strategies;
   replies jsonb := '[]'::jsonb; disposition text;
   fields constant text[] := ARRAY['id','workflow_id','initiated_by','execution_id','workflow_version_id',
     'source_workflow_revision','graph_storage_mode','status','started_at','completed_at','result',
@@ -178,7 +183,7 @@ BEGIN
               AND source_workflow_revision = candidate.source_workflow_revision FOR SHARE;
           IF NOT FOUND THEN disposition := 'ineligible';
           ELSE
-            SELECT v.* INTO graph FROM public.workflow_versions v JOIN public.workflows w ON w.id = v.workflow_id
+            PERFORM 1 FROM public.workflow_versions v JOIN public.workflows w ON w.id = v.workflow_id
               WHERE v.id = activation.workflow_version_id AND w.id = activation.workflow_id AND w.user_id = activation.user_id
                 AND v.source_workflow_revision = candidate.source_workflow_revision
                 AND v.node_count = candidate.node_count AND v.edge_count = candidate.edge_count FOR SHARE OF v;

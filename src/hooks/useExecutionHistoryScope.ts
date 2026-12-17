@@ -59,7 +59,7 @@ export function useExecutionHistoryScope(
         if (liveExecutionId) query.set("liveExecutionId", liveExecutionId);
         if (previous?.id && previous.graph) {
           query.set("knownRunId", previous.id);
-          if (previous.versionId) query.set("knownVersionId", previous.versionId);
+          if (previous.kind === "live" && previous.versionId) query.set("knownVersionId", previous.versionId);
         }
         const response = await apiClient.request(
           `/workflows/${encodeURIComponent(workflowId)}/execution-history-scope?${query}`,

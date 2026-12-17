@@ -10,10 +10,14 @@ BEGIN
     RAISE EXCEPTION 'Reference history is immutable; clear requires verified disposition' USING ERRCODE = '40001';
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  IF TG_OP = 'UPDATE' AND NEW.execution_id IS NOT DISTINCT FROM OLD.execution_id
+      AND NEW.graph_storage_mode IS NULL THEN RETURN NEW; END IF;
   IF NEW.execution_id IS NOT NULL THEN
-    -- Same advisory -> activation lock order as the existing protected publisher.
+    -- The claim uses this advisory key before pinning mode. Verified publishers
+    -- already hold the scoped activation row lock; do not lock unrelated legacy
+    -- reporting rows on their existing insert/update path.
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('protected-live-history:' || NEW.execution_id::text, 0));
-    SELECT * INTO activation FROM public.live_strategies WHERE execution_id = NEW.execution_id FOR SHARE;
+    SELECT * INTO activation FROM public.live_strategies WHERE execution_id = NEW.execution_id;
   END IF;
   -- The original protected trigger independently checks source receipt and original RPC owner.
   IF NEW.graph_storage_mode = 'version_ref_v1' AND NEW.protected_live_publication IS NOT NULL THEN

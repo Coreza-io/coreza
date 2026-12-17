@@ -614,7 +614,8 @@ export class RunSyncService {
         if (!terminal.has(data.status)) continue;
         try {
           const reference = data.graph_storage_mode !== undefined;
-          if (reference && (!validLiveGraphReference(data) || data.source !== "stream" ||
+          if (reference && (!validLiveGraphReference({ graph_storage_mode: data.graph_storage_mode,
+              workflow_version_id: data.workflow_version_id, source_workflow_revision: data.source_workflow_revision }) || data.source !== "stream" ||
               !data.execution_id || !data.workflow_id || data.nodes !== undefined || data.edges !== undefined ||
               !validDate(data.started_at) || !validDate(data.completed_at) || data.completed_at < data.started_at ||
               !uint(data.node_count) || !uint(data.edge_count) ||

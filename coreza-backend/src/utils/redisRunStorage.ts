@@ -107,6 +107,11 @@ export async function createRunInRedis(
 
   logger.debug({ runId, workflowId }, "Created run in Redis");
   // Report partial writes without changing the existing admission/retry policy.
+  if (snapshot?.graph_storage_mode === "version_ref_v1") {
+    return results?.length === 5 && results.every(([error]) => !error) &&
+      results[1][1] === 1 && typeof results[2][1] === "number" && results[2][1] > 0 &&
+      results[3][1] === "OK";
+  }
   return !!results && results.every(([error]) => !error);
 }
 

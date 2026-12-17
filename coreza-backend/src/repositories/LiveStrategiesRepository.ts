@@ -142,7 +142,7 @@ export class LiveStrategiesRepository {
     return (await this.readSnapshot(userId, workflowId, executionId, true)).snapshot;
   }
 
-  static async resolveLegacyRunnerActivation(userId: string, workflowId: string, requestedId?: string) {
+  static async resolveLegacyRunnerActivation(userId: string, workflowId: string, requestedId?: string, requiresReporting = false) {
     const { data, error } = await supabase.from("workflows").select("active_execution_id")
       .eq("id", workflowId).eq("user_id", userId).single();
     if (error) throw error;
@@ -150,11 +150,12 @@ export class LiveStrategiesRepository {
       throw createError("Live activation changed before runner startup", 409);
     }
     const executionId = data.active_execution_id ?? requestedId;
-    const pinned = executionId ? await this.readSnapshot(userId, workflowId, executionId, true) : null;
+    const pinned = executionId ? await this.readSnapshot(userId, workflowId, executionId, true, true) : null;
+    if (requiresReporting && !pinned?.reference) throw createError("Reporting streaming activation requires a pinned workflow version", 409);
     return { executionId, snapshot: pinned?.snapshot ?? null, reference: pinned?.reference };
   }
 
-  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
+  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean, streamingRunner = false):
     Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string; reference?: LiveGraphReference }> {
     const lookup = db.from("live_strategies")
       .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
@@ -172,10 +173,11 @@ export class LiveStrategiesRepository {
     }
     let reference: LiveGraphReference | undefined;
     const graph = data.workflow_versions;
-    if (legacy && Array.isArray(graph?.nodes) && graph.nodes.some((node: WorkflowNode) => classifyTrigger(node) === "streaming")) {
+    if (streamingRunner) {
       if (data.user_id !== userId || data.history_cleared_at != null ||
           data.workflow_id !== workflowId || data.execution_id !== executionId || !data.workflow_version_id ||
           !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.node_clusters) ||
+          !graph.nodes.some((node: WorkflowNode) => classifyTrigger(node) === "streaming") ||
           !Number.isSafeInteger(data.source_workflow_revision) || data.source_workflow_revision < 0 ||
           data.source_workflow_revision !== graph.source_workflow_revision || data.protected_live_source != null) {
         throw createError("Live graph reference binding could not be verified", 409);

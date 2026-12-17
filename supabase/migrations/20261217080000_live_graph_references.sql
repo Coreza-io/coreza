@@ -165,6 +165,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE item jsonb; candidate public.workflow_runs; existing public.workflow_runs;
   activation public.live_strategies;
   replies jsonb := '[]'::jsonb; disposition text;
+  verified_stream_versions uuid[] := '{}'::uuid[];
   fields constant text[] := ARRAY['id','workflow_id','initiated_by','execution_id','workflow_version_id',
     'source_workflow_revision','status','started_at','completed_at','result',
     'error_message','variable_revision','node_count','edge_count'];
@@ -201,7 +202,11 @@ BEGIN
               WHERE v.id = activation.workflow_version_id AND w.id = activation.workflow_id AND w.user_id = activation.user_id
                 AND v.source_workflow_revision = candidate.source_workflow_revision
                 AND v.node_count = candidate.node_count AND v.edge_count = candidate.edge_count
-                AND v.nodes @> '[{"node_type":"trigger","executionMode":"streaming"}]'::jsonb FOR SHARE OF v;
+                -- A successfully verified version is immutable and locked for
+                -- this transaction. Do not inspect its graph again for each event.
+                AND CASE WHEN v.id = ANY(verified_stream_versions) THEN true
+                  ELSE v.nodes @> '[{"node_type":"trigger","executionMode":"streaming"}]'::jsonb END
+                FOR SHARE OF v;
             IF NOT FOUND THEN disposition := 'ineligible';
             ELSE
               INSERT INTO public.workflow_runs (id, workflow_id, initiated_by, execution_id, workflow_version_id,
@@ -222,7 +227,12 @@ BEGIN
                 candidate.status, candidate.started_at, candidate.completed_at, candidate.result::jsonb, candidate.error_message,
                 candidate.variable_revision, candidate.node_count, candidate.edge_count)
                 AND existing.nodes IS NULL AND existing.edges IS NULL AND existing.node_clusters = '[]'::jsonb
-                AND existing.protected_live_publication IS NULL THEN disposition := 'verified'; END IF;
+                AND existing.protected_live_publication IS NULL THEN
+                disposition := 'verified';
+                IF NOT (activation.workflow_version_id = ANY(verified_stream_versions)) THEN
+                  verified_stream_versions := array_append(verified_stream_versions, activation.workflow_version_id);
+                END IF;
+              END IF;
             END IF;
           END IF;
         END IF;

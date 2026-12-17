@@ -2,6 +2,7 @@ import { withActivationRedis } from "../variables/ActivationRegistry";
 import { RedisKeys } from "../infra/redisKeys";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
+import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { RunSyncService, type ProtectedLifecycleOptions } from "../workers/RunSyncService";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
@@ -338,7 +339,9 @@ export class WorkflowRunnerManager {
     edges: WorkflowEdge[],
     requestedId?: string,
   ): Promise<void> {
-    const { executionId, snapshot, reference } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(userId, workflowId, requestedId);
+    const { executionId, snapshot, reference } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(
+      userId, workflowId, requestedId, isBrokerPortfolioWorkflow({ nodes: nodes }),
+    );
     const existing = this.runners.get(workflowId);
     if (existing) {
       if (existing.requiresRecovery) throw new Error("Strategy stop incomplete; finish stopping before restarting");

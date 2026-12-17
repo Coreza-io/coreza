@@ -11,6 +11,8 @@
 import { randomUUID } from "crypto";
 import { isDeepStrictEqual } from "node:util";
 import { decimal } from "../portfolio/decimal";
+import type { ProtectedPortfolioAccount } from "../live/redis/protectedPortfolioContinuity";
+import type { SourceBinding } from "../live/eventLedger";
 import { FillInput, FillProgress, OpenCost, InventoryQuantityResolver, normalizeFill, calculatePositionFill,
   cashAfterQuoteFill } from "../portfolio/fillAccounting";
 import { finished } from "stream";
@@ -29,16 +31,23 @@ import {
   shapePositionQuery,
 } from "../utils/portfolioHelpers";
 
-export type ProtectedPortfolioSettlement = Readonly<{
+type ProtectedPortfolioValidity = Readonly<{ instance: object; account?: object }>;
+
+export type ProtectedPortfolioScope = Readonly<{
   tenantId: string;
   workflowId: string;
   activationId: string;
+  activationRoot: string;
+  source: SourceBinding;
   accountKey: string;
   authorityAnchor: string;
   generation: string;
+}>;
+export type ProtectedPortfolioSettlement = ProtectedPortfolioScope & Readonly<{
   revision: string;
   digest: string;
   instrument: string;
+  venue: string;
   base: string;
   quote: string;
   cash: string;
@@ -46,6 +55,8 @@ export type ProtectedPortfolioSettlement = Readonly<{
   realized: string;
   fees: string;
   ready: boolean;
+  readinessReason: "account_blocked" | "allocation_unavailable" | "reservation_pending" | "capacity_exhausted" | null;
+  available: Readonly<{ base: string; quote: string }> | null;
   orders: readonly Readonly<{
     actionId: string;
     attemptId: string | null;
@@ -61,7 +72,15 @@ export type ProtectedPortfolioSettlement = Readonly<{
     fee: string;
   }>[];
 }>;
-export type ProtectedPortfolioView = ProtectedPortfolioSettlement & Readonly<{ cashBook: Readonly<Record<string, number>> }>;
+export type ProtectedPortfolioView = ProtectedPortfolioSettlement & Readonly<{ cashBook: Readonly<Record<string, number>> | null }>;
+
+function freezeProtectedView<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) freezeProtectedView(child);
+    Object.freeze(value);
+  }
+  return value;
+}
 
 // ============== NEW INTERFACES (portfolio state model) ==============
 
@@ -535,47 +554,94 @@ export class PortfolioManager {
     this.executionId = executionId;
   }
 
-  private protectedSettlement?: ProtectedPortfolioSettlement;
-  private protectedSettlementConflict = false;
+  private protectedScope?: ProtectedPortfolioScope;
+  private protectedView?: ProtectedPortfolioView;
+  private protectedConflict = false;
+  private protectedAccount?: ProtectedPortfolioAccount;
+  private protectedValidity = {};
+  private static readonly verifiedViews = new WeakMap<ProtectedPortfolioView, { portfolio: PortfolioManager; validity: ProtectedPortfolioValidity }>();
 
   isProtectedSettlement(): boolean {
-    return this.protectedSettlement !== undefined;
+    return this.protectedScope !== undefined;
   }
 
-  static applyProtectedSettlement(settlement: ProtectedPortfolioSettlement): ProtectedPortfolioView | null {
-    const { tenantId, workflowId, activationId, accountKey, authorityAnchor, generation, revision, instrument, quote, cash,
-      position, realized, fees } = settlement;
-    const key = `${tenantId}:${activationId}`;
+  /** Register from independently approved enrollment before any asynchronous work. */
+  static protectedInstance(scope: ProtectedPortfolioScope, account: ProtectedPortfolioAccount): PortfolioManager | undefined {
+    const key = `${scope.tenantId}:${scope.activationId}`;
     const existing = this.instances.get(key);
-    const prior = existing?.protectedSettlement;
-    if (existing && (!prior || prior.workflowId !== workflowId || prior.accountKey !== accountKey ||
-        prior.authorityAnchor !== authorityAnchor || prior.generation !== generation || prior.instrument !== instrument)) return null;
-    if (existing && prior) {
-      if (BigInt(prior.revision) > BigInt(revision)) return null;
-      if (prior.revision === revision) {
-        if (!isDeepStrictEqual(prior, settlement)) existing.protectedSettlementConflict = true;
-        return existing.protectedSettlementConflict ? null :
-          Object.freeze({ ...prior, cashBook: Object.freeze(existing.getCash()) });
-      }
-    }
-    const numericCash = decimal(cash).toNumber();
-    const numericRealized = decimal(realized).toNumber();
-    const numericFees = decimal(fees).toNumber();
-    const portfolio = existing ?? new PortfolioManager(tenantId, activationId);
-    portfolio.exactCash.set(quote, cash);
-    portfolio.cashBook.set(quote, numericCash);
-    if (position) portfolio.openCosts.set(instrument, { ...position });
-    else portfolio.openCosts.delete(instrument);
-    portfolio.realizedTotalExact = realized;
-    portfolio.realizedTotal = numericRealized;
-    portfolio.realizedBySymbol.set(instrument, { exact: realized, value: numericRealized });
-    portfolio.feesTotalExact = fees;
-    portfolio.feesTotal = numericFees;
-    portfolio.nativeFees.set(quote, fees);
-    portfolio.protectedSettlement = settlement;
-    portfolio.protectedSettlementConflict = false;
+    if (existing) return existing.protectedAccount === account && isDeepStrictEqual(existing.protectedScope, scope) ? existing : undefined;
+    const portfolio = new PortfolioManager(scope.tenantId, scope.activationId);
+    portfolio.protectedScope = freezeProtectedView(structuredClone(scope));
+    portfolio.protectedAccount = account;
     this.instances.set(key, portfolio);
-    return Object.freeze({ ...settlement, cashBook: Object.freeze(portfolio.getCash()) });
+    return portfolio;
+  }
+
+  static existingProtectedInstance(source: SourceBinding, generation: string, authorityAnchor: string): PortfolioManager | undefined {
+    const { tenantId, reportingActivationId } = source.provenance.activation;
+    const portfolio = this.existingInstance(tenantId, reportingActivationId);
+    const scope = portfolio?.protectedScope;
+    return scope?.generation === generation && scope.authorityAnchor === authorityAnchor &&
+      isDeepStrictEqual(scope.source, source) ? portfolio : undefined;
+  }
+
+  protectedReadValidity(): ProtectedPortfolioValidity {
+    return { instance: this.protectedValidity, account: this.protectedAccount?.validity };
+  }
+
+  invalidateProtectedSettlement(validity = this.protectedReadValidity()): void {
+    if (this.protectedScope && this.protectedValidity === validity.instance &&
+        this.protectedAccount?.validity === validity.account) this.protectedValidity = {};
+  }
+
+  static isVerifiedProtectedView(view: ProtectedPortfolioView, requireCurrent = false): boolean {
+    const proof = this.verifiedViews.get(view);
+    return !!proof && proof.portfolio.acceptsProtectedRead(proof.validity) &&
+      (!requireCurrent || (proof.portfolio.protectedView === view &&
+        proof.portfolio.protectedAccount?.isCurrent(view.revision, view.digest) === true));
+  }
+
+  private acceptsProtectedRead(validity: ProtectedPortfolioValidity): boolean {
+    return !!this.protectedScope && !!this.protectedAccount && !this.protectedConflict &&
+      this.protectedValidity === validity.instance && this.protectedAccount.validity === validity.account &&
+      PortfolioManager.existingInstance(this.userId, this.executionId) === this;
+  }
+
+  applyProtectedSettlement(settlement: ProtectedPortfolioSettlement, validity: ProtectedPortfolioValidity): ProtectedPortfolioView | null {
+    const { tenantId, workflowId, activationId, activationRoot, source, accountKey, authorityAnchor, generation,
+      revision, digest, instrument, venue, base, quote, cash } = settlement;
+    if (!this.acceptsProtectedRead(validity) || !this.protectedAccount?.isCurrent(revision, digest, settlement.readinessReason === "account_blocked") ||
+        !isDeepStrictEqual(this.protectedScope, { tenantId, workflowId, activationId, activationRoot, source, accountKey, authorityAnchor, generation })) return null;
+    const prior = this.protectedView;
+    try {
+      if (!/^[1-9][0-9]{0,31}$/.test(revision) || !/^[a-f0-9]{64}$/.test(digest) ||
+          (prior && BigInt(prior.revision) > BigInt(revision))) return null;
+      const sameRevisionConflict = () => {
+        if (!prior || prior.revision !== revision) return false;
+        const { cashBook, ...previous } = prior;
+        return !isDeepStrictEqual(previous, settlement);
+      };
+      if (prior && (prior.instrument !== instrument || prior.venue !== venue || prior.base !== base || prior.quote !== quote ||
+          sameRevisionConflict())) {
+        this.protectedConflict = true;
+        this.invalidateProtectedSettlement(validity);
+        return null;
+      }
+      if (prior?.revision === revision && PortfolioManager.isVerifiedProtectedView(prior)) return prior;
+      const exactCash = decimal(cash);
+      let cashBook: ProtectedPortfolioView["cashBook"] = null;
+      try {
+        cashBook = { [quote]: exactCash.toNumber() };
+      } catch {
+        // The exact snapshot remains usable when cash exceeds the numeric getter's range.
+      }
+      const view = freezeProtectedView(structuredClone({ ...settlement, cashBook }));
+      this.protectedView = view;
+      PortfolioManager.verifiedViews.set(view, { portfolio: this, validity });
+      return view;
+    } catch {
+      return null;
+    }
   }
 
   /** Replay an approved empty-position allocation without registering an active portfolio. */
@@ -629,7 +695,12 @@ export class PortfolioManager {
   /** Retain settled state for late owned fills for the existing order-owner TTL. */
   static retireInstance(userId: string, executionId: string): void {
     const key = `${userId}:${executionId}`;
-    if (!this.instances.has(key)) return;
+    const instance = this.instances.get(key);
+    if (!instance) return;
+    if (instance.isProtectedSettlement()) {
+      this.removeInstance(userId, executionId);
+      return;
+    }
     const previous = this.retirementTimers.get(key);
     if (previous) clearTimeout(previous);
     const timer = setTimeout(() => this.removeInstance(userId, executionId), 86_400_000);
@@ -676,7 +747,8 @@ export class PortfolioManager {
     this.startingEquity = null;
     this.bootstrapped = false;
 
-    PortfolioManager.removeInstance(this.userId, this.executionId);
+    if (PortfolioManager.existingInstance(this.userId, this.executionId) === this)
+      PortfolioManager.removeInstance(this.userId, this.executionId);
     console.log(
       `[PortfolioManager] Destroyed instance for user=${this.userId} execution=${this.executionId}`,
     );

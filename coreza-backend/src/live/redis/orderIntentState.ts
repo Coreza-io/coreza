@@ -244,10 +244,10 @@ export function accountHasAttempt(state: FinancialState, accountKey: string): bo
     !!state.recovery && Object.values(state.recovery.orders).some((order) => order.accountKey === accountKey);
 }
 
-export function hasRecoveryCapacity(state: FinancialState, actionId: string): boolean {
+export function hasRecoveryCapacity(state: FinancialState, actionId?: string): boolean {
   if (!state.recovery) return true;
-  const obligations = new Set(Object.entries(state.recovery.orders).filter(([, view]) => !isPreparedAbort(view)).map(([id]) => id));
-  if (!isPreparedAbort(state.recovery.orders[actionId])) obligations.add(actionId);
+  const obligations = new Set<string | undefined>(Object.entries(state.recovery.orders).filter(([, view]) => !isPreparedAbort(view)).map(([id]) => id));
+  if (actionId === undefined || !isPreparedAbort(state.recovery.orders[actionId])) obligations.add(actionId);
   for (const order of Object.values(state.actions)) if (order.attempt) obligations.add(order.intent.action.actionId);
   return obligations.size <= MAX_SETTLED_ORDERS;
 }
@@ -274,13 +274,18 @@ export function settledOrderPredecessors(state: FinancialState, accountKey: stri
   return count === predecessors.length ? predecessors : null;
 }
 
-function orderInstrument(allocation: RegisteredAllocation, order: RetainedOrder) {
+export function orderInstrument(allocation: RegisteredAllocation, order: RetainedOrder) {
   if (order.intent.request.kind !== "inline") return undefined;
   const payload = decodeRecord(Buffer.from(order.intent.request.base64, "base64"), MAX_ORDER_REQUEST_BYTES);
   if (!payload) return undefined;
-  const { request } = resolveOrderRequest(payload.value);
-  const instrument = allocation.account.instruments.find(item => item.instrument === request.instrument && item.venue === request.venue);
-  return instrument && { request, instrument };
+  try {
+    const { request } = resolveOrderRequest(payload.value);
+    if (orderAccountKey(request.account) !== allocation.accountKey) return undefined;
+    const instrument = allocation.account.instruments.find(item => item.instrument === request.instrument && item.venue === request.venue);
+    return instrument && { request, instrument };
+  } catch {
+    return undefined;
+  }
 }
 
 export function recoveryTerms(enrollment: FinancialEnrollment, scope: FinancialScope, order: RetainedOrder,

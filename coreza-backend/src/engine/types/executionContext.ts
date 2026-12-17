@@ -24,6 +24,7 @@ export interface NodeExecutionContext {
   userId: string;
   executionId: string;
   reportingExecutionId?: string;
+  protectedOutcome?: true;
   runId?: string;
   workflowId: string;
   nodeId: string;

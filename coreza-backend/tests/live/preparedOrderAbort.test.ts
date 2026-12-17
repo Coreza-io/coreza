@@ -4,26 +4,35 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deriveEventIdentity, parseRedisEntryId } from "../../src/live/eventIdentity";
 import type { ActivationRevision, Fence, EventClaim } from "../../src/live/eventLedger";
-import { FINANCIAL_REJECTIONS, orderDigest, resolveOrderRequest, type FinancialNoEffect } from "../../src/live/orderIdentity";
-import { enrollIsolatedOwnershipJournal, IsolatedOwnershipJournal } from "../../src/live/redis/isolatedOwnershipJournal";
+import { FINANCIAL_REJECTIONS, orderAccountKey, orderDigest, resolveOrderRequest, type FinancialNoEffect } from "../../src/live/orderIdentity";
+import { enrollIsolatedOwnershipJournal, IsolatedOwnershipJournal, MAX_SCOPES } from "../../src/live/redis/isolatedOwnershipJournal";
 import { approvedOrderAction, decodeFinancialState, financialAllocation, fitsSequentialReservation, hasRecoveryCapacity,
   INITIAL_RECOVERY_STATE, nextFinancialState, orderIntent, recoveryTerms, settledOrderPredecessors,
   snapshotFinancialEnrollment, attemptId, type FinancialState, type RetainedOrder } from "../../src/live/redis/orderIntentState";
 import { appendRecovery, EMPTY_RECOVERY_BOOK, isPreparedAbort, preparedAbortEvidence, preparedAbortOutcomeBinding, readRecoveryObservation,
   RECOVERY_LEASE_MS, recoveryApprovalDigest, recoveryCompletionReceipt, type RecoveryGrant } from "../../src/live/redis/orderRecovery";
 import { encodeRecord } from "../../src/live/redis/recordBytes";
+import { PortfolioManager } from "../../src/simulation/PortfolioManager";
+import { ProtectedPortfolioContinuity } from "../../src/live/redis/protectedPortfolioContinuity";
+import { projectProtectedPortfolio } from "../../src/live/redis/protectedPortfolioProjection";
 import { decodeActivationBootstrap } from "../../src/live/redis/activationBootstrap";
 import { completeOutcome, outcomeBootstrapCheckpoint, outcomeGraphDigest, outcomeInput, encodeOutcomeState,
   encodeOutcomeLedger, readOutcomeLedger, type OutcomeRecord } from "../../src/live/redis/outcomeLedger";
 import { financialTimingEnrollment } from "./fixtures/isolatedFinancialTimingEnrollment";
+import { bindProtectedPortfolioRead, readProtectedPortfolioEvent } from "../../src/live/protectedPortfolioRead";
 
-function preparedFixture() {
+function preparedFixture(otherMarket = false) {
   const fixture = financialTimingEnrollment();
   const scope = { ...fixture.manifest.scopes[0], root: fixture.root };
-  const enrollment = snapshotFinancialEnrollment(fixture.manifest.financial, new Map([[scope.root, scope]]));
+  const financial = fixture.manifest.financial!;
+  const account = financial.accounts[0];
+  const enrollment = snapshotFinancialEnrollment(otherMarket ? { ...financial, accounts: [{
+    ...account, balances: [...account.balances, { asset: "OTHER", total: "0", external: "0", spendable: "0" }],
+    instruments: [...account.instruments, { ...account.instruments[0], instrument: "OTHERUSD", base: "OTHER" }],
+  }] } : financial, new Map([[scope.root, scope]]));
   const allocation = financialAllocation(enrollment, scope);
   if (!allocation) throw new Error("Missing allocation");
-  const prepare = (entry: string, state: FinancialState, quantity = "40"): RetainedOrder => {
+  const prepare = (entry: string, state: FinancialState, quantity = "40", instrument = "TESTUSD"): RetainedOrder => {
     const entryId = parseRedisEntryId(entry);
     if (!entryId) throw new Error("Invalid entry");
     const action = approvedOrderAction(allocation, deriveEventIdentity(fixture.source.provenance, entryId).eventId, allocation.slots[0]);
@@ -31,7 +40,7 @@ function preparedFixture() {
     if (!action || !settledBefore) throw new Error("Unresolved predecessor");
     const intent = orderIntent(allocation, action, resolveOrderRequest({
       account: allocation.account.account, route: "fixture", routeVersion: "v1", operation: "submit", targetOrderId: null,
-      instrument: "TESTUSD", venue: "fixture", side: "buy", segment: "spot", orderType: "limit", quantityKind: "absolute",
+      instrument, venue: "fixture", side: "buy", segment: "spot", orderType: "limit", quantityKind: "absolute",
       requestedQuantity: quantity, quantity, limitPrice: "100", timeInForce: "gtc", feeCap: "0",
     }));
     if (!intent) throw new Error("Invalid fixture intent");
@@ -95,6 +104,318 @@ describe("protected prepared-order abort", () => {
     expect(hasRecoveryCapacity(decoded, successor.intent.action.actionId)).toBe(true);
     expect(hasRecoveryCapacity(nextFinancialState(decoded, successor), orderDigest("second economic slot"))).toBe(true);
     expect(appendRecovery(completed, { kind: "complete", actionId, at: 12002, receipt }, terms)).toBe(completed);
+  });
+
+  test("a released prepared abort accepts exact witness repair and rejects retained contradictory grants", () => {
+    const { order, state, terms, actionId, grant, observed, observation, enrollment, scope } = preparedFixture();
+    const receipt = recoveryCompletionReceipt(observed, actionId, 12002, order);
+    if (!receipt?.abortWitness || !grant.proof) throw new Error("Missing prepared abort proof");
+    const released = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt }, terms);
+    const priorRootDigest = orderDigest("released financial root");
+    const approvalFor = (digest: typeof receipt.terminal) => ({ ...grant.proof!.approval, observations: [digest] });
+    const repairApproval = approvalFor(receipt.terminal);
+    const repair: RecoveryGrant = { ...grant, fence: 2, ownerId: randomUUID(), journalId: randomUUID(),
+      openedAtMs: grant.expiresAtMs, expiresAtMs: grant.expiresAtMs + RECOVERY_LEASE_MS,
+      approval: recoveryApprovalDigest(priorRootDigest, scope.root, order.accountKey, repairApproval),
+      proof: { version: 1, priorRootDigest, approval: repairApproval } };
+    const repairing = appendRecovery(released, { kind: "grant", grant: repair }, terms);
+    const reaffirmed = appendRecovery(repairing, { kind: "observe", actionId, at: repair.openedAtMs + 1,
+      observation, digest: receipt.terminal }, terms);
+    expect(reaffirmed.orders[actionId]).toEqual(released.orders[actionId]);
+    expect(decodeFinancialState(encodeRecord({ ...state, revision: "7", recovery: reaffirmed }), "7",
+      repair.openedAtMs + 1, enrollment, root => root === scope.root ? scope : undefined).recovery).toEqual(reaffirmed);
+    expect(() => appendRecovery(repairing, { kind: "capacity", actionId, at: repair.openedAtMs + 1,
+      evidence: receipt.terminal }, terms)).toThrow();
+
+    const retiredApproval = approvalFor(orderDigest("contradictory post-release evidence"));
+    const retired: RecoveryGrant = { ...repair,
+      approval: recoveryApprovalDigest(priorRootDigest, scope.root, order.accountKey, retiredApproval),
+      proof: { version: 1, priorRootDigest, approval: retiredApproval } };
+    const next = { kind: "grant" as const, grant: retired };
+    expect(() => appendRecovery(released, next, terms)).toThrow();
+    const historical = { ...state, revision: "6", recovery: { ...released, grant: retired, events: [...released.events, next] } };
+    expect(() => decodeFinancialState(encodeRecord(historical), "6", retired.openedAtMs, enrollment,
+      root => root === scope.root ? scope : undefined)).toThrow();
+  });
+
+  test("protected portfolio retains the hold and restores availability after confirmed zero-effect release", () => {
+    const { order, state, terms, actionId, observed, enrollment, scope } = preparedFixture();
+    const prepared = projectProtectedPortfolio(enrollment, scope, state);
+    expect(prepared).toMatchObject({ cash: "10000", position: null, realized: "0", fees: "0",
+      available: { base: "0", quote: "6000" }, ready: false, readinessReason: "reservation_pending",
+      orders: [{ actionId, status: "prepared", released: false, hold: order.intent.reservation.debits }] });
+    expect(projectProtectedPortfolio(enrollment, scope, { ...state, recovery: observed })).toMatchObject({
+      cash: "10000", available: { base: "0", quote: "6000" }, ready: false });
+    const receipt = recoveryCompletionReceipt(observed, actionId, 12002, order);
+    if (!receipt) throw new Error("Missing abort proof");
+    const completed = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt }, terms);
+    const released = { ...state, recovery: completed };
+    expect(projectProtectedPortfolio(enrollment, scope, released)).toMatchObject({
+      cash: "10000", position: null, realized: "0", fees: "0", available: { base: "0", quote: "10000" },
+      orders: [{ actionId, status: "not_submitted", released: true, hold: [] }] });
+    expect(settledOrderPredecessors(released, order.accountKey)).toEqual([]);
+  });
+
+  test("mixed market evidence remains unavailable when a released abort is outside the selected market", () => {
+    const { enrollment, scope, order, state, observed, terms, actionId, prepare } = preparedFixture(true);
+    expect(projectProtectedPortfolio(enrollment, scope, INITIAL_RECOVERY_STATE)).toBeNull();
+    expect(projectProtectedPortfolio(enrollment, scope, state)).toMatchObject({ cash: "10000", instrument: "TESTUSD" });
+    const receipt = recoveryCompletionReceipt(observed, actionId, 12002, order);
+    if (!receipt) throw new Error("Missing abort receipt");
+    const recovery = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt }, terms);
+    const released = { ...state, revision: "5", recovery };
+    expect(projectProtectedPortfolio(enrollment, scope, released)).toBeNull();
+    const sameMarket = nextFinancialState(released, prepare("13000-0", released));
+    expect(projectProtectedPortfolio(enrollment, scope, sameMarket)).toMatchObject({
+      instrument: "TESTUSD", available: { base: "0", quote: "6000" },
+    });
+    // The historical abort is outside admission's economic chain. The
+    // projection still refuses to attribute risk to different assets.
+    const mixed = nextFinancialState(released, prepare("13000-0", released, "40", "OTHERUSD"));
+    const decoded = decodeFinancialState(encodeRecord(mixed), mixed.revision, 13000, enrollment, root => root === scope.root ? scope : undefined);
+    expect(projectProtectedPortfolio(enrollment, scope, decoded)).toBeNull();
+  });
+
+  test("a verified revision advances current eligibility and a recreated portfolio rejects stale snapshots", () => {
+    const { order, state, enrollment, scope } = preparedFixture();
+    const economics = projectProtectedPortfolio(enrollment, scope, state);
+    if (!economics) throw new Error("Missing prepared projection");
+    const source = scope.evidence.source;
+    const { tenantId, workflowId, reportingActivationId: activationId } = source.provenance.activation;
+    const identity = { tenantId, workflowId, activationId, source, activationRoot: scope.root, accountKey: order.accountKey,
+      authorityAnchor: orderDigest(randomUUID()), generation: enrollment.reconciliationGeneration };
+    const unrelated = orderDigest("unrelated account");
+    const enrolled = () => ProtectedPortfolioContinuity.forEnrollment(identity.authorityAnchor, identity.generation, [identity.accountKey, unrelated])!;
+    const continuity = enrolled();
+    const account = continuity.account(identity.accountKey)!;
+    const other = continuity.account(unrelated)!;
+    const first = { financialRevision: "2", rootDigest: orderDigest("first revision") };
+    const next = { financialRevision: "3", rootDigest: orderDigest("next revision") };
+    try {
+      continuity.observe(first, state);
+      const manager = PortfolioManager.protectedInstance(identity, account)!;
+      const original = { ...identity, ...economics, revision: first.financialRevision, digest: first.rootDigest };
+      const originalView = manager.applyProtectedSettlement(original, manager.protectedReadValidity());
+      if (!originalView) throw new Error("Missing verified view");
+      expect(PortfolioManager.isVerifiedProtectedView(originalView, true)).toBe(true);
+
+      continuity.observe(next, { ...state, revision: "3" });
+      expect(PortfolioManager.isVerifiedProtectedView(originalView, true)).toBe(false);
+      expect(PortfolioManager.isVerifiedProtectedView(originalView)).toBe(true);
+      expect(manager.applyProtectedSettlement(original, manager.protectedReadValidity())).toBeNull();
+
+      const unrelatedValidity = other.validity;
+      PortfolioManager.removeInstance(tenantId, activationId);
+      expect(PortfolioManager.isVerifiedProtectedView(originalView)).toBe(false);
+      const replacement = PortfolioManager.protectedInstance(identity, enrolled().account(identity.accountKey)!)!;
+      expect(replacement.applyProtectedSettlement(original, replacement.protectedReadValidity())).toBeNull();
+      const latest = { ...original, revision: next.financialRevision, digest: next.rootDigest };
+      expect(replacement.applyProtectedSettlement(latest, replacement.protectedReadValidity())).not.toBeNull();
+      expect(other.validity).toBe(unrelatedValidity);
+    } finally {
+      PortfolioManager.removeInstance(tenantId, activationId);
+    }
+  });
+
+  test("a decoded release revokes both enrolled workflows before its independent witnesses finish", () => {
+    const { fixture, order, state, scope, actionId, grant, observed, terms } = preparedFixture();
+    const source = scope.evidence.source;
+    const sibling = financialTimingEnrollment(true, source);
+    const control = financialTimingEnrollment(true, source);
+    const scopes = [scope, { ...sibling.manifest.scopes[0], root: sibling.root }, { ...control.manifest.scopes[0], root: control.root }];
+    const byRoot = new Map(scopes.map(item => [item.root, item]));
+    const financial = fixture.manifest.financial!;
+    const separate = { ...financial.accounts[0], account: { ...financial.accounts[0].account, accountId: "separate-account" },
+      routes: [{ route: "separate-route", version: "v1" }] };
+    const unrelated = orderAccountKey(separate.account);
+    const allocation = financial.allocations[0];
+    const enrollment = snapshotFinancialEnrollment({ ...financial, accounts: [financial.accounts[0], separate], allocations: [
+      { ...allocation, owned: [{ asset: "USD", quantity: "6000" }] },
+      { ...allocation, activationRoot: sibling.root, owned: [{ asset: "USD", quantity: "4000" }] },
+      { ...allocation, activationRoot: control.root, accountKey: unrelated },
+    ] }, byRoot);
+    const authorityAnchor = orderDigest(randomUUID());
+    const generation = enrollment.reconciliationGeneration;
+    const continuity = ProtectedPortfolioContinuity.forEnrollment(authorityAnchor, generation,
+      enrollment.allocations.map(({ accountKey }) => accountKey))!;
+    const account = continuity.account(order.accountKey)!;
+    const other = continuity.account(unrelated)!;
+    const prior = { financialRevision: state.revision, rootDigest: orderDigest("prior") };
+    const next = { financialRevision: "5", rootDigest: orderDigest("released") };
+    const receipt = recoveryCompletionReceipt(observed, actionId, 12002, order);
+    if (!receipt) throw new Error("Missing prepared fixture");
+    const recovery = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt }, terms);
+    const released = { ...state, revision: next.financialRevision, recovery };
+    const boundary = { deadline: Number.MAX_SAFE_INTEGER, signal: new AbortController().signal, live: () => true };
+    try {
+      continuity.observe(prior, state);
+      const readers = scopes.map((participant) => {
+        const { source } = participant.evidence;
+        const { tenantId, workflowId, reportingActivationId: activationId } = source.provenance.activation;
+        const { accountKey } = financialAllocation(enrollment, participant)!;
+        const identity = { tenantId, workflowId, activationId, source, activationRoot: participant.root, accountKey,
+          authorityAnchor, generation };
+        const economics = projectProtectedPortfolio(enrollment, participant, state);
+        const raw = Buffer.from(JSON.stringify({ version: 1, provenance: source.provenance, payload: { data: {
+          type: "bar", BarSeries: [{ symbol: "TEST", interval: "1Min",
+            bars: [{ time: 10000, open: 100, high: 101, low: 99, close: 100, volume: 10 }] }],
+        } } }));
+        const input = outcomeInput(source, order.entryId, raw, true);
+        if (!input || !economics) throw new Error("Missing enrolled projection or event input");
+        const event: EventClaim = { ...input, predecessor: outcomeBootstrapCheckpoint(), admittedAtMs: 10000,
+          admittedBy: { source, ownerId: randomUUID(), fence: "2" as Fence } };
+        const portfolio = PortfolioManager.protectedInstance(identity, continuity.account(accountKey)!)!;
+        const validity = portfolio.protectedReadValidity();
+        const settlement = { ...identity, ...economics, revision: prior.financialRevision, digest: prior.rootDigest };
+        const view = portfolio.applyProtectedSettlement(settlement, validity);
+        const reader = bindProtectedPortfolioRead(view, settlement, event, boundary);
+        if (!view || !reader) throw new Error("Missing enrolled event read");
+        expect(readProtectedPortfolioEvent(reader, event)).toBe(view);
+        return { portfolio, validity, settlement, view, reader, event };
+      });
+      const [first, second, independent] = readers;
+      expect(first.portfolio).not.toBe(second.portfolio);
+      expect(first.view.workflowId).not.toBe(second.view.workflowId);
+      expect(first.view.activationRoot).not.toBe(second.view.activationRoot);
+      expect(first.view.accountKey).toBe(second.view.accountKey);
+      expect(independent.view.accountKey).not.toBe(first.view.accountKey);
+      expect(readers.map(({ view }) => view.cash)).toEqual(["6000", "4000", "10000"]);
+      const ordinary = { financialRevision: "3", rootDigest: orderDigest("ordinary grant") };
+      const granted = { ...state, revision: ordinary.financialRevision,
+        recovery: appendRecovery(EMPTY_RECOVERY_BOOK, { kind: "grant", grant }, terms) };
+      continuity.inspectSafety(ordinary, granted);
+      expect(continuity.isCurrent(prior.financialRevision, prior.rootDigest)).toBe(true);
+      continuity.observe(ordinary, granted);
+      for (const { reader, event, view, settlement } of readers) {
+        expect(readProtectedPortfolioEvent(reader, event)).toBe(view);
+        expect(bindProtectedPortfolioRead(view, settlement, { ...event }, boundary)).toBeNull();
+      }
+      const staleFailure = continuity.captureInvalidation();
+      const unrelatedValidity = other.validity;
+
+      const decoded = decodeFinancialState(encodeRecord(released), next.financialRevision, 12002, enrollment,
+        root => byRoot.get(root));
+      continuity.inspectSafety(next, decoded);
+      for (const { reader, event, view, settlement } of [first, second]) {
+        expect(readProtectedPortfolioEvent(reader, event)).toBeNull();
+        expect(bindProtectedPortfolioRead(view, settlement, { ...event }, boundary)).toBeNull();
+      }
+      expect(readProtectedPortfolioEvent(independent.reader, independent.event)).toBe(independent.view);
+      expect(other.validity).toBe(unrelatedValidity);
+      expect(continuity.isCurrent(ordinary.financialRevision, ordinary.rootDigest)).toBe(true);
+      expect(continuity.isCurrent(next.financialRevision, next.rootDigest)).toBe(false);
+
+      continuity.observe(ordinary, granted);
+      expect(account.isCurrent(ordinary.financialRevision, ordinary.rootDigest)).toBe(false);
+      continuity.observe(next, decoded, [actionId]);
+      expect(account.isCurrent(next.financialRevision, next.rootDigest)).toBe(false);
+      continuity.observe(next, decoded);
+      expect(account.isCurrent(next.financialRevision, next.rootDigest)).toBe(true);
+      expect(first.portfolio.applyProtectedSettlement({ ...first.settlement, revision: next.financialRevision, digest: next.rootDigest },
+        first.validity)).toBeNull();
+      const restoredValidity = account.validity;
+      staleFailure(order.accountKey);
+      expect(account.validity).toBe(restoredValidity);
+      continuity.inspectSafety({ financialRevision: "6", rootDigest: orderDigest("ordinary successor") }, { ...released, revision: "6" });
+      expect(account.validity).toBe(restoredValidity);
+      [first, second].forEach(({ portfolio, settlement, event }, index) => {
+        const economics = projectProtectedPortfolio(enrollment, scopes[index], decoded)!;
+        const latest = { ...settlement, ...economics, revision: next.financialRevision, digest: next.rootDigest };
+        const view = portfolio.applyProtectedSettlement(latest, portfolio.protectedReadValidity());
+        const claim = { ...event };
+        const reader = bindProtectedPortfolioRead(view, latest, claim, boundary);
+        if (!view || !reader) throw new Error("Missing reverified event read");
+        expect(readProtectedPortfolioEvent(reader, claim)).toBe(view);
+      });
+      expect(readProtectedPortfolioEvent(independent.reader, independent.event)).toBe(independent.view);
+    } finally {
+      for (const { evidence: { source } } of scopes) {
+        const { tenantId, reportingActivationId } = source.provenance.activation;
+        PortfolioManager.removeInstance(tenantId, reportingActivationId);
+      }
+    }
+  });
+
+  test("conflicting decoded receipts stay fenced across enrollment reuse before verification", () => {
+    const { state, order, enrollment } = preparedFixture();
+    const anchor = orderDigest(randomUUID());
+    const enroll = () => ProtectedPortfolioContinuity.forEnrollment(anchor, enrollment.reconciliationGeneration, [order.accountKey])!;
+    const initial = { financialRevision: state.revision, rootDigest: orderDigest("verified") };
+    const next = { financialRevision: "5", rootDigest: orderDigest("decoded") };
+    const later = { ...state, revision: "5" };
+    enroll().observe(initial, state);
+    enroll().inspectSafety(next, later);
+    enroll().inspectSafety({ financialRevision: "6", rootDigest: orderDigest("later decoded") }, { ...state, revision: "6" });
+    enroll().inspectSafety({ ...next, rootDigest: orderDigest("conflicting") }, later);
+    enroll().observe(next, later);
+    expect(enroll().account(order.accountKey)!.isCurrent(next.financialRevision, next.rootDigest)).toBe(false);
+  });
+
+  test("decoded ordinary order blocks revoke a shared account without revoking other allocations", () => {
+    const { order, state, terms, actionId, grant, observed, enrollment, scope } = preparedFixture();
+    const complete = recoveryCompletionReceipt(observed, actionId, 12002, order);
+    if (!complete) throw new Error("Missing abort fixture");
+    const released = appendRecovery(observed, { kind: "complete", actionId, at: 12002, receipt: complete }, terms);
+    const priorRootDigest = orderDigest("original release");
+    const digest = orderDigest("identity conflict");
+    const unrelated = orderDigest("unrelated");
+    const releaseState = { ...state, recovery: released, revision: "5" };
+    const conflictState = nextFinancialState(releaseState, order, {
+      actionId: order.intent.action.actionId, evidence: digest, reason: "identity_conflict", recordedAtMs: 12002,
+    });
+    for (const sample of [conflictState]) {
+      const continuity = ProtectedPortfolioContinuity.forEnrollment(orderDigest(randomUUID()), enrollment.reconciliationGeneration,
+        [order.accountKey, unrelated])!;
+      const account = continuity.account(order.accountKey)!;
+      const other = continuity.account(unrelated)!;
+      const receipt = { financialRevision: "5", rootDigest: priorRootDigest };
+      continuity.observe(receipt, releaseState);
+      const accountBefore = account.validity;
+      const otherBefore = other.validity;
+      const decoded = decodeFinancialState(encodeRecord(sample), sample.revision, grant.expiresAtMs, enrollment,
+        root => root === scope.root ? scope : undefined);
+      continuity.inspectSafety({ financialRevision: sample.revision, rootDigest: orderDigest(encodeRecord(decoded)) }, decoded);
+      expect(account.validity).not.toBe(accountBefore);
+      expect(other.validity).toBe(otherBefore);
+      expect(account.isCurrent(receipt.financialRevision, receipt.rootDigest)).toBe(false);
+      expect(other.isCurrent(receipt.financialRevision, receipt.rootDigest)).toBe(true);
+    }
+  });
+
+  test("bounded registration reclaims ordinary slots and retains an untracked-observation latch", () => {
+    jest.isolateModules(() => {
+      const { ProtectedPortfolioContinuity: Registry } = jest.requireActual<typeof import("../../src/live/redis/protectedPortfolioContinuity")>(
+        "../../src/live/redis/protectedPortfolioContinuity");
+      const reserve = (index: number, keys = ["account", "other"]) => Registry.forEnrollment(String(index), "generation", keys);
+      const tracked = Array.from({ length: MAX_SCOPES }, (_, index) => reserve(index)!);
+      const deref = WeakRef.prototype.deref;
+      const expired = new Set<unknown>();
+      const weakRefs = jest.spyOn(WeakRef.prototype, "deref").mockImplementation(function (this: WeakRef<object>) {
+        const entry = deref.call(this);
+        return expired.has(entry) ? undefined : entry;
+      });
+      try {
+        expect(reserve(0, ["other", "account"])).toBe(tracked[0]);
+        expect(reserve(0, ["account"])).toBeUndefined();
+        expect(reserve(0, ["account", "other", "extra"])).toBeUndefined();
+        tracked[0].markConflict();
+        tracked[3].markConflict();
+        expired.add(tracked[0]);
+        expired.add(tracked[3]);
+        expect(reserve(MAX_SCOPES)).toBeUndefined();
+        expect(reserve(0)).toBe(tracked[0]);
+        expect(reserve(3)).toBe(tracked[3]);
+        expired.add(tracked[1]);
+        expect(reserve(MAX_SCOPES)).toBeDefined();
+        expect(reserve(MAX_SCOPES + 1)).toBeUndefined();
+        Registry.noteUntrackedObservation();
+        expired.add(tracked[2]);
+        expect(reserve(MAX_SCOPES + 1)).toBeUndefined();
+        expect(reserve(0)).toBe(tracked[0]);
+      } finally {
+        weakRefs.mockRestore();
+      }
+    });
   });
 
   test("missing or altered witness, unknown attempt and non-zero economics cannot be prepared aborts", () => {

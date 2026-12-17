@@ -13,7 +13,7 @@ import { FINANCIAL_ROOT, isFinancialCounter, type FinancialState } from "./order
 import type { RecoveryGrant } from "./orderRecovery";
 import {
   ADMISSION_LEASE_BUDGET_MS, ADMISSION_WORK_MS, CLOCK_TOLERANCE_MS, CONSUMPTION_MARGIN_MS, decodeOwnershipSnapshot, FSYNC_MS,
-  changeOutcomeScript, decodeOutcomeSnapshot, outcomeBootstrapScript, readOutcomeOwnershipScript, readOutcomeSourceScript, reaffirmRenewalScript, readActiveRetentionScript, changeActiveRetentionScript,
+  changeOutcomeScript, decodeOutcomeSnapshot, outcomeBootstrapScript, readOutcomeOwnershipScript, readOutcomeSourceScript, readActiveRetentionScript, changeActiveRetentionScript,
   OWNERSHIP_QUEUE_MS, OWNERSHIP_SAMPLE_MS, type OutcomeOperation,
   ownershipScripts, orderedReaderScripts, readAdmissionStreamScript, readAuthorityTime, readConfirmedAdmissionScript,
   readOrderedAdmissionScript, readConfirmedOrderedAdmissionScript,
@@ -1083,37 +1083,6 @@ class DurableOwnershipWriter {
       rows.push({ id: row.id, raw: row.raw });
     }
     return { rows, disposed: Number(count.toString()), pending: !!owner.length, evidence: [count, owner, ...values] };
-  }
-
-  async reaffirmRenewal(keys: SourceKeys, quota: number, prior: TimedSnapshot, control: string,
-    oldExpiry: number, coverage: readonly Buffer[], deadline: number, live: () => boolean): Promise<boolean> {
-    if (prior.fields?.length !== 7) return false;
-    await this.verify();
-    const cutoff = Math.min(outcomeWriteCutoff(prior, deadline), oldExpiry);
-    const args = [quota, prior.now, cutoff, control, oldExpiry, ...prior.fields, ...coverage];
-    if (cutoff <= prior.now || !argumentsFit(keys, args)) return false;
-    await this.permissions([["EVAL", "return 1", keys.length, ...keys], ["HSET", keys[0], "clockMs", "1", "usedBytes", "1"],
-      ["WAITAOF", 1, 0, FSYNC_MS]]);
-    if (!live() || performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return false;
-    this.checkSockets();
-    const reply: unknown = await this.writer.call("EVAL", reaffirmRenewalScript, keys.length, ...keys, ...args);
-    this.checkSockets();
-    if (reply === "conflict") return false;
-    if (typeof reply !== "string" || !/^[1-9][0-9]{0,15}$/.test(reply) ||
-        Number(reply) <= Number(prior.fields[4].toString()) || Number(reply) >= cutoff)
-      throw new OwnershipUncertain("mutation");
-    await this.confirmWrite();
-    await this.verify();
-    const current = await this.read(keys[0], quota, true, undefined, true);
-    if (!current.fields || current.fields[4].toString() !== reply ||
-        prior.fields.some((field, i) => i !== 4 && i !== 5 && !current.fields![i].equals(field)))
-      throw new OwnershipUncertain("revalidation");
-    const rows: unknown = await this.writer.callBuffer("EVAL", sourceScripts.sourceRows, keys.length, ...keys, control, current.fields[2], "renew");
-    if (!Array.isArray(rows) || rows.length !== coverage.length ||
-        rows.some((value, i) => !Buffer.isBuffer(value) || !value.equals(coverage[i])) ||
-        !live() || performance.now() >= deadline) throw new OwnershipUncertain("revalidation");
-    this.checkSockets();
-    return true;
   }
 
   async changeSource(operation: SourceMutation, keys: SourceKeys, expected: string, next: string,

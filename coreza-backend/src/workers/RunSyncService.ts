@@ -18,12 +18,14 @@ import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
 import { IsolatedOwnershipJournal, MAX_SCOPES } from "../live/redis/isolatedOwnershipJournal";
 import { activationRootKey } from "../live/redis/activationBootstrap";
+import { financialAuthorityAnchor } from "../live/redis/protectedPortfolioContinuity";
 import { copySourceBinding, sameSourceBinding } from "../live/protectedDelivery";
 import type { SourceBinding } from "../live/eventLedger";
 import type { IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, RunnerApproval, OutcomeDrainAck } from "../live/redis/redisOwnershipAuthority";
 
 import { financialAllocation, type OrderEvidence } from "../live/redis/orderIntentState";
 import { MAX_RECOVERY_EVENTS, readRecoveryObservation } from "../live/redis/orderRecovery";
+import { PortfolioManager } from "../simulation/PortfolioManager";
 import { orderDigest } from "../live/orderIdentity";
 import { durableFillId } from "../live/fillIdentity";
 import { encodeRecord } from "../live/redis/recordBytes";
@@ -156,6 +158,19 @@ export class RunSyncService {
       clearInterval(this.syncInterval);
       this.syncInterval = null;
       logger.info("RunSyncService stopped");
+    }
+    const manifest = this.protectedOptions?.manifest;
+    const enrollment = manifest?.financial;
+    const financial = this.protectedLifecycle?.financial;
+    if (manifest && enrollment && financial) {
+      const anchors = [financial.inspection, financial.recovery].map(role =>
+        financialAuthorityAnchor(role.manifestSha256, enrollment.domainId, role.target));
+      for (const { evidence } of manifest.scopes) {
+        if (anchors.some(anchor => PortfolioManager.existingProtectedInstance(evidence.source, enrollment.reconciliationGeneration, anchor))) {
+          const { tenantId, reportingActivationId } = evidence.source.provenance.activation;
+          PortfolioManager.retireInstance(tenantId, reportingActivationId);
+        }
+      }
     }
     this.protectedOptions = undefined;
     this.retentionOptions = undefined;
@@ -339,14 +354,22 @@ export class RunSyncService {
     }
 
     const reportingApproval = (ordered: OrderedApproval) => ordered.kind === "inspect" && !ordered.recovery;
-    const allocation = journal.financial && financialAllocation(journal.financial, scope);
+    const enrollment = journal.financial;
+    const allocation = enrollment && financialAllocation(enrollment, scope);
     const financial = lifecycle?.financial;
-    if (allocation && financial && historyFirst && !this.financialPasses.has(allocation.accountKey)) {
+    if (allocation && enrollment && financial && historyFirst && !this.financialPasses.has(allocation.accountKey)) {
       const key = allocation.accountKey;
+      const { manifestSha256, target } = financial.inspection;
+      const anchor = financialAuthorityAnchor(manifestSha256, enrollment.domainId, target);
+      const portfolio = PortfolioManager.existingProtectedInstance(source, enrollment.reconciliationGeneration, anchor);
+      const validity = portfolio?.protectedReadValidity();
       try {
         const inventory = await withAuthority(financial.inspection, "financialInspection", "inspectFinancial", reportingApproval,
           authority => authority.readFinancialInventory(source));
-        const orders = inventory?.orders ?? [];
+        // A fully witnessed prepared abort is terminal for this profile.
+        // Retain staged releases until their independent witnesses are repaired.
+        const orders = (inventory?.orders ?? []).filter(({ order, pendingAbortRelease }) =>
+          !(order.settledBefore !== undefined && order.attempt === null && order.recovery?.released && !pendingAbortRelease));
         const previous = orders.findIndex(item => item.order.intent.action.actionId === this.lastFinancialOrder.get(root));
         const candidate = orders.length ? orders[(previous + 1) % orders.length] : undefined;
         if (inventory && candidate) {
@@ -411,6 +434,7 @@ export class RunSyncService {
           }
         }
       } catch {
+        portfolio?.invalidateProtectedSettlement(validity);
         logger.warn("Protected financial recovery deferred");
       }
       signal.throwIfAborted();

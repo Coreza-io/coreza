@@ -26,6 +26,7 @@ import { runPreparedBacktest } from "../backtest/runPreparedBacktest";
 export type RuntimeOptions = {
   executionId: string;
   reportingExecutionId?: string;
+  protectedOutcome?: true;
   workflowId: string;
   userId: string;
   mode: "best-effort" | "fail-fast";
@@ -194,6 +195,7 @@ export abstract class BaseExecutionRuntime {
         userId: this.options.userId,
         executionId: this.options.executionId,
         reportingExecutionId: this.options.reportingExecutionId,
+        protectedOutcome: this.options.protectedOutcome,
         runId: this.options.executionId,
         workflowId: this.options.workflowId,
         nodeId,

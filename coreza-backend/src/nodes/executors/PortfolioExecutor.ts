@@ -1,7 +1,9 @@
 import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepository";
 import { OrderOwnerRegistry, OrderOwner } from "../../services/OrderOwnerRegistry";
 import { reportingTradeId } from "../../reporting/persistence";
-import { NodeResultError } from "../../contracts/nodeResult";
+import { NodeResultError, resultFailure } from "../../contracts/nodeResult";
+import type { EventClaim } from "../../live/eventLedger";
+import { readProtectedPortfolioEvent, type ProtectedPortfolioEventRead } from "../../live/protectedPortfolioRead";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -249,11 +251,22 @@ export class PortfolioExecutor implements INodeExecutor {
     PortfolioExecutor.simBrokerCache = cache;
   }
 
+  static executeProtectedRead(reader: ProtectedPortfolioEventRead, claim: EventClaim, operation: string, currency?: string): NodeResult {
+    const view = readProtectedPortfolioEvent(reader, claim);
+    if (!view || view.readinessReason === "account_blocked") return resultFailure("Verified protected portfolio is unavailable");
+    if (operation === "get_position") return resultFailure("Protected position valuation requires a verified event mark");
+    if (operation !== "get_cash") return resultFailure("Operation is unavailable for the protected portfolio");
+    if (currency !== undefined && currency !== view.quote) return resultFailure("Currency is outside the protected portfolio scope");
+    if (!view.cashBook) return resultFailure("Settled cash exceeds the supported numeric range");
+    return createSuccessOutput({ cash: { ...view.cashBook } });
+  }
+
   execute(
     node: WorkflowNode,
     input: NodeInput,
     context?: NodeExecutionContext,
   ): NodeResult | Promise<NodeResult> {
+    if (context?.protectedOutcome) return resultFailure("Protected portfolio requires a verified event snapshot");
     try {
       const params = context?.resolveNodeParameters
         ? context.resolveNodeParameters(node, input)

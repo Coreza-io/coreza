@@ -500,7 +500,7 @@ export async function runOutcomeWorkflow(workflow: ProtectedOutcomeWorkflow, cla
     if (node.kind !== "consolidator") nodeExecutorMap.set(node.nodeId, new IndicatorsExecutor());
   }
   const run = workflow.plan.createRun({ executionId: claim.identity.runId, workflowId, userId: tenantId,
-    executionMode: "live", reportingExecutionId: reportingActivationId, abortSignal: signal, flushPolicy: "never",
+    executionMode: "live", reportingExecutionId: reportingActivationId, protectedOutcome: true, abortSignal: signal, flushPolicy: "never",
     ...(workflow.hasLoop && { mode: "fail-fast" as const }),
     isolated: { dataContext, indicatorStateManager, nodeExecutorMap, maxInvocations: OUTCOME_INVOCATION_LIMIT, checkNodeResult: results.check },
     allowedExecutableNodeIds: workflow.graph.nodes.filter(node => node.id !== workflow.triggerId).map(node => node.id) });

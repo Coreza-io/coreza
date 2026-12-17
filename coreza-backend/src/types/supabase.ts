@@ -79,6 +79,7 @@ export interface Database {
       }
       workflow_runs: {
         Row: {
+          graph_storage_mode: string | null;
           protected_live_publication: { version: string; eventId: string; entryId: string; sourceDigest: string; digest: string } | null;
           variable_revision: string | null;
           workflow_version_id: string | null;
@@ -107,6 +108,7 @@ export interface Database {
           edge_count: number | null;
         };
         Insert: {
+          graph_storage_mode?: string | null;
           workflow_version_id?: string | null;
           variable_revision?: string | null;
           id?: string;
@@ -260,6 +262,15 @@ export interface Database {
 
     };
     Functions: {
+      live_graph_references_ready: { Args: Record<PropertyKey, never>; Returns: boolean };
+      claim_reference_live_activation: {
+        Args: { p_user_id: string; p_workflow_id: string; p_execution_id: string; p_expected_revision: number };
+        Returns: undefined;
+      };
+      publish_reference_live_runs: {
+        Args: { p_rows: Record<string, any>[] };
+        Returns: { id: string; status: string }[];
+      };
       protected_live_history_ready: {
         Args: Record<PropertyKey, never>;
         Returns: boolean;

@@ -13,6 +13,7 @@ import { getRedisCache } from "../config/redis";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
+import { validLiveGraphReference } from "../utils/redisRunStorage";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
 import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
@@ -76,6 +77,10 @@ export class RunSyncService {
   private readonly runRepository = new WorkflowRunRepository();
   private nextHistoryCleanupAt = 0;
   private isRunning = false;
+  private registryCursor = "0";
+  private registryPage: string[] = [];
+  // Tail-relative offsets allow unresolved oldest items to coexist with progress.
+  private readonly pendingOffsets = new Map<string, number>();
   private readonly financialPasses = new Set<string>();
   private readonly lastFinancialOrder = new Map<string, string>();
   private protectedOptions: IsolatedOwnershipOptions | undefined;
@@ -556,203 +561,185 @@ export class RunSyncService {
    * Sync pending runs from Redis to Supabase
    */
   async syncPendingRuns(): Promise<void> {
-    if (this.isRunning) {
-      logger.debug("Sync already in progress, skipping");
-      return;
-    }
-
+    if (this.isRunning) return;
     this.isRunning = true;
     const redis = getRedisCache();
-
+    const registry = RedisKeys.registryRunsPending();
+    const emptyRegistry = "if redis.call('LLEN', KEYS[1]) == 0 then return redis.call('SREM', KEYS[2], ARGV[1]) end return 0";
+    type Pending = { userId: string; runId: string; data: Record<string, string>;
+      row: Record<string, any>; reference: boolean; bytes: number };
     try {
-      const activeUsers = await redis.smembers(RedisKeys.registryRunsPending());
-      if (activeUsers.length === 0) {
-        return;
+      if (!this.registryPage.length) {
+        const [cursor, users] = await redis.sscan(registry, this.registryCursor, "COUNT", 20);
+        this.registryCursor = cursor;
+        this.registryPage = [...new Set(users)];
       }
-
-      logger.debug({ count: activeUsers.length }, "Processing users with pending runs");
-
-      // Fetch run data for each active user's pending queue
-      const parsedEntries: Array<{ userId: string; runId: string }> = [];
+      const users = this.registryPage.splice(0, 20);
+      if (!users.length) return;
+      const quota = Math.max(1, Math.floor(this.BATCH_SIZE / users.length));
+      const entries: Array<{ userId: string; runId: string }> = [];
+      const fetchedByUser = new Map<string, number>();
       const fetchPipeline = redis.pipeline();
-
-      for (const userId of activeUsers) {
-        const pendingEntries = await redis.lrange(
-          RedisKeys.userRunsPending(userId),
-          0,
-          this.BATCH_SIZE - 1,
-        );
-
-        if (pendingEntries.length === 0) {
-          await redis.srem(RedisKeys.registryRunsPending(), userId);
+      for (const userId of users) {
+        const queue = RedisKeys.userRunsPending(userId);
+        const offset = this.pendingOffsets.get(userId) ?? 0;
+        const ids = await redis.lrange(queue, -(offset + quota), -(offset + 1));
+        if (!ids.length) {
+          this.pendingOffsets.delete(userId);
+          if (!offset) await redis.eval(emptyRegistry, 2, queue, registry, userId);
           continue;
         }
-
-        for (const runId of pendingEntries) {
-          parsedEntries.push({ userId, runId });
+        const unique = [...new Set(ids)].reverse();
+        fetchedByUser.set(userId, ids.length);
+        for (const runId of unique) {
+          entries.push({ userId, runId });
           fetchPipeline.hgetall(RedisKeys.userRun(userId, runId));
         }
       }
-
-      if (parsedEntries.length === 0) {
-        return;
-      }
-
+      if (!entries.length) return;
       const results = await fetchPipeline.exec();
-      if (!results) {
-        return;
+      if (!results || results.length !== entries.length) return;
+      const pending: Pending[] = [];
+      let unresolved = 0;
+      const terminal = new Set(["success", "failed", "cancelled"]);
+      const validDate = (value: string | undefined): value is string =>
+        typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+      const uint = (value: string | undefined): value is string =>
+        typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value));
+      for (let i = 0; i < entries.length; i++) {
+        const [error, raw] = results[i];
+        const { userId, runId } = entries[i];
+        const data = raw as Record<string, string> | undefined;
+        if (error || !data || data.id !== runId || data.initiated_by !== userId) { unresolved++; continue; }
+        if (!terminal.has(data.status)) continue;
+        try {
+          const reference = data.graph_storage_mode !== undefined;
+          if (reference && (!validLiveGraphReference(data) || data.source !== "stream" ||
+              !data.execution_id || !data.workflow_id || data.nodes !== undefined || data.edges !== undefined ||
+              !validDate(data.started_at) || !validDate(data.completed_at) || data.completed_at < data.started_at ||
+              !uint(data.node_count) || !uint(data.edge_count) ||
+              !/^(0|[1-9][0-9]*)$/.test(data.variable_revision ?? ""))) { unresolved++; continue; }
+          const result = data.result ? JSON.parse(data.result) : null;
+          if (reference && ((result !== null && (typeof result !== "object" || Array.isArray(result))) ||
+              (data.status === "success" && result === null))) { unresolved++; continue; }
+          const row = {
+            id: runId, workflow_id: data.workflow_id, initiated_by: userId, status: data.status,
+            started_at: data.started_at, completed_at: data.completed_at || new Date().toISOString(),
+            result, error_message: data.error_message || null,
+            ...(reference ? {
+              graph_storage_mode: data.graph_storage_mode, workflow_version_id: data.workflow_version_id,
+              source_workflow_revision: data.source_workflow_revision,
+              execution_id: data.execution_id, node_count: Number(data.node_count), edge_count: Number(data.edge_count),
+              variable_revision: data.variable_revision,
+            } : {
+              ...(data.nodes ? { nodes: JSON.parse(data.nodes) } : {}),
+              ...(data.edges ? { edges: JSON.parse(data.edges) } : {}),
+              ...(data.node_count ? { node_count: parseInt(data.node_count, 10) } : {}),
+              ...(data.edge_count ? { edge_count: parseInt(data.edge_count, 10) } : {}),
+              ...(data.execution_id ? { execution_id: data.execution_id } : {}),
+              ...(data.variable_revision ? { variable_revision: data.variable_revision } : {}),
+            }),
+          };
+          pending.push({ userId, runId, data, row, reference, bytes: Buffer.byteLength(JSON.stringify(row)) + 1 });
+        } catch { unresolved++; }
       }
-
-      const runs: Array<{
-        id: string;
-        workflow_id: string;
-        initiated_by: string;
-        status: string;
-        started_at: string;
-        completed_at?: string;
-        result?: string;
-        error_message?: string;
-        nodes?: string;
-        edges?: string;
-        node_count?: string;
-        edge_count?: string;
-        execution_id?: string;
-        variable_revision?: string;
-        source?: string;
-        completedClockVerified: boolean;
-      }> = [];
-
-      for (let i = 0; i < parsedEntries.length; i++) {
-        const [err, runData] = results[i];
-        if (err || !runData || !(runData as Record<string, string>).id) {
-          continue;
-        }
-
-        const data = runData as Record<string, string>;
-        runs.push({
-          id: data.id,
-          workflow_id: data.workflow_id,
-          initiated_by: data.initiated_by,
-          status: data.status,
-          started_at: data.started_at,
-          completed_at: data.completed_at,
-          result: data.result,
-          error_message: data.error_message,
-          nodes: data.nodes,
-          edges: data.edges,
-          node_count: data.node_count,
-          edge_count: data.edge_count,
-          execution_id: data.execution_id,
-          variable_revision: data.variable_revision,
-          source: data.source,
-          completedClockVerified: data.completed_clock_verified === "1",
-        });
-      }
-
-      // Filter to only completed runs (success, failed, or cancelled)
-      const completedRuns = runs.filter(
-        (r) =>
-          r.status === "success" ||
-          r.status === "failed" ||
-          r.status === "cancelled",
-      );
-
-      if (completedRuns.length === 0) {
-        return;
-      }
-
-      // Parse result JSON strings and prepare for insert
-      const runsToInsert = completedRuns.map((run) => ({
-        id: run.id,
-        workflow_id: run.workflow_id,
-        initiated_by: run.initiated_by,
-        status: run.status,
-        started_at: run.started_at,
-        completed_at: run.completed_at || new Date().toISOString(),
-        result: run.result ? JSON.parse(run.result) : null,
-        error_message: run.error_message || null,
-        ...(run.nodes ? { nodes: JSON.parse(run.nodes) } : {}),
-        ...(run.edges ? { edges: JSON.parse(run.edges) } : {}),
-        ...(run.node_count ? { node_count: parseInt(run.node_count, 10) } : {}),
-        ...(run.edge_count ? { edge_count: parseInt(run.edge_count, 10) } : {}),
-        ...(run.execution_id ? { execution_id: run.execution_id } : {}),
-        ...(run.variable_revision ? { variable_revision: run.variable_revision } : {}),
-      }));
-
-      // Batch upsert to Supabase
-      const liveRuns = LIVE_TIMING_ENABLED ? completedRuns.filter(run => run.source === "stream") : [];
-      const publishStartedAt = liveRuns.length ? timingNow() : 0;
-      let published = false;
-      let error;
-      try {
-        ({ error } = await supabase.from("workflow_runs").upsert(runsToInsert, { onConflict: "id" }));
-        published = !error;
-      } finally {
-        if (liveRuns.length) {
-          const publishedAt = Date.now();
-          observeStage("history_sql_upsert", publishStartedAt, published ? "success" : "error");
-          if (published) {
-            for (const run of liveRuns) observeHistoryPublish(run.completed_at, publishedAt, run.completedClockVerified);
+      // One aggregate row budget; split SQL by format and payload size. A single
+      // larger existing result is sent alone, never truncated to meet the batch target.
+      const verified: Pending[] = [];
+      const MAX_BATCH_BYTES = 4 * 1024 * 1024;
+      for (const reference of [false, true]) {
+        let batch: Pending[] = [];
+        let bytes = 2;
+        const publish = async () => {
+          if (!batch.length) return;
+          const current = batch;
+          batch = []; bytes = 2;
+          const liveRuns = LIVE_TIMING_ENABLED ? current.filter(run => run.data.source === "stream") : [];
+          const startedAt = liveRuns.length ? timingNow() : 0;
+          const confirmed: Pending[] = [];
+          try {
+            if (reference) {
+              const { data, error } = await supabase.rpc("publish_reference_live_runs", { p_rows: current.map(run => run.row) })
+                .abortSignal(AbortSignal.timeout(5_000));
+              if (!error && Array.isArray(data) && data.length === current.length) {
+                for (let i = 0; i < current.length; i++) {
+                  if (data[i]?.id === current[i].runId && data[i]?.status === "verified") confirmed.push(current[i]);
+                }
+              }
+            } else {
+              const { error } = await supabase.from("workflow_runs").upsert(current.map(run => run.row), { onConflict: "id" })
+                .abortSignal(AbortSignal.timeout(5_000));
+              if (!error) confirmed.push(...current);
+            }
+          } catch { /* Ambiguous publication leaves source for retry. */ }
+          finally {
+            if (liveRuns.length) {
+              observeStage("history_sql_upsert", startedAt, confirmed.length === current.length ? "success" : "error");
+              const publishedAt = Date.now();
+              for (const run of confirmed) if (run.data.source === "stream") {
+                observeHistoryPublish(run.data.completed_at, publishedAt, run.data.completed_clock_verified === "1");
+              }
+            }
           }
+          verified.push(...confirmed);
+          unresolved += current.length - confirmed.length;
+        };
+        for (const run of pending) {
+          if (run.reference !== reference) continue;
+          if (batch.length && (batch.length >= 100 || bytes + run.bytes > MAX_BATCH_BYTES)) await publish();
+          batch.push(run); bytes += run.bytes;
+        }
+        await publish();
+      }
+      // SQL exact receipt first, then scoped conditional cleanup. The comparison
+      // deliberately uses the enumerated key and fetched fields, not hash-provided keys.
+      const cleanup = redis.pipeline();
+      for (const run of verified) {
+        const fields = run.reference ? Object.entries(run.data) : [
+          ["id", run.runId], ["initiated_by", run.userId], ["status", run.data.status],
+          ["completed_at", run.data.completed_at ?? ""],
+        ];
+        cleanup.eval(`
+          local lt = redis.call('TYPE', KEYS[2]).ok
+          local st = redis.call('TYPE', KEYS[3]).ok
+          if (lt ~= 'list' and lt ~= 'none') or (st ~= 'set' and st ~= 'none') then return 0 end
+          if ARGV[3] == '1' and redis.call('HLEN', KEYS[1]) ~= (#ARGV - 3) / 2 then return 0 end
+          if ARGV[3] ~= '1' and redis.call('HEXISTS', KEYS[1], 'graph_storage_mode') == 1 then return 0 end
+          for i = 4, #ARGV, 2 do
+            if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i+1] then return 0 end
+          end
+          redis.call('DEL', KEYS[1])
+          local removed = redis.call('LREM', KEYS[2], 0, ARGV[1])
+          if redis.call('LLEN', KEYS[2]) == 0 then redis.call('SREM', KEYS[3], ARGV[2]) end
+          return removed + 1`, 3, RedisKeys.userRun(run.userId, run.runId),
+          RedisKeys.userRunsPending(run.userId), registry, run.runId, run.userId, run.reference ? "1" : "0",
+          ...fields.flat());
+      }
+      const removedByUser = new Map<string, number>();
+      if (verified.length) {
+        const replies = await cleanup.exec();
+        for (let i = 0; i < verified.length; i++) {
+          const [error, value] = replies?.[i] ?? [];
+          if (!error && typeof value === "number" && value >= 1) {
+            const userId = verified[i].userId;
+            removedByUser.set(userId, (removedByUser.get(userId) ?? 0) + value - 1);
+          } else unresolved++;
         }
       }
-
-      if (error) {
-        logger.error(
-          { err: error, count: runsToInsert.length },
-          "Failed to sync runs to Supabase",
-        );
-        return;
+      for (const [userId, count] of fetchedByUser) {
+        const next = (this.pendingOffsets.get(userId) ?? 0) + Math.max(0, count - (removedByUser.get(userId) ?? 0));
+        this.pendingOffsets.delete(userId);
+        if (next > 0 && next < 10000) this.pendingOffsets.set(userId, next);
       }
-
-      logger.info(
-        { count: completedRuns.length },
-        "Synced workflow runs to Supabase",
-      );
-
-      // Remove synced runs from Redis using initiated_by for user-scoped keys
-      const cleanupPipeline = redis.pipeline();
-      const touchedUsers = new Set<string>();
-      for (const run of completedRuns) {
-        cleanupPipeline.del(RedisKeys.userRun(run.initiated_by, run.id));
-        cleanupPipeline.lrem(
-          RedisKeys.userRunsPending(run.initiated_by),
-          1,
-          run.id,
-        );
-        touchedUsers.add(run.initiated_by);
-      }
-
-      for (const userId of touchedUsers) {
-        cleanupPipeline.llen(RedisKeys.userRunsPending(userId));
-      }
-      const cleanupResults = await cleanupPipeline.exec();
-
-      if (cleanupResults) {
-        let index = completedRuns.length * 2;
-        for (const userId of touchedUsers) {
-          const [lenErr, lenRaw] = cleanupResults[index] ?? [];
-          const pendingLen = lenErr ? null : Number(lenRaw ?? 0);
-          if (pendingLen === 0) {
-            await redis.srem(RedisKeys.registryRunsPending(), userId);
-          }
-          index += 1;
-        }
-      }
-
-      logger.debug(
-        { count: completedRuns.length },
-        "Cleaned up synced runs from Redis",
-      );
+      while (this.pendingOffsets.size > 1024) this.pendingOffsets.delete(this.pendingOffsets.keys().next().value!);
+      if (unresolved) logger.warn({ count: unresolved }, "Pending run history unresolved; retained for retry or reconciliation");
     } catch (error) {
       logger.error({ err: error }, "RunSyncService error during sync");
     } finally {
       if (this.syncInterval && Date.now() >= this.nextHistoryCleanupAt) {
         this.nextHistoryCleanupAt = Date.now() + 60_000;
         try {
-          if (await this.runRepository.expireExecutionHistory()) {
-            this.nextHistoryCleanupAt = Date.now();
-          }
+          if (await this.runRepository.expireExecutionHistory()) this.nextHistoryCleanupAt = Date.now();
         } catch (error) {
           logger.error({ err: error }, "Failed to expire execution history");
         }
@@ -761,28 +748,18 @@ export class RunSyncService {
     }
   }
 
-  /**
-   * Force sync all pending runs (useful for shutdown)
-   */
+  /** Bounded shutdown drain; unresolved evidence is never discarded to finish. */
   async flushAll(): Promise<void> {
-    logger.info("Flushing all pending runs to Supabase...");
-
-    let hasMore = true;
-    while (hasMore) {
-      const redis = getRedisCache();
-      const activeUsers = await redis.smembers(RedisKeys.registryRunsPending());
-      let count = 0;
-      for (const userId of activeUsers) {
-        count += await redis.llen(RedisKeys.userRunsPending(userId));
-      }
-      if (count === 0) {
-        hasMore = false;
-      } else {
-        await this.syncPendingRuns();
-      }
+    const redis = getRedisCache();
+    const deadline = Date.now() + 10_000;
+    for (let pass = 0; pass < 50 && Date.now() < deadline; pass++) {
+      if (await redis.scard(RedisKeys.registryRunsPending()) === 0) return;
+      if (this.isRunning) break;
+      await this.syncPendingRuns();
     }
-
-    logger.info("All pending runs flushed");
+    if (await redis.scard(RedisKeys.registryRunsPending()) !== 0) {
+      throw new Error("Run history flush incomplete; pending records retained");
+    }
   }
 
   /**

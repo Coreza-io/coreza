@@ -373,6 +373,13 @@ export class WorkflowLifecycleService {
       "id,user_id,nodes,edges,is_active,active_execution_id",
     )) as any;
 
+    // Avoid destructive runner/subscription cleanup before the database rejects
+    // a workflow with retained or unpublished reference history.
+    const { data: refs, error: referenceError } = await (supabase as any).from("live_strategies")
+      .select("id").eq("user_id", userId).eq("workflow_id", workflowId).not("graph_storage_mode", "is", null).limit(1);
+    if (referenceError && referenceError.code !== "42703") throw referenceError;
+    if (refs?.length) throw createError("Reference history requires verified disposition before workflow deletion", 409);
+
     if (workflow.is_active) {
       const { workflow: activation } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, workflow);
       const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);

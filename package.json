@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "promote:main": "node scripts/promote-main.js",
     "dev": "vite",
     "build": "vite build",
     "build:dev": "vite build --mode development",

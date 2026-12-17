@@ -697,6 +697,7 @@ class CorezaSetup {
         if (choice === "pat") {
           // Always prompt for a fresh token, never reuse the rejected one.
           this.authMode = "pat";
+          this.ui.progress(2, "Reconnect your Supabase account with a personal access token.");
           await this.collectPersonalAccessToken();
         } else {
           await this.configureAuthentication("", ref, "cli");

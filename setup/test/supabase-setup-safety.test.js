@@ -820,8 +820,8 @@ test("existing project wizard recovers denied database access with a new PAT and
   });
   let inspected = 0;
   setup.inspectDatabase = async ref => { assert.equal(ref, project); inspected++; return { missing: [] }; };
-  const prompts = [];
-  setup.ui = { signal: new AbortController().signal, progress() {}, ask: async (label, options) => {
+  const prompts = [], stages = [];
+  setup.ui = { signal: new AbortController().signal, progress(step) { stages.push(step); }, ask: async (label, options) => {
     prompts.push(options.kind);
     assert.doesNotMatch(label, /sbp_denied|sbp_replacement|synthetic-secret/);
     if (options.kind === "select") {
@@ -829,10 +829,12 @@ test("existing project wizard recovers denied database access with a new PAT and
       return "pat";
     }
     assert.equal(options.kind, "password");
+    assert.equal(stages.at(-1), 2, "PAT retry must display account connection stage");
     return "sbp_replacement";
   }};
   await setup.verifyExistingProjectAuthorization(project);
   assert.deepEqual(prompts, ["select", "password"]);
+  assert.deepEqual(stages, [3, 2, 3]);
   assert.equal(inspected, 1);
   assert.equal(requests.length, 3);
   assert.equal(setup.authMode, "pat");
@@ -1171,10 +1173,16 @@ test("setup page has four navigation steps with grouped Supabase stages and actu
   context.renderStep({ step: 3 });
   assert.equal(navSteps[2]["aria-current"], "step");
   assert.equal(elements.get("#supabase-stage").textContent, "Connect account");
-  context.renderStep({ step: 5, finished: true, success: false });
-  assert.equal(elements.get("#heading").textContent, "Setup stopped");
-  assert.equal(elements.get("#supabase-stage").hidden, true);
-  assert.equal(navSteps[2]["aria-current"], "step");
+  for (const [step, substage] of [[3, "Connect account"], [4, "Choose project"], [5, "Configure database"]]) {
+    context.renderStep({ step, finished: true, success: false });
+    assert.equal(elements.get("#heading").textContent, "Setup stopped");
+    assert.equal(elements.get("#supabase-stage").hidden, false);
+    assert.equal(elements.get("#supabase-stage").textContent, substage);
+    assert.equal(navSteps[2]["aria-current"], "step");
+  }
+  for (const step of [0, 7, 2.5, "3", undefined]) {
+    assert.throws(() => context.renderStep({ step }), /Invalid setup step/);
+  }
   context.renderStep({ step: 6, finished: true, success: true });
   assert.equal(elements.get("#heading").textContent, "Setup complete");
   assert.equal(navSteps[3]["aria-current"], "step");

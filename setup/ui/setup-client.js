@@ -154,13 +154,18 @@ function renderRedis(state) {
 }
 
 function renderStep(state) {
-  // The installer retains its six internal visual states; group the three
+  // The installer retains its six internal states; group the three
   // Supabase states into a single navigation item without changing prompts.
+  const index = [0, 1, 2, 2, 2, 3][state.step - 1];
+  if (!Number.isInteger(state.step) || index === undefined || !steps[index]) {
+    throw new Error("Invalid setup step.");
+  }
   const substage = { 3: "Connect account", 4: "Choose project", 5: "Configure database" }[state.step];
-  const index = state.step <= 2 ? state.step - 1 : state.step <= 5 ? 2 : 3;
   heading.textContent = state.finished ? (state.success ? "Setup complete" : "Setup stopped") : steps[index].textContent;
   steps.forEach((step, i) => i === index ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
-  supabaseStage.hidden = !substage || Boolean(state.finished);
+  // Retain the failed/cancelled substage so the stopped screen identifies
+  // which part of Supabase setup was interrupted.
+  supabaseStage.hidden = !substage || Boolean(state.finished && state.success);
   supabaseStage.textContent = substage || "";
 }
 

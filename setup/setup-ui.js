@@ -135,10 +135,6 @@ async function startSetupUi() {
       status.prompt = null;
       current?.reject(new Error("The Supabase CLI login prompt closed."));
     },
-    showTokenRevocation(name, url) {
-      status.tokenRevocation ??= { names: [], url };
-      status.tokenRevocation.names.push(name);
-    },
     progress(step, message, dependencyCompleted) {
       if (!Number.isInteger(step) || step < 1 || step > 5) throw new Error("Invalid setup step.");
       if (dependencyCompleted !== undefined) {

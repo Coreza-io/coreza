@@ -1132,6 +1132,16 @@ test("failed or cancelled dependency installation does not advance to later pack
 test("setup page has four navigation steps with grouped Supabase stages and actual dependency task states", () => {
   const vm = require("node:vm");
   const html = fs.readFileSync(path.join(__dirname, "../ui/index.html"), "utf8");
+  const client = fs.readFileSync(path.join(__dirname, "../ui/setup-client.js"), "utf8");
+  const server = fs.readFileSync(path.join(__dirname, "../setup-ui.js"), "utf8");
+  const installer = fs.readFileSync(path.join(__dirname, "../setup.js"), "utf8");
+  // CLI-generated token cleanup guidance stays in the terminal, not in the
+  // browser or its state payload. Remote revocation is still manual.
+  assert.doesNotMatch(html, /token-revocation/);
+  assert.doesNotMatch(client, /tokenRevocation|renderRevocation|token-revocation/);
+  assert.doesNotMatch(server, /showTokenRevocation|tokenRevocation/);
+  assert.doesNotMatch(installer, /showTokenRevocation/);
+  assert.match(installer, /After setup or failed sign-in, revoke/);
   const nav = html.match(/<ol aria-label="Setup steps">([\s\S]*?)<\/ol>/)[1];
   assert.deepEqual([...nav.matchAll(/<li[^>]*>([^<]+)<\/li>/g)].map(match => match[1]),
     ["Install dependencies", "Install Redis", "Connect Supabase", "Finish setup"]);
@@ -1157,7 +1167,7 @@ test("setup page has four navigation steps with grouped Supabase stages and actu
     location: { hash: "" },
     history: { replaceState() {} },
   });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "../ui/setup-client.js"), "utf8"), context);
+  vm.runInContext(client, context);
   for (const [step, index, substage] of [
     [1, 0, ""], [2, 1, ""], [3, 2, "Connect account"], [4, 2, "Choose project"],
     [5, 2, "Configure database"], [6, 3, ""],

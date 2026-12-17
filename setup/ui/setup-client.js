@@ -4,7 +4,6 @@ const status = document.querySelector("#status");
 const heading = document.querySelector("#heading");
 const form = document.querySelector("#prompt");
 const cancel = document.querySelector("#cancel");
-const tokenRevocation = document.querySelector("#token-revocation");
 const steps = [...document.querySelectorAll('ol[aria-label="Setup steps"] li')];
 const supabaseStage = document.querySelector("#supabase-stage");
 const dependencyProgress = document.querySelector("#dependency-progress");
@@ -108,13 +107,6 @@ function renderPrompt(prompt) {
   };
 }
 
-function renderRevocation(revocation) {
-  if (!revocation) return;
-  tokenRevocation.hidden = false;
-  tokenRevocation.firstChild.textContent = `After setup, revoke any of these tokens that were created: ${revocation.names.join(", ")}. `;
-  tokenRevocation.querySelector("a").href = revocation.url;
-}
-
 function renderDependencies(state) {
   dependencyProgress.hidden = state.step !== 1;
   if (dependencyProgress.hidden) return;
@@ -179,7 +171,6 @@ async function poll() {
     status.textContent = state.message;
     renderDependencies(state);
     renderRedis(state);
-    renderRevocation(state.tokenRevocation);
     renderPrompt(state.prompt);
     if (state.finished) {
       stopped = true;

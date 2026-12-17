@@ -531,7 +531,6 @@ class CorezaSetup {
         if (browserLogin) await this.prepareBrowserLoginBridge();
         const login = await loginWithSupabaseCli(this.projectRoot, this.ui.signal,
           token => createSupabaseManagement(token, { signal: this.ui.signal }).listOrganizations(), name => {
-            this.ui.showTokenRevocation(name, TOKEN_DASHBOARD);
             console.log(`After setup or failed sign-in, revoke ${name} at ${TOKEN_DASHBOARD} if created.`);
             this.ui.progress(2, browserLogin ? "Preparing the official Supabase sign-in link…" : "Open the official sign-in link printed in your terminal. Copy the code from Supabase, then paste it into the terminal and press Enter.");
           }, browserLogin ? {

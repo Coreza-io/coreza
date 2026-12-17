@@ -3187,7 +3187,7 @@ class RedisOwnershipAuthority {
     this.outcomeBusy = true;
     try {
       if (wait && fixture && wait.entryId !== fixture.entryId) return rejected();
-      const pending = this.runOutcomeEvent(source, Infinity, wait?.entryId ?? fixture?.entryId, wait?.control ?? undefined, fixture);
+      const pending = this.runOutcomeEvent(source, wait?.entryId ?? fixture?.entryId, wait?.control ?? undefined, fixture);
       this.outcomeWork = pending;
       const result = await pending;
       // A failed exact-row continuation remains terminal for this reader.
@@ -3203,7 +3203,7 @@ class RedisOwnershipAuthority {
     }
   }
 
-  /** Keep the existing reader lane until the frozen frontier is fully disposed. */
+  /** Finish admitted work and existing ACKs only; unread rows remain for terminal disposition. */
   async drainOutcome(source: SourceBinding, begin: () => Promise<OutcomeDrainBoundary | null> | OutcomeDrainBoundary | null,
     stop: () => OutcomeStopBoundary | null, ack: (expected: OutcomeDrainAck) => Promise<boolean>): Promise<OutcomeStopBoundary | null> {
     const scope = this.scope(source);
@@ -3242,13 +3242,15 @@ class RedisOwnershipAuthority {
         }
         if (!await this.verifiedDisposedOutcomes(scope, context.ledger)) return null;
         const disposed = outcomeDisposed(context.ledger);
-        if (observed.row) return { kind: "step" as const, entryId: observed.row.id };
+        // An unread row cannot earn a strategy claim after Stop. Preserve it for
+        // independently approved failed retirement rather than fabricating an outcome.
+        if (observed.row) return null;
         if (observed.count !== disposed.length || (disposed.at(-1)?.entry ?? null) !== frontier) return null;
         return { kind: "drained" as const, stateSha256, reader };
       }, null, null, OUTCOME_FOLLOWUP_MS, boundary.deadline);
-      // Reclamation is frozen. Only the existing retained record capacity can
-      // be consumed, and each step can require one separate ACK.
-      for (let i = 0; i <= OUTCOME_RECORD_LIMIT * 2 + 1; i++) {
+      // The ordered source has at most one pending delivery. Reinspect once
+      // after its independent ACK; no new admission can occur in this lane.
+      for (let i = 0; i < 2; i++) {
         if (performance.now() >= boundary.deadline || this.closed.signal.aborted) return null;
         const next = await inspect();
         if (!next) return null;
@@ -3269,20 +3271,9 @@ class RedisOwnershipAuthority {
           this.retireProtectedPortfolio(scope);
           return captured;
         }
-        if (next.kind === "ack") {
-          if (performance.now() + OUTCOME_ACK_BUDGET_MS > boundary.deadline ||
-              !await ack({ control: boundary.control, stateSha256: next.stateSha256, entryId: next.entryId,
-                deadline: boundary.deadline })) return null;
-        } else {
-          const budget = outcomeExecutionBudget(this.workflow);
-          // A new claim must leave the full independently approved ACK budget.
-          // With the current lease this may exclude unread rows; retain them
-          // for failed retirement instead of starting work we cannot drain.
-          const executionCutoff = boundary.deadline - OUTCOME_ACK_BUDGET_MS;
-          if (performance.now() + budget > executionCutoff) return null;
-          const result = await this.runOutcomeEvent(source, executionCutoff, next.entryId);
-          if (result.kind !== "applied") return null;
-        }
+        if (performance.now() + OUTCOME_ACK_BUDGET_MS > boundary.deadline ||
+            !await ack({ control: boundary.control, stateSha256: next.stateSha256, entryId: next.entryId,
+              deadline: boundary.deadline })) return null;
       }
       return null;
     } catch {
@@ -3293,8 +3284,8 @@ class RedisOwnershipAuthority {
     }
   }
 
-  private async runOutcomeEvent(source: SourceBinding, stopDeadline = Infinity,
-    stopEntry?: RedisEntryId, adoptedControl?: string, fixture?: IsolatedPortfolioFixtureBarrier): Promise<OutcomeStepResult> {
+  private async runOutcomeEvent(source: SourceBinding,
+    expectedEntry?: RedisEntryId, adoptedControl?: string, fixture?: IsolatedPortfolioFixtureBarrier): Promise<OutcomeStepResult> {
     const started = performance.now();
     const scope = this.scope(source);
     const binding = scope && this.scopes.get(scope.root);
@@ -3312,9 +3303,9 @@ class RedisOwnershipAuthority {
     if (slot && timing.afterAdmissionMs >= Math.min(leaseCeiling, scope.admission.maxAgeMs)) return rejected();
     const reducerMs = workflow ? OUTCOME_WORKFLOW_MS : OUTCOME_REDUCER_MS;
     const outerDeadline = started + outcomeExecutionBudget(workflow);
-    if (outerDeadline > stopDeadline) return rejected();
     const admissionDeadline = slot ? started + timing.admissionMs : outerDeadline - reducerMs - OUTCOME_COMPLETION_MS;
     const admit = async (deadline: number) => {
+      if (this.outcomeStopRequested) return rejected();
       const context = await this.outcomeContext(scope, opening.reservationId);
       if (!context) throw new OwnershipUncertain("revalidation");
       if (!supportsOutcomeBootstrap(context.snap.bootstrap)) return rejected();
@@ -3334,7 +3325,8 @@ class RedisOwnershipAuthority {
       const observed = await this.writer.readOutcomeSource(control.keys, scope.quotaBytes, control.raw);
       const row = observed?.row;
       if (!this.publisherLive(reader)) throw new OwnershipUncertain("revalidation");
-      if (!observed || observed.pending || !row?.raw || (stopEntry && row.id !== stopEntry)) return rejected();
+      if (this.outcomeStopRequested || !observed || observed.pending || !row?.raw ||
+          (expectedEntry && row.id !== expectedEntry)) return rejected();
       const input = outcomeInput(scope.evidence.source, row.id, row.raw, !!workflow);
       const nextFence = incrementOwnershipCounter(ledger.state.revision);
       const entryMs = Number(row.id.split("-", 1)[0]);
@@ -3352,9 +3344,7 @@ class RedisOwnershipAuthority {
       // Preserve producer runway independently of the original event-age bound.
       // Only a real unread, still eligible event requests early renewal.
       // The timer otherwise maintains idle continuity at a much lower cadence.
-      // An already admitted event retains its original deadline, and a frozen
-      // drain needs no subsequent renewal.
-      if (isolatedFinancial && stopDeadline === Infinity &&
+      if (isolatedFinancial &&
           !isolatedFinancialHasRunway(control.record.expiresAtMs - authorityNow,
             Math.max(0, outerDeadline - sampledAt))) {
         // The original deadline charges elapsed admission work once. A new
@@ -3403,6 +3393,9 @@ class RedisOwnershipAuthority {
       const proof = { control: control.raw, row, consumer: binding.consumerId, group: control.record.group,
         owner: this.ownerId, disposed, live: () => this.publisherLive(reader) };
       const acquired = await this.writer.changeOutcome(control.keys, scope.quotaBytes, { ...proof, operation: "admit",
+        // Recheck at the writer's last pre-send boundary. If Stop races a sent
+        // CAS, uncertainty retains the claim for recovery, not a new strategy.
+        live: () => !this.outcomeStopRequested && proof.live(),
         prior: snap.prior, state: encodeOutcomeState(state), ledger: encodeOutcomeLedger(records, ledger.prefix) }, deadline);
       if (typeof acquired === "string") {
         if (!this.publisherLive(reader)) throw new OwnershipUncertain("revalidation");

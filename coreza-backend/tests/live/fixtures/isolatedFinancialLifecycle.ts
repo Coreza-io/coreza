@@ -27,7 +27,6 @@ type Scenario = Readonly<{
   publisher: Publisher;
   reader: IsolatedRedisOwnershipAuthority;
   renewal: IsolatedOwnershipOptions;
-  reaffirmation: IsolatedOwnershipOptions;
   ack: IsolatedOwnershipOptions;
   // Two actual protected input envelopes for one pinned graph. The first must
   // produce ordinary no-effect failure, the second a synthetic submission.
@@ -38,18 +37,15 @@ type Scenario = Readonly<{
 }>;
 
 export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
-  const { source, publisher, reader, renewal, reaffirmation, ack, signal } = scenario;
+  const { source, publisher, reader, renewal, ack, signal } = scenario;
   signal?.throwIfAborted();
   const opening = publisher.continuity();
   assert.ok(opening);
   assert.equal(JSON.parse(opening.control).timingProfile, ISOLATED_FINANCIAL_TIMING);
   assert.notEqual(ack.target.principal, renewal.target.principal);
-  assert.notEqual(reaffirmation.target.principal, renewal.target.principal);
   assert.equal(renewal.manifestSha256, opening.manifest);
   assert.equal(ack.manifestSha256, opening.manifest);
-  assert.equal(reaffirmation.manifestSha256, opening.manifest);
   assert.equal(ack.journalDirectory, renewal.journalDirectory);
-  assert.equal(reaffirmation.journalDirectory, renewal.journalDirectory);
   const manager = WorkflowRunnerManager.getInstance();
   let demanded = false;
   const acknowledgements: Committed[] = [];
@@ -57,7 +53,7 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
   const cancel = () => { publisher.close(); reader.close(); };
   signal?.addEventListener("abort", cancel, { once: true });
   try {
-    manager.startIsolatedProducerRenewal(renewal, source, reader, publisher, reaffirmation);
+    manager.startIsolatedProducerRenewal(renewal, source, reader, publisher);
     for (const [index, raw] of [scenario.noEffect, scenario.submission].entries()) {
       signal?.throwIfAborted();
       // Cross the event-readiness threshold while the source is idle, then

@@ -203,7 +203,11 @@ async function freePort(port) {
 async function audit(root, url) {
   const Redis = require(require.resolve("ioredis", { paths: [path.join(root, "coreza-backend")] }));
   const client = openRedis(Redis, { REDIS_MARKET_STREAM_URL: url }, "market_stream");
-  try { await client.connect(); await client.ping(); return await inspectRedis(client); }
+  try {
+    await client.connect();
+    if (await client.ping() !== "PONG") return null;
+    return await inspectRedis(client);
+  }
   catch { return null; }
   finally { client.disconnect(); }
 }
@@ -258,54 +262,70 @@ async function provision(root, port, { signal, progress = console.log, onCreated
     fs.rmdirSync(lock);
   }
 }
-async function prepareRedis(root, backend, stream, options = {}) {
+async function prepareRedis(root, backend, stream, options = {}, {
+  auditEndpoint = audit, portIsFree = freePort, directoryForPort = profileDirectory,
+} = {}) {
   const method = options.method || "native";
   const plan = endpointPlan(backend, stream);
   if (method === "manual") {
     return plan.external ? plan.updates : updatesFor(plan.local.href);
   }
-  if (plan.external) throw new Error("Custom Redis endpoints are configured. Choose Manual to preserve and verify them.");
-  const provider = ["docker", "wsl"].includes(method) ? await require("./redis-providers").detect(method, root, options) : null;
-  if (method !== "native" && !provider) throw new Error("Unknown Redis method.");
+  if (!["auto", "native", "docker", "wsl"].includes(method)) throw new Error("Unknown Redis method.");
+  if (plan.external) {
+    if (method === "auto") return null;
+    throw new Error("Custom Redis endpoints are configured. Choose Manual to preserve and verify them.");
+  }
   const { port, local } = plan;
   options.progress?.("Checking configured Redis endpoint and saved installation…");
-  const dir = profileDirectory(port);
+  const dir = directoryForPort(port);
   if (fs.existsSync(dir)) {
     assertPrivateDirectory(dir);
     const profile = JSON.parse(privateText(path.join(dir, "profile.json")));
-    const kind = provider?.kind || "native";
-    if ((profile.kind || "native") === kind && profile.project === fs.realpathSync(root) && profile.port === port &&
-        compatibleVersion(profile.version)) {
+    // The selected method is a provisioning preference, not an ownership change.
+    if (["native", "docker-desktop", "wsl"].includes(profile.kind || "native") &&
+        profile.project === fs.realpathSync(root) && profile.port === port && compatibleVersion(profile.version)) {
       const connectionFile = path.join(dir, "connection.url");
       const saved = fs.existsSync(connectionFile) ? parseLocal(privateText(connectionFile)) : local;
-      if (!saved || Number(saved.port) !== port || !saved.password) throw new Error("Invalid private Redis connection record.");
-      if (!await freePort(port)) {
-        const report = await audit(root, saved.href);
+      // Do not let a malformed connection record bypass the managed verifier.
+      if (!saved || Number(saved.port) !== port || port < 1024 || !saved.password ||
+          (saved.username && saved.username !== "default")) throw new Error("Invalid private Redis connection record.");
+      if ((local.username || local.password) && local.href !== saved.href) {
+        throw new Error("Configured Redis credentials differ from the saved profile. Reconcile the connection settings before retrying.");
+      }
+      if (!await portIsFree(port)) {
+        const report = await auditEndpoint(root, saved.href);
         if (!report?.candidate) throw new Error("Existing managed Redis failed readiness; reconcile before retrying.");
       }
+      // The managed startup verifier still validates the recorded provider,
+      // executable, credentials and server identity before reuse or startup.
+      options.progress?.("Existing Coreza-managed Redis profile found; using its original installation method.");
       return updatesFor(saved.href);
     }
-    throw new Error("A different Redis installation/profile already exists on the configured port. Choose its original method or Manual; reconcile existing data before changing methods.");
+    throw new Error("An existing Redis profile belongs to another checkout or is incompatible. Reconcile its ownership and data before changing it, or configure Manual explicitly.");
   }
-  const existing = await audit(root, local.href);
+  const occupied = !await portIsFree(port);
+  const existing = occupied ? await auditEndpoint(root, local.href) : null;
   if (existing?.candidate) {
-    if (method !== "native") throw new Error("A compatible Redis server already owns this port. Choose Manual to reuse it, or reconcile it before provisioning the selected runtime.");
     options.progress?.("Compatible existing Redis verified; no installation required.");
     return updatesFor(local.href);
   }
+  // Show the reason for unqualified Redis before prompting for a method.
   if (existing?.compatibleVersion) {
-    if (method === "native" && Object.values(existing.capabilities || {}).length && Object.values(existing.capabilities).every(Boolean) && await options.approveReuse?.(existing.version)) {
+    if (method !== "auto" && Object.values(existing.capabilities || {}).length && Object.values(existing.capabilities).every(Boolean) && await options.approveReuse?.(existing.version)) {
       options.progress?.("Compatible existing Redis selected without configuration changes; durability remains unverified.");
       return updatesFor(local.href);
     }
     throw new Error("Existing Redis version is compatible, but durability or ACL checks did not pass. Choose Manual to verify the existing server, or have its owner configure AOF always, noeviction and required permissions, then retry. Coreza will not rewrite an unowned server.");
   }
-  if (!await freePort(port)) {
+  // A listener disappearing during its audit is not permission to replace it.
+  if (occupied || !await portIsFree(port)) {
     throw new Error(existing?.version ? "Existing Redis " + existing.version + " is below 7.4.12. Reconcile workflows and orders, preserve the old data, and stop the old Redis through its own service manager. Then retry the selected method on the same port. No running process was changed." : "The configured Redis port is occupied or credentials are incorrect. Verify its owner and connection settings; retry or choose Manual. No running process was changed.");
   }
+  if (method === "auto") return null;
   if (plan.existing && !(await options.approveFresh?.())) {
     throw new Error("Existing Redis state has not been approved for a fresh installation. Preserve or migrate the data first.");
   }
+  const provider = ["docker", "wsl"].includes(method) ? await require("./redis-providers").detect(method, root, options) : null;
   if (!options.approveInstall || !await options.approveInstall(method, provider)) throw new Error("Redis installation was not approved. Choose another method.");
   return updatesFor(provider ? await require("./redis-providers").provisionProvider(root, port, provider, options) : await provision(root, port, options));
 }

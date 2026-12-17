@@ -10,7 +10,7 @@ const { windowsReportedPath, identityError, verifyWindowsOwner, windowsConnectio
 const { setTimeout: delay } = require("node:timers/promises");
 const { compatibleVersion, openRedis, inspectRedis } = require("../coreza-backend/market-stream-service/redis-market.cjs");
 const { redisTargets, verifyRedis } = require("./service-startup");
-const { RELEASE, profileDirectory, privateText, configLines, nativePath, bundleDigest, envForRedis } = require("./redis-install");
+const { RELEASE, profileDirectory, privateText, configLines, nativePath, bundleDigest, envForRedis, freePort } = require("./redis-install");
 
 const providers = require("./redis-providers");
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -222,7 +222,7 @@ async function startRedis(endpoint, signal) {
   }
 }
 
-async function startRedisInstances(endpoints, { signal, progress = console.log } = {}) {
+async function startRedisInstances(endpoints, { signal, progress = console.log, allowStart = true } = {}) {
   // Collapse identical role configurations before reading and hashing the approved binary.
   // The final service check still validates every independently configured client.
   const unique = new Map();
@@ -233,10 +233,23 @@ async function startRedisInstances(endpoints, { signal, progress = console.log }
   const missing = new Map();
   await Promise.all([...unique.values()].map(async endpoint => {
     const profile = profileFor(this.projectRoot, endpoint.options);
+    // Validate the saved profile even with --no-start. Only an offline
+    // owned instance may defer provider and live readiness checks.
+    if (!allowStart && profile && await freePort(profile.port)) {
+      missing.set(profile.port, { endpoint, profile });
+      return;
+    }
     if (await probe(endpoint, profile)) return;
     if (!profile) throw new Error(unavailable);
     missing.set(profile.port, { endpoint, profile });
   }));
+  if (!allowStart && missing.size) {
+    // A bound port whose probe failed is not a safely deferred offline instance.
+    for (const { profile } of missing.values()) {
+      if (!await freePort(profile.port)) throw new Error(unavailable);
+    }
+    return { started: 0, checked: unique.size, deferred: missing.size };
+  }
   let started = 0;
   for (const { endpoint, profile } of missing.values()) {
     const release = await lockProfile(profile, signal);

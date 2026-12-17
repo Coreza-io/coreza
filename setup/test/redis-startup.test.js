@@ -79,10 +79,12 @@ test("no-start, reachable and offline external endpoints never start a local pro
     values: { REDIS_MARKET_STREAM_URL: "redis://remote:6395" } };
   const result = await startRedisInstances.call(setup, [endpoint], { progress() {} });
   assert.equal(result.started, 0);
+  assert.deepEqual(await startRedisInstances.call(setup, [endpoint], { allowStart: false, progress() {} }), result);
   FakeRedis.prototype.info = async () => "redis_version:5.0.14\r\n";
   await assert.rejects(startRedisInstances.call(setup, [endpoint]), /7\.4\.12/);
   FakeRedis.prototype.connect = async () => { throw new Error("offline"); };
   await assert.rejects(startRedisInstances.call(setup, [endpoint]), /unavailable/);
+  await assert.rejects(startRedisInstances.call(setup, [endpoint], { allowStart: false }), /unavailable/);
 });
 
 

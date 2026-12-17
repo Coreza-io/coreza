@@ -49,17 +49,19 @@ async function verifySelection(setup, snapshots, updates, method, progress, atte
     return { Redis, values, usage, options: client.options };
   }));
   if (method !== "manual") {
-    if (setup.options.noStart) {
-      progress("Redis configured. Startup and live readiness will be checked on the next normal launch.", 3);
-      return;
-    }
-    progress("Starting the selected Redis instance…", 3);
+    progress(setup.options.noStart ? "Checking Redis without starting services…" : "Checking or starting the selected Redis instance…", 3);
     const context = { ...setup, async startRedis(endpoint, signal) {
       const child = await managed.startRedis.call(setup, endpoint, signal);
       if (attempt?.created && child?.pid) attempt.child = child;
       return child;
     } };
-    await managed.startRedisInstances.call(context, endpoints, { signal: setup.ui?.signal, progress });
+    const result = await managed.startRedisInstances.call(context, endpoints, {
+      signal: setup.ui?.signal, progress, allowStart: !setup.options.noStart,
+    });
+    if (result.deferred) {
+      progress("Saved Redis configuration validated. Startup and live readiness will be checked on the next normal launch.", 3);
+      return;
+    }
   }
   progress("Verifying Redis version, authentication, capabilities and shared market stream…", 4);
   const reports = await Promise.all(endpoints.map(async endpoint => {
@@ -128,6 +130,28 @@ async function configureRedisStage(setup, { prepare = prepareRedis, verify = ver
   const approve = async label => ui ? await ui.ask(label, { kind: "redis-confirm" }) === true :
     interactive && (await setup.ask(label + " Type YES to approve: ")).trim() === "YES";
   let error;
+  // Detect first. A verified existing local server or an owned saved profile
+  // needs no provisioning preference. Keep custom topology on the Manual path.
+  try {
+    ui?.signal.throwIfAborted();
+    ui?.redisProgress("Checking for an existing Redis installation…", true, 0);
+    const snapshots = paths.map(file => readRuntimeEnv(file));
+    const updates = await prepare(root, snapshots[0].values, snapshots[1].values, {
+      method: "auto", signal: ui?.signal, progress,
+    });
+    if (updates) {
+      progress("Existing Redis selected; no provisioning required.", 3);
+      await verify(setup, snapshots, updates, "auto", progress, {});
+      setup.redisSnapshots = snapshots;
+      setup.redisUpdates = updates;
+      progress("Redis configuration prepared for both Coreza services.");
+      return;
+    }
+  } catch (err) {
+    ui?.signal.throwIfAborted();
+    error = safeError(err);
+    if (!interactive) throw new Error(error);
+  }
   for (;;) {
     ui?.signal.throwIfAborted();
     ui?.redisChoice(error);

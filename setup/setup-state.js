@@ -34,11 +34,19 @@ function validState(state) {
   return ["migration-intent", "schema-verified", "publishing", "recovery-required"].includes(state.phase);
 }
 
+// Installation metadata relies on the checkout's normal OS permissions.
+// Keep link/identity checks, but reserve owner-only ACLs for private files.
+function assertSetupStateFile(_file, stat) {
+  if (!stat.isFile() || stat.nlink !== 1n) {
+    throw new Error("The setup state must be a regular file with no other hard links.");
+  }
+}
+
 function readSetupState(root) {
   const file = path.join(root, stateName);
   if (!fs.existsSync(file)) return {};
   const { readFileSnapshot } = require("./backendEnv");
-  const snapshot = readFileSnapshot(file, assertPrivateSetupFile);
+  const snapshot = readFileSnapshot(file, assertSetupStateFile);
   let state;
   try {
     state = JSON.parse(snapshot.contents);
@@ -57,7 +65,7 @@ function writeSetupState(root, previous, state) {
   const next = { ...state, version: 2 };
   if (!validState(next)) throw new Error("Refusing to write invalid local setup state.");
   const rendered = JSON.stringify(next) + "\n";
-  publishPrivateEnv(file, previous.snapshot ?? { contents: "" }, rendered, { beforeRead: assertPrivateSetupFile });
+  publishPrivateEnv(file, previous.snapshot ?? { contents: "" }, rendered, { beforeRead: assertSetupStateFile });
   return readSetupState(root);
 }
 

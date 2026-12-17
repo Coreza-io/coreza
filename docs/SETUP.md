@@ -10,8 +10,9 @@ one is configured.
 ### Install dependencies
 
 The wizard begins with **Install dependencies**, then moves through
-**Connect Supabase**, **Choose project**, **Configure database**, and
-**Finish setup**. The first step checks prerequisites (including the pinned
+**Install Redis**, **Connect Supabase**, and **Finish setup**. Account connection,
+project selection and database configuration (including migrations and verification)
+are internal stages of **Connect Supabase**, not separate navigation items. The first step checks prerequisites (including the pinned
 Supabase CLI) and installs the frontend, backend and market-stream npm
 dependencies in order. Its progress meter counts completed tasks out of four,
 not elapsed time or individual npm packages. A task is marked done only after

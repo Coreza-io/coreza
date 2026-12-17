@@ -5,7 +5,8 @@ const heading = document.querySelector("#heading");
 const form = document.querySelector("#prompt");
 const cancel = document.querySelector("#cancel");
 const tokenRevocation = document.querySelector("#token-revocation");
-const steps = [...document.querySelectorAll("ol li")];
+const steps = [...document.querySelectorAll('ol[aria-label="Setup steps"] li')];
+const supabaseStage = document.querySelector("#supabase-stage");
 const dependencyProgress = document.querySelector("#dependency-progress");
 const dependencyMeter = document.querySelector("#dependency-meter");
 const dependencyCount = document.querySelector("#dependency-count");
@@ -152,15 +153,24 @@ function renderRedis(state) {
   redisLog.replaceChildren(...rows);
 }
 
+function renderStep(state) {
+  // The installer retains its six internal visual states; group the three
+  // Supabase states into a single navigation item without changing prompts.
+  const substage = { 3: "Connect account", 4: "Choose project", 5: "Configure database" }[state.step];
+  const index = state.step <= 2 ? state.step - 1 : state.step <= 5 ? 2 : 3;
+  heading.textContent = state.finished ? (state.success ? "Setup complete" : "Setup stopped") : steps[index].textContent;
+  steps.forEach((step, i) => i === index ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
+  supabaseStage.hidden = !substage || Boolean(state.finished);
+  supabaseStage.textContent = substage || "";
+}
+
 async function poll() {
   if (stopped) return;
   try {
     const response = await fetch("/state", { cache: "no-store", headers: { "X-Coreza-Setup": session } });
     if (!response.ok) throw new Error();
     const state = await response.json();
-    heading.textContent = state.finished ? (state.success ? "Setup complete" : "Setup stopped")
-      : steps[state.step - 1].textContent;
-    steps.forEach((step, i) => i === state.step - 1 ? step.setAttribute("aria-current", "step") : step.removeAttribute("aria-current"));
+    renderStep(state);
     status.textContent = state.message;
     renderDependencies(state);
     renderRedis(state);

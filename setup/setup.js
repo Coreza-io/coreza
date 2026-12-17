@@ -65,7 +65,7 @@ class CorezaSetup {
       // Configuration/authentication has returned and its child commands stopped.
       // The next checks only read Supabase and local configuration.
       if (!this.oauth && !this.localBroker) releaseLock.markPhase("quiescent");
-      this.ui?.progress(5, "Verifying the selected database and API keys…");
+      this.ui?.progress(4, "Verifying the selected database and API keys…");
       const initialState = await this.inspectDatabase();
       if (this.provisioning.state?.project && !this.provisioning.state.adopted && !this.installation.state &&
           (initialState.public_objects > 0 || initialState.history_present) &&
@@ -85,11 +85,11 @@ class CorezaSetup {
       }));
       validateRuntimeEnvs(this.projectRoot, file => values.get(file));
       this.ui?.signal.throwIfAborted();
-      this.ui?.progress(5, "Verifying the database login and checking migrations…");
+      this.ui?.progress(4, "Verifying the database login and checking migrations…");
       await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
       await this.acknowledgeOAuth();
       this.ui?.signal.throwIfAborted();
-      this.ui?.progress(5, "Checking schema and publishing local configuration…");
+      this.ui?.progress(4, "Checking schema and publishing local configuration…");
       await verifier.verifyContractAccess();
       await this.verifyProjectEncryption(this.config.projectId, undefined, false);
       delete this.config.supabaseAccessToken;
@@ -101,6 +101,7 @@ class CorezaSetup {
       await this.validateSetup();
       this.ui?.signal.throwIfAborted();
       this.recordPhase("complete", runtimeBinding(this.projectRoot));
+      this.ui?.progress(5, "Supabase configuration verified. Finishing setup…");
       await this.showCompletionMessage();
       outcome = { success: true, message: `Supabase project ${this.config.projectId} is ready.` };
     } catch (error) {

@@ -3,6 +3,7 @@ body { margin: 0; padding: clamp(16px, 6vw, 96px); }
 main { max-width: 640px; margin: auto; background: white; padding: clamp(20px, 5vw, 52px); border: 1px solid #c9d3de; border-radius: 14px; }
 .product { color: #365669; font-weight: 700; }
 h1 { margin: 24px 0 8px; line-height: 1.15; }
+#supabase-stage { margin: .75em 0 .3em; font-weight: 650; color: #365669; }
 ol { display: flex; flex-wrap: wrap; gap: 8px 22px; list-style: none; padding: 0; font-size: .9rem; color: #47576a; }
 [aria-current] { color: #13523f; font-weight: 700; text-decoration: underline; text-underline-offset: .3em; }
 form { margin-block: 24px; }

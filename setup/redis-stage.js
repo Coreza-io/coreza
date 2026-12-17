@@ -49,17 +49,19 @@ async function verifySelection(setup, snapshots, updates, method, progress, atte
     return { Redis, values, usage, options: client.options };
   }));
   if (method !== "manual") {
-    if (setup.options.noStart) {
-      progress("Redis configured. Startup and live readiness will be checked on the next normal launch.", 3);
-      return;
-    }
-    progress("Starting the selected Redis instance…", 3);
+    progress(setup.options.noStart ? "Checking Redis without starting services…" : "Checking or starting the selected Redis instance…", 3);
     const context = { ...setup, async startRedis(endpoint, signal) {
       const child = await managed.startRedis.call(setup, endpoint, signal);
       if (attempt?.created && child?.pid) attempt.child = child;
       return child;
     } };
-    await managed.startRedisInstances.call(context, endpoints, { signal: setup.ui?.signal, progress });
+    const result = await managed.startRedisInstances.call(context, endpoints, {
+      signal: setup.ui?.signal, progress, allowStart: !setup.options.noStart,
+    });
+    if (result.deferred) {
+      progress("Saved Redis configuration validated. Startup and live readiness will be checked on the next normal launch.", 3);
+      return;
+    }
   }
   progress("Verifying Redis version, authentication, capabilities and shared market stream…", 4);
   const reports = await Promise.all(endpoints.map(async endpoint => {
@@ -148,6 +150,7 @@ async function configureRedisStage(setup, { prepare = prepareRedis, verify = ver
   } catch (err) {
     ui?.signal.throwIfAborted();
     error = safeError(err);
+    if (!interactive) throw new Error(error);
   }
   for (;;) {
     ui?.signal.throwIfAborted();

@@ -203,9 +203,13 @@ test("auto detection does not provision or accept incompatible or unqualified li
     portIsFree: async () => false,
     auditEndpoint: async () => null,
   };
-  for (const report of [null, { version: "7.4.11" }, { compatibleVersion: true, version: "8.4.7", capabilities: { streams: true } }]) {
+  for (const [report, error] of [
+    [null, /port is occupied/],
+    [{ version: "7.4.11" }, /below 7.4.12/],
+    [{ compatibleVersion: true, version: "8.4.7", capabilities: { streams: true } }, /durability or ACL/],
+  ]) {
     deps.auditEndpoint = async () => report;
-    assert.equal(await prepareRedis(process.cwd(), env, env, { method: "auto" }, deps), null);
+    await assert.rejects(prepareRedis(process.cwd(), env, env, { method: "auto" }, deps), error);
   }
   deps.auditEndpoint = async () => ({ version: "7.4.11" });
   await assert.rejects(prepareRedis(process.cwd(), env, env, { method: "docker" }, deps), /below 7.4.12/);
@@ -214,4 +218,33 @@ test("auto detection does not provision or accept incompatible or unqualified li
   deps.portIsFree = async () => true;
   deps.auditEndpoint = async () => assert.fail("nothing listening");
   assert.equal(await prepareRedis(process.cwd(), env, env, { method: "auto" }, deps), null);
+});
+
+test("a listener disappearing during audit never authorizes provisioning", async () => {
+  const env = { REDIS_URL: "redis://127.0.0.1:6395/0" };
+  let probes = 0;
+  await assert.rejects(prepareRedis(process.cwd(), env, env, {
+    method: "native",
+    approveFresh: () => assert.fail("must not offer fresh authority during an ambiguous audit"),
+    approveInstall: () => assert.fail("must not provision"),
+  }, {
+    directoryForPort: () => require("node:path").join(require("node:os").tmpdir(), "absent-" + require("node:crypto").randomUUID()),
+    portIsFree: async () => ++probes > 1,
+    auditEndpoint: async () => null,
+  }), /port is occupied/);
+});
+
+test("auto compatibility-only detection shows the reason before the method prompt", async () => {
+  const { setup, prompts, errors } = fixture(["native", true]);
+  await configureRedisStage(setup, {
+    readSnapshot,
+    async prepare(root, a, b, opts) {
+      if (opts.method === "auto") throw new Error("Existing Redis durability or ACL checks did not pass.");
+      assert.equal(await opts.approveReuse("8.4.7"), true);
+      return updates;
+    },
+    async verify(setup, snapshots, result, method) { assert.equal(method, "manual"); },
+  });
+  assert.match(errors[0], /durability or ACL/);
+  assert.match(prompts[1].label, /Protected trading remains disabled/);
 });

@@ -88,12 +88,18 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     const synced = await client.call("WAITAOF", 1, 0, 2000);
     assert.equal(Number(synced[0]), 1);
     assert.deepEqual(await install.prepareRedis(root, backend, stream), [backend, stream]);
+    for (const method of ["auto", "docker", "wsl"]) {
+      assert.deepEqual(await install.prepareRedis(root, backend, stream, {
+        method, approveInstall: () => assert.fail("existing Redis must not be provisioned"),
+      }), [backend, stream]);
+    }
     assert.equal((await managed.checkAndStartRedis.call(setup)).started, 0);
     client.disconnect();
     client = undefined;
     console.log("Durable stream verified; restarting owned Redis");
     await stopOwned(children[0]);
     console.log("Owned Windows process terminated; verifying restart and AOF recovery");
+    assert.deepEqual(await install.prepareRedis(root, backend, stream, { method: "auto" }), [backend, stream]);
     assert.equal((await managed.checkAndStartRedis.call(setup)).started, 1);
     assert.equal(children.length, 2);
     client = openRedis(Redis, backend, "market_stream");

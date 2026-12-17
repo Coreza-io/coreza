@@ -560,8 +560,8 @@ export class RunSyncService {
   /**
    * Sync pending runs from Redis to Supabase
    */
-  async syncPendingRuns(): Promise<void> {
-    if (this.isRunning) return;
+  async syncPendingRuns(deadline = Infinity): Promise<void> {
+    if (this.isRunning || Date.now() >= deadline) return;
     this.isRunning = true;
     const redis = getRedisCache();
     const registry = RedisKeys.registryRunsPending();
@@ -581,6 +581,7 @@ export class RunSyncService {
       const fetchedByUser = new Map<string, number>();
       const fetchPipeline = redis.pipeline();
       for (const userId of users) {
+        if (Date.now() >= deadline) return;
         const queue = RedisKeys.userRunsPending(userId);
         const offset = this.pendingOffsets.get(userId) ?? 0;
         const ids = await redis.lrange(queue, -(offset + quota), -(offset + 1));
@@ -596,7 +597,7 @@ export class RunSyncService {
           fetchPipeline.hgetall(RedisKeys.userRun(userId, runId));
         }
       }
-      if (!entries.length) return;
+      if (!entries.length || Date.now() >= deadline) return;
       const results = await fetchPipeline.exec();
       if (!results || results.length !== entries.length) return;
       const pending: Pending[] = [];
@@ -660,13 +661,15 @@ export class RunSyncService {
           if (!batch.length) return;
           const current = batch;
           batch = []; bytes = 2;
+          if (Date.now() >= deadline) { unresolved += current.length; return; }
+          const timeout = AbortSignal.timeout(Math.max(1, Math.min(5_000, deadline - Date.now())));
           const liveRuns = LIVE_TIMING_ENABLED ? current.filter(run => run.data.source === "stream") : [];
           const startedAt = liveRuns.length ? timingNow() : 0;
           const confirmed: Pending[] = [];
           try {
             if (reference) {
               const { data, error } = await supabase.rpc("publish_reference_live_runs", { p_rows: current.map(run => run.row) })
-                .abortSignal(AbortSignal.timeout(5_000));
+                .abortSignal(timeout);
               if (!error && Array.isArray(data) && data.length === current.length) {
                 for (let i = 0; i < current.length; i++) {
                   if (data[i]?.id === current[i].runId && data[i]?.status === "verified") confirmed.push(current[i]);
@@ -674,7 +677,7 @@ export class RunSyncService {
               }
             } else {
               const { error } = await supabase.from("workflow_runs").upsert(current.map(run => run.row), { onConflict: "id" })
-                .abortSignal(AbortSignal.timeout(5_000));
+                .abortSignal(timeout);
               if (!error) confirmed.push(...current);
             }
           } catch { /* Ambiguous publication leaves source for retry. */ }
@@ -699,6 +702,7 @@ export class RunSyncService {
       }
       // SQL exact receipt first, then scoped conditional cleanup. The comparison
       // deliberately uses the enumerated key and fetched fields, not hash-provided keys.
+      if (Date.now() >= deadline) return; // SQL-verified hashes can be retried after restart.
       const cleanup = redis.pipeline();
       for (const run of verified) {
         const fields = run.reference ? Object.entries(run.data) : [
@@ -764,7 +768,7 @@ export class RunSyncService {
         await new Promise(resolve => setTimeout(resolve, 100));
         continue;
       }
-      await this.syncPendingRuns();
+      await this.syncPendingRuns(deadline);
     }
     if (await redis.scard(RedisKeys.registryRunsPending()) !== 0) {
       throw new Error("Run history flush incomplete; pending records retained");

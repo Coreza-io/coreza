@@ -45,8 +45,12 @@ function fixture(result: RenewalResult) {
 
 beforeEach(() => { jest.clearAllMocks(); });
 
-test.each(["uncertain", "reaffirm"] as const)("a %s renewal closes the reader without another grant or adoption", async kind => {
-  const f = fixture({ kind });
+test.each([
+  { kind: "uncertain" } as const,
+  { kind: "no_write", reason: "pre_send" } as const,
+  { kind: "no_write", reason: "script_conflict" } as const,
+])("an unconfirmed renewal ($kind) closes the reader without another grant or adoption", async result => {
+  const f = fixture(result);
   await expect(f.run()).rejects.toThrow("Producer renewal remains unconfirmed");
   expect(open).toHaveBeenCalledTimes(1);
   expect(f.renew).toHaveBeenCalledTimes(1);

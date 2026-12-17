@@ -401,37 +401,6 @@ local function outcomeSource(control, trim)
 end
 `;
 
-/** Reaffirm only the exact retained successor and current execution frontier. */
-export const reaffirmRenewalScript = loadOutcome + controlProof + coverageProof + `
- if (#KEYS ~= 3 and #KEYS ~= 4) or #ARGV < 14 then return 'conflict' end
- local now = clock()
- local observed, cutoff, oldExpiry = tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[5])
- if not observed or not cutoff or not oldExpiry or now < observed or now >= cutoff or now >= oldExpiry then return 'conflict' end
- local root = loadOutcome(now)
- if not root then return 'conflict' end
- for i, value in ipairs(root) do if value ~= ARGV[5+i] then return 'conflict' end end
- local source = publishing(KEYS[3], KEYS[2], ARGV[4], now, true)
- if not source or (source.version ~= 2 and source.version ~= 3) or not source.lease or source.expiresAtMs <= oldExpiry or
-    not rootRetentionMatches(KEYS[2], source, cjson.decode(root[7])) then return 'conflict' end
- local state = cjson.decode(root[3])
- if state.trim or state.maintenance or (state.block and state.block ~= cjson.null) then return 'conflict' end
- local rows, pending, disposed = sourceCoverage(KEYS[2], source)
- if not rows or #pending ~= 0 or tostring(disposed) ~= ARGV[13] or ARGV[14] ~= '' or
-   #ARGV ~= 14 + 2 * #rows or (rows[disposed+1] and aged(rows[disposed+1][1], now, source.maxAgeMs)) then return 'conflict' end
- for i, row in ipairs(rows) do
-   if row[1] ~= ARGV[13+2*i] or orderedRaw(row[2]) ~= ARGV[14+2*i] then return 'conflict' end
- end
- local finalNow = clock()
- local margin = ${FSYNC_MS + CLOCK_TOLERANCE_MS}
- if finalNow < now or finalNow + margin >= cutoff or finalNow + margin >= oldExpiry or finalNow + margin >= source.expiresAtMs or
-   finalNow <= tonumber(root[5]) then return 'conflict' end
- root[5] = string.format('%.0f', finalNow)
- local size = outcomeSize(root)
- if not size then return 'conflict' end
- redis.call('HSET', key, 'clockMs', root[5], 'usedBytes', size)
- return root[5]
- `;
-
 export const readOutcomeSourceScript = outcomeSource + `
 local now = clock()
 if now < 1 or now > 9007199254740991 then return false end

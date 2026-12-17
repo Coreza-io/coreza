@@ -122,7 +122,7 @@ function sameExecution(previous: ExecutionRun, next: ExecutionRun): boolean {
       equal((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1));
   };
   const fields: (keyof ExecutionRun)[] = [
-    "id", "workflow_id", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
+    "id", "workflow_id", "execution_id", "workflow_version_id", "graph_storage_mode", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
     "result", "initiated_by", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
   ];
   return fields.every(field => equal(previous[field], next[field]));
@@ -434,7 +434,18 @@ export function useExecutionHistory(
             next.initiated_by !== scope.owner || (scope.runKind === "live" && scope.versionId !== next.workflow_version_id))) {
           throw new Error("Live history graph reference is invalid or unavailable");
         }
-        if (scopeGraph && (scope.runKind === "backtest" ||
+        const hasInlineGraph = scope.runKind !== "backtest" && !next.parent_run_id &&
+          next.graph_storage_mode == null && Array.isArray(next.nodes) && Array.isArray(next.edges);
+        if (hasInlineGraph) {
+          // Inline arrays are the historical record. Only recover absent legacy
+          // cluster metadata from the matching activation snapshot.
+          if (scope.runKind === "live" && !next.workflow_version_id && scopeGraph &&
+              (!Array.isArray(next.node_clusters) || next.node_clusters.length === 0) &&
+              JSON.stringify(next.nodes) === JSON.stringify(scopeGraph.nodes) &&
+              JSON.stringify(next.edges) === JSON.stringify(scopeGraph.edges)) {
+            next = { ...next, node_clusters: scopeGraph.node_clusters };
+          }
+        } else if (scopeGraph && (scope.runKind === "backtest" ||
             (next.workflow_version_id != null && next.workflow_version_id === scope.versionId) ||
             (scope.runKind === "live" && !next.workflow_version_id &&
               (!Array.isArray(next.nodes) || (JSON.stringify(next.nodes) === JSON.stringify(scopeGraph.nodes) &&

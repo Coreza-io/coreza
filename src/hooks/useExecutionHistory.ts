@@ -287,6 +287,7 @@ export function useExecutionHistory(
   const scopeId = runScope?.id;
   const scopeGraph = runScope?.graph;
   const versionId = runScope?.versionId;
+  const graphAvailable = Boolean(scopeGraph);
   const journalMode = runKind === "backtest" && Boolean(runScope?.journal);
   const journalPath = journalMode && workflowId && scopeId
     ? `/workflows/${encodeURIComponent(workflowId)}/backtest-history/${encodeURIComponent(scopeId)}`
@@ -311,10 +312,10 @@ export function useExecutionHistory(
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, journalMode, historyCleared]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, graphAvailable, journalMode, historyCleared]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
-  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, historyCleared }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, historyCleared]);
+  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, graphAvailable, historyCleared }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, graphAvailable, historyCleared]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
   const selectedArchiveSequence = useRef<number>();

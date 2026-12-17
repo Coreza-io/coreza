@@ -83,6 +83,8 @@ BEGIN
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
   IF NEW.execution_id IS NOT NULL THEN
+    -- Same advisory -> activation lock order as the existing protected publisher.
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('protected-live-history:' || NEW.execution_id::text, 0));
     SELECT * INTO activation FROM public.live_strategies WHERE execution_id = NEW.execution_id FOR SHARE;
   END IF;
   IF NEW.graph_storage_mode IS NOT NULL OR activation.graph_storage_mode IS NOT NULL THEN
@@ -114,6 +116,7 @@ BEGIN
      OR NOT public.live_graph_references_ready() THEN
     RAISE EXCEPTION 'Live graph reference capability unavailable' USING ERRCODE = '40001';
   END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('protected-live-history:' || p_execution_id::text, 0));
   IF EXISTS (SELECT 1 FROM public.workflow_runs WHERE execution_id = p_execution_id) THEN
     RAISE EXCEPTION 'Live activation already has history' USING ERRCODE = '40001';
   END IF;
@@ -165,6 +168,7 @@ BEGIN
           AND candidate.variable_revision ~ '^(0|[1-9][0-9]*)$'
           AND (candidate.result IS NULL OR jsonb_typeof(candidate.result::jsonb) = 'object')
           AND (candidate.status <> 'success' OR candidate.result IS NOT NULL) THEN
+          PERFORM pg_advisory_xact_lock_shared(hashtextextended('protected-live-history:' || candidate.execution_id::text, 0));
           SELECT * INTO activation FROM public.live_strategies
             WHERE id = candidate.execution_id AND execution_id = candidate.execution_id
               AND user_id = candidate.initiated_by AND workflow_id = candidate.workflow_id
@@ -230,6 +234,16 @@ LANGUAGE sql STABLE SET search_path = '' AS $$
     SELECT count(*) = 2 FROM pg_catalog.pg_constraint WHERE convalidated AND
       ((conrelid = 'public.live_strategies'::regclass AND conname = 'live_strategies_graph_reference_valid')
         OR (conrelid = 'public.workflow_runs'::regclass AND conname = 'workflow_runs_graph_reference_valid'))
+  ) AND NOT EXISTS (
+    SELECT 1 FROM (VALUES ('public.workflow_runs'::regclass), ('public.live_strategies'::regclass)) r(relation)
+    WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = r.relation AND a.attname = 'workflow_version_id'
+      WHERE c.conrelid = r.relation AND c.contype = 'f' AND c.convalidated
+        AND c.confrelid = 'public.workflow_versions'::regclass AND c.conkey = ARRAY[a.attnum])
+  ) AND NOT EXISTS (
+    SELECT 1 FROM (VALUES ('public.workflow_runs'::regclass), ('public.live_strategies'::regclass), ('public.workflow_versions'::regclass)) r(relation)
+    WHERE has_table_privilege('service_role', r.relation, 'TRUNCATE')
+      OR has_table_privilege('anon', r.relation, 'TRUNCATE') OR has_table_privilege('authenticated', r.relation, 'TRUNCATE')
   ) AND NOT EXISTS (
     SELECT 1 FROM (VALUES ('public.claim_reference_live_activation(uuid,uuid,uuid,bigint)'),
       ('public.publish_reference_live_runs(jsonb)'), ('public.live_graph_references_ready()')) r(signature)

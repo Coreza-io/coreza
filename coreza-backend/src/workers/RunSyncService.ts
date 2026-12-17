@@ -567,7 +567,7 @@ export class RunSyncService {
     const registry = RedisKeys.registryRunsPending();
     const emptyRegistry = "if redis.call('LLEN', KEYS[1]) == 0 then return redis.call('SREM', KEYS[2], ARGV[1]) end return 0";
     type Pending = { userId: string; runId: string; data: Record<string, string>;
-      row: Record<string, any>; reference: boolean; bytes: number };
+      row: Record<string, any> & { workflow_id: string; status: string }; reference: boolean; bytes: number };
     try {
       if (!this.registryPage.length) {
         const [cursor, users] = await redis.sscan(registry, this.registryCursor, "COUNT", 20);
@@ -697,7 +697,7 @@ export class RunSyncService {
       for (const run of verified) {
         const fields = run.reference ? Object.entries(run.data) : [
           ["id", run.runId], ["initiated_by", run.userId], ["status", run.data.status],
-          ["completed_at", run.data.completed_at ?? ""],
+          ...(run.data.completed_at !== undefined ? [["completed_at", run.data.completed_at]] : []),
         ];
         cleanup.eval(`
           local lt = redis.call('TYPE', KEYS[2]).ok
@@ -754,7 +754,10 @@ export class RunSyncService {
     const deadline = Date.now() + 10_000;
     for (let pass = 0; pass < 50 && Date.now() < deadline; pass++) {
       if (await redis.scard(RedisKeys.registryRunsPending()) === 0) return;
-      if (this.isRunning) break;
+      if (this.isRunning) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        continue;
+      }
       await this.syncPendingRuns();
     }
     if (await redis.scard(RedisKeys.registryRunsPending()) !== 0) {

@@ -218,14 +218,19 @@ async function startServer() {
       logger.info({ remainingMs: Math.round(remainingMs()) }, "Flushing sync workers and closing transports");
       closeActivationConnections();
       await RunSyncService.stop();
-      await RunSyncService.flushAll();
+      let historyIncomplete = false;
+      try { await RunSyncService.flushAll(); }
+      catch (error) {
+        historyIncomplete = true;
+        logger.error({ err: error }, "Run history drain incomplete; continuing fill and transport shutdown");
+      }
       FillSyncWorker.stop();
       await FillSyncWorker.flushAll();
       await WebSocketManager.shutdown();
       await httpClosed;
       if (!remainingMs()) forceShutdown();
       clearTimeout(watchdog);
-      process.exit(0);
+      process.exit(historyIncomplete ? 1 : 0);
     } catch (error) {
       clearTimeout(watchdog);
       logger.error({ err: error }, "Error during server shutdown");

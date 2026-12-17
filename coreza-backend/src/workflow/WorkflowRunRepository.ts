@@ -74,7 +74,9 @@ export class WorkflowRunRepository {
       if (signal?.aborted) return "unconfirmed";
       const timeout = AbortSignal.timeout(5_000);
       try {
-        const { data, error } = await supabase.rpc("publish_protected_live_history", { ...args, p_verify_only: verifyOnly })
+        const rpc = process.env.LIVE_PROTECTED_SQL_GRAPH_REFERENCES === "true"
+          ? "publish_protected_live_history_reference" : "publish_protected_live_history";
+        const { data, error } = await supabase.rpc(rpc, { ...args, p_verify_only: verifyOnly })
           .abortSignal(signal ? AbortSignal.any([signal, timeout]) : timeout);
         if (signal?.aborted) return "unconfirmed";
         if (error) continue;

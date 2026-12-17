@@ -44,9 +44,9 @@ function assertSetupStateFile(_file, stat) {
 
 function readSetupState(root) {
   const file = path.join(root, stateName);
-  if (!fs.existsSync(file)) return {};
-  const { readFileSnapshot } = require("./backendEnv");
+  const { readFileSnapshot } = require("./private-files");
   const snapshot = readFileSnapshot(file, assertSetupStateFile);
+  if (!snapshot.stat) return {};
   let state;
   try {
     state = JSON.parse(snapshot.contents);

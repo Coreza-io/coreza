@@ -654,7 +654,11 @@ test("ordinary setup-state permissions allow startup and repeated setup without 
   fs.writeFileSync(path.join(root, "coreza-backend", ".env"), serviceEnv);
   fs.writeFileSync(path.join(root, "coreza-backend", "market-stream-service", ".env"), serviceEnv);
   const state = { version: 2, phase: "complete", lineage: "existing-project", ...runtimeBinding(root, 2, {}) };
-  fs.writeFileSync(file, JSON.stringify(state) + "\n");
+  assert.deepEqual(readSetupState(root), {});
+  assert.throws(() => validateStartup(root, {}), /publication is incomplete/);
+  const fresh = writeSetupState(root, {}, state);
+  assert.deepEqual(fresh.state, state);
+  assert.doesNotThrow(() => validateStartup(root, {}));
   if (process.platform === "win32") {
     const script = `$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath $env:COREZA_TEST_FILE; $acl.SetAccessRuleProtection($false, $false); Set-Acl -LiteralPath $env:COREZA_TEST_FILE -AclObject $acl`;
     const result = require("node:child_process").spawnSync(
@@ -673,11 +677,23 @@ test("ordinary setup-state permissions allow startup and repeated setup without 
   assert.doesNotThrow(() => validateStartup(root, {}));
   const unchanged = writeSetupState(root, original, state);
   assert.equal(unchanged.snapshot.stat.ctimeNs, original.snapshot.stat.ctimeNs);
-  const pending = writeSetupState(root, unchanged, { ...state, phase: "publishing" });
+  assert.throws(() => readFileSnapshot(file, assertPrivateSetupFile), /Restrict/);
+  fs.appendFileSync(file, " ");
+  assert.throws(() => writeSetupState(root, unchanged, { ...state, phase: "publishing" }), /changed during setup/);
+  const pending = writeSetupState(root, readSetupState(root), { ...state, phase: "publishing" });
   assert.throws(() => validateStartup(root, {}), /publication is incomplete/);
   const completed = writeSetupState(root, pending, state);
   assert.doesNotThrow(() => validateStartup(root, {}));
   assert.throws(() => writeSetupState(root, completed, { ...state, contract: "invalid" }), /invalid local setup state/);
+  const backendFile = path.join(root, "coreza-backend", ".env");
+  const streamFile = path.join(root, "coreza-backend", "market-stream-service", ".env");
+  const changedEnv = serviceEnv.replace("fixture-key", "different-key");
+  fs.writeFileSync(backendFile, changedEnv);
+  fs.writeFileSync(streamFile, changedEnv);
+  assert.throws(() => validateStartup(root, {}), /contract or runtime binding has changed/);
+  fs.writeFileSync(backendFile, serviceEnv);
+  fs.writeFileSync(streamFile, serviceEnv);
+  assert.doesNotThrow(() => validateStartup(root, {}));
   fs.appendFileSync(path.join(root, "setup", "database-contract.sql"), "select 2;\n");
   assert.throws(() => validateStartup(root, {}), /contract or runtime binding has changed/);
 
@@ -689,6 +705,8 @@ test("ordinary setup-state permissions allow startup and repeated setup without 
   if (process.platform !== "win32") {
     fs.renameSync(file, alias);
     fs.symlinkSync(alias, file);
+    assert.throws(() => readSetupState(root), /regular files/);
+    fs.unlinkSync(alias);
     assert.throws(() => readSetupState(root), /regular files/);
   }
 });

@@ -356,7 +356,6 @@ export type Database = {
       }
       workflow_runs: {
         Row: {
-          graph_storage_mode: string | null
           workflow_version_id: string | null
           variable_revision: string | null
           protected_live_publication: Json | null
@@ -385,7 +384,6 @@ export type Database = {
           workflow_id: string
         }
         Insert: {
-          graph_storage_mode?: string | null
           workflow_version_id?: string | null
           variable_revision?: string | null
           cancel_acknowledged_at?: string | null
@@ -413,7 +411,6 @@ export type Database = {
           workflow_id: string
         }
         Update: {
-          graph_storage_mode?: string | null
           workflow_version_id?: string | null
           variable_revision?: string | null
           cancel_acknowledged_at?: string | null

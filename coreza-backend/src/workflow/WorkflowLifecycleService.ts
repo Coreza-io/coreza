@@ -3,8 +3,6 @@ import { HistoryAdmissionError } from "../backtest/session/history/HistoryAdmiss
 import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { PortfolioManager } from "../simulation/PortfolioManager";
 import { randomUUID } from "crypto";
-import { supabase } from "../config/supabase";
-import { hasMarketStream } from "../config/redis";
 import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
@@ -71,11 +69,8 @@ export class WorkflowLifecycleService {
       }
       claimedId = input.executionId ?? randomUUID();
       // Keep claim failures outside cleanup: a competing request owns resources.
-      const reference = trigger.kind === "streaming" && hasMarketStream && process.env.LIVE_GRAPH_REFERENCES === "true";
-      // The ordinary claim RPC pins the mode in the same transaction as the graph.
-      // A selected reference claim must never silently retry as an inline claim.
-      if (reference) await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId, workflow.revision, true);
-      else await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId, workflow.revision);
+      // Streaming reporting activations always use their transactionally captured graph.
+      await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId, workflow.revision, trigger.kind === "streaming");
     } else if (!input.isActive && reporting && workflow.active_execution_id &&
       await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
       throw createError("Activation is still starting; retry stop after startup settles", 409);
@@ -376,10 +371,9 @@ export class WorkflowLifecycleService {
 
     // Avoid destructive runner/subscription cleanup before the database rejects
     // a workflow with retained or unpublished reference history.
-    const { data: refs, error: referenceError } = await (supabase as any).from("live_strategies")
-      .select("id").eq("user_id", userId).eq("workflow_id", workflowId).not("graph_storage_mode", "is", null).limit(1);
-    if (referenceError && referenceError.code !== "42703") throw referenceError;
-    if (refs?.length) throw createError("Reference history requires verified disposition before workflow deletion", 409);
+    if (await LiveStrategiesRepository.hasRetainedStreamGraph(userId, workflowId)) {
+      throw createError("Reference history requires verified disposition before workflow deletion", 409);
+    }
 
     if (workflow.is_active) {
       const { workflow: activation } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, workflow);

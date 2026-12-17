@@ -10,6 +10,7 @@ import { copySourceBinding, isSourceBinding, protectedHistoryClaimArguments } fr
 import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 import type { IsolatedOwnershipJournal } from "../live/redis/isolatedOwnershipJournal";
 import type { LiveGraphReference } from "../utils/redisRunStorage";
+import { classifyTrigger } from "../workflow/triggerClassifier";
 import type { OutcomeGraph } from "../live/protectedOutcomeWorkflow";
 
 const db = supabase as any;
@@ -27,8 +28,8 @@ export class LiveStrategiesRepository {
 
   static markDirty(id: string): void { this.dirty.add(id); }
 
-  static async claim(userId: string, workflowId: string, executionId: string, revision: number, reference = false): Promise<void> {
-    const { error } = await db.rpc(reference ? "claim_reference_live_activation" : "claim_reporting_activation", {
+  static async claim(userId: string, workflowId: string, executionId: string, revision: number, streaming = false): Promise<void> {
+    const { error } = await db.rpc(streaming ? "claim_reference_live_activation" : "claim_reporting_activation", {
       p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId, p_expected_revision: revision,
     });
     if (error) throw createError(error.message, error.code === "40001" ? 409 : 500);
@@ -156,7 +157,7 @@ export class LiveStrategiesRepository {
   private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
     Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string; reference?: LiveGraphReference }> {
     const lookup = db.from("live_strategies")
-      .select("*,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
       .eq("id", executionId).eq("mode", "live").eq("workflow_versions.workflow_id", workflowId);
     // Execution routing needs to distinguish an unlinked legacy activation from a row owned by another scope.
     const query = legacy ? lookup : lookup.eq("user_id", userId).eq("workflow_id", workflowId);
@@ -167,19 +168,19 @@ export class LiveStrategiesRepository {
       if (data.user_id !== userId || data.workflow_id !== workflowId || (data.workflow_version_id && !data.workflow_versions)) {
         throw createError("Live activation binding could not be verified", 409);
       }
-      if (data.execution_mode === "protected") throw createError("Protected activation requires isolated execution", 409);
+      if (data.execution_mode === "protected" || data.protected_live_source != null) throw createError("Protected activation requires isolated execution", 409);
     }
     let reference: LiveGraphReference | undefined;
-    if (data.graph_storage_mode != null) {
-      const graph = data.workflow_versions;
-      if (data.graph_storage_mode !== "version_ref_v1" || data.user_id !== userId ||
+    const graph = data.workflow_versions;
+    if (legacy && Array.isArray(graph?.nodes) && graph.nodes.some((node: WorkflowNode) => classifyTrigger(node) === "streaming")) {
+      if (data.user_id !== userId || data.history_cleared_at != null ||
           data.workflow_id !== workflowId || data.execution_id !== executionId || !data.workflow_version_id ||
           !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.node_clusters) ||
           !Number.isSafeInteger(data.source_workflow_revision) || data.source_workflow_revision < 0 ||
           data.source_workflow_revision !== graph.source_workflow_revision || data.protected_live_source != null) {
         throw createError("Live graph reference binding could not be verified", 409);
       }
-      reference = Object.freeze({ graph_storage_mode: "version_ref_v1", workflow_version_id: data.workflow_version_id,
+      reference = Object.freeze({ workflow_version_id: data.workflow_version_id,
         source_workflow_revision: String(data.source_workflow_revision) });
     }
     return { snapshot: data.workflow_versions ?? null, reportingExecutionId: executionId, reference };
@@ -196,6 +197,21 @@ export class LiveStrategiesRepository {
       revision: snapshot.source_workflow_revision,
     } : current;
     return { workflow, reportingExecutionId: activation?.reportingExecutionId };
+  }
+
+  // Derive the retained ordinary streaming activation from its immutable graph.
+  // Match the SQL lifecycle guard; no new activation storage discriminator.
+  static async hasRetainedStreamGraph(userId: string, workflowId: string, executionId?: string): Promise<boolean> {
+    let query = db.from("live_strategies")
+      .select("id,workflow_versions!live_strategies_workflow_version_id_fkey!inner(id)")
+      .eq("user_id", userId).eq("workflow_id", workflowId).eq("mode", "live")
+      .is("protected_live_source", null).is("history_cleared_at", null)
+      .eq("workflow_versions.workflow_id", workflowId)
+      .contains("workflow_versions.nodes", JSON.stringify([{ node_type: "trigger", executionMode: "streaming" }]));
+    if (executionId) query = query.eq("id", executionId);
+    const { data, error } = await query.limit(1);
+    if (error) throw error;
+    return Boolean(data?.length);
   }
 
   static async status(id: string): Promise<string | null> {

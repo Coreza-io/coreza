@@ -346,7 +346,9 @@ export class WorkflowRunRepository {
         .eq("user_id", userId).maybeSingle();
       if (error) throw createError("Failed to find Live history", 500);
       if (!activation) throw createError("Live activation not found", 404);
-      if (activation.graph_storage_mode != null) throw createError("Reference history clearing requires verified pending-run disposition", 409);
+      if (await LiveStrategiesRepository.hasRetainedStreamGraph(userId, workflowId, liveExecutionId)) {
+        throw createError("Reference history clearing requires verified pending-run disposition", 409);
+      }
       if (!["completed", "failed", "cancelled"].includes(activation.status)) {
         throw createError("Wait for the activation to finish before clearing its history", 409);
       }

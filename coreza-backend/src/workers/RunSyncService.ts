@@ -614,14 +614,13 @@ export class RunSyncService {
         if (error || !data || data.id !== runId || data.initiated_by !== userId) { unresolved++; continue; }
         if (!terminal.has(data.status)) continue;
         try {
-          // A damaged reference discriminator must not turn reference history into inline history.
-          const reference = data.graph_storage_mode !== undefined || data.workflow_version_id !== undefined ||
-            data.source_workflow_revision !== undefined;
+          // Either reference field requires the complete immutable binding; never fall back on a damaged hash.
+          const reference = data.workflow_version_id !== undefined || data.source_workflow_revision !== undefined;
           if (!reference && data.source === "stream" && (data.nodes === undefined || data.edges === undefined)) {
             unresolved++; continue;
           }
-          if (reference && (!validLiveGraphReference({ graph_storage_mode: data.graph_storage_mode,
-              workflow_version_id: data.workflow_version_id, source_workflow_revision: data.source_workflow_revision }) || data.source !== "stream" ||
+          if (reference && (!validLiveGraphReference({ workflow_version_id: data.workflow_version_id,
+              source_workflow_revision: data.source_workflow_revision }) || data.source !== "stream" ||
               !data.execution_id || !data.workflow_id || data.nodes !== undefined || data.edges !== undefined ||
               !validDate(data.started_at) || !validDate(data.completed_at) || data.completed_at < data.started_at ||
               !uint(data.node_count) || !uint(data.edge_count) ||
@@ -634,7 +633,7 @@ export class RunSyncService {
             started_at: data.started_at, completed_at: data.completed_at || new Date().toISOString(),
             result, error_message: data.error_message || null,
             ...(reference ? {
-              graph_storage_mode: data.graph_storage_mode, workflow_version_id: data.workflow_version_id,
+              workflow_version_id: data.workflow_version_id,
               source_workflow_revision: data.source_workflow_revision,
               execution_id: data.execution_id, node_count: Number(data.node_count), edge_count: Number(data.edge_count),
               variable_revision: data.variable_revision,
@@ -714,7 +713,8 @@ export class RunSyncService {
           local st = redis.call('TYPE', KEYS[3]).ok
           if (lt ~= 'list' and lt ~= 'none') or (st ~= 'set' and st ~= 'none') then return 0 end
           if ARGV[3] == '1' and redis.call('HLEN', KEYS[1]) ~= (#ARGV - 3) / 2 then return 0 end
-          if ARGV[3] ~= '1' and redis.call('HEXISTS', KEYS[1], 'graph_storage_mode') == 1 then return 0 end
+          if ARGV[3] ~= '1' and (redis.call('HEXISTS', KEYS[1], 'workflow_version_id') == 1
+            or redis.call('HEXISTS', KEYS[1], 'source_workflow_revision') == 1) then return 0 end
           for i = 4, #ARGV, 2 do
             if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i+1] then return 0 end
           end

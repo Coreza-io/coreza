@@ -2,53 +2,8 @@ BEGIN;
 
 -- L4a.2: SQL projection only. The protected FULL v1, digest, independent
 -- witness, ACK, enrollment arguments and original RPC signature are unchanged.
-CREATE OR REPLACE FUNCTION public.guard_live_graph_run() RETURNS trigger
-LANGUAGE plpgsql SET search_path = '' AS $$
-DECLARE activation public.live_strategies;
-BEGIN
-  IF TG_OP <> 'INSERT' AND OLD.graph_storage_mode IS NOT NULL THEN
-    RAISE EXCEPTION 'Reference history is immutable; clear requires verified disposition' USING ERRCODE = '40001';
-  END IF;
-  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
-  IF TG_OP = 'UPDATE' AND NEW.execution_id IS NOT DISTINCT FROM OLD.execution_id
-      AND NEW.graph_storage_mode IS NULL THEN RETURN NEW; END IF;
-  IF NEW.execution_id IS NOT NULL THEN
-    -- The claim uses this advisory key before pinning mode. Verified publishers
-    -- already hold the scoped activation row lock; do not lock unrelated legacy
-    -- reporting rows on their existing insert/update path.
-    PERFORM pg_advisory_xact_lock_shared(hashtextextended('protected-live-history:' || NEW.execution_id::text, 0));
-    SELECT * INTO activation FROM public.live_strategies WHERE execution_id = NEW.execution_id;
-  END IF;
-  -- The original protected trigger independently checks source receipt and original RPC owner.
-  IF NEW.graph_storage_mode = 'version_ref_v1' AND NEW.protected_live_publication IS NOT NULL THEN
-    IF TG_OP <> 'INSERT' OR activation.protected_live_source IS NULL OR activation.graph_storage_mode IS NOT NULL
-      OR activation.history_cleared_at IS NOT NULL
-      OR NEW.protected_live_publication ->> 'sourceDigest' IS DISTINCT FROM activation.protected_live_source
-      OR NEW.initiated_by IS DISTINCT FROM activation.user_id
-      OR NEW.workflow_id IS DISTINCT FROM activation.workflow_id
-      OR NEW.workflow_version_id IS DISTINCT FROM activation.workflow_version_id
-      OR NEW.source_workflow_revision IS DISTINCT FROM activation.source_workflow_revision
-      OR current_user IS DISTINCT FROM pg_get_userbyid((SELECT proowner FROM pg_proc WHERE oid =
-        'public.publish_protected_live_history(uuid,uuid,uuid,uuid,text,uuid,text,text,text,boolean)'::regprocedure))
-      THEN RAISE EXCEPTION 'Protected graph projection requires original publication authority' USING ERRCODE = '40001'; END IF;
-    RETURN NEW;
-  END IF;
-  IF NEW.graph_storage_mode IS NOT NULL OR activation.graph_storage_mode IS NOT NULL THEN
-    IF TG_OP <> 'INSERT' OR NEW.graph_storage_mode IS DISTINCT FROM 'version_ref_v1'
-      OR activation.graph_storage_mode IS DISTINCT FROM 'version_ref_v1'
-      OR activation.protected_live_source IS NOT NULL OR activation.history_cleared_at IS NOT NULL
-      OR NEW.protected_live_publication IS NOT NULL
-      OR NEW.initiated_by IS DISTINCT FROM activation.user_id
-      OR NEW.workflow_id IS DISTINCT FROM activation.workflow_id
-      OR NEW.workflow_version_id IS DISTINCT FROM activation.workflow_version_id
-      OR NEW.source_workflow_revision IS DISTINCT FROM activation.source_workflow_revision
-      OR current_user IS DISTINCT FROM pg_get_userbyid((SELECT proowner FROM pg_proc
-        WHERE oid = to_regprocedure('public.publish_reference_live_runs(jsonb)')))
-    THEN RAISE EXCEPTION 'Reference history requires scoped publication' USING ERRCODE = '40001'; END IF;
-  END IF;
-  RETURN NEW;
-END $$;
-
+-- The ordinary L4 migration's guard also validates the protected reference
+-- row's existing activation/source binding and original RPC owner.
 CREATE FUNCTION public.publish_protected_live_history_projection(
   p_user_id uuid, p_workflow_id uuid, p_activation_id uuid, p_version_id uuid, p_source_digest text,
   p_run_id uuid, p_event_id text, p_digest text, p_full text, p_verify_only boolean, p_reference boolean
@@ -124,7 +79,7 @@ BEGIN
     INSERT INTO public.workflow_runs (
       id, initiated_by, workflow_id, execution_id, workflow_version_id, source_workflow_revision,
       status, started_at, completed_at, result, error_message, variable_revision,
-      nodes, edges, node_clusters, node_count, edge_count, protected_live_publication, graph_storage_mode
+      nodes, edges, node_clusters, node_count, edge_count, protected_live_publication
     ) VALUES (
       p_run_id, p_user_id, p_workflow_id, p_activation_id, p_version_id, graph.source_workflow_revision,
       full_record ->> 'status', started, completed, full_record -> 'result',
@@ -132,8 +87,7 @@ BEGIN
       CASE WHEN p_reference THEN NULL ELSE graph.nodes END,
       CASE WHEN p_reference THEN NULL ELSE graph.edges END,
       CASE WHEN p_reference THEN '[]'::jsonb ELSE graph.node_clusters END,
-      graph.node_count, graph.edge_count, publication,
-      CASE WHEN p_reference THEN 'version_ref_v1' ELSE NULL END
+      graph.node_count, graph.edge_count, publication
     ) ON CONFLICT DO NOTHING;
   END IF;
   SELECT * INTO existing FROM public.workflow_runs WHERE id = p_run_id
@@ -148,15 +102,12 @@ BEGIN
     )) THEN RETURN 'conflict'; END IF;
     RETURN 'absent';
   END IF;
-  -- Verify the immutable existing row's representation, not today's writer preference.
-  IF existing.graph_storage_mode IS NULL THEN
-    IF (existing.nodes::jsonb, existing.edges::jsonb, existing.node_clusters::jsonb)
-       IS DISTINCT FROM (graph.nodes, graph.edges, graph.node_clusters) THEN RETURN 'conflict'; END IF;
-  ELSIF existing.graph_storage_mode = 'version_ref_v1' THEN
+  -- Verify the existing row's actual graph shape, not today's writer preference.
+  IF existing.nodes IS NULL AND existing.edges IS NULL THEN
     IF NOT public.live_graph_references_ready() THEN RETURN 'ineligible'; END IF;
-    IF existing.nodes IS NOT NULL OR existing.edges IS NOT NULL OR existing.node_clusters IS DISTINCT FROM '[]'::jsonb
-      THEN RETURN 'conflict'; END IF;
-  ELSE RETURN 'conflict';
+    IF existing.node_clusters IS DISTINCT FROM '[]'::jsonb THEN RETURN 'conflict'; END IF;
+  ELSIF (existing.nodes::jsonb, existing.edges::jsonb, existing.node_clusters::jsonb)
+      IS DISTINCT FROM (graph.nodes, graph.edges, graph.node_clusters) THEN RETURN 'conflict';
   END IF;
   IF existing.protected_live_publication IS DISTINCT FROM publication
       OR existing.status IS DISTINCT FROM full_record ->> 'status'

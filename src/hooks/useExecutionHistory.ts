@@ -86,7 +86,6 @@ export interface ExecutionRun {
   workflow_id: string;
   execution_id?: string | null;
   workflow_version_id?: string | null;
-  graph_storage_mode?: string | null;
   status: string;
   started_at: string;
   completed_at: string | null;
@@ -122,7 +121,7 @@ function sameExecution(previous: ExecutionRun, next: ExecutionRun): boolean {
       equal((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1));
   };
   const fields: (keyof ExecutionRun)[] = [
-    "id", "workflow_id", "execution_id", "workflow_version_id", "graph_storage_mode", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
+    "id", "workflow_id", "execution_id", "workflow_version_id", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
     "result", "initiated_by", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
   ];
   return fields.every(field => equal(previous[field], next[field]));
@@ -430,12 +429,15 @@ export function useExecutionHistory(
         }
         if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
         if (!inHistoryScope(next, scope.runKind, scope.scopeId)) throw new Error("Execution is outside the selected run");
-        if (next.graph_storage_mode != null && (next.graph_storage_mode !== "version_ref_v1" || !next.workflow_version_id ||
-            next.initiated_by !== scope.owner || (scope.runKind === "live" && scope.versionId !== next.workflow_version_id))) {
+        const hasInlineGraph = scope.runKind !== "backtest" && !next.parent_run_id &&
+          Array.isArray(next.nodes) && Array.isArray(next.edges);
+        // Stored inline arrays are authoritative. A live row with a version but
+        // without inline arrays must resolve its own activation's immutable graph.
+        if (scope.runKind === "live" && next.workflow_version_id && !hasInlineGraph &&
+            (next.nodes !== null || next.edges !== null || next.initiated_by !== scope.owner ||
+              scope.versionId !== next.workflow_version_id)) {
           throw new Error("Live history graph reference is invalid or unavailable");
         }
-        const hasInlineGraph = scope.runKind !== "backtest" && !next.parent_run_id &&
-          next.graph_storage_mode == null && Array.isArray(next.nodes) && Array.isArray(next.edges);
         if (hasInlineGraph) {
           // Inline arrays are the historical record. Only recover absent legacy
           // cluster metadata from the matching activation snapshot.

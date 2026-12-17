@@ -96,7 +96,7 @@ export class WorkflowRunner {
     executionId?: string,
     private readonly graphReference?: LiveGraphReference,
   ) {
-    if (graphReference && (!executionId || !hasMarketStream)) throw new Error("Reference history requires a bound market-stream activation");
+    if (graphReference && !executionId) throw new Error("Reference history requires a bound streaming activation");
     this.executionId = executionId ?? "";
     this.group = hasMarketStream ? "strategy-group:" + this.executionId : "strategy-group";
     this.usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);

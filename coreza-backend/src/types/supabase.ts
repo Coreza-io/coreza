@@ -79,7 +79,6 @@ export interface Database {
       }
       workflow_runs: {
         Row: {
-          graph_storage_mode: string | null;
           protected_live_publication: { version: string; eventId: string; entryId: string; sourceDigest: string; digest: string } | null;
           variable_revision: string | null;
           workflow_version_id: string | null;
@@ -108,7 +107,6 @@ export interface Database {
           edge_count: number | null;
         };
         Insert: {
-          graph_storage_mode?: string | null;
           workflow_version_id?: string | null;
           variable_revision?: string | null;
           id?: string;
@@ -136,7 +134,6 @@ export interface Database {
           edge_count?: number | null;
         };
         Update: {
-          graph_storage_mode?: string | null;
           workflow_version_id?: string | null;
           variable_revision?: string | null;
           id?: string;

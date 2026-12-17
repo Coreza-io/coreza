@@ -136,6 +136,60 @@ export async function exerciseIsolatedFinancialLifecycle(scenario: Scenario) {
   }
 }
 
+/** A03/A25: use a fresh, idle disposable scope with no background recovery
+ * pass and a valid financial input. The independent reporter must prove the
+ * row is still unread (not merely that FULL is missing) after Stop.
+ */
+export async function exerciseIsolatedStopWithUnread({ source, publisher, reader, control, reporting, submission }: Readonly<{
+  source: SourceBinding; publisher: Publisher; reader: IsolatedRedisOwnershipAuthority;
+  control: IsolatedOwnershipOptions; reporting: IsolatedOwnershipOptions; submission: Uint8Array;
+}>) {
+  const manager = WorkflowRunnerManager.getInstance();
+  assert.equal(reader.status, "ready");
+  assert.ok(publisher.continuity());
+  const inspect = async () => {
+    const authority = await openIsolatedRedisOwnershipAuthority({ ...reporting, authorize: async (identity, signal) => {
+      const approval = await reporting.authorize(identity, signal, source, "report");
+      const binding = approval?.scopes[0];
+      return approval?.session === "outcomeReporting" && approval.scopes.length === 1 && binding &&
+        sameSourceBinding(binding.source, source) && binding.ordered?.kind === "inspect" && !binding.ordered.recovery
+        ? approval : null;
+    } });
+    try {
+      const observed = await authority.inspectOrderedSource(source);
+      assert.equal(observed.kind, "verified");
+      if (observed.kind !== "verified") throw new Error("Missing independent source coverage");
+      return observed;
+    } finally {
+      await authority.closeAndDrain();
+    }
+  };
+  try {
+    const appended = await publisher.append(submission);
+    if (appended.kind !== "appended") throw new Error("Missing confirmed unread input");
+    const entryId = parseRedisEntryId(appended.id);
+    assert.ok(entryId);
+    const before = await inspect();
+    assert.equal(before.count, 1, "Use an empty independently enrolled source");
+    assert.equal(before.assessment.oldestUnread, entryId);
+    assert.equal(before.assessment.oldestPending, null);
+    const result = await manager.stopIsolatedStrategy(control, source, reader, publisher, () => {
+      // This driver is the sole input caller; there is no upstream task to stop.
+    });
+    assert.equal(result.kind, "deferred", "An unread suffix is not a clean stop");
+    assert.notEqual(reader.status, "ready");
+    assert.equal(publisher.continuity(), null);
+    const after = await inspect();
+    assert.equal(after.count, before.count);
+    assert.equal(after.assessment.oldestUnread, entryId);
+    assert.equal(after.assessment.oldestPending, null);
+    return { status: "completed" as const, entryId };
+  } finally {
+    publisher.close();
+    await reader.closeAndDrain();
+  }
+}
+
 /** Wait for the actual admission barrier and always release it before waiting for FULL. */
 async function stepWithPortfolio(manager: WorkflowRunnerManager, owner: IsolatedRedisOwnershipAuthority,
   delivery: DeliveryLocator, exercise: PortfolioExercise) {

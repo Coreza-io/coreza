@@ -24,8 +24,8 @@ jobs:
           npm install --prefix $deps --no-save --ignore-scripts ioredis@5.3.2 dotenv@16.4.5
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "NODE_PATH=$deps\node_modules" >> $env:GITHUB_ENV
-      - name: Setup navigation and authorization retry regression tests
-        run: node --test --test-name-pattern="setup page has four navigation steps|existing project wizard recovers denied database access" setup/test/supabase-setup-safety.test.js
+      - name: Setup navigation, authorization retry and state permissions regression tests
+        run: node --test --test-name-pattern="setup page has four navigation steps|existing project wizard recovers denied database access|ordinary setup-state permissions" setup/test/supabase-setup-safety.test.js
       - name: Native installer regression tests
         run: node --test setup/test/redis-startup.test.js setup/test/redis-stage.test.js
       - name: Provision and crash-recover a disposable Windows Redis

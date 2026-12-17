@@ -137,7 +137,7 @@ export class WorkflowQueryService {
     return this.runRepo.listByWorkflow(workflowId);
   }
 
-  async getExecutionHistoryScope(userId: string, workflowId: string, target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string }) {
+  async getExecutionHistoryScope(userId: string, workflowId: string, target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string; knownVersionId?: string }) {
     const workflow = (await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id,is_active,active_execution_id")) as unknown as {
       is_active: boolean; active_execution_id: string | null;
     };

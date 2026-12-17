@@ -15,6 +15,8 @@ import { PortfolioManager } from "../simulation/PortfolioManager";
 import {
   createRunInRedis,
   updateRunStatusInRedis,
+  type LiveGraphReference,
+  type RedisRunSnapshot,
 } from "../utils/redisRunStorage";
 import { WorkflowExecutionResult } from "../engine/types";
 import { RedisKeys } from "../infra/redisKeys";
@@ -80,12 +82,7 @@ export class WorkflowRunner {
   get requiresRecovery(): boolean { return this.stopIncomplete; }
   private readonly abortController: AbortController;
   private readonly consumerName: string;
-  private readonly serializedSnapshot: {
-    nodes: string;
-    edges: string;
-    nodeCount: number;
-    edgeCount: number;
-  };
+  private readonly serializedSnapshot: RedisRunSnapshot;
   /** Entry/trigger node IDs (nodes with no incoming edges and type trigger/backtest) */
   private readonly triggerNodeIds: readonly string[];
   /** Immediate downstream targets of trigger nodes — execution starts here */
@@ -97,7 +94,9 @@ export class WorkflowRunner {
     nodes: WorkflowNode[],
     edges: WorkflowEdge[],
     executionId?: string,
+    private readonly graphReference?: LiveGraphReference,
   ) {
+    if (graphReference && (!executionId || !hasMarketStream)) throw new Error("Reference history requires a bound market-stream activation");
     this.executionId = executionId ?? "";
     this.group = hasMarketStream ? "strategy-group:" + this.executionId : "strategy-group";
     this.usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);
@@ -108,10 +107,10 @@ export class WorkflowRunner {
     this.abortController = new AbortController();
     this.consumerName = `consumer-${workflowId}-${this.executionId}`;
     this.serializedSnapshot = {
-      nodes: JSON.stringify(nodes),
-      edges: JSON.stringify(edges),
-      nodeCount: nodes.length,
-      edgeCount: edges.length,
+      ...(graphReference ?? { nodes: JSON.stringify(nodes), edges: JSON.stringify(edges) }),
+      node_count: nodes.length,
+      edge_count: edges.length,
+      source: "stream",
     };
     this.engine = new WorkflowEngine(
       this.executionId,
@@ -371,11 +370,7 @@ export class WorkflowRunner {
         this.workflowId,
         runId,
         {
-          nodes: this.serializedSnapshot.nodes,
-          edges: this.serializedSnapshot.edges,
-          node_count: this.serializedSnapshot.nodeCount,
-          edge_count: this.serializedSnapshot.edgeCount,
-          source: "stream",
+          ...this.serializedSnapshot,
           variable_revision: this.engine.variableRevision,
         },
         this.executionId,
@@ -563,6 +558,7 @@ export class WorkflowRunner {
         {
           variableRevision: this.engine.variableRevision,
           measureLiveClock: LIVE_TIMING_ENABLED,
+          ...(this.graphReference ? { reference: this.graphReference, workflowId: this.workflowId, executionId: this.executionId } : {}),
         },
       );
       outcome = written ? "success" : "command_error";
@@ -603,6 +599,7 @@ export class WorkflowRunner {
         {
           variableRevision: this.engine.variableRevision,
           measureLiveClock: LIVE_TIMING_ENABLED,
+          ...(this.graphReference ? { reference: this.graphReference, workflowId: this.workflowId, executionId: this.executionId } : {}),
         },
       );
       outcome = written ? "success" : "command_error";

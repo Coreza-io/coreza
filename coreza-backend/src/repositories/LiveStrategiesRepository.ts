@@ -9,6 +9,7 @@ import type { SourceBinding } from "../live/eventLedger";
 import { copySourceBinding, isSourceBinding, protectedHistoryClaimArguments } from "../live/protectedDelivery";
 import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
 import type { IsolatedOwnershipJournal } from "../live/redis/isolatedOwnershipJournal";
+import type { LiveGraphReference } from "../utils/redisRunStorage";
 import type { OutcomeGraph } from "../live/protectedOutcomeWorkflow";
 
 const db = supabase as any;
@@ -26,8 +27,8 @@ export class LiveStrategiesRepository {
 
   static markDirty(id: string): void { this.dirty.add(id); }
 
-  static async claim(userId: string, workflowId: string, executionId: string, revision: number): Promise<void> {
-    const { error } = await db.rpc("claim_reporting_activation", {
+  static async claim(userId: string, workflowId: string, executionId: string, revision: number, reference = false): Promise<void> {
+    const { error } = await db.rpc(reference ? "claim_reference_live_activation" : "claim_reporting_activation", {
       p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId, p_expected_revision: revision,
     });
     if (error) throw createError(error.message, error.code === "40001" ? 409 : 500);
@@ -148,14 +149,14 @@ export class LiveStrategiesRepository {
       throw createError("Live activation changed before runner startup", 409);
     }
     const executionId = data.active_execution_id ?? requestedId;
-    const snapshot = executionId ? await this.getLegacyExecutionSnapshot(userId, workflowId, executionId) : null;
-    return { executionId, snapshot };
+    const pinned = executionId ? await this.readSnapshot(userId, workflowId, executionId, true) : null;
+    return { executionId, snapshot: pinned?.snapshot ?? null, reference: pinned?.reference };
   }
 
   private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
-    Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string }> {
+    Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string; reference?: LiveGraphReference }> {
     const lookup = db.from("live_strategies")
-      .select("user_id,workflow_id,workflow_version_id,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .select("*,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
       .eq("id", executionId).eq("mode", "live").eq("workflow_versions.workflow_id", workflowId);
     // Execution routing needs to distinguish an unlinked legacy activation from a row owned by another scope.
     const query = legacy ? lookup : lookup.eq("user_id", userId).eq("workflow_id", workflowId);
@@ -168,7 +169,20 @@ export class LiveStrategiesRepository {
       }
       if (data.execution_mode === "protected") throw createError("Protected activation requires isolated execution", 409);
     }
-    return { snapshot: data.workflow_versions ?? null, reportingExecutionId: executionId };
+    let reference: LiveGraphReference | undefined;
+    if (data.graph_storage_mode != null) {
+      const graph = data.workflow_versions;
+      if (data.graph_storage_mode !== "version_ref_v1" || data.user_id !== userId ||
+          data.workflow_id !== workflowId || data.execution_id !== executionId || !data.workflow_version_id ||
+          !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.node_clusters) ||
+          !Number.isSafeInteger(data.source_workflow_revision) || data.source_workflow_revision < 0 ||
+          data.source_workflow_revision !== graph.source_workflow_revision || data.protected_live_source != null) {
+        throw createError("Live graph reference binding could not be verified", 409);
+      }
+      reference = Object.freeze({ graph_storage_mode: "version_ref_v1", workflow_version_id: data.workflow_version_id,
+        source_workflow_revision: String(data.source_workflow_revision) });
+    }
+    return { snapshot: data.workflow_versions ?? null, reportingExecutionId: executionId, reference };
   }
 
   static async getExecutionGraph<T extends { active_execution_id?: string | null; revision?: number | null; nodes?: unknown }>(

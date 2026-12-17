@@ -246,7 +246,7 @@ export class WorkflowRunRepository {
 
   async getExecutionHistoryScope(
     userId: string, workflowId: string, activeId: string | null,
-    target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string },
+    target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string; knownVersionId?: string },
   ) {
     const db = supabase as any;
     const ownedBacktests = () => db.from("backtests")
@@ -289,7 +289,9 @@ export class WorkflowRunRepository {
       kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
       historyCleared: Boolean(run.history_cleared_at), versionId: run.workflow_version_id ?? null,
       startedAt: run.started_at, completedAt: run.completed_at,
-      graph: run.id === target.knownRunId ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
+      graphOmitted: Boolean(run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId),
+      graph: run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId
+        ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
     });
 
     if (target.backtestId) {

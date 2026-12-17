@@ -4,6 +4,7 @@ import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { PortfolioManager } from "../simulation/PortfolioManager";
 import { randomUUID } from "crypto";
 import { supabase } from "../config/supabase";
+import { hasMarketStream } from "../config/redis";
 import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
@@ -70,7 +71,10 @@ export class WorkflowLifecycleService {
       }
       claimedId = input.executionId ?? randomUUID();
       // Keep claim failures outside cleanup: a competing request owns resources.
-      await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId, workflow.revision);
+      const reference = trigger.kind === "streaming" && hasMarketStream && process.env.LIVE_GRAPH_REFERENCES === "true";
+      // The ordinary claim RPC pins the mode in the same transaction as the graph.
+      // A selected reference claim must never silently retry as an inline claim.
+      await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId, workflow.revision, reference);
     } else if (!input.isActive && reporting && workflow.active_execution_id &&
       await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
       throw createError("Activation is still starting; retry stop after startup settles", 409);

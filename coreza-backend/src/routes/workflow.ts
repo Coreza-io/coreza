@@ -129,7 +129,7 @@ router.get("/:workflowId/execution-history-scope", async (req, res, next) => {
   try {
     const target = z.object({
       backtestId: z.string().uuid().optional(), liveExecutionId: z.string().uuid().optional(),
-      knownRunId: z.string().uuid().optional(),
+      knownRunId: z.string().uuid().optional(), knownVersionId: z.string().uuid().optional(),
     })
       .strict().refine(value => !value.backtestId || !value.liveExecutionId).parse(req.query);
     const scope = await queryService.getExecutionHistoryScope(requireUserId(req), req.params.workflowId, target);

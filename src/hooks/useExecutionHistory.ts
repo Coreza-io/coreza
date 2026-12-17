@@ -86,6 +86,7 @@ export interface ExecutionRun {
   workflow_id: string;
   execution_id?: string | null;
   workflow_version_id?: string | null;
+  graph_storage_mode?: string | null;
   status: string;
   started_at: string;
   completed_at: string | null;
@@ -285,6 +286,7 @@ export function useExecutionHistory(
   const runKind = runScope?.kind;
   const scopeId = runScope?.id;
   const scopeGraph = runScope?.graph;
+  const versionId = runScope?.versionId;
   const journalMode = runKind === "backtest" && Boolean(runScope?.journal);
   const journalPath = journalMode && workflowId && scopeId
     ? `/workflows/${encodeURIComponent(workflowId)}/backtest-history/${encodeURIComponent(scopeId)}`
@@ -309,10 +311,10 @@ export function useExecutionHistory(
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, journalMode, historyCleared]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, journalMode, historyCleared]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
-  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId]);
+  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, historyCleared }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, historyCleared]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
   const selectedArchiveSequence = useRef<number>();
@@ -427,7 +429,15 @@ export function useExecutionHistory(
         }
         if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
         if (!inHistoryScope(next, scope.runKind, scope.scopeId)) throw new Error("Execution is outside the selected run");
-        if (scopeGraph) {
+        if (next.graph_storage_mode != null && (next.graph_storage_mode !== "version_ref_v1" || !next.workflow_version_id ||
+            next.initiated_by !== scope.owner || (scope.runKind === "live" && scope.versionId !== next.workflow_version_id))) {
+          throw new Error("Live history graph reference is invalid or unavailable");
+        }
+        if (scopeGraph && (scope.runKind === "backtest" ||
+            (next.workflow_version_id != null && next.workflow_version_id === scope.versionId) ||
+            (scope.runKind === "live" && !next.workflow_version_id &&
+              (!Array.isArray(next.nodes) || (JSON.stringify(next.nodes) === JSON.stringify(scopeGraph.nodes) &&
+                JSON.stringify(next.edges) === JSON.stringify(scopeGraph.edges)))))) {
           next = { ...next, ...scopeGraph };
         } else if (next.parent_run_id || next.workflow_version_id) {
           const { data: parent, error: parentError } = next.parent_run_id
@@ -444,7 +454,7 @@ export function useExecutionHistory(
             : { data: parent, error: null };
           if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
           if (graphError || !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
-            throw new Error("The backtest graph snapshot is unavailable");
+            throw new Error("The execution graph snapshot is unavailable");
           }
           next = { ...next, nodes: graph.nodes, edges: graph.edges, node_clusters: graph.node_clusters };
         }

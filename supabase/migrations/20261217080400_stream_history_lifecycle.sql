@@ -58,7 +58,7 @@ BEGIN
   IF w.active_workflow_version_id IS NULL THEN
     UPDATE public.live_strategies a SET stream_history_drained = true,
       status = CASE WHEN a.status IN ('failed','completed','cancelled') THEN a.status ELSE 'cancelled' END,
-      updated_at = now()
+      completed_at = coalesce(a.completed_at, now()), updated_at = now()
     FROM public.workflow_versions v
     WHERE a.id = p_execution_id AND a.execution_id = a.id AND a.workflow_id = w.id AND a.user_id = w.user_id
       AND a.mode = 'live' AND a.protected_live_source IS NULL AND v.id = a.workflow_version_id

@@ -150,9 +150,13 @@ export class WorkflowRunner {
     if (this.abortController.signal.aborted) return;
     this.running = true;
 
-    if (!hasMarketStream) await this.reclaimPendingMessages();
-    try { await this.pollLoop(); }
-    catch (error) { this.interrupted = true; throw error; }
+    try {
+      if (!hasMarketStream) await this.reclaimPendingMessages();
+      await this.pollLoop();
+    } catch (error) {
+      this.interrupted = true;
+      throw error;
+    }
   }
 
   initialize(): Promise<void> {
@@ -230,7 +234,8 @@ export class WorkflowRunner {
         await this.processMessage(item);
       }
     } catch (err) {
-      // XAUTOCLAIM may not be supported on older Redis; log and continue
+      if (this.graphReference) throw err;
+      // Legacy readers tolerate Redis servers without XAUTOCLAIM.
       console.warn(
         "[WorkflowRunner] XAUTOCLAIM failed (non-fatal):",
         (err as Error).message,

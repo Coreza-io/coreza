@@ -1011,7 +1011,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     });
   }
 
-  verifyDatabaseContract(state, requiresArchiveContract, requiresProtectedHistory = state.versions?.includes(protectedHistoryVersion)) {
+  verifyDatabaseContract(state, requiresArchiveContract, requiresProtectedHistory = state.versions?.includes(protectedHistoryVersion), publish = true) {
     if (state.missing.length) {
       throw new Error(`Database schema is not current: ${state.missing.join(", ")}. Follow docs/SETUP.md for an existing-project upgrade. Migration history was not repaired or rewritten.`);
     }
@@ -1023,8 +1023,10 @@ VITE_INACTIVITY_TIMEOUT=600000
       if (requiresProtectedHistory) throw new Error(message);
       console.warn(message);
     }
-    this.status.schemaVerified = true;
-    console.log("✅ Current database contract verified");
+    if (publish) {
+      this.status.schemaVerified = true;
+      console.log("✅ Current database contract verified");
+    }
   }
 
   async verifySupabaseConnection() {
@@ -1121,6 +1123,17 @@ VITE_INACTIVITY_TIMEOUT=600000
     fs.writeFileSync(path.join(this.projectRoot, "supabase", "config.toml"), config);
     const linkedRef = await this.verifySupabaseConnection();
 
+    const stage = files => workDir => {
+      const stagedSupabase = path.join(workDir, "supabase");
+      const migrationsDir = path.join(stagedSupabase, "migrations");
+      const stagedLink = path.join(stagedSupabase, ".temp");
+      fs.mkdirSync(migrationsDir, { recursive: true });
+      fs.mkdirSync(stagedLink);
+      fs.writeFileSync(path.join(stagedLink, "project-ref"), linkedRef);
+      fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
+      for (const [name, sql] of files) fs.writeFileSync(path.join(migrationsDir, name), sql);
+    };
+
     const verifyFresh = (state, exact) => {
       const requiresProtectedHistory = exact || previous?.manifest?.versions.includes(protectedHistoryVersion) ||
         state.versions.includes(protectedHistoryVersion);
@@ -1143,10 +1156,43 @@ VITE_INACTIVITY_TIMEOUT=600000
     };
 
     if (!empty(initialState)) {
-      const current = await this.inspectDatabase();
-      if (!current.versions.includes(queuedLiveGraphVersion) || !current.versions.includes(fullWorkflowGraphVersion) ||
-          !current.versions.includes(streamHistoryVersion)) {
-        throw new Error("Workflow graph history migrations are required by this Coreza version. Review the existing-project upgrade in docs/SETUP.md before rerunning setup.");
+      let current = await this.inspectDatabase();
+      const workflowHistoryVersions = bootstrapVersions.slice(bootstrapVersions.indexOf(protectedHistoryVersion));
+      const missing = workflowHistoryVersions.filter(version => !current.versions.includes(version));
+      if (missing.length) {
+        if (pendingFresh || !current.history_present || !current.versions.length) {
+          throw new Error("Review the existing migration ledger and recovery instructions in docs/SETUP.md before upgrading workflow history.");
+        }
+        this.verifyDatabaseContract(current, requiresArchiveContract, undefined, false);
+        const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
+        await management.verifyWorkflowHistoryUpgradeIdle(linkedRef);
+
+        const staged = new Map((manifest ?? bootstrapManifest(this.projectRoot)).files
+          .filter(([name]) => current.versions.includes(name.split("_", 1)[0]) || missing.includes(name.split("_", 1)[0])));
+        const migrationDir = path.join(this.projectRoot, "supabase", "migrations");
+        for (const name of fs.readdirSync(migrationDir)) {
+          // Supabase CLI requires matching local files for the applied ledger.
+          // Use repository SQL only, and add only already-applied versions here.
+          if (name.endsWith(".sql") && current.versions.includes(name.split("_", 1)[0]) && !staged.has(name)) {
+            staged.set(name, fs.readFileSync(path.join(migrationDir, name), "utf8"));
+          }
+        }
+        const stageUpgrade = stage(staged);
+        const push = ["db", "push", `--remote=${linkedRef}`, "--include-all", "--yes", "--skip-vault"];
+        console.log(`Applying pending workflow history migrations to ${linkedRef}: ${missing.join(", ")}`);
+        await this.runOrThrow("Preview workflow history upgrade", "push", [...push, "--dry-run"],
+          "Workflow history upgrade could not be previewed. Review the migration ledger in docs/SETUP.md.", stageUpgrade);
+        const beforePush = await this.inspectDatabase();
+        if (beforePush.versions.join(",") !== current.versions.join(",")) {
+          throw new Error("The migration ledger changed during setup. Rerun setup to recalculate pending migrations.");
+        }
+        await management.verifyWorkflowHistoryUpgradeIdle(linkedRef);
+        await this.runOrThrow("Apply pending workflow history migrations", "push", push,
+          "Workflow history upgrade failed. Rerun setup to inspect which migrations applied.", stageUpgrade);
+        current = await this.inspectDatabase();
+        const remaining = workflowHistoryVersions.filter(version => !current.versions.includes(version));
+        if (remaining.length) throw new Error(`Workflow history migrations still missing: ${remaining.join(", ")}.`);
+        this.status.migrated = true;
       }
       if (fresh) verifyFresh(current, pendingFresh);
       else {
@@ -1156,7 +1202,8 @@ VITE_INACTIVITY_TIMEOUT=600000
         this.verifyDatabaseContract(current, requiresArchiveContract);
       }
       this.retainSupabaseCredentials();
-      console.log("Existing project: schema and migration history left unchanged. See docs/SETUP.md for upgrades.");
+      console.log(this.status.migrated ? "Existing project: workflow history upgrade applied." :
+        "Existing project: workflow history schema is current.");
       return;
     }
 
@@ -1173,22 +1220,12 @@ VITE_INACTIVITY_TIMEOUT=600000
       this.recordPhase("recovery-required");
       throw new Error("Project changed after bootstrap intent was recorded. Review docs/SETUP.md before continuing.");
     }
-    const stage = workDir => {
-      const stagedSupabase = path.join(workDir, "supabase");
-      const migrationsDir = path.join(stagedSupabase, "migrations");
-      const stagedLink = path.join(stagedSupabase, ".temp");
-      fs.mkdirSync(migrationsDir, { recursive: true });
-      fs.mkdirSync(stagedLink);
-      fs.writeFileSync(path.join(stagedLink, "project-ref"), linkedRef);
-      fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
-      for (const [name, sql] of manifest.files) fs.writeFileSync(path.join(migrationsDir, name), sql);
-    };
     try {
       await this.runOrThrow(
         "Apply current fresh-install schema",
         "push", ["db", "push", `--remote=${linkedRef}`, "--yes", "--skip-vault"],
         "Fresh schema application failed. Inspect the database and docs/SETUP.md; verify what applied before retrying.",
-        stage,
+        stage(manifest.files),
       );
     } catch (error) {
       error.migrationInterrupted = true;

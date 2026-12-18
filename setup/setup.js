@@ -13,6 +13,7 @@ const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = req
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
 const { TOKEN_DASHBOARD, loginWithSupabaseCli, runSupabaseCommand } = require("./supabase-cli-auth");
+const { readFileSnapshot } = require("./private-files");
 const { validMasterKey, verifyCredentialKey } = require("./supabase-encryption-verification");
 
 class CorezaSetup {
@@ -1127,9 +1128,13 @@ VITE_INACTIVITY_TIMEOUT=600000
       const stagedSupabase = path.join(workDir, "supabase");
       const migrationsDir = path.join(stagedSupabase, "migrations");
       const stagedLink = path.join(stagedSupabase, ".temp");
+      const { contents: poolerUrl } = readFileSnapshot(
+        path.join(this.projectRoot, "supabase", ".temp", "pooler-url"), undefined, 4096);
       fs.mkdirSync(migrationsDir, { recursive: true });
       fs.mkdirSync(stagedLink);
       fs.writeFileSync(path.join(stagedLink, "project-ref"), linkedRef);
+      // Keep the connection route available in the isolated workspace, including on IPv4-only networks.
+      if (poolerUrl) fs.writeFileSync(path.join(stagedLink, "pooler-url"), poolerUrl, { mode: 0o600 });
       fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
       for (const [name, sql] of files) fs.writeFileSync(path.join(migrationsDir, name), sql);
     };
@@ -1176,6 +1181,12 @@ VITE_INACTIVITY_TIMEOUT=600000
           if (name.endsWith(".sql") && current.versions.includes(name.split("_", 1)[0]) && !staged.has(name)) {
             staged.set(name, fs.readFileSync(path.join(migrationDir, name), "utf8"));
           }
+        }
+        const stagedVersions = new Set([...staged.keys()].map(name => name.split("_", 1)[0]));
+        const unavailable = current.versions.filter(version => !stagedVersions.has(version));
+        if (unavailable.length) {
+          const versions = unavailable.slice(0, 5).join(", ") + (unavailable.length > 5 ? ", …" : "");
+          throw new Error(`The Supabase project has applied migrations missing from this Coreza checkout (${versions}). Restore the matching migration files from the project's original checkout before rerunning setup. See docs/SETUP.md for existing-project upgrades.`);
         }
         const stageUpgrade = stage(staged);
         const push = ["db", "push", `--remote=${linkedRef}`, "--include-all", "--yes", "--skip-vault"];

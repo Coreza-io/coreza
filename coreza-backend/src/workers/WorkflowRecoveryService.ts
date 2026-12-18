@@ -31,6 +31,8 @@ interface StaleRun {
   status: string;
   started_at: string;
   job_id?: string;
+  initiated_by?: string;
+  live_activation_id?: string;
 }
 
 export class WorkflowRecoveryService {
@@ -108,7 +110,7 @@ export class WorkflowRecoveryService {
 
       const { data: staleRuns, error } = await supabase
         .from("workflow_runs")
-        .select("id, workflow_id, status, started_at")
+        .select("id, workflow_id, status, started_at, initiated_by, live_activation_id:scope_snapshot->>liveActivationId")
         .in("status", ["running", "queued"])
         // Backtest activations execute directly, outside the BullMQ job registry.
         .or("scope_snapshot->>executionMode.is.null,scope_snapshot->>executionMode.neq.backtest")
@@ -173,7 +175,7 @@ export class WorkflowRecoveryService {
     const { id: runId, workflow_id: workflowId } = run;
 
     // Check if there's still a BullMQ job for this run
-    const hasActiveJob = await this.checkActiveJob(runId);
+    const hasActiveJob = await this.checkActiveJob(runId, Boolean(run.live_activation_id));
 
     if (hasActiveJob) {
       logger.debug(
@@ -182,6 +184,17 @@ export class WorkflowRecoveryService {
       );
       stats.alreadyCompleted++;
       workflowRecoveryCounter.inc({ action: "already_active" });
+      return;
+    }
+
+    if (run.live_activation_id) {
+      if (run.status === "queued" && run.initiated_by) {
+        await LiveStrategiesRepository.finishUnstartedRun(
+          run.initiated_by, workflowId, runId, "failed", "Queued live job is no longer available",
+        );
+      } else {
+        logger.warn({ runId, workflowId }, "Interrupted live execution requires reconciliation before history can be cleared");
+      }
       return;
     }
 
@@ -209,10 +222,10 @@ export class WorkflowRecoveryService {
   /**
    * Check if there's still an active BullMQ job for this run.
    */
-  private async checkActiveJob(runId: string): Promise<boolean> {
+  private async checkActiveJob(runId: string, includeWaiting = false): Promise<boolean> {
     try {
       // Search for active jobs with this runId
-      const activeJobs = await this.workflowQueue.getJobs(["active"]);
+      const activeJobs = await this.workflowQueue.getJobs(includeWaiting ? ["active", "waiting", "prioritized", "delayed", "waiting-children"] : ["active"]);
       return activeJobs.some((job) => job.data?.runId === runId);
     } catch (error) {
       logger.warn(

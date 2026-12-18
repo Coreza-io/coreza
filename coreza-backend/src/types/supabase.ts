@@ -27,6 +27,7 @@ export interface Database {
           schedule_cron: string | null;
           project_id: string | null;
           active_execution_id: string | null;
+          active_workflow_version_id: string | null;
           created_at: string;
           updated_at: string;
         };
@@ -44,6 +45,7 @@ export interface Database {
           schedule_cron?: string | null;
           project_id?: string | null;
           active_execution_id?: string | null;
+          active_workflow_version_id?: string | null;
           created_at?: string;
           updated_at?: string;
         };
@@ -61,6 +63,7 @@ export interface Database {
           schedule_cron?: string | null;
           project_id?: string | null;
           active_execution_id?: string | null;
+          active_workflow_version_id?: string | null;
           created_at?: string;
           updated_at?: string;
         };

@@ -991,6 +991,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       if (!versions.includes(protectedHistoryVersion)) throw new Error("Protected history migration missing before retirement.");
       await management.verifyProtectedRetirement(ref);
     }
+    if (versions.includes(bootstrapVersions[6])) await management.verifyQueuedLiveGraphs(ref);
     return { ...state, versions };
   }
 
@@ -1124,7 +1125,11 @@ VITE_INACTIVITY_TIMEOUT=600000
         state.versions.includes(protectedHistoryVersion);
       const requiresRetirement = exact || previous?.manifest?.versions.includes(retirementVersion) ||
         state.versions.includes(retirementVersion);
-      const required = bootstrapVersions.slice(0, requiresRetirement ? 4 : requiresProtectedHistory ? 3 : 2);
+      const recordedGraphMigrations = bootstrapVersions.slice(4).filter(version =>
+        previous?.manifest?.versions.includes(version) || state.versions.includes(version));
+      const required = exact || recordedGraphMigrations.length
+        ? bootstrapVersions
+        : bootstrapVersions.slice(0, requiresRetirement ? 4 : requiresProtectedHistory ? 3 : 2);
       const missing = required.filter(version => !state.versions.includes(version));
       try {
         if (missing.length) throw new Error(`Missing bootstrap migrations: ${missing.join(", ")}.`);

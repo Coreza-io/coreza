@@ -19,6 +19,7 @@ export interface ScheduledWorkflowJobData {
   userId: string;
   cronExpression: string;
   timezone?: string;
+  activationId?: string;
 }
 
 interface ScheduledWorkerDependencies {
@@ -35,7 +36,7 @@ export function createScheduledWorkflowWorker({
   return new Worker(
     "scheduled-workflows",
     async (job: Job<ScheduledWorkflowJobData>) => {
-      const { workflowId, userId } = job.data;
+      const { workflowId, userId, activationId } = job.data;
       const scheduledTimestamp = job.timestamp ?? Date.now();
 
       console.log(
@@ -59,70 +60,53 @@ export function createScheduledWorkflowWorker({
           return;
         }
 
-        const { workflow, reportingExecutionId } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current);
+        if (!activationId || activationId !== current.active_execution_id || !job.id) return;
+        const { workflow, reportingExecutionId, binding } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current);
+        if (!binding) throw new Error("Scheduled live activation has no pinned graph");
 
-        // Record the same workflow graph supplied to the execution job.
-        const { data: run, error: runError } = await supabase
-          .from("workflow_runs")
-          .insert({
-            workflow_id: workflowId,
-            status: "queued",
-            initiated_by: userId,
-            schedule_key: job.id,
-            execution_id: reportingExecutionId,
-            nodes: (workflow as any).nodes,
-            edges: (workflow as any).edges,
-            node_clusters: (workflow as any).node_clusters,
-            source_workflow_revision: (workflow as any).revision,
-            node_count: Array.isArray((workflow as any).nodes)
-              ? (workflow as any).nodes.length
-              : 0,
-            edge_count: Array.isArray((workflow as any).edges)
-              ? (workflow as any).edges.length
-              : 0,
-          } as any)
-          .select()
-          .single();
-
-        if (runError) {
-          if ((runError as any).code === "23505") {
-            console.warn(
-              `⚠️ Duplicate scheduled run prevented for workflow ${workflowId} (schedule_key=${job.id})`,
-            );
-            return createSuccessOutput(
-              { skipped: true, schedule_key: job.id },
-              { nodeName: "scheduler", category: "scheduled" },
-            );
-          }
-          throw new Error(`Failed to create workflow run: ${runError.message}`);
+        let runId: string | null;
+        try {
+          runId = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding, job.id);
+        } catch (error) {
+          if ((error as { code?: string }).code !== "23505") throw error;
+          console.warn(`⚠️ Duplicate scheduled run prevented for workflow ${workflowId} (schedule_key=${job.id})`);
+          return createSuccessOutput(
+            { skipped: true, schedule_key: job.id },
+            { nodeName: "scheduler", category: "scheduled" },
+          );
         }
-
-        const runId = (run as any).id;
+        if (!runId) return;
         const jobId = `${userId}:${workflowId}:${runId}`;
         const data = {
-          runId: (run as any).id,
+          runId,
           workflowId,
           userId,
-          nodes: (workflow as any).nodes,
-          edges: (workflow as any).edges,
+          nodes: workflow.nodes,
+          edges: workflow.edges,
           trigger: "scheduled",
           executionMode: "manual" as const,
           reportingExecutionId,
+          liveGraph: binding,
         };
 
-        workflowQueue.add("execute-workflow", data, {
-          jobId,
-          removeOnComplete: 50,
-          removeOnFail: 100,
-          attempts: workflowJobAttempts,
-          backoff:
-            workflowJobAttempts > 1
-              ? {
-                  type: "exponential",
-                  delay: 2000,
-                }
-              : undefined,
-        });
+        try {
+          await workflowQueue.add("execute-workflow", data, {
+            jobId,
+            removeOnComplete: 50,
+            removeOnFail: 100,
+            attempts: workflowJobAttempts,
+            backoff:
+              workflowJobAttempts > 1
+                ? {
+                    type: "exponential",
+                    delay: 2000,
+                  }
+                : undefined,
+          });
+        } catch (error) {
+          await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Scheduled job could not be queued");
+          throw error;
+        }
 
         console.log(
           `✅ Scheduled workflow run created for ${workflowId} (runId=${runId}, schedule_key=${job.id})`,

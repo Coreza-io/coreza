@@ -1,3 +1,4 @@
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
 import { ClusterWorkflowSnapshot, compileClusterExecutionPlan } from "./clusterExecution";
 import { WorkflowRepository } from "./WorkflowRepository";
@@ -137,6 +138,14 @@ export class WorkflowExecutionService {
     if (["success", "failed", "cancelled"].includes(run.status)) {
       return { run_id: runId, status: run.status, cancelled: run.status === "cancelled" };
     }
+    if (run.scope_snapshot?.liveActivationId && run.status === "queued") {
+      await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "cancelled", "Run cancelled by user");
+      const current = await this.runRepo.getOwnedRun(userId, workflowId, runId);
+      if (current.status === "cancelled") {
+        await this.executionQueue.cancelWorkflowRun(userId, workflowId, runId);
+        return { run_id: runId, status: current.status, cancelled: true };
+      }
+    }
     await this.runRepo.requestCancellation(runId);
     const backtestCancellation = new BacktestLifecycleAdapter().cancelRun(runId);
     if (run.scope_snapshot?.directBacktestLease) {
@@ -156,14 +165,14 @@ export class WorkflowExecutionService {
       return { run_id: runId, status: "cancelled", cancelled: true };
     }
     const cancellation = await this.executionQueue.cancelWorkflowRun(userId, workflowId, runId);
-    if (cancellation.removedQueued && !cancellation.signalledActive) {
+    if (!run.scope_snapshot?.liveActivationId && cancellation.removedQueued && !cancellation.signalledActive) {
       await this.runRepo.finalizeQueuedCancellation(runId, scopeMemberNodeIds(run.scope_snapshot));
       return { run_id: runId, status: "cancelled", cancelled: true };
     }
 
     const durable = await this.runRepo.getOwnedRun(userId, workflowId, runId);
     const startedHistory = durable.scope_snapshot?.barHistory && durable.scope_snapshot.backtestStarted;
-    if (!cancellation.found && durable.status === "cancelling" && !startedHistory) {
+    if (!run.scope_snapshot?.liveActivationId && !cancellation.found && durable.status === "cancelling" && !startedHistory) {
       await this.runRepo.finalizeQueuedCancellation(runId, scopeMemberNodeIds(run.scope_snapshot));
       return { run_id: runId, status: "cancelled", cancelled: true };
     }

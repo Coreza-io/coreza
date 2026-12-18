@@ -86,6 +86,8 @@ export interface ExecutionRun {
   workflow_id: string;
   execution_id?: string | null;
   workflow_version_id?: string | null;
+  source_workflow_revision?: number | null;
+  live_activation_id?: string | null;
   status: string;
   started_at: string;
   completed_at: string | null;
@@ -122,7 +124,7 @@ function sameExecution(previous: ExecutionRun, next: ExecutionRun): boolean {
   };
   const fields: (keyof ExecutionRun)[] = [
     "id", "workflow_id", "execution_id", "workflow_version_id", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
-    "result", "initiated_by", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
+    "result", "initiated_by", "source_workflow_revision", "live_activation_id", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
   ];
   return fields.every(field => equal(previous[field], next[field]));
 }
@@ -222,6 +224,7 @@ function applyFiltersToQuery(workflowId: string, filters: ExecutionFilters, runK
 function barMetadata(snapshot: unknown) {
   const fields = isRecord(snapshot) ? snapshot : {};
   return {
+    live_activation_id: typeof fields.liveActivationId === "string" ? fields.liveActivationId : null,
     parent_run_id: typeof fields.backtestParentRunId === "string" ? fields.backtestParentRunId : null,
     bar_symbol: typeof fields.backtestBarSymbol === "string" ? fields.backtestBarSymbol : null,
     bar_time: typeof fields.backtestBarTime === "string" ? fields.backtestBarTime : null,
@@ -438,6 +441,10 @@ export function useExecutionHistory(
               scope.versionId !== next.workflow_version_id)) {
           throw new Error("Live history graph reference is invalid or unavailable");
         }
+        if (next.live_activation_id && (!next.workflow_version_id || next.nodes !== null || next.edges !== null ||
+            next.initiated_by !== scope.owner || (next.execution_id && next.execution_id !== next.live_activation_id))) {
+          throw new Error("Queued live history graph reference is invalid");
+        }
         if (hasInlineGraph) {
           // Inline arrays are the historical record. Only recover absent legacy
           // cluster metadata from the matching activation snapshot.
@@ -456,19 +463,23 @@ export function useExecutionHistory(
         } else if (next.parent_run_id || next.workflow_version_id) {
           const { data: parent, error: parentError } = next.parent_run_id
             ? await supabase.from("workflow_runs")
-              .select("nodes,edges,node_clusters,workflow_version_id")
+              .select("nodes,edges,node_clusters,workflow_version_id,source_workflow_revision")
               .eq("workflow_id", scope.workflowId!).eq("id", next.parent_run_id).is(BAR_PARENT, null)
               .maybeSingle()
             : { data: next, error: null };
           if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
           if (parentError) throw parentError;
           const { data: graph, error: graphError } = parent?.workflow_version_id
-            ? await supabase.from("workflow_versions").select("nodes,edges,node_clusters")
+            ? await supabase.from("workflow_versions").select("nodes,edges,node_clusters,source_workflow_revision")
               .eq("workflow_id", scope.workflowId!).eq("id", parent.workflow_version_id).maybeSingle()
             : { data: parent, error: null };
           if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
           if (graphError || !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
             throw new Error("The execution graph snapshot is unavailable");
+          }
+          if (next.live_activation_id && (graph.source_workflow_revision !== next.source_workflow_revision ||
+              graph.nodes.length !== next.node_count || graph.edges.length !== next.edge_count || !Array.isArray(graph.node_clusters))) {
+            throw new Error("Queued live history graph reference does not match the saved version");
           }
           next = { ...next, nodes: graph.nodes, edges: graph.edges, node_clusters: graph.node_clusters };
         }

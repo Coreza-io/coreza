@@ -28,11 +28,79 @@ export class LiveStrategiesRepository {
 
   static markDirty(id: string): void { this.dirty.add(id); }
 
-  static async claim(userId: string, workflowId: string, executionId: string, revision: number, streaming = false): Promise<void> {
-    const { error } = await db.rpc(streaming ? "claim_reference_live_activation" : "claim_reporting_activation", {
+  static async claimStreaming(userId: string, workflowId: string, executionId: string, revision: number): Promise<void> {
+    const { error } = await db.rpc("claim_reference_live_activation", {
       p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId, p_expected_revision: revision,
     });
     if (error) throw createError(error.message, error.code === "40001" ? 409 : 500);
+  }
+
+  static async claimQueued(userId: string, workflowId: string, executionId: string, revision: number, reporting: boolean) {
+    const claim = (verifyOnly: boolean) => db.rpc("claim_queued_live_activation", {
+      p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId,
+      p_expected_revision: revision, p_reporting: reporting, p_verify_only: verifyOnly,
+    });
+    const reply = await Promise.resolve(claim(false)).catch(() => null);
+    if (reply?.data === true) return;
+    if (reply?.error?.code === "40001") throw createError(reply.error.message, 409);
+    const verified = await Promise.resolve(claim(true)).catch(() => null);
+    if (verified?.data !== true) throw createError("Queued live activation claim could not be confirmed", 503);
+  }
+
+  static async transitionUnlinkedQueued(userId: string, workflowId: string, executionId: string,
+    action: "start" | "cutoff" | "release", cron: string | null = null) {
+    const { data, error } = await db.rpc("transition_unlinked_queued_activation", {
+      p_user_id: userId, p_workflow_id: workflowId, p_activation_id: executionId,
+      p_action: action, p_schedule_cron: cron,
+    });
+    if (error) throw error;
+    if (!data) throw createError("Queued live activation ownership changed", 409);
+    return data;
+  }
+
+  static async admitQueuedRun(userId: string, workflowId: string,
+    binding: { activationId: string; versionId: string; revision: number }, scheduleKey?: string) {
+    const { data, error } = await db.rpc("admit_queued_live_run", {
+      p_user_id: userId, p_workflow_id: workflowId, p_activation_id: binding.activationId,
+      p_version_id: binding.versionId, p_revision: binding.revision, p_schedule_key: scheduleKey ?? null,
+    });
+    if (error) throw error;
+    return data as string | null;
+  }
+
+  static async startQueuedRun(userId: string, workflowId: string, runId: string,
+    binding: { activationId: string; versionId: string }) {
+    const { data, error } = await db.rpc("start_queued_live_run", {
+      p_user_id: userId, p_workflow_id: workflowId, p_run_id: runId,
+      p_activation_id: binding.activationId, p_version_id: binding.versionId,
+    });
+    if (error) throw error;
+    return data === true;
+  }
+
+  static async finishUnstartedRun(userId: string, workflowId: string, runId: string, status: "failed" | "cancelled", message: string) {
+    const { error } = await db.from("workflow_runs")
+      .update({ status, completed_at: new Date().toISOString(), error_message: message })
+      .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId).eq("status", "queued");
+    if (error) throw error;
+  }
+
+  static async finishQueuedRun(userId: string, workflowId: string, runId: string,
+    status: "success" | "failed" | "cancelled", result: unknown, message?: string) {
+    const now = new Date().toISOString();
+    const update = (from: "running" | "cancelling", to: typeof status, errorMessage?: string) =>
+      db.from("workflow_runs").update({
+        status: to, completed_at: now, result, error_message: errorMessage ?? null,
+        ...(from === "cancelling" ? { cancel_acknowledged_at: now } : {}),
+      }).eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
+        .not("scope_snapshot->>liveActivationId", "is", null).eq("status", from).select("id").maybeSingle();
+
+    const finished = await update("running", status, message);
+    if (finished.error) throw finished.error;
+    if (finished.data) return;
+    const cancelled = await update("cancelling", "cancelled", "Run cancelled by user");
+    if (cancelled.error) throw cancelled.error;
+    if (!cancelled.data) throw new Error("Queued live run terminal state could not be confirmed");
   }
 
   /** Inactive startup. An exact registered C source and its independent journal precede SQL. */
@@ -121,7 +189,7 @@ export class LiveStrategiesRepository {
       .eq("protected_live_source", args.p_source_digest).is("history_cleared_at", null)
       .in("status", ["pending", "running"]).eq("workflow_versions.workflow_id", args.p_workflow_id);
     const pinned = () => db.from("workflow_versions")
-      .select("nodes,edges,node_clusters,source_workflow_revision,workflows!inner(user_id)")
+      .select("nodes,edges,node_clusters,source_workflow_revision,workflows!workflow_versions_workflow_id_fkey!inner(user_id)")
       .eq("id", args.p_version_id).eq("workflow_id", args.p_workflow_id).eq("workflows.user_id", args.p_user_id);
     const timeout = AbortSignal.timeout(5_000);
     signal?.throwIfAborted();
@@ -155,7 +223,7 @@ export class LiveStrategiesRepository {
     return { executionId, snapshot: pinned?.snapshot ?? null, reference: pinned?.reference };
   }
 
-  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean, streamingRunner = false):
+  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean, requireStreaming = false):
     Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string; reference?: LiveGraphReference }> {
     const lookup = db.from("live_strategies")
       .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
@@ -171,34 +239,54 @@ export class LiveStrategiesRepository {
       }
       if (data.execution_mode === "protected" || data.protected_live_source != null) throw createError("Protected activation requires isolated execution", 409);
     }
-    let reference: LiveGraphReference | undefined;
     const graph = data.workflow_versions;
-    if (streamingRunner) {
-      if (data.user_id !== userId || data.history_cleared_at != null ||
-          data.workflow_id !== workflowId || data.execution_id !== executionId || !data.workflow_version_id ||
-          !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.node_clusters) ||
-          !graph.nodes.some((node: WorkflowNode) => classifyTrigger(node) === "streaming") ||
-          !Number.isSafeInteger(data.source_workflow_revision) || data.source_workflow_revision < 0 ||
-          data.source_workflow_revision !== graph.source_workflow_revision || data.protected_live_source != null) {
-        throw createError("Live graph reference binding could not be verified", 409);
-      }
-      reference = Object.freeze({ workflow_version_id: data.workflow_version_id,
-        source_workflow_revision: String(data.source_workflow_revision) });
+    const valid = data.user_id === userId && data.history_cleared_at == null &&
+      data.workflow_id === workflowId && data.execution_id === executionId && data.workflow_version_id &&
+      graph && Array.isArray(graph.nodes) && Array.isArray(graph.edges) && Array.isArray(graph.node_clusters) &&
+      Number.isSafeInteger(data.source_workflow_revision) && data.source_workflow_revision >= 0 &&
+      data.source_workflow_revision === graph.source_workflow_revision && data.protected_live_source == null;
+    if (requireStreaming && (!valid || !graph.nodes.some((node: WorkflowNode) => classifyTrigger(node) === "streaming"))) {
+      throw createError("Live graph reference binding could not be verified", 409);
     }
-    return { snapshot: data.workflow_versions ?? null, reportingExecutionId: executionId, reference };
+    const reference: LiveGraphReference | undefined = valid ? Object.freeze({
+      workflow_version_id: data.workflow_version_id, source_workflow_revision: String(data.source_workflow_revision),
+    }) : undefined;
+    return { snapshot: graph ?? null, reportingExecutionId: executionId, reference };
   }
 
-  static async getExecutionGraph<T extends { active_execution_id?: string | null; revision?: number | null; nodes?: unknown }>(
-    userId: string, workflowId: string, current: T,
-  ) {
+  static async getExecutionGraph<T extends {
+    active_execution_id?: string | null; active_workflow_version_id?: string | null; revision?: number | null; nodes?: unknown;
+  }>(userId: string, workflowId: string, current: T) {
     const activationId = current.active_execution_id ?? undefined;
+    const versionId = current.active_workflow_version_id;
+    if (versionId) {
+      const { data, error } = await db.from("workflow_versions")
+        .select("nodes,edges,node_clusters,source_workflow_revision,workflows!workflow_versions_workflow_id_fkey!inner(user_id)")
+        .eq("id", versionId).eq("workflow_id", workflowId).eq("workflows.user_id", userId).maybeSingle();
+      if (error) throw error;
+      if (!activationId || !data || !Array.isArray(data.nodes) || !Array.isArray(data.edges) ||
+          !Array.isArray(data.node_clusters) || !Number.isSafeInteger(data.source_workflow_revision) ||
+          data.source_workflow_revision < 0) {
+        throw createError("Live graph reference binding could not be verified", 409);
+      }
+      return {
+        workflow: { ...current, nodes: data.nodes, edges: data.edges, node_clusters: data.node_clusters, revision: data.source_workflow_revision },
+        binding: { activationId, versionId, revision: data.source_workflow_revision },
+        reportingExecutionId: undefined,
+      };
+    }
     const activation = activationId ? await this.readSnapshot(userId, workflowId, activationId, true) : null;
     const snapshot = activation?.snapshot;
     const workflow = snapshot ? {
       ...current, nodes: snapshot.nodes, edges: snapshot.edges, node_clusters: snapshot.node_clusters,
       revision: snapshot.source_workflow_revision,
     } : current;
-    return { workflow, reportingExecutionId: activation?.reportingExecutionId };
+    return {
+      workflow, reportingExecutionId: activation?.reportingExecutionId,
+      binding: activationId && activation?.reference ? {
+        activationId, versionId: activation.reference.workflow_version_id, revision: Number(activation.reference.source_workflow_revision),
+      } : undefined,
+    };
   }
 
   // Derive the retained ordinary streaming activation from its immutable graph.

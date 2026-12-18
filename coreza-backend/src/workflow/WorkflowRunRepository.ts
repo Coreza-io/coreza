@@ -179,7 +179,7 @@ export class WorkflowRunRepository {
     const { data, error } = await supabase.from("workflow_runs").select("id,status,scope_snapshot")
       .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null).single();
     if (error || !data) throw createError("Workflow run not found", 404);
-    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean; directBacktestLease?: boolean } | null };
+    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean; directBacktestLease?: boolean; liveActivationId?: string } | null };
   }
 
   async requestCancellation(runId: string): Promise<void> {
@@ -316,10 +316,13 @@ export class WorkflowRunRepository {
     }
     const newest = (query: any) => read(query.not("started_at", "is", null)
       .order("started_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle());
-    const [backtest, startedParent, live] = await Promise.all([
+    const [backtest, startedParent, live, unlinkedLive] = await Promise.all([
       newest(ownedBacktests()),
       newest(backtestParents().eq("scope_snapshot->>backtestStarted", "true")),
       newest(ownedLive()),
+      newest(db.from("workflow_runs").select("id,started_at")
+        .eq("workflow_id", workflowId).eq("initiated_by", userId).is("execution_id", null)
+        .not("scope_snapshot->>liveActivationId", "is", null)),
     ]);
     const isLater = (candidate: { id: string; started_at: string }, other: { id: string; started_at: string } | null) => {
       if (!other) return true;
@@ -330,6 +333,7 @@ export class WorkflowRunRepository {
     const linkedParent = startedParent && backtest?.workflow_run_id === startedParent.id;
     const parent = startedParent && (linkedParent || isLater(startedParent, backtest)) ? startedParent : null;
     const newestBacktest = parent ?? backtest;
+    if (unlinkedLive && isLater(unlinkedLive, live) && isLater(unlinkedLive, newestBacktest)) return null;
     if (newestBacktest && isLater(newestBacktest, live)) {
       return backtestScope(parent && !linkedParent ? null : backtest, parent);
     }
@@ -398,6 +402,7 @@ export class WorkflowRunRepository {
     const { data, error } = await (supabase as any).rpc("prune_unlinked_execution_history", {
       p_cutoff: cutoff, p_batch_size: HISTORY_DELETE_BATCH_SIZE, ...(workflowId ? { p_workflow_id: workflowId } : {}),
     });
+    if (error?.code === "40001") throw createError(error.message, 409);
     if (error) throw error;
     return data;
   }
@@ -428,6 +433,20 @@ export class WorkflowRunRepository {
     return 0;
   }
 
+  async cancelQueuedLiveRuns(userId: string, workflowId: string, activationId: string): Promise<void> {
+    const now = new Date().toISOString();
+    const { error } = await supabase.from("workflow_runs").update({
+      status: "cancelled", completed_at: now, error_message: "Workflow deactivated by user",
+    }).eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "queued");
+    if (error) throw error;
+    const { error: cancellationError } = await supabase.from("workflow_runs")
+      .update({ status: "cancelling", cancel_requested_at: now, error_message: "Workflow deactivated by user" })
+      .eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "running");
+    if (cancellationError) throw cancellationError;
+  }
+
   async cancelActiveRuns(workflowId: string): Promise<void> {
     // A returned representation reapplies the JSON filter to the UPDATE's returned columns.
     const { error } = await (supabase.from("workflow_runs") as any)
@@ -438,6 +457,7 @@ export class WorkflowRunRepository {
       })
       .eq("workflow_id", workflowId)
       .is("scope_snapshot->>backtestParentRunId", null)
+      .is("scope_snapshot->>liveActivationId", null)
       // Started backtests with history must drain before their terminal transition.
       .or(WITHOUT_STARTED_BAR_HISTORY)
       .in("status", ["running", "queued"]);

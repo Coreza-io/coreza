@@ -1,5 +1,42 @@
 # L4 implementation — activation-time graph capture
 
+## Revision 5 implementation update
+
+Activated scheduler and backend webhook admissions use the exact activation
+version for reporting and unlinked workflows. Reporting keeps the
+`live_strategies` version. Unlinked queued activations use the nullable
+`workflows.active_workflow_version_id` foreign key paired with the existing
+activation ID. Every queued reference takes its own foreign key before BullMQ
+enqueue. Workers can execute only after an owner- and activation-checked
+queued-to-running transition. Duplicate queue delivery cannot repeat an
+execution from an uncertain running or terminal row. Runtime results and
+terminal status publish together. Unlinked history continues to use its
+existing history scope and expiry, and detail resolves the referenced version.
+
+Stop closes queued admission before cancelling or unscheduling. Active queued
+executions retain their pins through their run rows, and clear, delete, and
+successor starts reject unfinished queued executions. A process loss between
+an unlinked queued activation's cutoff and cleanup can leave its pin held.
+Recovering that state requires a restart-safe way to establish exclusive
+ownership of the pending lifecycle operation. Interrupted running jobs also
+require reconciliation before their history can be cleared or the workflow
+restarted.
+
+Non-reporting streaming remains on its existing path. Its pending Redis writer
+needs a durable activation/version association that survives stop and can be
+retired only after producer and runner exclusion and exact pending disposition.
+The local runner stop and pending Redis index alone cannot establish that
+proof across process loss, expiry or bounded queue truncation. Reporting
+streaming retains the existing conservative clear/delete protection. No
+protected FULL v1 publication or financial execution changes are included.
+
+The queued migration is forward-only and follows both existing L4 files.
+Source review and Git whitespace checks were performed. Tests, builds, schema
+replay, Redis/BullMQ runtime checks, release qualification and performance
+measurements remain outstanding. Keep this PR draft pending those checks and
+the streaming release blocker.
+
+
 Target: dev `7d059105`. Based on L4 immutable graph references and Redis optimization, revision 3.
 
 ## Scope and rollout

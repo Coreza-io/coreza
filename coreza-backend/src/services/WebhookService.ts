@@ -21,6 +21,7 @@ import CredentialManager from "../utils/credentialManager";
 
 type WorkflowWebhookRow = {
   active_execution_id?: string | null;
+  active_workflow_version_id?: string | null;
   is_active?: boolean | null;
   nodes?: any[] | null;
   edges?: any[] | null;
@@ -342,9 +343,10 @@ export class WebhookService {
         return; // Return 200 to prevent external service retries
       }
 
-      const { workflow, reportingExecutionId } = current.is_active
+      if (!current.is_active && current.active_workflow_version_id) return;
+      const { workflow, reportingExecutionId, binding } = current.is_active
         ? await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current)
-        : { workflow: current, reportingExecutionId: undefined };
+        : { workflow: current, reportingExecutionId: undefined, binding: undefined };
       const nodes = workflow.nodes ?? [];
       const node = nodes.find((n: any) => n.id === nodeId);
 
@@ -390,49 +392,27 @@ export class WebhookService {
           "Webhook triggering backend execution for active workflow",
         );
 
-        // Create workflow run with snapshot of current workflow state
-        const { data: run, error: runError } = await supabase
-          .from("workflow_runs")
-          .insert({
-            workflow_id: workflowId,
-            status: "queued",
-            initiated_by: userId,
-            execution_id: reportingExecutionId,
-            nodes: workflow.nodes,
-            edges: workflow.edges,
-            node_clusters: workflow.node_clusters ?? [],
-            source_workflow_revision: workflow.revision,
-            node_count: Array.isArray(workflow.nodes)
-              ? workflow.nodes.length
-              : 0,
-            edge_count: Array.isArray(workflow.edges)
-              ? workflow.edges.length
-              : 0,
-          } as any)
-          .select()
-          .single();
+        if (!binding) throw new Error("Active webhook has no pinned graph");
+        const runId = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding);
+        if (!runId) return;
 
-        if (runError) {
-          logger.error({ err: runError }, "Failed to create workflow run");
-          return;
+        try {
+          await bullMqJobQueue.addWorkflowExecution({
+            runId,
+            workflowId,
+            userId,
+            nodes: workflow.nodes ?? [],
+            edges: workflow.edges ?? [],
+            trigger: "webhook",
+            executionMode: "manual",
+            reportingExecutionId,
+            liveGraph: binding,
+            initialInput: { webhookPayload: normalizedPayload },
+          });
+        } catch (error) {
+          await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Webhook job could not be queued");
+          throw error;
         }
-
-        const runId = (run as any).id;
-
-        // Queue workflow execution with webhook payload as initial input
-        await bullMqJobQueue.addWorkflowExecution({
-          runId,
-          workflowId,
-          userId,
-          nodes: workflow.nodes ?? [],
-          edges: workflow.edges ?? [],
-          trigger: "webhook",
-          executionMode: "manual",
-          reportingExecutionId,
-          initialInput: {
-            webhookPayload: normalizedPayload,
-          },
-        });
 
         logger.info(
           { workflowId, nodeId, runId },

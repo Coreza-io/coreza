@@ -154,6 +154,7 @@ export class WorkflowRepository {
       .eq("user_id", userId);
 
     if (error) {
+      if (error.code === "40001") throw createError(error.message, 409);
       throw createError("Failed to delete workflow", 500);
     }
   }

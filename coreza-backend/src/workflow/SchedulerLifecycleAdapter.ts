@@ -7,12 +7,13 @@ export class SchedulerLifecycleAdapter {
     userId: string,
     cron: string,
     timezone: string,
+    activationId?: string,
   ): Promise<void> {
-    await jobQueue.scheduleWorkflow(workflowId, userId, cron, timezone);
+    await jobQueue.scheduleWorkflow(workflowId, userId, cron, timezone, activationId);
   }
 
-  async unschedule(workflowId: string): Promise<void> {
-    await jobQueue.unscheduleWorkflow(workflowId);
+  async unschedule(userId: string, workflowId: string): Promise<void> {
+    await jobQueue.unscheduleWorkflow(`${userId}:${workflowId}`);
   }
 
   async cancelJobs(userId: string, workflowId: string): Promise<number> {

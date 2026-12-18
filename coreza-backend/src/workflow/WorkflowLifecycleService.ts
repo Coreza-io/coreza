@@ -46,10 +46,13 @@ export class WorkflowLifecycleService {
     const workflow = (await this.workflowRepo.getOwnedWorkflow(
       input.userId,
       input.workflowId,
-      "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,backtest_execution_history_enabled",
+      "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,active_workflow_version_id,backtest_execution_history_enabled",
     )) as any;
 
-    if (workflow.is_active && workflow.active_execution_id && input.isActive) {
+    if (workflow.active_workflow_version_id && !workflow.is_active) {
+      throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
+    }
+    if (workflow.is_active && workflow.active_execution_id && input.isActive && !workflow.active_workflow_version_id) {
       await LiveStrategiesRepository.getLegacyExecutionSnapshot(input.userId, workflow.id, workflow.active_execution_id);
     }
 
@@ -60,17 +63,22 @@ export class WorkflowLifecycleService {
 
     const existingReportingStatus = workflow.active_execution_id ? await LiveStrategiesRepository.status(workflow.active_execution_id) : null;
     const reporting = (trigger.kind !== "backtest" && isBrokerPortfolioWorkflow(workflow)) || ((workflow.is_active || !input.isActive) && existingReportingStatus !== null);
+    const queuedLive = trigger.kind === "scheduler" || trigger.kind === "webhook";
     let claimedId: string | undefined;
-    if (input.isActive && reporting) {
+    if (input.isActive && workflow.is_active && workflow.active_workflow_version_id) {
+      if (input.executionId && input.executionId !== workflow.active_execution_id) throw createError("Workflow is already active", 409);
+      return { workflow, next_run_at: null, message: "Workflow already active" };
+    }
+    if (input.isActive && (reporting || queuedLive)) {
       if (workflow.is_active) {
         if (await LiveStrategiesRepository.status(workflow.active_execution_id) !== "running") throw createError("Activation is starting or requires recovery; retry after it settles", 409);
         if (input.executionId && input.executionId !== workflow.active_execution_id) throw createError("Workflow is already active", 409);
         return { workflow, next_run_at: null, message: "Workflow already active" };
       }
-      claimedId = input.executionId ?? randomUUID();
+      claimedId = (reporting ? input.executionId : undefined) ?? randomUUID();
       // Keep claim failures outside cleanup: a competing request owns resources.
-      // Streaming reporting activations always use their transactionally captured graph.
-      await LiveStrategiesRepository.claim(input.userId, workflow.id, claimedId, workflow.revision, trigger.kind === "streaming");
+      if (queuedLive) await LiveStrategiesRepository.claimQueued(input.userId, workflow.id, claimedId, workflow.revision, reporting);
+      else await LiveStrategiesRepository.claimStreaming(input.userId, workflow.id, claimedId, workflow.revision);
     } else if (!input.isActive && reporting && workflow.active_execution_id &&
       await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
       throw createError("Activation is still starting; retry stop after startup settles", 409);
@@ -78,11 +86,22 @@ export class WorkflowLifecycleService {
 
     try {
       if (input.isActive) {
+        const claimed = claimedId && queuedLive
+          ? await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id)
+          : workflow;
+        const pinned = claimedId && queuedLive
+          ? await LiveStrategiesRepository.getExecutionGraph(input.userId, workflow.id, claimed)
+          : undefined;
+        if (claimedId && queuedLive && pinned?.binding?.activationId !== claimedId) {
+          throw createError("Queued live graph claim could not be read", 503);
+        }
+        const graph = pinned?.workflow ?? workflow;
         return await this.activate(
-          workflow,
-          trigger,
+          graph,
+          pinned ? detectSingleTriggerOrThrow(graph.nodes ?? []) : trigger,
           input.userId,
           claimedId ?? input.executionId,
+          reporting,
         );
       }
 
@@ -91,16 +110,26 @@ export class WorkflowLifecycleService {
       // Backtests release only the activation claimed by their own run.
       if (trigger.kind === "backtest" || (error as { statusCode?: number })?.statusCode === 409) throw error;
       if (claimedId) {
-        await LiveStrategiesRepository.setStatus(claimedId, input.userId, workflow.id, "failed",
+        if (queuedLive) {
+          const current = (await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id)) as any;
+          if (current.active_execution_id !== claimedId) throw createError("Activation ownership changed", 409);
+          // A lost completion response must not undo an already accepted start.
+          if (current.is_active && (current.active_workflow_version_id ||
+              await LiveStrategiesRepository.status(claimedId) === "running")) {
+            return { workflow: current, next_run_at: null, message: "Workflow activated. Saved edits take effect after reactivation." };
+          }
+        }
+        if (reporting) await LiveStrategiesRepository.setStatus(claimedId, input.userId, workflow.id, "failed",
           error instanceof Error ? error.message : "Activation failed");
         // Preserve cleanup/drain ownership; report a failed start even with no output.
         try {
           const owner = await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id, "active_execution_id");
           if ((owner as any).active_execution_id !== claimedId) throw createError("Activation ownership changed", 409);
           if (trigger.kind === "streaming") await this.streaming.deactivateStreaming(input.userId, workflow.id);
-          if (trigger.kind === "scheduler") await this.scheduler.unschedule(workflow.id);
+          if (trigger.kind === "scheduler") await this.scheduler.unschedule(input.userId, workflow.id);
           if (trigger.kind !== "streaming") await this.streaming.cleanupWorkflowSubscriptions(input.userId, workflow.id);
-          await this.workflowRepo.releaseBacktestActivation(input.userId, workflow.id, claimedId);
+          if (reporting) await this.workflowRepo.releaseBacktestActivation(input.userId, workflow.id, claimedId);
+          else await LiveStrategiesRepository.transitionUnlinkedQueued(input.userId, workflow.id, claimedId, "release");
         } catch (cleanupError) { throw createError(`Activation failed; cleanup requires retry: ${String(cleanupError)}`, 502); }
       } else if (!reporting) {
         await this.workflowRepo.setActivationState(input.userId, input.workflowId, false, null).catch(() => undefined);
@@ -117,6 +146,7 @@ export class WorkflowLifecycleService {
     trigger: ClassifiedTrigger,
     userId: string,
     executionId?: string,
+    reporting = false,
   ): Promise<ActivationResult> {
     let cronToSave: string | null = null;
     let nextRun: string | null = null;
@@ -132,6 +162,7 @@ export class WorkflowLifecycleService {
           userId,
           schedule.cron,
           schedule.timezone,
+          executionId,
         );
         message = "Workflow scheduled";
         break;
@@ -275,9 +306,14 @@ export class WorkflowLifecycleService {
       }
     }
 
-    const updated = executionId && isBrokerPortfolioWorkflow(workflow)
-      ? await LiveStrategiesRepository.completeStart(userId, workflow.id, executionId, cronToSave)
-      : await this.workflowRepo.setActivationState(userId, workflow.id, true, cronToSave, executionId ?? null);
+    const updated = executionId && workflow.active_workflow_version_id
+      ? await LiveStrategiesRepository.transitionUnlinkedQueued(userId, workflow.id, executionId, "start", cronToSave)
+      : executionId && reporting
+        ? await LiveStrategiesRepository.completeStart(userId, workflow.id, executionId, cronToSave)
+        : await this.workflowRepo.setActivationState(userId, workflow.id, true, cronToSave, executionId ?? null);
+    if (trigger.kind === "scheduler" || trigger.kind === "webhook") {
+      message += ". Saved edits take effect after reactivation.";
+    }
     return {
       workflow: updated,
       next_run_at: nextRun,
@@ -316,12 +352,16 @@ export class WorkflowLifecycleService {
       return { workflow: updated, next_run_at: null, message: "Workflow deactivated" };
     }
     if (!workflow.is_active) return { workflow, next_run_at: null, message: "Workflow deactivated" };
+    const unlinkedId = workflow.active_workflow_version_id ? workflow.active_execution_id as string : undefined;
+    const queuedId = trigger.kind === "scheduler" || trigger.kind === "webhook" ? reportingId ?? unlinkedId : undefined;
     const stopToken = randomUUID();
     if (reportingId && !await LiveStrategiesRepository.claimStop(userId, workflow.id, reportingId, stopToken)) {
       return { workflow: await this.workflowRepo.getOwnedWorkflow(userId, workflow.id), next_run_at: null, message: "Workflow deactivated" };
     }
+    if (unlinkedId) await LiveStrategiesRepository.transitionUnlinkedQueued(userId, workflow.id, unlinkedId, "cutoff");
     try {
       if (reportingId) await LiveStrategiesRepository.setStatus(reportingId, userId, workflow.id, "cancelled");
+      if (queuedId) await this.runRepo.cancelQueuedLiveRuns(userId, workflow.id, queuedId);
       const cancelledJobs = await this.scheduler.cancelJobs(userId, workflow.id);
 
       if (cancelledJobs > 0) {
@@ -329,7 +369,7 @@ export class WorkflowLifecycleService {
       }
       switch (trigger.kind) {
         case "scheduler":
-          await this.scheduler.unschedule(workflow.id);
+          await this.scheduler.unschedule(userId, workflow.id);
           break;
         case "streaming":
           await this.streaming.deactivateStreaming(userId, workflow.id);
@@ -350,7 +390,9 @@ export class WorkflowLifecycleService {
 
       const updated = reportingId
         ? await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, reportingId)
-        : await this.workflowRepo.setActivationState(userId, workflow.id, false, null);
+        : unlinkedId
+          ? await LiveStrategiesRepository.transitionUnlinkedQueued(userId, workflow.id, unlinkedId, "release")
+          : await this.workflowRepo.setActivationState(userId, workflow.id, false, null);
 
       return {
         workflow: updated,
@@ -366,9 +408,12 @@ export class WorkflowLifecycleService {
     const workflow = (await this.workflowRepo.getOwnedWorkflow(
       userId,
       workflowId,
-      "id,user_id,nodes,edges,is_active,active_execution_id",
+      "id,user_id,nodes,edges,is_active,active_execution_id,active_workflow_version_id",
     )) as any;
 
+    if (!workflow.is_active && workflow.active_workflow_version_id) {
+      throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
+    }
     // Avoid destructive runner/subscription cleanup before the database rejects
     // a workflow with retained or unpublished reference history.
     if (await LiveStrategiesRepository.hasRetainedStreamGraph(userId, workflowId)) {
@@ -394,7 +439,7 @@ export class WorkflowLifecycleService {
       Boolean(workflow.is_active),
       { skipSubscriptionCleanup: Boolean(workflow.is_active) },
     );
-    await this.scheduler.unschedule(workflowId);
+    await this.scheduler.unschedule(userId, workflowId);
     await this.workflowRepo.delete(userId, workflowId);
   }
 }

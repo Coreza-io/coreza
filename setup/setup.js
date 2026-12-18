@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion, fullWorkflowGraphVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -1143,8 +1143,8 @@ VITE_INACTIVITY_TIMEOUT=600000
 
     if (!empty(initialState)) {
       const current = await this.inspectDatabase();
-      if (!current.versions.includes(queuedLiveGraphVersion)) {
-        throw new Error("Queued live graph schema is required by this Coreza version. Review the existing-project upgrade in docs/SETUP.md before rerunning setup.");
+      if (!current.versions.includes(queuedLiveGraphVersion) || !current.versions.includes(fullWorkflowGraphVersion)) {
+        throw new Error("Workflow graph history migrations are required by this Coreza version. Review the existing-project upgrade in docs/SETUP.md before rerunning setup.");
       }
       if (fresh) verifyFresh(current, pendingFresh);
       else {

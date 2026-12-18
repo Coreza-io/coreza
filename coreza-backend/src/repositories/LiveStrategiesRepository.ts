@@ -104,7 +104,7 @@ export class LiveStrategiesRepository {
         status: to, completed_at: now, result, error_message: errorMessage ?? null,
         ...(from === "cancelling" ? { cancel_acknowledged_at: now } : {}),
       }).eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
-        .not("scope_snapshot->>liveActivationId", "is", null).eq("status", from).select("id").maybeSingle();
+        .not("workflow_version_id", "is", null).eq("status", from).select("id").maybeSingle();
 
     const finished = await update("running", status, message);
     if (finished.error) throw finished.error;

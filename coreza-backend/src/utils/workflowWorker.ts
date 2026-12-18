@@ -502,20 +502,26 @@ export function createWorkflowWorker({
         `🚀 Processing workflow job ${job.id} for run ${runId} (Redis storage: ${useRedisStorage})`,
       );
 
+      const { workflowVersionId } = job.data;
+      const hasGraphReference = Boolean(liveGraph || workflowVersionId);
+      if (hasGraphReference && signal?.aborted) {
+        await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "cancelled", "Workflow cancelled by user");
+        return { cancelled: true, reason: "user_request" };
+      }
       if (liveGraph) {
-        if (signal?.aborted) {
-          await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "cancelled", "Workflow cancelled by user");
-          return { cancelled: true, reason: "user_request" };
-        }
         if (!await LiveStrategiesRepository.startQueuedRun(userId, workflowId, runId, liveGraph)) {
-          // An earlier attempt may already have executed effects. Only the
-          // worker holding the SQL queued-to-running transition can execute.
           return { success: true, skipped: true, reason: "live_run_no_longer_queued" };
         }
-      }
-
-      // Check abort signal before starting (in case job was cancelled immediately)
-      if (!liveGraph && signal?.aborted) {
+      } else if (workflowVersionId) {
+        const { data: started, error } = await supabase.from("workflow_runs")
+          .update({ status: "running" })
+          .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
+          .eq("workflow_version_id", workflowVersionId).is("execution_id", null)
+          .eq("scope_kind", "workflow").eq("status", "queued")
+          .select("id").maybeSingle();
+        if (error) throw error;
+        if (!started) return { success: true, skipped: true, reason: "run_no_longer_queued" };
+      } else if (signal?.aborted) {
         console.log(`🛑 Job ${job.id} was cancelled before starting`);
         throw new Error("Workflow cancelled by user");
       }
@@ -528,7 +534,7 @@ export function createWorkflowWorker({
         // Update run status to running
         if (useRedisStorage) {
           await updateRunStatusInRedis(userId, runId, "running");
-        } else if (!liveGraph) {
+        } else if (!hasGraphReference) {
           await supabase
             .from("workflow_runs")
             .update({ status: "running" })
@@ -592,7 +598,7 @@ export function createWorkflowWorker({
         // Save successful result (only if not already cancelled)
         if (useRedisStorage) {
           await updateRunStatusInRedis(userId, runId, "success", { result });
-        } else if (liveGraph) {
+        } else if (hasGraphReference) {
           await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, "success", serializeWorkflowRunResult(result));
         } else {
           // Persist snapshots independently so a concurrent cancellation does not discard
@@ -633,7 +639,7 @@ export function createWorkflowWorker({
         });
       } catch (error) {
         // A lost terminal response is not evidence that execution failed.
-        if (liveGraph && executionResult?.success) throw error;
+        if (hasGraphReference && executionResult?.success) throw error;
         const errorOutput = createErrorOutput(error, {
           nodeName: "workflow",
           category: "execution",
@@ -676,7 +682,7 @@ export function createWorkflowWorker({
             errorMessage,
             result: executionResult,
           });
-        } else if (liveGraph) {
+        } else if (hasGraphReference) {
           await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, status,
             executionResult ? serializeWorkflowRunResult(executionResult) : undefined, errorMessage);
         } else {

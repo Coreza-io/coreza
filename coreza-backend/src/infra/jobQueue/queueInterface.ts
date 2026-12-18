@@ -31,6 +31,7 @@ export interface WorkflowJobData {
   executionMode?: ExecutionMode;
   reportingExecutionId?: string;
   liveGraph?: { activationId: string; versionId: string };
+  workflowVersionId?: string;
   scope?: ExecutionScope;
   sourceRevision?: number;
   planHash?: string;

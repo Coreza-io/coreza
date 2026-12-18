@@ -132,45 +132,30 @@ export class WorkflowRunRepository {
       requestFingerprint?: string;
     } = { scopeKind: "workflow", scopeSnapshot: {} },
   ) {
-    let versionId: string | null = null;
-    if (scope.scopeKind === "workflow" && sourceWorkflowRevision !== undefined) {
-      // Full runs execute the saved graph they were admitted with. Scoped
-      // runs keep their own snapshot because their graph is a subset.
-      const { data, error } = await (supabase as any).rpc("capture_workflow_version", {
-        p_user_id: userId,
-        p_workflow_id: workflowId,
-        p_revision: sourceWorkflowRevision,
-        p_name: null,
-        p_nodes: nodes,
-        p_edges: edges,
-        p_clusters: nodeClusters,
-      });
-      if (error || typeof data !== "string") {
-        throw createError("Failed to pin the workflow run graph", error?.code === "40001" ? 409 : 500);
-      }
-      versionId = data;
-    }
-    const { data, error } = await supabase
-      .from("workflow_runs")
-      .insert({
-        workflow_id: workflowId,
-        status: "queued",
-        initiated_by: userId,
-        workflow_version_id: versionId,
-        nodes: versionId ? null : nodes,
-        edges: versionId ? null : edges,
-        node_clusters: versionId ? [] : nodeClusters,
-        source_workflow_revision: sourceWorkflowRevision,
-        scope_kind: scope.scopeKind,
-        scope_cluster_id: scope.scopeClusterId,
-        scope_snapshot: scope.scopeSnapshot,
-        idempotency_key: scope.idempotencyKey,
-        request_fingerprint: scope.requestFingerprint,
-        node_count: Array.isArray(nodes) ? nodes.length : 0,
-        edge_count: Array.isArray(edges) ? edges.length : 0,
-      } as any)
-      .select("id,status,request_fingerprint")
-      .single();
+    const { data, error } = scope.scopeKind === "workflow" && sourceWorkflowRevision !== undefined
+      ? await (supabase as any).rpc("create_workflow_reference_run", {
+          p_user_id: userId,
+          p_workflow_id: workflowId,
+          p_revision: sourceWorkflowRevision,
+          p_idempotency_key: scope.idempotencyKey ?? null,
+          p_request_fingerprint: scope.requestFingerprint ?? null,
+        })
+      : await supabase.from("workflow_runs").insert({
+          workflow_id: workflowId,
+          status: "queued",
+          initiated_by: userId,
+          nodes,
+          edges,
+          node_clusters: nodeClusters,
+          source_workflow_revision: sourceWorkflowRevision,
+          scope_kind: scope.scopeKind,
+          scope_cluster_id: scope.scopeClusterId,
+          scope_snapshot: scope.scopeSnapshot,
+          idempotency_key: scope.idempotencyKey,
+          request_fingerprint: scope.requestFingerprint,
+          node_count: nodes.length,
+          edge_count: edges.length,
+        }).select("id,status,request_fingerprint,workflow_version_id").single();
 
     if (error?.code === "23505" && scope.idempotencyKey) {
       const existing = await this.findIdempotentRun(
@@ -180,9 +165,8 @@ export class WorkflowRunRepository {
       );
       if (existing) return { ...existing, idempotent_existing: true };
     }
-    if (error) {
-      throw createError("Failed to create workflow run", 500);
-    }
+    if (error?.code === "40001") throw Object.assign(createError("revision_conflict", 409), { code: "revision_conflict" });
+    if (error || !data) throw createError("Failed to create workflow run", 500);
 
     return data;
   }
@@ -195,10 +179,10 @@ export class WorkflowRunRepository {
   }
 
   async getOwnedRun(userId: string, workflowId: string, runId: string) {
-    const { data, error } = await supabase.from("workflow_runs").select("id,status,scope_snapshot")
+    const { data, error } = await supabase.from("workflow_runs").select("id,status,scope_snapshot,workflow_version_id,scope_kind")
       .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null).single();
     if (error || !data) throw createError("Workflow run not found", 404);
-    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean; directBacktestLease?: boolean; liveActivationId?: string } | null };
+    return data as { id: string; status: string; workflow_version_id: string | null; scope_kind: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean; directBacktestLease?: boolean; liveActivationId?: string; executionMode?: string } | null };
   }
 
   async requestCancellation(runId: string): Promise<void> {

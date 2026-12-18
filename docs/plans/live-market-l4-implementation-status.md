@@ -7,7 +7,11 @@ portfolio reporting. An active workflow pins its version for the lifetime of the
 activation. Each admitted streaming event, scheduler occurrence, or backend
 webhook invocation keeps an independent run record. A full manual workflow run
 pins the exact saved revision it executes, even when the workflow has no trigger.
-Manual recovery uses that same version for an opted-in retry. Existing inline
+Full manual admission pins the version and creates the history row in one SQL
+transaction. BullMQ keeps the original graph and input, and the worker must
+claim the queued row before execution. When that job is lost, recovery can mark
+an unstarted row failed. It leaves an uncertain started run for reconciliation
+instead of reconstructing a job without its original input. Existing inline
 snapshots are still readable. Scoped runs retain the exact graph subset that
 executed through their existing snapshot. Backtests retain their existing version
 and journal contract.

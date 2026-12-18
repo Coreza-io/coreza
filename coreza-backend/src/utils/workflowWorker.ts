@@ -598,7 +598,7 @@ export function createWorkflowWorker({
         // Save successful result (only if not already cancelled)
         if (useRedisStorage) {
           await updateRunStatusInRedis(userId, runId, "success", { result });
-        } else if (hasGraphReference) {
+        } else if (liveGraph) {
           await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, "success", serializeWorkflowRunResult(result));
         } else {
           // Persist snapshots independently so a concurrent cancellation does not discard
@@ -682,7 +682,7 @@ export function createWorkflowWorker({
             errorMessage,
             result: executionResult,
           });
-        } else if (hasGraphReference) {
+        } else if (liveGraph) {
           await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, status,
             executionResult ? serializeWorkflowRunResult(executionResult) : undefined, errorMessage);
         } else {

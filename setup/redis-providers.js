@@ -138,13 +138,13 @@ async function provisionDocker(profile, port, password, options) {
   }
 }
 const WSL_PROVISION = "set -eu\numask 077\ntest \"$(id -u)\" -ne 0\nport=\"$1\"; token=\"$2\"\ncase \"$port\" in *[!0-9]*|\"\") exit 1;; esac\nbase=\"$HOME/.local/share/coreza/redis\"\nmkdir -p \"$base\"\ndir=\"$base/$port-$token\"\nmkdir \"$dir\"\ntrap 'rm -rf -- \"$dir\"' EXIT\nmkdir \"$dir/data\" \"$dir/pkg\"\nbin=\"$(command -v redis-server || true)\"\nif [ -n \"$bin\" ]; then\n  v=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\nelse v=0; fi\nif ! dpkg --compare-versions \"$v\" ge 7.4.12; then\n  command -v apt-get >/dev/null\n  cd \"$dir/pkg\"\n  # Resolve the full package transaction first. Do not run maintainer scripts,\n  # install system services or replace the existing distro's packages.\n  apt-get --simulate --no-install-recommends install redis-server > \"$dir/pkg/plan\"\n  packages=\"$(awk '$1==\"Inst\" {print $2}' \"$dir/pkg/plan\")\"\n  for package in $packages; do case \"$package\" in libc6|libc6:*|libc-bin|libc-bin:*|base-files|base-files:*) echo \"System runtime upgrade required\" >&2; exit 1;; esac; done\n  # Fetch server/tools even when apt thinks one is already installed.\n  # Missing dependency packages are extracted into the same private prefix.\n  apt-get download redis-server redis-tools $packages >&2\n  for package in ./*.deb; do dpkg-deb -x \"$package\" \"$dir/pkg\"; done\n  bin=\"$dir/pkg/usr/bin/redis-server\"\n  # Do not mix a second glibc/loader with the existing distro runtime.\n  test -z \"$(find \"$dir/pkg\" -name libc.so.6 -print -quit)\"\n  test -z \"$(find \"$dir/pkg\" -name 'ld-linux*.so*' -print -quit)\"\n  libdirs=\"$(find \"$dir/pkg\" -type f -name '*.so*' -printf '%h\\n' | sort -u | paste -sd: -)\"\n  if [ -n \"$libdirs\" ]; then export LD_LIBRARY_PATH=\"$libdirs\"; fi\n  printf '%s' \"$libdirs\" > \"$dir/library-path\"\n  # Redis and extracted user-space dependencies must actually run on this distro.\n  # Fail safely rather than upgrading the distro runtime.\n  if ! \"$bin\" --version >/dev/null 2>&1; then\n    echo 'Redis package dependencies are not satisfied in this distribution; install compatible Redis using its package manager.' >&2\n    exit 1\n  fi\nfi\nresolved=\"$(readlink -f \"$bin\")\"\ntest -x \"$bin\"\ntest -x \"$resolved\"\ntest \"${bin##*/}\" = redis-server\nif [ ! -f \"$dir/library-path\" ]; then : > \"$dir/library-path\"; fi\nv=\"$(\"$bin\" --version | sed -n 's/.* v=\\([0-9.]*\\).*/\\1/p')\"\ndpkg --compare-versions \"$v\" ge 7.4.12\ncase \"$dir$bin$resolved\" in *'\"'*|*'\\'*) exit 1;; esac\ncat > \"$dir/users.acl\"\nchmod 600 \"$dir/users.acl\"\nprintf '%s\\n' \"bind 127.0.0.1\" \"protected-mode yes\" \"port $port\" \"daemonize yes\" \"pidfile \\\"$dir/redis.pid\\\"\" \"logfile \\\"$dir/redis.log\\\"\" \"dir \\\"$dir/data\\\"\" \"aclfile \\\"$dir/users.acl\\\"\" \"appendonly yes\" \"appendfsync always\" \"no-appendfsync-on-rewrite no\" \"aof-load-truncated no\" \"maxmemory-policy noeviction\" > \"$dir/redis.conf\"\nprintf '%s\\n' \"$dir\" \"$bin\" \"$v\" \"$(sha256sum \"$bin\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/redis.conf\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/users.acl\" | cut -d ' ' -f1)\" \"$(sha256sum \"$dir/library-path\" | cut -d ' ' -f1)\" \"$resolved\"\ntrap - EXIT";
-async function provisionWsl(profile, port, password, options) {
+async function provisionWsl(profile, port, options) {
   options.progress?.("Checking Redis in the selected WSL2 distribution; downloading its package if needed…");
   const token = randomBytes(12).toString("hex");
   let output;
   try {
     output = await wsl(profile, ["sh", "-c", WSL_PROVISION, "coreza", String(port), token], {
-      signal: options.signal, timeout: 180000, input: "user default on #" + sha(password) + " ~* &* +@all\n",
+      signal: options.signal, timeout: 180000, input: "user default on nopass ~* &* +@all\n",
     });
   } catch { options.signal?.throwIfAborted(); throw new Error("WSL2 Redis provisioning failed. The distribution needs a non-root account and a compatible Redis binary or available Debian/Ubuntu package with its dependencies. Choose another method."); }
   const [wslDir, redisBinary, version, redisSha256, configSha256, aclSha256, libraryPathSha256, redisResolvedBinary] = output.split(/\r?\n/);
@@ -155,7 +155,7 @@ async function provisionWsl(profile, port, password, options) {
 }
 const validHash = value => /^[a-f0-9]{64}$/.test(value || "");
 const safeLinuxPath = value => typeof value === "string" && value.startsWith("/") && !/[\0\r\n"\\]/.test(value) && !value.split("/").includes("..");
-function validateProfile(profile, root, port, password, dir) {
+function validateProfile(profile, root, port, dir) {
   if (profile.project !== fs.realpathSync(root) || profile.port !== port || !compatibleVersion(profile.version) ||
       !path.isAbsolute(profile.executable) || fs.realpathSync(profile.executable) !== profile.executable ||
       !fs.statSync(profile.executable).isFile() || sha(fs.readFileSync(profile.executable)) !== profile.sha256 ||
@@ -171,8 +171,6 @@ function validateProfile(profile, root, port, password, dir) {
         path.posix.basename(profile.redisBinary) !== "redis-server" ||
         !safeLinuxPath(profile.redisResolvedBinary || profile.redisBinary) ||
         ![profile.redisSha256, profile.configSha256, profile.aclSha256, profile.libraryPathSha256].every(validHash)) throw invalid();
-    const rule = "user default on #" + sha(password) + " ~* &* +@all\n";
-    if (sha(rule) !== profile.aclSha256) throw invalid();
   } else throw invalid();
   return { ...profile, dir };
 }
@@ -224,10 +222,12 @@ async function provisionProvider(root, port, provider, options) {
   try {
     if (fs.existsSync(dir) || !await freePort(port)) throw new Error("The configured Redis port or private profile is already in use. Reconcile the existing installation before changing methods.");
     createPrivateDirectory(stage); created = true;
-    const password = randomBytes(32).toString("hex");
-    const url = "redis://default:" + password + "@127.0.0.1:" + port + "/0";
+    // Docker clients reach Redis through the container network. Native and WSL
+    // Redis can bind directly to loopback with protected mode enabled.
+    const password = provider.kind === "docker-desktop" ? randomBytes(32).toString("hex") : "";
+    const url = "redis://" + (password ? "default:" + password + "@" : "") + "127.0.0.1:" + port + "/0";
     profile = provider.kind === "docker-desktop" ? await provisionDocker(provider, port, password, options) :
-      await provisionWsl(provider, port, password, options);
+      await provisionWsl(provider, port, options);
     profile = { ...profile, project: fs.realpathSync(root) };
     writePrivate(path.join(stage, "connection.url"), url);
     writePrivate(path.join(stage, "profile.json"), JSON.stringify(profile, null, 2));

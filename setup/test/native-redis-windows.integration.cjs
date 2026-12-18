@@ -10,7 +10,7 @@ const install = require("../redis-install");
 const managed = require("../managed-redis");
 const { inspectRedis, openRedis } = require("../../coreza-backend/market-stream-service/redis-market.cjs");
 
-test("Windows fresh install, automatic start, authenticated streams and crash recovery", {
+test("Windows fresh install, automatic start, local streams and crash recovery", {
   skip: process.platform !== "win32" || process.env.COREZA_NATIVE_REDIS_CI !== "1",
   timeout: 540000,
 }, async () => {
@@ -68,18 +68,14 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     await client.connect();
     const report = await inspectRedis(client);
     assert.equal(report.candidate, true);
-    assert.equal(report.credentialsConfigured, true);
+    assert.equal(report.credentialsConfigured, false);
     const owner = await require("../windows-redis-identity").windowsConnectionOwner(port, client.connector.stream);
     assert.equal(owner.pid, children[0].pid);
     assert.equal(report.fsync, "always");
     assert.equal(report.eviction, "noeviction");
     assert.equal(report.capabilities.xautoclaim, true);
     assert.equal(report.capabilities.waitaof, true);
-    const unauthenticated = openRedis(Redis, { REDIS_MARKET_STREAM_URL: "redis://127.0.0.1:6379/0" }, "market_stream");
-    try {
-      await unauthenticated.connect();
-      await assert.rejects(unauthenticated.ping(), /NOAUTH/);
-    } finally { unauthenticated.disconnect(); }
+    assert.equal(new URL(backend.REDIS_URL).password, "");
     const key = "coreza:ci:stream";
     await client.set("coreza:ci:checkpoint", "durable");
     const id = await client.xadd(key, "*", "event", "synthetic");
@@ -88,8 +84,8 @@ test("Windows fresh install, automatic start, authenticated streams and crash re
     const synced = await client.call("WAITAOF", 1, 0, 2000);
     assert.equal(Number(synced[0]), 1);
     assert.deepEqual(await install.prepareRedis(root, backend, stream), [backend, stream]);
-    const conflicting = Object.fromEntries(Object.keys(backend).map(key => [key, "redis://default:wrong@127.0.0.1:6379/0"]));
-    await assert.rejects(install.prepareRedis(root, conflicting, conflicting, { method: "auto" }), /credentials differ/);
+    const conflicting = Object.fromEntries(Object.keys(backend).map(key => [key, `redis://default:wrong@127.0.0.1:${port}/0`]));
+    assert.deepEqual(await install.prepareRedis(root, conflicting, conflicting, { method: "auto" }), [backend, stream]);
     for (const method of ["auto", "docker", "wsl"]) {
       assert.deepEqual(await install.prepareRedis(root, backend, stream, {
         method, approveInstall: () => assert.fail("existing Redis must not be provisioned"),

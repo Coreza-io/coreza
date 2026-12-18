@@ -17,26 +17,17 @@ const sha = value => createHash("sha256").update(value).digest("hex");
 const unavailable = "Configured Redis unavailable. Provision or start the configured service. See docs/redis.md.";
 const invalid = "Managed Redis profile or server identity not verified. Check docs/redis.md.";
 
-function verifyManagedAcl(reply, password) {
-  if (!Array.isArray(reply) || !password) throw identityError("Redis managed ACL unavailable");
-  const entries = Object.fromEntries(Array.from({ length: Math.floor(reply.length / 2) }, (_, i) => [reply[i * 2], reply[i * 2 + 1]]));
-  if (!Array.isArray(entries.flags) || !entries.flags.includes("on") || entries.flags.includes("nopass") ||
-      !Array.isArray(entries.passwords) || entries.passwords.length !== 1 || entries.passwords[0] !== sha(password)) {
-    throw identityError("Redis managed ACL authentication mismatch");
-  }
-}
-
 function profileFor(root, options) {
-  const { host, port, password, username } = options;
+  const { host, port, username } = options;
   if (options.sentinels || options.tls || host !== "127.0.0.1" || !Number.isInteger(port) ||
-      port < 1024 || port > 65535 || !password || (username && username !== "default")) return;
+      port < 1024 || port > 65535 || (username && username !== "default")) return;
   const dir = profileDirectory(port);
   const file = path.join(dir, "profile.json");
   if (!fs.existsSync(file)) return;
   try {
     assertPrivateDirectory(dir);
     const profile = JSON.parse(privateText(file));
-    if (["docker-desktop", "wsl"].includes(profile.kind)) return providers.validateProfile(profile, root, port, password, dir);
+    if (["docker-desktop", "wsl"].includes(profile.kind)) return providers.validateProfile(profile, root, port, dir);
     if (profile.kind && profile.kind !== "native") return;
     const project = fs.realpathSync(root);
     const binary = profile.executable;
@@ -61,9 +52,7 @@ function profileFor(root, options) {
     const acl = path.join(dir, "users.acl");
     assertPrivateDirectory(data);
     const rules = privateText(acl);
-    if (sha(rules) !== profile.aclSha256 ||
-        !rules.startsWith("user default on #" + sha(password) + " ") ||
-        /[\r\n]|\bnopass\b/i.test(rules.trim())) throw new Error();
+    if (sha(rules) !== profile.aclSha256) throw new Error();
     const lines = privateText(config).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     if (lines.sort().join("\n") !== configLines(dir, port).sort().join("\n")) throw new Error();
     return { dir, port, binary, config, data, acl, version: profile.version, sha256: profile.sha256,
@@ -134,12 +123,9 @@ async function probe(endpoint, profile, pid) {
       // INFO executable may be a virtual /bin/... alias without .exe; its
       // POSIX PID is not a Windows PID. Verify the actual connected socket
       // and listener owner instead, retaining the pinned binary hash.
-      // The authenticated socket must use the approved ACL file and password.
-      // Candidate checks alone also accept an unauthenticated test server.
+      // Confirm the connected server loaded the managed ACL file.
       const [, aclFile] = await client.config("GET", "aclfile");
       if (!normalize(aclFile) || normalize(aclFile) !== normalize(profile.acl)) throw identityError("Redis ACL file path mismatch");
-      const user = await client.acl("GETUSER", "default");
-      verifyManagedAcl(user, endpoint.options.password);
       if (socket !== client.connector?.stream || socket.destroyed || client.status !== "ready") throw identityError("Redis connection changed during verification");
       const after = await client.info("server");
       if (after.match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1] !== report.runId) throw identityError("Redis server changed during verification");
@@ -279,4 +265,4 @@ async function checkAndStartRedis({ signal, ids, overrides = {}, progress = cons
   return result;
 }
 
-module.exports = { checkAndStartRedis, startRedisInstances, startRedis, profileFor, verifyManagedAcl };
+module.exports = { checkAndStartRedis, startRedisInstances, startRedis, profileFor };

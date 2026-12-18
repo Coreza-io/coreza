@@ -444,8 +444,6 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
 
   async unscheduleWorkflow(schedulerId: string): Promise<void> {
     console.log(`🗑 Removing scheduler for: ${schedulerId}`);
-    const scheduledJobs = await scheduledQueue.getJobSchedulers();
-
     // Stop all future scheduled executions
     await scheduledQueue.removeJobScheduler(schedulerId);
   }

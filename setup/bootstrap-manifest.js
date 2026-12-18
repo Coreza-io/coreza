@@ -24,4 +24,4 @@ function bootstrapManifest(root) {
   return { files, identity: manifestIdentity(files), legacyIdentities: [2, 3, 4].map(count => manifestIdentity(files.slice(0, count))) };
 }
 
-module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2], retirementVersion: versions[3] };
+module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2], retirementVersion: versions[3], queuedLiveGraphVersion: versions[6] };

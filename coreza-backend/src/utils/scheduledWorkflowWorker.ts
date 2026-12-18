@@ -49,31 +49,38 @@ export function createScheduledWorkflowWorker({
         // Get workflow details
         const { data: current, error } = await supabase
           .from("workflows")
-          .select("*")
+          .select("active_execution_id,active_workflow_version_id")
           .eq("id", workflowId)
           .eq("user_id", userId)
           .eq("is_active", true)
-          .single();
+          .maybeSingle();
 
-        if (error || !current) {
+        if (error) throw error;
+        if (!current) {
           console.error(`Workflow ${workflowId} not found or not active`);
           return;
         }
 
         if (!activationId || activationId !== current.active_execution_id || !job.id) return;
         const { workflow, reportingExecutionId, binding } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current);
-        if (!binding) throw new Error("Scheduled live activation has no pinned graph");
+        if (!binding || !("nodes" in workflow) || !("edges" in workflow)) {
+          throw new Error("Scheduled live activation has no pinned graph");
+        }
 
         let runId: string | null;
         try {
           runId = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding, job.id);
         } catch (error) {
           if ((error as { code?: string }).code !== "23505") throw error;
-          console.warn(`⚠️ Duplicate scheduled run prevented for workflow ${workflowId} (schedule_key=${job.id})`);
-          return createSuccessOutput(
-            { skipped: true, schedule_key: job.id },
-            { nodeName: "scheduler", category: "scheduled" },
-          );
+          // The prior attempt may have committed admission before losing its
+          // queue response. Retry only that still-queued run and its exact pin.
+          runId = await LiveStrategiesRepository.findQueuedScheduledRun(userId, workflowId, binding, job.id);
+          if (!runId) {
+            return createSuccessOutput(
+              { skipped: true, schedule_key: job.id },
+              { nodeName: "scheduler", category: "scheduled" },
+            );
+          }
         }
         if (!runId) return;
         const jobId = `${userId}:${workflowId}:${runId}`;
@@ -104,7 +111,9 @@ export function createScheduledWorkflowWorker({
                 : undefined,
           });
         } catch (error) {
-          await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Scheduled job could not be queued");
+          if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) {
+            await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Scheduled job could not be queued");
+          }
           throw error;
         }
 

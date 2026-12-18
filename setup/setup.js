@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -991,7 +991,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       if (!versions.includes(protectedHistoryVersion)) throw new Error("Protected history migration missing before retirement.");
       await management.verifyProtectedRetirement(ref);
     }
-    if (versions.includes(bootstrapVersions[6])) await management.verifyQueuedLiveGraphs(ref);
+    if (versions.includes(queuedLiveGraphVersion)) await management.verifyQueuedLiveGraphs(ref);
     return { ...state, versions };
   }
 
@@ -1143,6 +1143,9 @@ VITE_INACTIVITY_TIMEOUT=600000
 
     if (!empty(initialState)) {
       const current = await this.inspectDatabase();
+      if (!current.versions.includes(queuedLiveGraphVersion)) {
+        throw new Error("Queued live graph schema is required by this Coreza version. Review the existing-project upgrade in docs/SETUP.md before rerunning setup.");
+      }
       if (fresh) verifyFresh(current, pendingFresh);
       else {
         if (current.versions.includes(bootstrapVersions[0])) {

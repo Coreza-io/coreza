@@ -68,6 +68,17 @@ export class LiveStrategiesRepository {
     return data as string | null;
   }
 
+  static async findQueuedScheduledRun(userId: string, workflowId: string,
+    binding: { activationId: string; versionId: string; revision: number }, scheduleKey: string) {
+    const { data, error } = await db.from("workflow_runs").select("id")
+      .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("schedule_key", scheduleKey)
+      .eq("scope_snapshot->>liveActivationId", binding.activationId)
+      .eq("workflow_version_id", binding.versionId).eq("source_workflow_revision", binding.revision)
+      .eq("status", "queued").maybeSingle();
+    if (error) throw error;
+    return (data?.id as string | undefined) ?? null;
+  }
+
   static async startQueuedRun(userId: string, workflowId: string, runId: string,
     binding: { activationId: string; versionId: string }) {
     const { data, error } = await db.rpc("start_queued_live_run", {

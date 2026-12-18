@@ -371,12 +371,10 @@ export class WorkflowLifecycleService {
         await this.runRepo.cancelActiveRuns(workflow.id);
       }
       switch (trigger.kind) {
-        case "scheduler":
-          await this.scheduler.unschedule(userId, workflow.id);
-          break;
         case "streaming":
           await this.streaming.deactivateStreaming(userId, workflow.id);
           break;
+        case "scheduler":
         case "webhook":
           break;
       }

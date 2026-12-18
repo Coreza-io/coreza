@@ -174,27 +174,32 @@ export class WorkflowRecoveryService {
   ): Promise<void> {
     const { id: runId, workflow_id: workflowId } = run;
 
-    // Check if there's still a BullMQ job for this run
-    const hasActiveJob = await this.checkActiveJob(runId, Boolean(run.live_activation_id));
+    if (run.live_activation_id) {
+      // A queued live run has one deterministic BullMQ id. A Redis error
+      // propagates to the recovery loop and leaves the SQL run unchanged.
+      const userId = run.initiated_by;
+      if (!userId) throw new Error("Queued live run has no owner");
+      const job = await this.workflowQueue.getJob(`${userId}:${workflowId}:${runId}`);
+      const state = await job?.getState();
+      if (state && state !== "unknown" && state !== "failed" && state !== "completed") return;
+      if (run.status === "queued") {
+        await LiveStrategiesRepository.finishUnstartedRun(
+          userId, workflowId, runId, "failed", "Queued live job is no longer available",
+        );
+      } else {
+        logger.warn({ runId, workflowId }, "Interrupted live execution requires reconciliation before history can be cleared");
+      }
+      return;
+    }
 
-    if (hasActiveJob) {
+    // Check if there's still a BullMQ job for this run
+    if (await this.checkActiveJob(runId)) {
       logger.debug(
         { runId },
         "Run still has active job, skipping recovery"
       );
       stats.alreadyCompleted++;
       workflowRecoveryCounter.inc({ action: "already_active" });
-      return;
-    }
-
-    if (run.live_activation_id) {
-      if (run.status === "queued" && run.initiated_by) {
-        await LiveStrategiesRepository.finishUnstartedRun(
-          run.initiated_by, workflowId, runId, "failed", "Queued live job is no longer available",
-        );
-      } else {
-        logger.warn({ runId, workflowId }, "Interrupted live execution requires reconciliation before history can be cleared");
-      }
       return;
     }
 
@@ -222,10 +227,10 @@ export class WorkflowRecoveryService {
   /**
    * Check if there's still an active BullMQ job for this run.
    */
-  private async checkActiveJob(runId: string, includeWaiting = false): Promise<boolean> {
+  private async checkActiveJob(runId: string): Promise<boolean> {
     try {
       // Search for active jobs with this runId
-      const activeJobs = await this.workflowQueue.getJobs(includeWaiting ? ["active", "waiting", "prioritized", "delayed", "waiting-children"] : ["active"]);
+      const activeJobs = await this.workflowQueue.getJobs(["active"]);
       return activeJobs.some((job) => job.data?.runId === runId);
     } catch (error) {
       logger.warn(

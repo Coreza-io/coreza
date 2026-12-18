@@ -85,7 +85,7 @@ test("Windows fresh install, automatic start, local streams and crash recovery",
     assert.equal(Number(synced[0]), 1);
     assert.deepEqual(await install.prepareRedis(root, backend, stream), [backend, stream]);
     const conflicting = Object.fromEntries(Object.keys(backend).map(key => [key, `redis://default:wrong@127.0.0.1:${port}/0`]));
-    assert.deepEqual(await install.prepareRedis(root, conflicting, conflicting, { method: "auto" }), [backend, stream]);
+    assert.deepEqual(await install.prepareRedis(root, conflicting, stream, { method: "auto" }), [backend, stream]);
     for (const method of ["auto", "docker", "wsl"]) {
       assert.deepEqual(await install.prepareRedis(root, backend, stream, {
         method, approveInstall: () => assert.fail("existing Redis must not be provisioned"),

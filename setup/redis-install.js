@@ -166,13 +166,15 @@ function parseLocal(value) {
     return url;
   } catch { return null; }
 }
-function endpointPlan(a, b) {
+function endpointPlan(a, b, hasSavedConnection = () => false) {
   const all = [a, b];
   const values = all.flatMap(env => ["queue", "cache"].map(role => env["REDIS_" + role.toUpperCase() + "_URL"] || env.REDIS_URL || defaultUrl));
   const markets = all.map(env => env.REDIS_MARKET_STREAM_URL).filter(Boolean);
   const local = [...values, ...markets].map(parseLocal);
-  if (all.some(env => env.REDIS_SENTINEL_HOSTS || env.REDIS_TLS === "true" || env.REDIS_SENTINEL_MASTER_MARKET_STREAM) ||
-      local.some(url => !url) || new Set(local.map(url => url.href)).size !== 1) {
+  const customTransport = all.some(env => env.REDIS_SENTINEL_HOSTS || env.REDIS_TLS === "true" || env.REDIS_SENTINEL_MASTER_MARKET_STREAM);
+  const sameManagedAddress = !customTransport && local.every(url => url && url.port === local[0]?.port &&
+    (!url.username || url.username === "default")) && hasSavedConnection(Number(local[0].port));
+  if (!sameManagedAddress && (customTransport || local.some(url => !url) || new Set(local.map(url => url.href)).size !== 1)) {
     // Never silently replace a custom topology, authentication, TLS or database.
     const market = markets[0] || (new Set(values).size === 1 ? values[0] : undefined);
     if (all.some(env => env.REDIS_SENTINEL_HOSTS)) {
@@ -265,7 +267,8 @@ async function prepareRedis(root, backend, stream, options = {}, {
   auditEndpoint = audit, portIsFree = freePort, directoryForPort = profileDirectory,
 } = {}) {
   const method = options.method || "native";
-  const plan = endpointPlan(backend, stream);
+  const plan = endpointPlan(backend, stream, port =>
+    method !== "manual" && fs.existsSync(path.join(directoryForPort(port), "connection.url")));
   if (method === "manual") {
     return plan.external ? plan.updates : updatesFor(plan.local.href);
   }

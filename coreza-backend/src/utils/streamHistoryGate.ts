@@ -36,7 +36,8 @@ export async function streamHistoryGate(
     end
     if (action == 'close' and (phase == 'open' or phase == 'closed' or phase == 'drained'))
         or (action == 'abort' and phase == 'prepared' and redis.call('HGET', key, 'startupOwner') == token) then
-      if token == '' or redis.call('HEXISTS', key, 'stopOwner') == 1 then return false end
+      local owner = redis.call('HGET', key, 'stopOwner')
+      if token == '' or (owner and owner ~= token) then return false end
       if phase ~= 'drained' then redis.call('HSET', key, 'phase', 'closed') end
       redis.call('HSET', key, 'stopOwner', token)
       return phase == 'drained' and 'drained' or 'closed'

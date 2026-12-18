@@ -150,10 +150,7 @@ export class WorkflowRunner {
     if (this.abortController.signal.aborted) return;
     this.running = true;
 
-    if (!hasMarketStream) {
-      await this.ensureConsumerGroup();
-      await this.reclaimPendingMessages();
-    }
+    if (!hasMarketStream) await this.reclaimPendingMessages();
     try { await this.pollLoop(); }
     catch (error) { this.interrupted = true; throw error; }
   }
@@ -164,7 +161,10 @@ export class WorkflowRunner {
 
   private async prepare(): Promise<void> {
     await this.engine.initialize();
-    if (!hasMarketStream) return;
+    if (!hasMarketStream) {
+      await this.ensureConsumerGroup();
+      return;
+    }
     await this.streamRedisClient.connect();
     await verifyMarketReader(this.streamRedisClient);
     const created = await this.streamRedisClient.xgroup("CREATECONSUMER", this.streamKey, this.group, this.consumerName);
@@ -389,8 +389,10 @@ export class WorkflowRunner {
         this.executionId,
         Boolean(this.graphReference),
         this.reporting,
+        this.abortController.signal,
       );
       if (!created && this.graphReference) {
+        if (this.abortController.signal.aborted) return;
         const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
         if (phase === "closed" || phase === "drained") return;
         throw new Error("Streaming history admission could not be confirmed");
@@ -677,7 +679,11 @@ export class WorkflowRunner {
     const wasRunning = this.running;
     const hadActiveMessage = !!this.activeMessage;
     this.running = false;
-    if (!this.graphReference) this.abortController.abort();
+    const phase = this.graphReference
+      ? await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase").catch(() => undefined)
+      : undefined;
+    const admissionClosed = phase === "closed" || phase === "drained";
+    if (!admissionClosed) this.abortController.abort();
     if (this.activeMessage) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -698,7 +704,7 @@ export class WorkflowRunner {
     // leaves reactivation conservative; the group and all input are retained.
     // Aborting an active execution may leave uncertain external effects even
     // if a terminal run record is subsequently written. Do not attest that stop.
-    if (hasMarketStream && wasRunning && (!hadActiveMessage || this.graphReference) && !this.interrupted && !this.stopIncomplete) {
+    if (hasMarketStream && wasRunning && (!hadActiveMessage || admissionClosed) && !this.interrupted && !this.stopIncomplete) {
       try {
         this.verifyRoute();
         await getMarketStreamRedis().xgroup("CREATECONSUMER", this.streamKey, this.group, "coreza:runner-stopped");

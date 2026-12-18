@@ -51,6 +51,7 @@ export async function createRunInRedis(
   executionId?: string,
   managedStreaming = false,
   reporting = true,
+  signal?: AbortSignal,
 ): Promise<boolean> {
 
   const runData: Record<string, string> = {
@@ -121,11 +122,11 @@ export async function createRunInRedis(
     RedisKeys.registryRunsPending(true), RedisKeys.streamHistoryGate(userId, workflowId, executionId),
     runId, userId, `${snapshot.workflow_version_id}:${snapshot.source_workflow_revision}`, ...Object.entries(runData).flat());
     let admitted = await admit();
-    while (admitted === -1) {
+    while (admitted === -1 && !signal?.aborted) {
       // Keep this event pending. Closing the gate wakes this loop without
       // reserving a run, and publication frees capacity during steady state.
       await new Promise(resolve => setTimeout(resolve, 100));
-      admitted = await admit();
+      if (!signal?.aborted) admitted = await admit();
     }
     return admitted === 1;
   }

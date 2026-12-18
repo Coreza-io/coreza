@@ -28,11 +28,24 @@ export class LiveStrategiesRepository {
 
   static markDirty(id: string): void { this.dirty.add(id); }
 
-  static async claimStreaming(userId: string, workflowId: string, executionId: string, revision: number): Promise<void> {
-    const { error } = await db.rpc("claim_reference_live_activation", {
-      p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId, p_expected_revision: revision,
+  static async claimStreaming(userId: string, workflowId: string, executionId: string, revision: number, reporting: boolean): Promise<void> {
+    const claim = (verifyOnly: boolean) => db.rpc("claim_stream_history_activation", {
+      p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId, p_revision: revision,
+      p_reporting: reporting, p_verify_only: verifyOnly,
     });
-    if (error) throw createError(error.message, error.code === "40001" ? 409 : 500);
+    const reply = await Promise.resolve(claim(false)).catch(() => null);
+    if (reply?.data === true) return;
+    if (reply?.error?.code === "40001") throw createError(reply.error.message, 409);
+    const verified = await Promise.resolve(claim(true)).catch(() => null);
+    if (verified?.data !== true) throw createError("Streaming activation claim could not be confirmed", 503);
+  }
+
+  static async finishStreamingStop(userId: string, workflowId: string, executionId: string) {
+    const { data, error } = await db.rpc("finish_stream_history_stop", {
+      p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId,
+    });
+    if (error || !data) throw createError(error?.message ?? "Streaming stop could not be confirmed", 409);
+    return data;
   }
 
   static async claimQueued(userId: string, workflowId: string, executionId: string, revision: number, reporting: boolean) {
@@ -221,20 +234,21 @@ export class LiveStrategiesRepository {
     return (await this.readSnapshot(userId, workflowId, executionId, true)).snapshot;
   }
 
-  static async resolveLegacyRunnerActivation(userId: string, workflowId: string, requestedId?: string, requiresReporting = false) {
-    const { data, error } = await supabase.from("workflows").select("active_execution_id")
+  static async resolveStreamingActivation(userId: string, workflowId: string, requestedId?: string) {
+    const { data, error } = await supabase.from("workflows").select("active_execution_id,active_workflow_version_id")
       .eq("id", workflowId).eq("user_id", userId).single();
     if (error) throw error;
-    if (data.active_execution_id && requestedId && data.active_execution_id !== requestedId) {
-      throw createError("Live activation changed before runner startup", 409);
+    const { workflow, binding, reportingExecutionId } = await this.getExecutionGraph(userId, workflowId, data);
+    if (!binding || binding.activationId !== requestedId || !("nodes" in workflow) || !("edges" in workflow) ||
+        !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges) ||
+        !workflow.nodes.some((node: WorkflowNode) => classifyTrigger(node) === "streaming")) {
+      throw createError("Streaming activation requires its pinned workflow version", 409);
     }
-    const executionId = data.active_execution_id ?? requestedId;
-    const pinned = executionId ? await this.readSnapshot(userId, workflowId, executionId, true, true) : null;
-    if (requiresReporting && !pinned?.reference) throw createError("Reporting streaming activation requires a pinned workflow version", 409);
-    return { executionId, snapshot: pinned?.snapshot ?? null, reference: pinned?.reference };
+    return { executionId: binding.activationId, nodes: workflow.nodes, edges: workflow.edges, reporting: Boolean(reportingExecutionId),
+      reference: { workflow_version_id: binding.versionId, source_workflow_revision: String(binding.revision) } };
   }
 
-  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean, requireStreaming = false):
+  private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
     Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string; reference?: LiveGraphReference }> {
     const lookup = db.from("live_strategies")
       .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
@@ -256,9 +270,6 @@ export class LiveStrategiesRepository {
       graph && Array.isArray(graph.nodes) && Array.isArray(graph.edges) && Array.isArray(graph.node_clusters) &&
       Number.isSafeInteger(data.source_workflow_revision) && data.source_workflow_revision >= 0 &&
       data.source_workflow_revision === graph.source_workflow_revision && data.protected_live_source == null;
-    if (requireStreaming && (!valid || !graph.nodes.some((node: WorkflowNode) => classifyTrigger(node) === "streaming"))) {
-      throw createError("Live graph reference binding could not be verified", 409);
-    }
     const reference: LiveGraphReference | undefined = valid ? Object.freeze({
       workflow_version_id: data.workflow_version_id, source_workflow_revision: String(data.source_workflow_revision),
     }) : undefined;
@@ -306,7 +317,7 @@ export class LiveStrategiesRepository {
     let query = db.from("live_strategies")
       .select("id,workflow_versions!live_strategies_workflow_version_id_fkey!inner(id)")
       .eq("user_id", userId).eq("workflow_id", workflowId).eq("mode", "live")
-      .is("protected_live_source", null).is("history_cleared_at", null)
+      .is("protected_live_source", null).is("history_cleared_at", null).eq("stream_history_drained", false)
       .eq("workflow_versions.workflow_id", workflowId)
       .contains("workflow_versions.nodes", JSON.stringify([{ node_type: "trigger", executionMode: "streaming" }]));
     if (executionId) query = query.eq("id", executionId);

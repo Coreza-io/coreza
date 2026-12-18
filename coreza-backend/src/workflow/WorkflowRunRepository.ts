@@ -325,7 +325,7 @@ export class WorkflowRunRepository {
       newest(ownedLive()),
       newest(db.from("workflow_runs").select("id,started_at")
         .eq("workflow_id", workflowId).eq("initiated_by", userId).is("execution_id", null)
-        .not("scope_snapshot->>liveActivationId", "is", null)),
+        .or("scope_snapshot->>liveActivationId.not.is.null,scope_snapshot->>streamHistoryActivationId.not.is.null")),
     ]);
     const isLater = (candidate: { id: string; started_at: string }, other: { id: string; started_at: string } | null) => {
       if (!other) return true;

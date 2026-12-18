@@ -19,6 +19,7 @@ import {
   type RedisRunSnapshot,
 } from "../utils/redisRunStorage";
 import { WorkflowExecutionResult } from "../engine/types";
+import { streamHistoryGate } from "../utils/streamHistoryGate";
 import { RedisKeys } from "../infra/redisKeys";
 import { liveClocksHealthy } from "../utils/liveClockHealth";
 import {
@@ -95,6 +96,7 @@ export class WorkflowRunner {
     edges: WorkflowEdge[],
     executionId?: string,
     private readonly graphReference?: LiveGraphReference,
+    private readonly reporting = true,
   ) {
     if (graphReference && !executionId) throw new Error("Reference history requires a bound streaming activation");
     this.executionId = executionId ?? "";
@@ -137,7 +139,15 @@ export class WorkflowRunner {
   async start(): Promise<void> {
     if (this.running) return;
     await this.initialize();
-    if (this.abortController.signal.aborted) throw new Error("Strategy startup cancelled");
+    if (this.graphReference) {
+      while (!this.abortController.signal.aborted) {
+        const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+        if (phase === "open") break;
+        if (phase !== "prepared") return;
+        await this.sleep(100);
+      }
+    }
+    if (this.abortController.signal.aborted) return;
     this.running = true;
 
     if (!hasMarketStream) {
@@ -230,6 +240,9 @@ export class WorkflowRunner {
 
   private async pollLoop(): Promise<void> {
     while (this.running) {
+      if (this.graphReference && await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase") !== "open") {
+        break;
+      }
       let results: [string, [string, string[]][]][] | null = null;
       let readTiming: StreamReadTiming | undefined;
       const readStartedAt = timingNow();
@@ -374,12 +387,19 @@ export class WorkflowRunner {
           variable_revision: this.engine.variableRevision,
         },
         this.executionId,
+        Boolean(this.graphReference),
+        this.reporting,
       );
+      if (!created && this.graphReference) {
+        const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+        if (phase === "closed" || phase === "drained") return;
+        throw new Error("Streaming history admission could not be confirmed");
+      }
       admissionOutcome = created ? "success" : "command_error";
       if (hasMarketStream && !created) throw new Error("Incomplete live run creation.");
     } catch (err) {
       if (timing) timing.outcome = "pending";
-      if (hasMarketStream) this.recoveryRequired("Live event admission failed", messageId, runId);
+      if (hasMarketStream || this.graphReference) this.recoveryRequired("Live event admission failed", messageId, runId);
       console.warn(
         "[WorkflowRunner] createRunInRedis failed (will retry):",
         (err as Error).message,
@@ -454,7 +474,7 @@ export class WorkflowRunner {
     if (!recorded && timing) timing.outcome = "outcome_error";
     if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
-    if (hasMarketStream && !recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
+    if ((hasMarketStream || this.graphReference) && !recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
     // Phase 6: Ack
     if (!(await this.ack(messageId, timing, runId)) && timing) {
       timing.outcome = timing.outcome === "outcome_error" ? "outcome_and_ack_error" : "ack_error";
@@ -639,7 +659,7 @@ export class WorkflowRunner {
       observeStage("ack", startedAt, outcome);
       countLive("ack", outcome);
     }
-    if (hasMarketStream && outcome !== "success") this.recoveryRequired("Live acknowledgement uncertain", messageId, runId);
+    if ((hasMarketStream || this.graphReference) && outcome !== "success") this.recoveryRequired("Live acknowledgement uncertain", messageId, runId);
     return outcome === "success";
   }
 
@@ -657,7 +677,7 @@ export class WorkflowRunner {
     const wasRunning = this.running;
     const hadActiveMessage = !!this.activeMessage;
     this.running = false;
-    this.abortController.abort();
+    if (!this.graphReference) this.abortController.abort();
     if (this.activeMessage) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -666,6 +686,7 @@ export class WorkflowRunner {
         })]);
       } finally { if (timer) clearTimeout(timer); }
     }
+    this.abortController.abort();
     await FillSyncWorker.flushWorkflow(this.userId, this.workflowId, this.executionId);
     this.engine.destroy();
     PortfolioManager.retireInstance(this.userId, this.executionId);
@@ -677,7 +698,7 @@ export class WorkflowRunner {
     // leaves reactivation conservative; the group and all input are retained.
     // Aborting an active execution may leave uncertain external effects even
     // if a terminal run record is subsequently written. Do not attest that stop.
-    if (hasMarketStream && wasRunning && !hadActiveMessage && !this.interrupted && !this.stopIncomplete) {
+    if (hasMarketStream && wasRunning && (!hadActiveMessage || this.graphReference) && !this.interrupted && !this.stopIncomplete) {
       try {
         this.verifyRoute();
         await getMarketStreamRedis().xgroup("CREATECONSUMER", this.streamKey, this.group, "coreza:runner-stopped");

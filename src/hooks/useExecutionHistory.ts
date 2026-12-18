@@ -224,7 +224,8 @@ function applyFiltersToQuery(workflowId: string, filters: ExecutionFilters, runK
 function barMetadata(snapshot: unknown) {
   const fields = isRecord(snapshot) ? snapshot : {};
   return {
-    live_activation_id: typeof fields.liveActivationId === "string" ? fields.liveActivationId : null,
+    live_activation_id: typeof fields.liveActivationId === "string" ? fields.liveActivationId :
+      typeof fields.streamHistoryActivationId === "string" ? fields.streamHistoryActivationId : null,
     parent_run_id: typeof fields.backtestParentRunId === "string" ? fields.backtestParentRunId : null,
     bar_symbol: typeof fields.backtestBarSymbol === "string" ? fields.backtestBarSymbol : null,
     bar_time: typeof fields.backtestBarTime === "string" ? fields.backtestBarTime : null,

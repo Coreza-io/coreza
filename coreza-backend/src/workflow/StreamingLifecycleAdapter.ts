@@ -1,6 +1,6 @@
 import { resolveSymbols } from "../brokers/helpers";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { getRedisCache, getMarketStreamRedis, hasMarketStream } from "../config/redis";
+import { getRedisCache, getRedisQueue, getMarketStreamRedis, hasMarketStream } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { createError } from "../middleware/errorHandler";
 import { getSourceMapping, MarketSource } from "../brokers";
@@ -18,8 +18,6 @@ import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
 import { MAX_LISTENERS_PER_USER } from "../config/streaming";
 import { OrderOwnerRegistry } from "../services/OrderOwnerRegistry";
-import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
-import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 
 const ORDER_UPDATE_MARKERS = new Set([
   "trade_updates",
@@ -109,9 +107,8 @@ export class StreamingLifecycleAdapter {
     allEdges: WorkflowEdge[],
     requestedId?: string,
   ): Promise<string> {
-    const { executionId } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(
-      userId, workflowId, requestedId, isBrokerPortfolioWorkflow({ nodes: allNodes }),
-    );
+    const executionId = requestedId;
+    if (!executionId) throw new Error("Streaming activation requires an execution ID");
     await this.clearSessionData(userId, workflowId, true);
     const redis = getRedisCache();
     const nodeValues = ((
@@ -437,6 +434,38 @@ export class StreamingLifecycleAdapter {
     // Keep scoped order owners until their existing TTL so late fills retain identity.
     await this.cleanupWorkflowListeners(userId, workflowId);
     await this.cleanupWorkflowSubscriptions(userId, workflowId);
+  }
+
+  async stopStreamingHistorySource(userId: string, workflowId: string, activationId: string, neverOpened = false): Promise<void> {
+    const queue = getRedisQueue();
+    const serverId = async () => (await queue.info("server")).match(/^run_id:(\w+)/m)?.[1];
+    const before = await serverId();
+    if (!before) throw createError("Streaming producer continuity is unavailable", 409);
+    await this.deactivateStreaming(userId, workflowId);
+    const deadline = Date.now() + 2_000;
+    while (await queue.zscore(REDIS_CHANNELS.workflowCleanupRequests, `${userId}:${workflowId}`) !== null) {
+      if (Date.now() >= deadline) throw createError("Streaming producer is still stopping", 409);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (before !== await serverId()) throw createError("Streaming producer continuity changed during stop", 409);
+
+    if (hasMarketStream && !neverOpened) {
+      const stopped = await getMarketStreamRedis().eval(`
+        local consumers = redis.pcall('XINFO', 'CONSUMERS', KEYS[1], ARGV[1])
+        if consumers.err then return 0 end
+        local runner, producer = false, false
+        for _, consumer in ipairs(consumers) do
+          for i = 1, #consumer, 2 do
+            if consumer[i] == 'name' then
+              runner = runner or consumer[i+1] == 'coreza:runner-stopped'
+              producer = producer or consumer[i+1] == 'coreza:producer-stopped'
+            end
+          end
+        end
+        return runner and producer and 1 or 0
+      `, 1, RedisKeys.strategyStream(userId, workflowId), "strategy-group:" + activationId);
+      if (stopped !== 1) throw createError("Streaming producer or runner stop is unconfirmed", 409);
+    }
   }
 
   async unsubscribeStreamingNodes(

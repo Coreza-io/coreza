@@ -2,7 +2,6 @@ import { withActivationRedis } from "../variables/ActivationRegistry";
 import { RedisKeys } from "../infra/redisKeys";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
-import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { RunSyncService, type ProtectedLifecycleOptions } from "../workers/RunSyncService";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
@@ -339,9 +338,8 @@ export class WorkflowRunnerManager {
     edges: WorkflowEdge[],
     requestedId?: string,
   ): Promise<void> {
-    const { executionId, snapshot, reference } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(
-      userId, workflowId, requestedId, isBrokerPortfolioWorkflow({ nodes: nodes }),
-    );
+    const { executionId, nodes: pinnedNodes, edges: pinnedEdges, reference, reporting } =
+      await LiveStrategiesRepository.resolveStreamingActivation(userId, workflowId, requestedId);
     const existing = this.runners.get(workflowId);
     if (existing) {
       if (existing.requiresRecovery) throw new Error("Strategy stop incomplete; finish stopping before restarting");
@@ -358,7 +356,8 @@ export class WorkflowRunnerManager {
       }
     }
 
-    if (snapshot) ({ nodes, edges } = snapshot);
+    nodes = pinnedNodes;
+    edges = pinnedEdges;
 
     const usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);
     if (usesVariables) {
@@ -377,6 +376,7 @@ export class WorkflowRunnerManager {
       edges,
       executionId,
       reference,
+      reporting,
     );
     this.runners.set(workflowId, runner);
     try { await runner.initialize(); }

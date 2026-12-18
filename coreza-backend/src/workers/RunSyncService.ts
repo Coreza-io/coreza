@@ -13,6 +13,7 @@ import { getRedisCache } from "../config/redis";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
+import { streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
 import { validLiveGraphReference } from "../utils/redisRunStorage";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
@@ -77,10 +78,11 @@ export class RunSyncService {
   private readonly runRepository = new WorkflowRunRepository();
   private nextHistoryCleanupAt = 0;
   private isRunning = false;
-  private registryCursor = "0";
-  private registryPage: string[] = [];
-  // Tail-relative offsets allow unresolved oldest items to coexist with progress.
-  private readonly pendingOffsets = new Map<string, number>();
+  // Separate the bounded streaming queue from the legacy trim-on-write queue.
+  private readonly runPages = [
+    { cursor: "0", users: [] as string[], offsets: new Map<string, number>() },
+    { cursor: "0", users: [] as string[], offsets: new Map<string, number>() },
+  ];
   private readonly financialPasses = new Set<string>();
   private readonly lastFinancialOrder = new Map<string, string>();
   private protectedOptions: IsolatedOwnershipOptions | undefined;
@@ -563,18 +565,37 @@ export class RunSyncService {
   async syncPendingRuns(deadline = Infinity): Promise<void> {
     if (this.isRunning || Date.now() >= deadline) return;
     this.isRunning = true;
+    try {
+      await this.syncPendingQueue(true, deadline);
+      await this.syncPendingQueue(false, deadline);
+      if (this.syncInterval && Date.now() >= this.nextHistoryCleanupAt && Date.now() < deadline) {
+        this.nextHistoryCleanupAt = Date.now() + 60_000;
+        try {
+          if (await this.runRepository.expireExecutionHistory()) this.nextHistoryCleanupAt = Date.now();
+        } catch (error) {
+          logger.error({ err: error }, "Failed to expire execution history");
+        }
+      }
+    } finally {
+      this.isRunning = false;
+    }
+  }
+
+  private async syncPendingQueue(streaming: boolean, deadline: number): Promise<void> {
+    if (Date.now() >= deadline) return;
+    const page = this.runPages[streaming ? 1 : 0];
     const redis = getRedisCache();
-    const registry = RedisKeys.registryRunsPending();
+    const registry = RedisKeys.registryRunsPending(streaming);
     const emptyRegistry = "if redis.call('LLEN', KEYS[1]) == 0 then return redis.call('SREM', KEYS[2], ARGV[1]) end return 0";
     type Pending = { userId: string; runId: string; data: Record<string, string>;
       row: Record<string, any> & { workflow_id: string; status: string }; reference: boolean; bytes: number };
     try {
-      if (!this.registryPage.length) {
-        const [cursor, users] = await redis.sscan(registry, this.registryCursor, "COUNT", 20);
-        this.registryCursor = cursor;
-        this.registryPage = [...new Set(users)];
+      if (!page.users.length) {
+        const [cursor, users] = await redis.sscan(registry, page.cursor, "COUNT", 20);
+        page.cursor = cursor;
+        page.users = [...new Set(users)];
       }
-      const users = this.registryPage.splice(0, 20);
+      const users = page.users.splice(0, 20);
       if (!users.length) return;
       const quota = Math.max(1, Math.floor(this.BATCH_SIZE / users.length));
       const entries: Array<{ userId: string; runId: string }> = [];
@@ -582,11 +603,11 @@ export class RunSyncService {
       const fetchPipeline = redis.pipeline();
       for (const userId of users) {
         if (Date.now() >= deadline) return;
-        const queue = RedisKeys.userRunsPending(userId);
-        const offset = this.pendingOffsets.get(userId) ?? 0;
+        const queue = RedisKeys.userRunsPending(userId, streaming);
+        const offset = page.offsets.get(userId) ?? 0;
         const ids = await redis.lrange(queue, -(offset + quota), -(offset + 1));
         if (!ids.length) {
-          this.pendingOffsets.delete(userId);
+          page.offsets.delete(userId);
           if (!offset) await redis.eval(emptyRegistry, 2, queue, registry, userId);
           continue;
         }
@@ -616,6 +637,9 @@ export class RunSyncService {
         try {
           // Either reference field requires the complete immutable binding; never fall back on a damaged hash.
           const reference = data.workflow_version_id !== undefined || data.source_workflow_revision !== undefined;
+          if (streaming && (!reference || !data.history_activation_id || data.history_activation_id !== data.execution_id)) {
+            unresolved++; continue;
+          }
           if (!reference && data.source === "stream" && (data.nodes === undefined || data.edges === undefined)) {
             unresolved++; continue;
           }
@@ -635,7 +659,9 @@ export class RunSyncService {
             ...(reference ? {
               workflow_version_id: data.workflow_version_id,
               source_workflow_revision: data.source_workflow_revision,
-              execution_id: data.execution_id, node_count: Number(data.node_count), edge_count: Number(data.edge_count),
+              execution_id: streaming && data.unlinked_history === "1" ? null : data.execution_id,
+              ...(streaming ? { history_activation_id: data.history_activation_id } : {}),
+              node_count: Number(data.node_count), edge_count: Number(data.edge_count),
               variable_revision: data.variable_revision,
             } : {
               ...(data.nodes ? { nodes: JSON.parse(data.nodes) } : {}),
@@ -718,11 +744,20 @@ export class RunSyncService {
           for i = 4, #ARGV, 2 do
             if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i+1] then return 0 end
           end
+          if #KEYS == 4 then
+            if redis.call('HGET', KEYS[4], 'server') ~= ${streamHistoryRedisIdentity}
+              or redis.call('HGET', KEYS[4], 'run:' .. ARGV[1]) ~= 'pending'
+              or (tonumber(redis.call('HGET', KEYS[4], 'pending')) or 0) < 1 then return 0 end
+            redis.call('HDEL', KEYS[4], 'run:' .. ARGV[1])
+            redis.call('HINCRBY', KEYS[4], 'pending', -1)
+          end
           redis.call('DEL', KEYS[1])
           local removed = redis.call('LREM', KEYS[2], 0, ARGV[1])
           if redis.call('LLEN', KEYS[2]) == 0 then redis.call('SREM', KEYS[3], ARGV[2]) end
-          return removed + 1`, 3, RedisKeys.userRun(run.userId, run.runId),
-          RedisKeys.userRunsPending(run.userId), registry, run.runId, run.userId, run.reference ? "1" : "0",
+          return removed + 1`, streaming ? 4 : 3, RedisKeys.userRun(run.userId, run.runId),
+          RedisKeys.userRunsPending(run.userId, streaming), registry,
+          ...(streaming ? [RedisKeys.streamHistoryGate(run.userId, run.data.workflow_id, run.data.history_activation_id)] : []),
+          run.runId, run.userId, run.reference ? "1" : "0",
           ...fields.flat());
       }
       const removedByUser = new Map<string, number>();
@@ -737,24 +772,14 @@ export class RunSyncService {
         }
       }
       for (const [userId, count] of fetchedByUser) {
-        const next = (this.pendingOffsets.get(userId) ?? 0) + Math.max(0, count - (removedByUser.get(userId) ?? 0));
-        this.pendingOffsets.delete(userId);
-        if (next > 0 && next < 10000) this.pendingOffsets.set(userId, next);
+        const next = (page.offsets.get(userId) ?? 0) + Math.max(0, count - (removedByUser.get(userId) ?? 0));
+        page.offsets.delete(userId);
+        if (next > 0 && next < 10000) page.offsets.set(userId, next);
       }
-      while (this.pendingOffsets.size > 1024) this.pendingOffsets.delete(this.pendingOffsets.keys().next().value!);
+      while (page.offsets.size > 1024) page.offsets.delete(page.offsets.keys().next().value!);
       if (unresolved) logger.warn({ count: unresolved }, "Pending run history unresolved; retained for retry or reconciliation");
     } catch (error) {
       logger.error({ err: error }, "RunSyncService error during sync");
-    } finally {
-      if (this.syncInterval && Date.now() >= this.nextHistoryCleanupAt) {
-        this.nextHistoryCleanupAt = Date.now() + 60_000;
-        try {
-          if (await this.runRepository.expireExecutionHistory()) this.nextHistoryCleanupAt = Date.now();
-        } catch (error) {
-          logger.error({ err: error }, "Failed to expire execution history");
-        }
-      }
-      this.isRunning = false;
     }
   }
 
@@ -762,15 +787,17 @@ export class RunSyncService {
   async flushAll(): Promise<void> {
     const redis = getRedisCache();
     const deadline = Date.now() + 10_000;
+    const pending = async () => (await redis.scard(RedisKeys.registryRunsPending())) +
+      (await redis.scard(RedisKeys.registryRunsPending(true)));
     for (let pass = 0; pass < 50 && Date.now() < deadline; pass++) {
-      if (await redis.scard(RedisKeys.registryRunsPending()) === 0) return;
+      if (await pending() === 0) return;
       if (this.isRunning) {
         await new Promise(resolve => setTimeout(resolve, 100));
         continue;
       }
       await this.syncPendingRuns(deadline);
     }
-    if (await redis.scard(RedisKeys.registryRunsPending()) !== 0) {
+    if (await pending() !== 0) {
       throw new Error("Run history flush incomplete; pending records retained");
     }
   }
@@ -780,10 +807,12 @@ export class RunSyncService {
    */
   async getStats(): Promise<{ pendingCount: number }> {
     const redis = getRedisCache();
-    const activeUsers = await redis.smembers(RedisKeys.registryRunsPending());
     let pendingCount = 0;
-    for (const userId of activeUsers) {
-      pendingCount += await redis.llen(RedisKeys.userRunsPending(userId));
+    for (const streaming of [false, true]) {
+      const activeUsers = await redis.smembers(RedisKeys.registryRunsPending(streaming));
+      for (const userId of activeUsers) {
+        pendingCount += await redis.llen(RedisKeys.userRunsPending(userId, streaming));
+      }
     }
     return { pendingCount };
   }

@@ -15,8 +15,10 @@ export const RedisKeys = {
   // ── User scope ──
   userRun: (userId: string, runId: string): string =>
     `run:userId:${userId}:runId:${runId}`,
-  userRunsPending: (userId: string): string =>
-    `runqueue:userId:${userId}:pending`,
+  userRunsPending: (userId: string, streaming = false): string =>
+    `runqueue:userId:${userId}:pending${streaming ? ":streaming" : ""}`,
+  streamHistoryGate: (userId: string, workflowId: string, activationId: string): string =>
+    `coreza:stream-history:v1:${userId}:${workflowId}:${activationId}`,
 
   // ── Workflow scope ──
   store: (userId: string, workflowId: string, varName: string): string =>
@@ -118,7 +120,7 @@ export const RedisKeys = {
     `loop:userId:${userId}:workflowId:${workflowId}:${parentRunId}:*`,
 
   // ── Global registries (minimal system discovery only) ──
-  registryRunsPending: (): string => "registry:runs:pending",
+  registryRunsPending: (streaming = false): string => streaming ? "registry:runs:pending:streaming" : "registry:runs:pending",
   registryFillsActive: (): string => "registry:fills:active",
   registrySnapshotsActive: (): string => "registry:snapshots:active",
 

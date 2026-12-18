@@ -16,11 +16,21 @@ snapshots are still readable. Scoped runs retain the exact graph subset that
 executed through their existing snapshot. Backtests retain their existing version
 and journal contract.
 
-This expands revision 5 to full manual executions. Non-reporting streaming
-still needs a durable activation-to-version binding that outlives its buffered
-Redis writes. Reporting streaming still needs admission fencing during startup
-and verified producer exclusion and buffered history disposition before clear
-or delete. These gaps remain release blockers.
+This expands revision 5 to full manual executions. Streaming now uses the
+activation version for reporting and unlinked workflows. The runner waits on a
+closed Redis gate until SQL confirms startup. Admission adds an exact pending
+obligation and run descriptor in one Redis operation. Streaming pending work
+uses a bounded queue without TTL or trimming on those descriptors. Once the
+producer and runner are stopped, verified SQL receipts drive cleanup and the
+backend releases the activation pin.
+
+The new path requires the same Redis server incarnation through retirement.
+If a Redis restart, lost stop ownership, or an unverified producer/runner stop
+breaks that proof, retention remains in force and reconciliation is required.
+Existing streaming activations and buffered legacy writes must be drained
+before cutover. Dedicated market Redis also retains its existing unread and
+pending stream-group handoff checks. The protected path keeps its independent
+authority and FULL v1 contract. Runtime and migration qualification are pending.
 
 ## Revision 5 implementation update
 
@@ -68,9 +78,9 @@ Existing claim/capture_workflow_version remains authoritative. Ordinary reportin
 The two L4 migrations are draft migrations, revised before merge on the assumption that no shared schema has applied them. If previously applied anywhere, stop and prepare a separate forward repair for that environment; never rewrite applied migration history. Deploy the revised migrations on an isolated test schema first. Stop ordinary streaming activations and drain their inline pending history before cutover; exclude old writers, upgrade all backend readers/workers/runners and frontend, then resume starts. Ordinary reference history is now mandatory for eligible new activations; there is no downgrade flag. Until migration, mixed-version and isolated runtime gates pass, do not deploy this PR. Existing inline rows are preserved; no historical data is deleted.
 
 - Protected SQL projection remains a separate, default-off `LIVE_PROTECTED_SQL_GRAPH_REFERENCES` option. Both publication RPCs verify the stored row's actual graph shape; original FULL bytes, digest, independent witness, ACK, journaled claim arguments and financial code are unchanged.
-- Reference history clear and workflow deletion remain blocked until verified stopped producer/runner exclusion and exact pending disposition. Without an activation storage discriminator, this conservatively includes retained pinned ordinary streaming activations from before cutover; scheduled/manual/backtest and protected lifecycle guards remain separate. No new ledger, forced loss or TTL relaxation introduced. Ordinary existing TTL, pending cap and non-atomic admission remain limitations, not protected durability. Do not deploy until this lifecycle gate is resolved.
+- Legacy reference history clear and workflow deletion remain blocked until verified stopped producer and runner exclusion and exact pending disposition. The managed streaming lifecycle above supplies that proof for new activations. It does not treat existing pre-cutover pins as retired or relax protected lifecycle guards.
 
-## Source implementation and outstanding verification
+## Pre-lifecycle implementation review and outstanding verification
 
 | Plan | Source status / limitations |
 | --- | --- |

@@ -8,6 +8,7 @@
  * See the LICENSE file for details.
  */
 
+import { streamHistoryRedisIdentity } from "./streamHistoryGate";
 import { RedisKeys } from "../infra/redisKeys";
 import { RedisOps } from "../infra/redisOps";
 import { getRedisCache } from "../config/redis";
@@ -48,6 +49,8 @@ export async function createRunInRedis(
   runId: string,
   snapshot?: RedisRunSnapshot,
   executionId?: string,
+  managedStreaming = false,
+  reporting = true,
 ): Promise<boolean> {
 
   const runData: Record<string, string> = {
@@ -90,6 +93,41 @@ export async function createRunInRedis(
   }
   if (executionId) {
     runData.execution_id = executionId;
+  }
+
+  if (managedStreaming) {
+    if (!executionId || !snapshot || !validLiveGraphReference(snapshot)) return false;
+    runData.history_activation_id = executionId;
+    if (!reporting) runData.unlinked_history = "1";
+    const admit = () => getRedisCache().eval(`
+      local gate = KEYS[4]
+      local count = tonumber(redis.call('HGET', gate, 'pending'))
+      if not count or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
+        or redis.call('HGET', gate, 'phase') ~= 'open' or redis.call('HGET', gate, 'graph') ~= ARGV[3] then return 0 end
+      local listType = redis.call('TYPE', KEYS[2]).ok
+      local setType = redis.call('TYPE', KEYS[3]).ok
+      if (listType ~= 'list' and listType ~= 'none') or (setType ~= 'set' and setType ~= 'none')
+        or redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+      if count >= 10000 or redis.call('LLEN', KEYS[2]) >= 10000 then return -1 end
+      -- Record the obligation before the descriptor. A command error leaves
+      -- the gate conservative and the caller cannot start execution.
+      redis.call('HSET', gate, 'run:' .. ARGV[1], 'pending')
+      redis.call('HINCRBY', gate, 'pending', 1)
+      redis.call('HSET', KEYS[1], unpack(ARGV, 4))
+      redis.call('LPUSH', KEYS[2], ARGV[1])
+      redis.call('SADD', KEYS[3], ARGV[2])
+      return 1
+    `, 4, RedisKeys.userRun(userId, runId), RedisKeys.userRunsPending(userId, true),
+    RedisKeys.registryRunsPending(true), RedisKeys.streamHistoryGate(userId, workflowId, executionId),
+    runId, userId, `${snapshot.workflow_version_id}:${snapshot.source_workflow_revision}`, ...Object.entries(runData).flat());
+    let admitted = await admit();
+    while (admitted === -1) {
+      // Keep this event pending. Closing the gate wakes this loop without
+      // reserving a run, and publication frees capacity during steady state.
+      await new Promise(resolve => setTimeout(resolve, 100));
+      admitted = await admit();
+    }
+    return admitted === 1;
   }
 
   // Store run data in Redis hash with TTL and queue for sync in one round-trip
@@ -167,6 +205,7 @@ export async function updateRunStatusInRedis(
       local status = redis.call('HGET', KEYS[1], 'status')
       if status ~= 'queued' and status ~= 'running' then return 0 end
       redis.call('HSET', KEYS[1], unpack(ARGV, 8))
+      if redis.call('HEXISTS', KEYS[1], 'history_activation_id') == 1 then return 1 end
       return redis.call('EXPIRE', KEYS[1], ARGV[7])`, 1, runKey, runId, userId, metadata.workflowId,
       metadata.executionId, reference.workflow_version_id, reference.source_workflow_revision, String(RUN_TTL_SECONDS),
       ...Object.entries(updates).flat()) === 1;

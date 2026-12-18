@@ -297,6 +297,10 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       const rows = await queryDatabase(ref, "SELECT public.queued_live_graph_references_ready() AS ready");
       if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.ready !== true) throw invalidPreflightResponse();
     },
+    async verifyStreamHistoryLifecycle(ref) {
+      const rows = await queryDatabase(ref, "SELECT public.stream_history_lifecycle_ready() AS ready");
+      if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.ready !== true) throw invalidPreflightResponse();
+    },
     async inspectDatabase(ref, query) {
       const rows = await queryDatabase(ref, query);
       const state = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;

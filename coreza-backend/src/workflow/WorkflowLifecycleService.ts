@@ -6,6 +6,8 @@ import { randomUUID } from "crypto";
 import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
+import runSync from "../workers/RunSyncService";
+import { removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
 import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import { serializeNodeResults } from "../contracts/nodeResult";
 import { createError } from "../middleware/errorHandler";
@@ -49,30 +51,38 @@ export class WorkflowLifecycleService {
       "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,active_workflow_version_id,backtest_execution_history_enabled",
     )) as any;
 
-    if (workflow.active_workflow_version_id && !workflow.is_active) {
+    if (input.isActive && workflow.active_workflow_version_id && !workflow.is_active) {
       throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
     }
     if (input.isActive && !workflow.is_active && await this.runRepo.hasQueuedLiveHistory(input.userId, workflow.id, true)) {
       throw createError("Wait for the queued live activation to finish draining before restarting", 409);
     }
-    if (workflow.is_active && workflow.active_execution_id && input.isActive && !workflow.active_workflow_version_id) {
-      await LiveStrategiesRepository.getLegacyExecutionSnapshot(input.userId, workflow.id, workflow.active_execution_id);
-    }
-
-    const activation = workflow.is_active && !input.isActive
+    const activation = (workflow.is_active || workflow.active_workflow_version_id)
       ? (await LiveStrategiesRepository.getExecutionGraph(input.userId, workflow.id, workflow)).workflow
       : workflow;
     const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
 
     const existingReportingStatus = workflow.active_execution_id ? await LiveStrategiesRepository.status(workflow.active_execution_id) : null;
-    const reporting = (trigger.kind !== "backtest" && isBrokerPortfolioWorkflow(workflow)) || ((workflow.is_active || !input.isActive) && existingReportingStatus !== null);
+    const reporting = workflow.is_active || !input.isActive
+      ? existingReportingStatus !== null
+      : trigger.kind !== "backtest" && isBrokerPortfolioWorkflow(workflow);
     const queuedLive = trigger.kind === "scheduler" || trigger.kind === "webhook";
     let claimedId: string | undefined;
+    let startupToken: string | undefined;
+    if (input.isActive && workflow.is_active && trigger.kind === "streaming") {
+      const activeId = workflow.active_execution_id;
+      if (!activeId || (input.executionId && input.executionId !== activeId)) throw createError("Workflow is already active", 409);
+      if (reporting && existingReportingStatus !== "running") {
+        throw createError("Streaming activation is starting or requires recovery", 409);
+      }
+      await streamHistoryGate(input.userId, workflow.id, activeId, "open");
+      return { workflow, next_run_at: null, message: "Streaming already active. Saved edits take effect after reactivation." };
+    }
     if (input.isActive && workflow.is_active && workflow.active_workflow_version_id) {
       if (input.executionId && input.executionId !== workflow.active_execution_id) throw createError("Workflow is already active", 409);
       return { workflow, next_run_at: null, message: "Workflow already active" };
     }
-    if (input.isActive && (reporting || queuedLive)) {
+    if (input.isActive && (reporting || queuedLive || trigger.kind === "streaming")) {
       if (workflow.is_active) {
         if (await LiveStrategiesRepository.status(workflow.active_execution_id) !== "running") throw createError("Activation is starting or requires recovery; retry after it settles", 409);
         if (input.executionId && input.executionId !== workflow.active_execution_id) throw createError("Workflow is already active", 409);
@@ -81,7 +91,7 @@ export class WorkflowLifecycleService {
       claimedId = (reporting ? input.executionId : undefined) ?? randomUUID();
       // Keep claim failures outside cleanup: a competing request owns resources.
       if (queuedLive) await LiveStrategiesRepository.claimQueued(input.userId, workflow.id, claimedId, workflow.revision, reporting);
-      else await LiveStrategiesRepository.claimStreaming(input.userId, workflow.id, claimedId, workflow.revision);
+      else await LiveStrategiesRepository.claimStreaming(input.userId, workflow.id, claimedId, workflow.revision, reporting);
     } else if (!input.isActive && reporting && workflow.active_execution_id &&
       await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
       throw createError("Activation is still starting; retry stop after startup settles", 409);
@@ -89,14 +99,21 @@ export class WorkflowLifecycleService {
 
     try {
       if (input.isActive) {
-        const claimed = claimedId && queuedLive
-          ? await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id)
-          : workflow;
-        const pinned = claimedId && queuedLive
-          ? await LiveStrategiesRepository.getExecutionGraph(input.userId, workflow.id, claimed)
+        const pinned = claimedId
+          ? await LiveStrategiesRepository.getExecutionGraph(input.userId, workflow.id,
+            await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id))
           : undefined;
-        if (claimedId && queuedLive && pinned?.binding?.activationId !== claimedId) {
-          throw createError("Queued live graph claim could not be read", 503);
+        if (claimedId && pinned?.binding?.activationId !== claimedId) {
+          throw createError("Live graph claim could not be read", 503);
+        }
+        if (claimedId && trigger.kind === "streaming" && pinned?.binding) {
+          startupToken = randomUUID();
+          const graph = `${pinned.binding.versionId}:${pinned.binding.revision}`;
+          const prepare = () => streamHistoryGate(input.userId, workflow.id, pinned.binding!.activationId, "prepare", startupToken, graph);
+          try { await prepare(); } catch (error) {
+            if ((error as { statusCode?: number })?.statusCode === 409) throw error;
+            await prepare();
+          }
         }
         const graph = pinned?.workflow ?? workflow;
         return await this.activate(
@@ -110,6 +127,29 @@ export class WorkflowLifecycleService {
 
       return await this.deactivate(activation, trigger, input.userId);
     } catch (error) {
+      if (claimedId && trigger.kind === "streaming") {
+        const current = await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id) as any;
+        if (current.active_execution_id !== claimedId) throw error;
+        const confirmed = current.is_active && (!reporting || await LiveStrategiesRepository.status(claimedId) === "running");
+        if (confirmed) {
+          await streamHistoryGate(input.userId, workflow.id, claimedId, "open");
+          return { workflow: current, next_run_at: null, message: "Streaming activated. Saved edits take effect after reactivation." };
+        }
+        if (!startupToken) throw error;
+        const token = startupToken;
+        await streamHistoryGate(input.userId, workflow.id, claimedId, "abort", token);
+        try {
+          await this.streaming.stopStreamingHistorySource(input.userId, workflow.id, claimedId, true);
+          if (reporting) await LiveStrategiesRepository.setStatus(claimedId, input.userId, workflow.id, "failed", String(error));
+          await streamHistoryGate(input.userId, workflow.id, claimedId, "drained", token);
+          await LiveStrategiesRepository.finishStreamingStop(input.userId, workflow.id, claimedId);
+          await removeDrainedStreamHistoryGate(input.userId, workflow.id, claimedId, token);
+        } catch (cleanupError) {
+          await streamHistoryGate(input.userId, workflow.id, claimedId, "unlock", token).catch(() => undefined);
+          throw cleanupError;
+        }
+        throw error;
+      }
       // Backtests release only the activation claimed by their own run.
       if (trigger.kind === "backtest" || (error as { statusCode?: number })?.statusCode === 409) throw error;
       if (claimedId) {
@@ -128,9 +168,8 @@ export class WorkflowLifecycleService {
         try {
           const owner = await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id, "active_execution_id");
           if ((owner as any).active_execution_id !== claimedId) throw createError("Activation ownership changed", 409);
-          if (trigger.kind === "streaming") await this.streaming.deactivateStreaming(input.userId, workflow.id);
           if (trigger.kind === "scheduler") await this.scheduler.unschedule(input.userId, workflow.id);
-          if (trigger.kind !== "streaming") await this.streaming.cleanupWorkflowSubscriptions(input.userId, workflow.id);
+          await this.streaming.cleanupWorkflowSubscriptions(input.userId, workflow.id);
           if (reporting) await this.workflowRepo.releaseBacktestActivation(input.userId, workflow.id, claimedId);
           else await LiveStrategiesRepository.transitionUnlinkedQueued(input.userId, workflow.id, claimedId, "release");
         } catch (cleanupError) { throw createError(`Activation failed; cleanup requires retry: ${String(cleanupError)}`, 502); }
@@ -314,9 +353,10 @@ export class WorkflowLifecycleService {
       : executionId && reporting
         ? await LiveStrategiesRepository.completeStart(userId, workflow.id, executionId, cronToSave)
         : await this.workflowRepo.setActivationState(userId, workflow.id, true, cronToSave, executionId ?? null);
-    if (trigger.kind === "scheduler" || trigger.kind === "webhook") {
-      message += ". Saved edits take effect after reactivation.";
+    if (trigger.kind === "streaming" && executionId) {
+      await streamHistoryGate(userId, workflow.id, executionId, "open");
     }
+    message += ". Saved edits take effect after reactivation.";
     return {
       workflow: updated,
       next_run_at: nextRun,
@@ -354,7 +394,33 @@ export class WorkflowLifecycleService {
       const updated = await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, runId);
       return { workflow: updated, next_run_at: null, message: "Workflow deactivated" };
     }
+    if (trigger.kind === "streaming" && workflow.active_execution_id && (workflow.is_active || workflow.active_workflow_version_id)) {
+      const activationId = workflow.active_execution_id as string;
+      const token = randomUUID();
+      const initialPhase = await streamHistoryGate(userId, workflow.id, activationId, "close", token);
+      try {
+        if (initialPhase !== "drained") {
+          await this.streaming.stopStreamingHistorySource(userId, workflow.id, activationId, !workflow.is_active);
+          await runSync.syncPendingRuns(Date.now() + 2_000);
+          await streamHistoryGate(userId, workflow.id, activationId, "drained", token);
+        }
+        if (reportingId) {
+          await FillSyncWorker.flushWorkflow(userId, workflow.id, reportingId);
+          PortfolioManager.retireInstance(userId, reportingId);
+        }
+        const updated = await LiveStrategiesRepository.finishStreamingStop(userId, workflow.id, activationId);
+        if (reportingId) LiveStrategiesRepository.markDirty(reportingId);
+        await removeDrainedStreamHistoryGate(userId, workflow.id, activationId, token).catch(() => undefined);
+        return { workflow: updated, next_run_at: null, message: "Workflow deactivated" };
+      } finally {
+        await streamHistoryGate(userId, workflow.id, activationId, "unlock", token).catch(() => undefined);
+      }
+    }
+    if (!workflow.is_active && workflow.active_workflow_version_id) {
+      throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
+    }
     if (!workflow.is_active) return { workflow, next_run_at: null, message: "Workflow deactivated" };
+    if (trigger.kind === "streaming") throw createError("Streaming activation has no verified history binding", 409);
     const unlinkedId = workflow.active_workflow_version_id ? workflow.active_execution_id as string : undefined;
     const queuedId = trigger.kind === "scheduler" || trigger.kind === "webhook" ? reportingId ?? unlinkedId : undefined;
     const stopToken = randomUUID();
@@ -370,14 +436,6 @@ export class WorkflowLifecycleService {
       if (cancelledJobs > 0) {
         await this.runRepo.cancelActiveRuns(workflow.id);
       }
-      switch (trigger.kind) {
-        case "streaming":
-          await this.streaming.deactivateStreaming(userId, workflow.id);
-          break;
-        case "scheduler":
-        case "webhook":
-          break;
-      }
 
       if (reportingId) {
         const activationId = reportingId;
@@ -387,7 +445,7 @@ export class WorkflowLifecycleService {
         try { await LiveStrategiesRepository.refresh(activationId, true); }
         catch { LiveStrategiesRepository.markDirty(activationId); }
       }
-      if (trigger.kind !== "streaming") await this.streaming.cleanupWorkflowSubscriptions(userId, workflow.id);
+      await this.streaming.cleanupWorkflowSubscriptions(userId, workflow.id);
 
       const updated = reportingId
         ? await this.workflowRepo.releaseBacktestActivation(userId, workflow.id, reportingId)

@@ -433,6 +433,15 @@ export class WorkflowRunRepository {
     return 0;
   }
 
+  async hasQueuedLiveHistory(userId: string, workflowId: string, unfinishedOnly = false): Promise<boolean> {
+    let query = supabase.from("workflow_runs").select("id").eq("workflow_id", workflowId)
+      .eq("initiated_by", userId).not("scope_snapshot->>liveActivationId", "is", null).limit(1);
+    if (unfinishedOnly) query = query.in("status", ["queued", "running", "cancelling"]);
+    const { data, error } = await query;
+    if (error) throw error;
+    return Boolean(data?.length);
+  }
+
   async cancelQueuedLiveRuns(userId: string, workflowId: string, activationId: string): Promise<void> {
     const now = new Date().toISOString();
     const { error } = await supabase.from("workflow_runs").update({

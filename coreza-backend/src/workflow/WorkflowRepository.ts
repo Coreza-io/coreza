@@ -146,17 +146,17 @@ export class WorkflowRepository {
     return data;
   }
 
-  async delete(userId: string, workflowId: string) {
-    const { error } = await supabase
-      .from("workflows")
-      .delete()
-      .eq("id", workflowId)
-      .eq("user_id", userId);
+  async delete(userId: string, workflowId: string, requireInactive = false) {
+    const deletion = supabase.from("workflows").delete().eq("id", workflowId).eq("user_id", userId);
+    const { data, error } = requireInactive
+      ? await deletion.eq("is_active", false).select("id").maybeSingle()
+      : await deletion;
 
     if (error) {
       if (error.code === "40001") throw createError(error.message, 409);
       throw createError("Failed to delete workflow", 500);
     }
+    if (requireInactive && !data) throw createError("Workflow changed before deletion", 409);
   }
 
   async setActivationState(

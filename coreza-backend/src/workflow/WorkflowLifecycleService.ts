@@ -52,6 +52,9 @@ export class WorkflowLifecycleService {
     if (workflow.active_workflow_version_id && !workflow.is_active) {
       throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
     }
+    if (input.isActive && !workflow.is_active && await this.runRepo.hasQueuedLiveHistory(input.userId, workflow.id, true)) {
+      throw createError("Wait for the queued live activation to finish draining before restarting", 409);
+    }
     if (workflow.is_active && workflow.active_execution_id && input.isActive && !workflow.active_workflow_version_id) {
       await LiveStrategiesRepository.getLegacyExecutionSnapshot(input.userId, workflow.id, workflow.active_execution_id);
     }
@@ -420,9 +423,13 @@ export class WorkflowLifecycleService {
       throw createError("Reference history requires verified disposition before workflow deletion", 409);
     }
 
+    let queuedActivation = Boolean(workflow.active_workflow_version_id);
+    let cleanupGraph = workflow.nodes;
     if (workflow.is_active) {
       const { workflow: activation } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, workflow);
       const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
+      queuedActivation ||= trigger.kind === "scheduler" || trigger.kind === "webhook";
+      if (queuedActivation) cleanupGraph = activation.nodes;
       if (workflow.active_execution_id && await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
         throw createError("Activation is still starting; retry deletion after startup settles", 409);
       }
@@ -432,15 +439,20 @@ export class WorkflowLifecycleService {
       }
     }
 
+    const queuedHistory = queuedActivation || await this.runRepo.hasQueuedLiveHistory(userId, workflowId);
+    // Once the queue cutoff has committed, delete through the database guard
+    // before clearing shared Redis keys. A concurrent successor wins the
+    // workflow row and causes the delete to fail without touching its keys.
+    if (queuedHistory) await this.workflowRepo.delete(userId, workflowId, true);
     await this.streaming.fullCleanup(
       userId,
       workflowId,
-      workflow.nodes ?? [],
+      cleanupGraph ?? [],
       Boolean(workflow.is_active),
       { skipSubscriptionCleanup: Boolean(workflow.is_active) },
     );
     await this.scheduler.unschedule(userId, workflowId);
-    await this.workflowRepo.delete(userId, workflowId);
+    if (!queuedHistory) await this.workflowRepo.delete(userId, workflowId);
   }
 }
 

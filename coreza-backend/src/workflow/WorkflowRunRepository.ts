@@ -74,7 +74,9 @@ export class WorkflowRunRepository {
       if (signal?.aborted) return "unconfirmed";
       const timeout = AbortSignal.timeout(5_000);
       try {
-        const { data, error } = await supabase.rpc("publish_protected_live_history", { ...args, p_verify_only: verifyOnly })
+        const rpc = process.env.LIVE_PROTECTED_SQL_GRAPH_REFERENCES === "true"
+          ? "publish_protected_live_history_reference" : "publish_protected_live_history";
+        const { data, error } = await supabase.rpc(rpc, { ...args, p_verify_only: verifyOnly })
           .abortSignal(signal ? AbortSignal.any([signal, timeout]) : timeout);
         if (signal?.aborted) return "unconfirmed";
         if (error) continue;
@@ -130,26 +132,30 @@ export class WorkflowRunRepository {
       requestFingerprint?: string;
     } = { scopeKind: "workflow", scopeSnapshot: {} },
   ) {
-    const { data, error } = await supabase
-      .from("workflow_runs")
-      .insert({
-        workflow_id: workflowId,
-        status: "queued",
-        initiated_by: userId,
-        nodes,
-        edges,
-        node_clusters: nodeClusters,
-        source_workflow_revision: sourceWorkflowRevision,
-        scope_kind: scope.scopeKind,
-        scope_cluster_id: scope.scopeClusterId,
-        scope_snapshot: scope.scopeSnapshot,
-        idempotency_key: scope.idempotencyKey,
-        request_fingerprint: scope.requestFingerprint,
-        node_count: Array.isArray(nodes) ? nodes.length : 0,
-        edge_count: Array.isArray(edges) ? edges.length : 0,
-      } as any)
-      .select()
-      .single();
+    const { data, error } = scope.scopeKind === "workflow" && sourceWorkflowRevision !== undefined
+      ? await (supabase as any).rpc("create_workflow_reference_run", {
+          p_user_id: userId,
+          p_workflow_id: workflowId,
+          p_revision: sourceWorkflowRevision,
+          p_idempotency_key: scope.idempotencyKey ?? null,
+          p_request_fingerprint: scope.requestFingerprint ?? null,
+        })
+      : await supabase.from("workflow_runs").insert({
+          workflow_id: workflowId,
+          status: "queued",
+          initiated_by: userId,
+          nodes,
+          edges,
+          node_clusters: nodeClusters,
+          source_workflow_revision: sourceWorkflowRevision,
+          scope_kind: scope.scopeKind,
+          scope_cluster_id: scope.scopeClusterId,
+          scope_snapshot: scope.scopeSnapshot,
+          idempotency_key: scope.idempotencyKey,
+          request_fingerprint: scope.requestFingerprint,
+          node_count: nodes.length,
+          edge_count: edges.length,
+        }).select("id,status,request_fingerprint,workflow_version_id").single();
 
     if (error?.code === "23505" && scope.idempotencyKey) {
       const existing = await this.findIdempotentRun(
@@ -159,9 +165,8 @@ export class WorkflowRunRepository {
       );
       if (existing) return { ...existing, idempotent_existing: true };
     }
-    if (error) {
-      throw createError("Failed to create workflow run", 500);
-    }
+    if (error?.code === "40001") throw Object.assign(createError("revision_conflict", 409), { code: "revision_conflict" });
+    if (error || !data) throw createError("Failed to create workflow run", 500);
 
     return data;
   }
@@ -174,10 +179,10 @@ export class WorkflowRunRepository {
   }
 
   async getOwnedRun(userId: string, workflowId: string, runId: string) {
-    const { data, error } = await supabase.from("workflow_runs").select("id,status,scope_snapshot")
+    const { data, error } = await supabase.from("workflow_runs").select("id,status,scope_snapshot,workflow_version_id,scope_kind")
       .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId).is("scope_snapshot->>backtestParentRunId", null).single();
     if (error || !data) throw createError("Workflow run not found", 404);
-    return data as { id: string; status: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean; directBacktestLease?: boolean } | null };
+    return data as { id: string; status: string; workflow_version_id: string | null; scope_kind: string; scope_snapshot: { memberNodeIds?: unknown; barHistory?: boolean; backtestStarted?: boolean; directBacktestLease?: boolean; liveActivationId?: string; executionMode?: string } | null };
   }
 
   async requestCancellation(runId: string): Promise<void> {
@@ -246,7 +251,7 @@ export class WorkflowRunRepository {
 
   async getExecutionHistoryScope(
     userId: string, workflowId: string, activeId: string | null,
-    target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string },
+    target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string; knownVersionId?: string },
   ) {
     const db = supabase as any;
     const ownedBacktests = () => db.from("backtests")
@@ -289,7 +294,9 @@ export class WorkflowRunRepository {
       kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
       historyCleared: Boolean(run.history_cleared_at), versionId: run.workflow_version_id ?? null,
       startedAt: run.started_at, completedAt: run.completed_at,
-      graph: run.id === target.knownRunId ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
+      graphOmitted: Boolean(run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId),
+      graph: run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId
+        ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
     });
 
     if (target.backtestId) {
@@ -312,10 +319,13 @@ export class WorkflowRunRepository {
     }
     const newest = (query: any) => read(query.not("started_at", "is", null)
       .order("started_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle());
-    const [backtest, startedParent, live] = await Promise.all([
+    const [backtest, startedParent, live, unlinkedLive] = await Promise.all([
       newest(ownedBacktests()),
       newest(backtestParents().eq("scope_snapshot->>backtestStarted", "true")),
       newest(ownedLive()),
+      newest(db.from("workflow_runs").select("id,started_at")
+        .eq("workflow_id", workflowId).eq("initiated_by", userId).is("execution_id", null)
+        .or("scope_snapshot->>liveActivationId.not.is.null,scope_snapshot->>streamHistoryActivationId.not.is.null")),
     ]);
     const isLater = (candidate: { id: string; started_at: string }, other: { id: string; started_at: string } | null) => {
       if (!other) return true;
@@ -326,6 +336,7 @@ export class WorkflowRunRepository {
     const linkedParent = startedParent && backtest?.workflow_run_id === startedParent.id;
     const parent = startedParent && (linkedParent || isLater(startedParent, backtest)) ? startedParent : null;
     const newestBacktest = parent ?? backtest;
+    if (unlinkedLive && isLater(unlinkedLive, live) && isLater(unlinkedLive, newestBacktest)) return null;
     if (newestBacktest && isLater(newestBacktest, live)) {
       return backtestScope(parent && !linkedParent ? null : backtest, parent);
     }
@@ -337,11 +348,14 @@ export class WorkflowRunRepository {
   ): Promise<{ deleted: number; hasMore: boolean }> {
     const db = supabase as any;
     if (liveExecutionId) {
-      const { data: activation, error } = await db.from("live_strategies").select("status")
+      const { data: activation, error } = await db.from("live_strategies").select("*")
         .eq("id", liveExecutionId).eq("mode", "live").eq("workflow_id", workflowId)
         .eq("user_id", userId).maybeSingle();
       if (error) throw createError("Failed to find Live history", 500);
       if (!activation) throw createError("Live activation not found", 404);
+      if (await LiveStrategiesRepository.hasRetainedStreamGraph(userId, workflowId, liveExecutionId)) {
+        throw createError("Reference history clearing requires verified pending-run disposition", 409);
+      }
       if (!["completed", "failed", "cancelled"].includes(activation.status)) {
         throw createError("Wait for the activation to finish before clearing its history", 409);
       }
@@ -391,6 +405,7 @@ export class WorkflowRunRepository {
     const { data, error } = await (supabase as any).rpc("prune_unlinked_execution_history", {
       p_cutoff: cutoff, p_batch_size: HISTORY_DELETE_BATCH_SIZE, ...(workflowId ? { p_workflow_id: workflowId } : {}),
     });
+    if (error?.code === "40001") throw createError(error.message, 409);
     if (error) throw error;
     return data;
   }
@@ -421,6 +436,29 @@ export class WorkflowRunRepository {
     return 0;
   }
 
+  async hasQueuedLiveHistory(userId: string, workflowId: string, unfinishedOnly = false): Promise<boolean> {
+    let query = supabase.from("workflow_runs").select("id").eq("workflow_id", workflowId)
+      .eq("initiated_by", userId).not("scope_snapshot->>liveActivationId", "is", null).limit(1);
+    if (unfinishedOnly) query = query.in("status", ["queued", "running", "cancelling"]);
+    const { data, error } = await query;
+    if (error) throw error;
+    return Boolean(data?.length);
+  }
+
+  async cancelQueuedLiveRuns(userId: string, workflowId: string, activationId: string): Promise<void> {
+    const now = new Date().toISOString();
+    const { error } = await supabase.from("workflow_runs").update({
+      status: "cancelled", completed_at: now, error_message: "Workflow deactivated by user",
+    }).eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "queued");
+    if (error) throw error;
+    const { error: cancellationError } = await supabase.from("workflow_runs")
+      .update({ status: "cancelling", cancel_requested_at: now, error_message: "Workflow deactivated by user" })
+      .eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "running");
+    if (cancellationError) throw cancellationError;
+  }
+
   async cancelActiveRuns(workflowId: string): Promise<void> {
     // A returned representation reapplies the JSON filter to the UPDATE's returned columns.
     const { error } = await (supabase.from("workflow_runs") as any)
@@ -431,6 +469,7 @@ export class WorkflowRunRepository {
       })
       .eq("workflow_id", workflowId)
       .is("scope_snapshot->>backtestParentRunId", null)
+      .is("scope_snapshot->>liveActivationId", null)
       // Started backtests with history must drain before their terminal transition.
       .or(WITHOUT_STARTED_BAR_HISTORY)
       .in("status", ["running", "queued"]);

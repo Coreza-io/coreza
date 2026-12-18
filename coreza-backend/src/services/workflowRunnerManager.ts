@@ -338,7 +338,8 @@ export class WorkflowRunnerManager {
     edges: WorkflowEdge[],
     requestedId?: string,
   ): Promise<void> {
-    const { executionId, snapshot } = await LiveStrategiesRepository.resolveLegacyRunnerActivation(userId, workflowId, requestedId);
+    const { executionId, nodes: pinnedNodes, edges: pinnedEdges, reference, reporting } =
+      await LiveStrategiesRepository.resolveStreamingActivation(userId, workflowId, requestedId);
     const existing = this.runners.get(workflowId);
     if (existing) {
       if (existing.requiresRecovery) throw new Error("Strategy stop incomplete; finish stopping before restarting");
@@ -355,7 +356,8 @@ export class WorkflowRunnerManager {
       }
     }
 
-    if (snapshot) ({ nodes, edges } = snapshot);
+    nodes = pinnedNodes;
+    edges = pinnedEdges;
 
     const usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);
     if (usesVariables) {
@@ -373,6 +375,8 @@ export class WorkflowRunnerManager {
       nodes,
       edges,
       executionId,
+      reference,
+      reporting,
     );
     this.runners.set(workflowId, runner);
     try { await runner.initialize(); }

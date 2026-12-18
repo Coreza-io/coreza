@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion, fullWorkflowGraphVersion, streamHistoryVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -991,6 +991,8 @@ VITE_INACTIVITY_TIMEOUT=600000
       if (!versions.includes(protectedHistoryVersion)) throw new Error("Protected history migration missing before retirement.");
       await management.verifyProtectedRetirement(ref);
     }
+    if (versions.includes(queuedLiveGraphVersion)) await management.verifyQueuedLiveGraphs(ref);
+    if (versions.includes(streamHistoryVersion)) await management.verifyStreamHistoryLifecycle(ref);
     return { ...state, versions };
   }
 
@@ -1124,7 +1126,11 @@ VITE_INACTIVITY_TIMEOUT=600000
         state.versions.includes(protectedHistoryVersion);
       const requiresRetirement = exact || previous?.manifest?.versions.includes(retirementVersion) ||
         state.versions.includes(retirementVersion);
-      const required = bootstrapVersions.slice(0, requiresRetirement ? 4 : requiresProtectedHistory ? 3 : 2);
+      const recordedGraphMigrations = bootstrapVersions.slice(4).filter(version =>
+        previous?.manifest?.versions.includes(version) || state.versions.includes(version));
+      const required = exact || recordedGraphMigrations.length
+        ? bootstrapVersions
+        : bootstrapVersions.slice(0, requiresRetirement ? 4 : requiresProtectedHistory ? 3 : 2);
       const missing = required.filter(version => !state.versions.includes(version));
       try {
         if (missing.length) throw new Error(`Missing bootstrap migrations: ${missing.join(", ")}.`);
@@ -1138,6 +1144,10 @@ VITE_INACTIVITY_TIMEOUT=600000
 
     if (!empty(initialState)) {
       const current = await this.inspectDatabase();
+      if (!current.versions.includes(queuedLiveGraphVersion) || !current.versions.includes(fullWorkflowGraphVersion) ||
+          !current.versions.includes(streamHistoryVersion)) {
+        throw new Error("Workflow graph history migrations are required by this Coreza version. Review the existing-project upgrade in docs/SETUP.md before rerunning setup.");
+      }
       if (fresh) verifyFresh(current, pendingFresh);
       else {
         if (current.versions.includes(bootstrapVersions[0])) {

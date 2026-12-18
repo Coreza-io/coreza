@@ -8,6 +8,7 @@ export interface ExecutionHistoryScope {
   id: string | null;
   reportId: string | null;
   versionId: string | null;
+  graphOmitted?: boolean;
   status: string;
   historyCleared?: boolean;
   journal?: {
@@ -56,7 +57,10 @@ export function useExecutionHistoryScope(
         const query = new URLSearchParams();
         if (backtestId) query.set("backtestId", backtestId);
         if (liveExecutionId) query.set("liveExecutionId", liveExecutionId);
-        if (previous?.id && previous.graph) query.set("knownRunId", previous.id);
+        if (previous?.id && previous.graph) {
+          query.set("knownRunId", previous.id);
+          if (previous.kind === "live" && previous.versionId) query.set("knownVersionId", previous.versionId);
+        }
         const response = await apiClient.request(
           `/workflows/${encodeURIComponent(workflowId)}/execution-history-scope?${query}`,
           { token, signal: controller.signal },
@@ -66,7 +70,8 @@ export function useExecutionHistoryScope(
         if (!response.ok) throw new Error(data.message || "Could not load execution history");
         if (!active) return;
         const scope = data.scope as ExecutionHistoryScope | null;
-        if (scope && previous && scope.id === previous.id && scope.kind === previous.kind && !scope.graph) {
+        if (scope && previous && scope.id === previous.id && scope.kind === previous.kind && scope.versionId === previous.versionId && !scope.graph &&
+            !scope.historyCleared && (scope.kind === "backtest" || scope.graphOmitted === true)) {
           scope.graph = previous.graph;
         }
         previous = scope;
@@ -101,7 +106,7 @@ export function snapshotExecution(workflowId: string, scope: ExecutionHistorySco
   const runId = scope.id ?? scope.reportId;
   if (!scope.graph || !runId) return null;
   return {
-    ...scope.graph, id: runId, workflow_id: workflowId,
+    ...scope.graph, id: runId, workflow_id: workflowId, workflow_version_id: scope.versionId,
     status: scope.status, started_at: scope.startedAt ?? "", completed_at: scope.completedAt,
     result: null, error_message: null, initiated_by: null, node_count: null, edge_count: null,
     parent_run_id: null, bar_symbol: null, bar_time: null, bar_index: null,

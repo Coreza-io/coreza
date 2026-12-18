@@ -27,6 +27,7 @@ export interface Database {
           schedule_cron: string | null;
           project_id: string | null;
           active_execution_id: string | null;
+          active_workflow_version_id: string | null;
           created_at: string;
           updated_at: string;
         };
@@ -44,6 +45,7 @@ export interface Database {
           schedule_cron?: string | null;
           project_id?: string | null;
           active_execution_id?: string | null;
+          active_workflow_version_id?: string | null;
           created_at?: string;
           updated_at?: string;
         };
@@ -61,6 +63,7 @@ export interface Database {
           schedule_cron?: string | null;
           project_id?: string | null;
           active_execution_id?: string | null;
+          active_workflow_version_id?: string | null;
           created_at?: string;
           updated_at?: string;
         };
@@ -260,6 +263,15 @@ export interface Database {
 
     };
     Functions: {
+      live_graph_references_ready: { Args: Record<PropertyKey, never>; Returns: boolean };
+      claim_reference_live_activation: {
+        Args: { p_user_id: string; p_workflow_id: string; p_execution_id: string; p_expected_revision: number };
+        Returns: undefined;
+      };
+      publish_reference_live_runs: {
+        Args: { p_rows: Record<string, any>[] };
+        Returns: { id: string; status: string }[];
+      };
       protected_live_history_ready: {
         Args: Record<PropertyKey, never>;
         Returns: boolean;
@@ -285,6 +297,7 @@ export interface Database {
         };
         Returns: string;
       };
+      publish_protected_live_history_reference: Database["public"]["Functions"]["publish_protected_live_history"];
       open_direct_backtest: {
         Args: { p_run_id: string; p_workflow_id: string; p_user_id: string; p_owner_token: string; p_revision: number; p_name: string; p_nodes: unknown; p_edges: unknown; p_clusters: unknown; p_bar_history: boolean }
         Returns: { barHistory?: boolean } | null

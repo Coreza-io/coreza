@@ -104,7 +104,9 @@ export function useWorkflowActivation(scopeKey?: string) {
         title: "Success",
         description: newStatus && !actualStatus && result.message === "Backtest completed"
           ? "Backtest completed successfully"
-          : `Workflow ${actualStatus ? "activated" : "deactivated"} successfully`,
+          : actualStatus && typeof result.message === "string" && result.message.endsWith("after reactivation.")
+            ? result.message
+            : `Workflow ${actualStatus ? "activated" : "deactivated"} successfully`,
       });
 
       return actualStatus;

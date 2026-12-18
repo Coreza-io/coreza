@@ -523,6 +523,7 @@ export type Database = {
       workflows: {
         Row: {
           active_execution_id: string | null
+          active_workflow_version_id: string | null
           backtest_execution_history_enabled: boolean | null
           created_at: string | null
           edges: Json
@@ -541,6 +542,7 @@ export type Database = {
         }
         Insert: {
           active_execution_id?: string | null
+          active_workflow_version_id?: string | null
           backtest_execution_history_enabled?: boolean | null
           created_at?: string | null
           edges: Json
@@ -559,6 +561,7 @@ export type Database = {
         }
         Update: {
           active_execution_id?: string | null
+          active_workflow_version_id?: string | null
           backtest_execution_history_enabled?: boolean | null
           created_at?: string | null
           edges?: Json
@@ -576,6 +579,13 @@ export type Database = {
           user_id?: string
         }
         Relationships: [
+          {
+            foreignKeyName: "workflows_active_workflow_version_id_fkey"
+            columns: ["active_workflow_version_id"]
+            isOneToOne: false
+            referencedRelation: "workflow_versions"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "workflows_project_id_fkey"
             columns: ["project_id"]

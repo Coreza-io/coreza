@@ -86,6 +86,8 @@ export interface ExecutionRun {
   workflow_id: string;
   execution_id?: string | null;
   workflow_version_id?: string | null;
+  source_workflow_revision?: number | null;
+  live_activation_id?: string | null;
   status: string;
   started_at: string;
   completed_at: string | null;
@@ -121,8 +123,8 @@ function sameExecution(previous: ExecutionRun, next: ExecutionRun): boolean {
       equal((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1));
   };
   const fields: (keyof ExecutionRun)[] = [
-    "id", "workflow_id", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
-    "result", "initiated_by", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
+    "id", "workflow_id", "execution_id", "workflow_version_id", "status", "started_at", "completed_at", "error_message", "elapsed_ms",
+    "result", "initiated_by", "source_workflow_revision", "live_activation_id", "nodes", "edges", "node_clusters", "node_count", "edge_count", "parent_run_id", "bar_symbol", "bar_time", "bar_index", "execution_mode", "bar_history",
   ];
   return fields.every(field => equal(previous[field], next[field]));
 }
@@ -222,6 +224,8 @@ function applyFiltersToQuery(workflowId: string, filters: ExecutionFilters, runK
 function barMetadata(snapshot: unknown) {
   const fields = isRecord(snapshot) ? snapshot : {};
   return {
+    live_activation_id: typeof fields.liveActivationId === "string" ? fields.liveActivationId :
+      typeof fields.streamHistoryActivationId === "string" ? fields.streamHistoryActivationId : null,
     parent_run_id: typeof fields.backtestParentRunId === "string" ? fields.backtestParentRunId : null,
     bar_symbol: typeof fields.backtestBarSymbol === "string" ? fields.backtestBarSymbol : null,
     bar_time: typeof fields.backtestBarTime === "string" ? fields.backtestBarTime : null,
@@ -285,6 +289,8 @@ export function useExecutionHistory(
   const runKind = runScope?.kind;
   const scopeId = runScope?.id;
   const scopeGraph = runScope?.graph;
+  const versionId = runScope?.versionId;
+  const graphAvailable = Boolean(scopeGraph);
   const journalMode = runKind === "backtest" && Boolean(runScope?.journal);
   const journalPath = journalMode && workflowId && scopeId
     ? `/workflows/${encodeURIComponent(workflowId)}/backtest-history/${encodeURIComponent(scopeId)}`
@@ -309,10 +315,10 @@ export function useExecutionHistory(
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, journalMode, historyCleared]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, graphAvailable, journalMode, historyCleared]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
-  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId]);
+  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, graphAvailable, historyCleared }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, graphAvailable, historyCleared]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
   const selectedArchiveSequence = useRef<number>();
@@ -427,24 +433,57 @@ export function useExecutionHistory(
         }
         if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
         if (!inHistoryScope(next, scope.runKind, scope.scopeId)) throw new Error("Execution is outside the selected run");
-        if (scopeGraph) {
+        const hasInlineGraph = scope.runKind !== "backtest" && !next.parent_run_id &&
+          Array.isArray(next.nodes) && Array.isArray(next.edges);
+        // Stored inline arrays are authoritative. A live row with a version but
+        // without inline arrays must resolve its own activation's immutable graph.
+        if (scope.runKind === "live" && next.workflow_version_id && !hasInlineGraph &&
+            (next.nodes !== null || next.edges !== null || next.initiated_by !== scope.owner ||
+              scope.versionId !== next.workflow_version_id)) {
+          throw new Error("Live history graph reference is invalid or unavailable");
+        }
+        if (next.live_activation_id && (!next.workflow_version_id || next.nodes !== null || next.edges !== null ||
+            next.initiated_by !== scope.owner || (next.execution_id && next.execution_id !== next.live_activation_id))) {
+          throw new Error("Queued live history graph reference is invalid");
+        }
+        if (hasInlineGraph) {
+          // Inline arrays are the historical record. Only recover absent legacy
+          // cluster metadata from the matching activation snapshot.
+          if (scope.runKind === "live" && !next.workflow_version_id && scopeGraph &&
+              (!Array.isArray(next.node_clusters) || next.node_clusters.length === 0) &&
+              JSON.stringify(next.nodes) === JSON.stringify(scopeGraph.nodes) &&
+              JSON.stringify(next.edges) === JSON.stringify(scopeGraph.edges)) {
+            next = { ...next, node_clusters: scopeGraph.node_clusters };
+          }
+        } else if (scopeGraph && (scope.runKind === "backtest" ||
+            (next.workflow_version_id != null && next.workflow_version_id === scope.versionId) ||
+            (scope.runKind === "live" && !next.workflow_version_id &&
+              (!Array.isArray(next.nodes) || (JSON.stringify(next.nodes) === JSON.stringify(scopeGraph.nodes) &&
+                JSON.stringify(next.edges) === JSON.stringify(scopeGraph.edges)))))) {
           next = { ...next, ...scopeGraph };
         } else if (next.parent_run_id || next.workflow_version_id) {
           const { data: parent, error: parentError } = next.parent_run_id
             ? await supabase.from("workflow_runs")
-              .select("nodes,edges,node_clusters,workflow_version_id")
+              .select("nodes,edges,node_clusters,workflow_version_id,source_workflow_revision")
               .eq("workflow_id", scope.workflowId!).eq("id", next.parent_run_id).is(BAR_PARENT, null)
               .maybeSingle()
             : { data: next, error: null };
           if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
           if (parentError) throw parentError;
           const { data: graph, error: graphError } = parent?.workflow_version_id
-            ? await supabase.from("workflow_versions").select("nodes,edges,node_clusters")
+            ? await supabase.from("workflow_versions").select("nodes,edges,node_clusters,source_workflow_revision")
               .eq("workflow_id", scope.workflowId!).eq("id", parent.workflow_version_id).maybeSingle()
             : { data: parent, error: null };
           if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;
           if (graphError || !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
-            throw new Error("The backtest graph snapshot is unavailable");
+            throw new Error("The execution graph snapshot is unavailable");
+          }
+          const fullRunReference = next.workflow_version_id && !next.parent_run_id &&
+            scope.runKind !== "backtest" && next.execution_mode !== "backtest";
+          if (fullRunReference && (next.nodes !== null || next.edges !== null || next.initiated_by !== scope.owner ||
+              graph.source_workflow_revision !== next.source_workflow_revision || graph.nodes.length !== next.node_count ||
+              graph.edges.length !== next.edge_count || !Array.isArray(graph.node_clusters))) {
+            throw new Error("Execution history graph reference does not match the saved version");
           }
           next = { ...next, nodes: graph.nodes, edges: graph.edges, node_clusters: graph.node_clusters };
         }

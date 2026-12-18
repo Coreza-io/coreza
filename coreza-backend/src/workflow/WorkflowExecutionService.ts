@@ -1,3 +1,4 @@
+import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
 import { ClusterWorkflowSnapshot, compileClusterExecutionPlan } from "./clusterExecution";
 import { WorkflowRepository } from "./WorkflowRepository";
@@ -103,9 +104,12 @@ export class WorkflowExecutionService {
       id: string;
       status?: string;
       idempotent_existing?: boolean;
+      request_fingerprint?: string | null;
+      workflow_version_id?: string | null;
     };
     const runId = runRecord.id;
     if (runRecord.idempotent_existing) {
+      if (runRecord.request_fingerprint !== fingerprint) throw requestError("idempotency_key_conflict", 409);
       return {
         run_id: runId,
         status: runRecord.status ?? "queued",
@@ -118,15 +122,18 @@ export class WorkflowExecutionService {
         runId, rootRunId: runId, workflowId, userId, nodes, edges,
         trigger: "manual", executionMode: "manual", initialInput: request.input_data,
         scope: request.scope, sourceRevision: workflow.revision, planHash: plan?.planHash,
+        workflowVersionId: runRecord.workflow_version_id ?? undefined,
         failurePolicy: plan?.failurePolicy ?? "best-effort", entryActivations: plan?.entryActivations,
         referenceContext: plan?.referenceContext, pinnedResults: plan?.pinnedResults,
         boundaryOutputEdges: plan?.boundaryOutputEdges, allowedExecutableNodeIds: plan?.executableNodeIds,
       });
     } catch (error) {
-      await this.runRepo.markRunFailed(
-        runId,
-        error instanceof Error ? error.message : "Failed to enqueue workflow run",
-      );
+      const message = error instanceof Error ? error.message : "Failed to enqueue workflow run";
+      if (runRecord.workflow_version_id) {
+        await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", message);
+      } else {
+        await this.runRepo.markRunFailed(runId, message);
+      }
       throw error;
     }
     return { run_id: runId, status: "queued", message: "Workflow execution queued" };
@@ -136,6 +143,16 @@ export class WorkflowExecutionService {
     const run = await this.runRepo.getOwnedRun(userId, workflowId, runId);
     if (["success", "failed", "cancelled"].includes(run.status)) {
       return { run_id: runId, status: run.status, cancelled: run.status === "cancelled" };
+    }
+    const hasGraphReference = Boolean(run.scope_snapshot?.liveActivationId ||
+      (run.workflow_version_id && run.scope_kind === "workflow" && run.scope_snapshot?.executionMode !== "backtest"));
+    if (hasGraphReference && run.status === "queued") {
+      await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "cancelled", "Run cancelled by user");
+      const current = await this.runRepo.getOwnedRun(userId, workflowId, runId);
+      if (current.status === "cancelled") {
+        await this.executionQueue.cancelWorkflowRun(userId, workflowId, runId);
+        return { run_id: runId, status: current.status, cancelled: true };
+      }
     }
     await this.runRepo.requestCancellation(runId);
     const backtestCancellation = new BacktestLifecycleAdapter().cancelRun(runId);
@@ -156,14 +173,14 @@ export class WorkflowExecutionService {
       return { run_id: runId, status: "cancelled", cancelled: true };
     }
     const cancellation = await this.executionQueue.cancelWorkflowRun(userId, workflowId, runId);
-    if (cancellation.removedQueued && !cancellation.signalledActive) {
+    if (!hasGraphReference && cancellation.removedQueued && !cancellation.signalledActive) {
       await this.runRepo.finalizeQueuedCancellation(runId, scopeMemberNodeIds(run.scope_snapshot));
       return { run_id: runId, status: "cancelled", cancelled: true };
     }
 
     const durable = await this.runRepo.getOwnedRun(userId, workflowId, runId);
     const startedHistory = durable.scope_snapshot?.barHistory && durable.scope_snapshot.backtestStarted;
-    if (!cancellation.found && durable.status === "cancelling" && !startedHistory) {
+    if (!hasGraphReference && !cancellation.found && durable.status === "cancelling" && !startedHistory) {
       await this.runRepo.finalizeQueuedCancellation(runId, scopeMemberNodeIds(run.scope_snapshot));
       return { run_id: runId, status: "cancelled", cancelled: true };
     }

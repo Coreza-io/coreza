@@ -31,6 +31,9 @@ interface StaleRun {
   status: string;
   started_at: string;
   job_id?: string;
+  initiated_by?: string;
+  live_activation_id?: string;
+  workflow_version_id?: string | null;
 }
 
 export class WorkflowRecoveryService {
@@ -108,7 +111,7 @@ export class WorkflowRecoveryService {
 
       const { data: staleRuns, error } = await supabase
         .from("workflow_runs")
-        .select("id, workflow_id, status, started_at")
+        .select("id, workflow_id, status, started_at, initiated_by, workflow_version_id, live_activation_id:scope_snapshot->>liveActivationId")
         .in("status", ["running", "queued"])
         // Backtest activations execute directly, outside the BullMQ job registry.
         .or("scope_snapshot->>executionMode.is.null,scope_snapshot->>executionMode.neq.backtest")
@@ -172,10 +175,26 @@ export class WorkflowRecoveryService {
   ): Promise<void> {
     const { id: runId, workflow_id: workflowId } = run;
 
-    // Check if there's still a BullMQ job for this run
-    const hasActiveJob = await this.checkActiveJob(runId);
+    if (run.live_activation_id || run.workflow_version_id) {
+      // A versioned queued run has one deterministic BullMQ id. A Redis error
+      // propagates to the recovery loop and leaves the SQL run unchanged.
+      const userId = run.initiated_by;
+      if (!userId) throw new Error("Versioned workflow run has no owner");
+      const job = await this.workflowQueue.getJob(`${userId}:${workflowId}:${runId}`);
+      const state = await job?.getState();
+      if (state && state !== "unknown" && state !== "failed" && state !== "completed") return;
+      if (run.status === "queued") {
+        await LiveStrategiesRepository.finishUnstartedRun(
+          userId, workflowId, runId, "failed", "Queued workflow job is no longer available",
+        );
+      } else {
+        logger.warn({ runId, workflowId }, "Interrupted workflow execution requires reconciliation before retry");
+      }
+      return;
+    }
 
-    if (hasActiveJob) {
+    // Check if there's still a BullMQ job for this run
+    if (await this.checkActiveJob(runId)) {
       logger.debug(
         { runId },
         "Run still has active job, skipping recovery"

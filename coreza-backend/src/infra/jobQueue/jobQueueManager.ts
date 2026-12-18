@@ -397,6 +397,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     userId: string,
     cronExpression: string,
     timezone?: string,
+    activationId?: string,
   ): Promise<Job> {
     const schedulerId = `${userId}:${workflowId}`;
     // Remove existing scheduled job
@@ -416,6 +417,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
           userId,
           cronExpression,
           timezone,
+          activationId,
         },
         opts: {
           attempts: WORKFLOW_JOB_ATTEMPTS,
@@ -442,8 +444,6 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
 
   async unscheduleWorkflow(schedulerId: string): Promise<void> {
     console.log(`🗑 Removing scheduler for: ${schedulerId}`);
-    const scheduledJobs = await scheduledQueue.getJobSchedulers();
-
     // Stop all future scheduled executions
     await scheduledQueue.removeJobScheduler(schedulerId);
   }
@@ -518,6 +518,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
             })
             .eq("id", job.data.runId)
             .is("scope_snapshot->>backtestParentRunId", null)
+            .is("scope_snapshot->>liveActivationId", null)
             .in("status", ["running", "queued"]);
         }
       } catch (err) {

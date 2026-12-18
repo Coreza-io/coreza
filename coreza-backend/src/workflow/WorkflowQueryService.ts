@@ -137,10 +137,11 @@ export class WorkflowQueryService {
     return this.runRepo.listByWorkflow(workflowId);
   }
 
-  async getExecutionHistoryScope(userId: string, workflowId: string, target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string }) {
-    const workflow = (await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id,is_active,active_execution_id")) as unknown as {
-      is_active: boolean; active_execution_id: string | null;
+  async getExecutionHistoryScope(userId: string, workflowId: string, target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string; knownVersionId?: string }) {
+    const workflow = (await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id,is_active,active_execution_id,active_workflow_version_id")) as unknown as {
+      is_active: boolean; active_execution_id: string | null; active_workflow_version_id: string | null;
     };
+    if (workflow.is_active && workflow.active_workflow_version_id && !target.backtestId && !target.liveExecutionId) return null;
     return this.runRepo.getExecutionHistoryScope(userId, workflowId,
       workflow.is_active ? workflow.active_execution_id : null, target);
   }

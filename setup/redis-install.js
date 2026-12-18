@@ -166,13 +166,15 @@ function parseLocal(value) {
     return url;
   } catch { return null; }
 }
-function endpointPlan(a, b) {
+function endpointPlan(a, b, hasSavedConnection = () => false) {
   const all = [a, b];
   const values = all.flatMap(env => ["queue", "cache"].map(role => env["REDIS_" + role.toUpperCase() + "_URL"] || env.REDIS_URL || defaultUrl));
   const markets = all.map(env => env.REDIS_MARKET_STREAM_URL).filter(Boolean);
   const local = [...values, ...markets].map(parseLocal);
-  if (all.some(env => env.REDIS_SENTINEL_HOSTS || env.REDIS_TLS === "true" || env.REDIS_SENTINEL_MASTER_MARKET_STREAM) ||
-      local.some(url => !url) || new Set(local.map(url => url.href)).size !== 1) {
+  const customTransport = all.some(env => env.REDIS_SENTINEL_HOSTS || env.REDIS_TLS === "true" || env.REDIS_SENTINEL_MASTER_MARKET_STREAM);
+  const sameManagedAddress = !customTransport && local.every(url => url && url.port === local[0]?.port &&
+    (!url.username || url.username === "default")) && hasSavedConnection(Number(local[0].port));
+  if (!sameManagedAddress && (customTransport || local.some(url => !url) || new Set(local.map(url => url.href)).size !== 1)) {
     // Never silently replace a custom topology, authentication, TLS or database.
     const market = markets[0] || (new Set(values).size === 1 ? values[0] : undefined);
     if (all.some(env => env.REDIS_SENTINEL_HOSTS)) {
@@ -235,10 +237,9 @@ async function provision(root, port, { signal, progress = console.log, onCreated
     }
     signal?.throwIfAborted();
     const finalBinary = installed.bundleDigest ? path.join(dir, path.relative(stage, installed.binary)) : installed.binary;
-    progress("Preparing private Redis authentication and persistent storage…");
-    const password = randomBytes(32).toString("hex");
-    const rules = "user default on #" + sha(password) + " ~* &* +@all\n";
-    const url = "redis://default:" + password + "@127.0.0.1:" + port + "/0";
+    progress("Preparing private Redis configuration and persistent storage…");
+    const rules = "user default on nopass ~* &* +@all\n";
+    const url = "redis://127.0.0.1:" + port + "/0";
     const profile = { kind: "native", project: fs.realpathSync(root), port, version: installed.version,
       executable: finalBinary, sha256: sha(fs.readFileSync(installed.binary)), aclSha256: sha(rules),
       ...(installed.bundleDigest ? { bundleDigest: installed.bundleDigest } : {}) };
@@ -266,7 +267,8 @@ async function prepareRedis(root, backend, stream, options = {}, {
   auditEndpoint = audit, portIsFree = freePort, directoryForPort = profileDirectory,
 } = {}) {
   const method = options.method || "native";
-  const plan = endpointPlan(backend, stream);
+  const plan = endpointPlan(backend, stream, port =>
+    method !== "manual" && fs.existsSync(path.join(directoryForPort(port), "connection.url")));
   if (method === "manual") {
     return plan.external ? plan.updates : updatesFor(plan.local.href);
   }
@@ -287,11 +289,8 @@ async function prepareRedis(root, backend, stream, options = {}, {
       const connectionFile = path.join(dir, "connection.url");
       const saved = fs.existsSync(connectionFile) ? parseLocal(privateText(connectionFile)) : local;
       // Do not let a malformed connection record bypass the managed verifier.
-      if (!saved || Number(saved.port) !== port || port < 1024 || !saved.password ||
+      if (!saved || Number(saved.port) !== port || port < 1024 ||
           (saved.username && saved.username !== "default")) throw new Error("Invalid private Redis connection record.");
-      if ((local.username || local.password) && local.href !== saved.href) {
-        throw new Error("Configured Redis credentials differ from the saved profile. Reconcile the connection settings before retrying.");
-      }
       if (!await portIsFree(port)) {
         const report = await auditEndpoint(root, saved.href);
         if (!report?.candidate) throw new Error("Existing managed Redis failed readiness; reconcile before retrying.");

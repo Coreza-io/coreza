@@ -1,5 +1,23 @@
 # L4 implementation — activation-time graph capture
 
+## Expanded graph history scope
+
+Graph history applies to workflows with or without a trigger and with or without
+portfolio reporting. An active workflow pins its version for the lifetime of the
+activation. Each admitted streaming event, scheduler occurrence, or backend
+webhook invocation keeps an independent run record. A full manual workflow run
+pins the exact saved revision it executes, even when the workflow has no trigger.
+Manual recovery uses that same version for an opted-in retry. Existing inline
+snapshots are still readable. Scoped runs retain the exact graph subset that
+executed through their existing snapshot. Backtests retain their existing version
+and journal contract.
+
+This expands revision 5 to full manual executions. Non-reporting streaming
+still needs a durable activation-to-version binding that outlives its buffered
+Redis writes. Reporting streaming still needs admission fencing during startup
+and verified producer exclusion and buffered history disposition before clear
+or delete. These gaps remain release blockers.
+
 ## Revision 5 implementation update
 
 Activated scheduler and backend webhook admissions use the exact activation

@@ -104,9 +104,11 @@ export class WorkflowExecutionService {
       id: string;
       status?: string;
       idempotent_existing?: boolean;
+      request_fingerprint?: string | null;
     };
     const runId = runRecord.id;
     if (runRecord.idempotent_existing) {
+      if (runRecord.request_fingerprint !== fingerprint) throw requestError("idempotency_key_conflict", 409);
       return {
         run_id: runId,
         status: runRecord.status ?? "queued",

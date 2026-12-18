@@ -477,9 +477,12 @@ export function useExecutionHistory(
           if (graphError || !graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
             throw new Error("The execution graph snapshot is unavailable");
           }
-          if (next.live_activation_id && (graph.source_workflow_revision !== next.source_workflow_revision ||
-              graph.nodes.length !== next.node_count || graph.edges.length !== next.edge_count || !Array.isArray(graph.node_clusters))) {
-            throw new Error("Queued live history graph reference does not match the saved version");
+          const fullRunReference = next.workflow_version_id && !next.parent_run_id &&
+            scope.runKind !== "backtest" && next.execution_mode !== "backtest";
+          if (fullRunReference && (next.nodes !== null || next.edges !== null || next.initiated_by !== scope.owner ||
+              graph.source_workflow_revision !== next.source_workflow_revision || graph.nodes.length !== next.node_count ||
+              graph.edges.length !== next.edge_count || !Array.isArray(graph.node_clusters))) {
+            throw new Error("Execution history graph reference does not match the saved version");
           }
           next = { ...next, nodes: graph.nodes, edges: graph.edges, node_clusters: graph.node_clusters };
         }

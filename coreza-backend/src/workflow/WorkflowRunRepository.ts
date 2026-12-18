@@ -132,15 +132,34 @@ export class WorkflowRunRepository {
       requestFingerprint?: string;
     } = { scopeKind: "workflow", scopeSnapshot: {} },
   ) {
+    let versionId: string | null = null;
+    if (scope.scopeKind === "workflow" && sourceWorkflowRevision !== undefined) {
+      // Full runs execute the saved graph they were admitted with. Scoped
+      // runs keep their own snapshot because their graph is a subset.
+      const { data, error } = await (supabase as any).rpc("capture_workflow_version", {
+        p_user_id: userId,
+        p_workflow_id: workflowId,
+        p_revision: sourceWorkflowRevision,
+        p_name: null,
+        p_nodes: nodes,
+        p_edges: edges,
+        p_clusters: nodeClusters,
+      });
+      if (error || typeof data !== "string") {
+        throw createError("Failed to pin the workflow run graph", error?.code === "40001" ? 409 : 500);
+      }
+      versionId = data;
+    }
     const { data, error } = await supabase
       .from("workflow_runs")
       .insert({
         workflow_id: workflowId,
         status: "queued",
         initiated_by: userId,
-        nodes,
-        edges,
-        node_clusters: nodeClusters,
+        workflow_version_id: versionId,
+        nodes: versionId ? null : nodes,
+        edges: versionId ? null : edges,
+        node_clusters: versionId ? [] : nodeClusters,
         source_workflow_revision: sourceWorkflowRevision,
         scope_kind: scope.scopeKind,
         scope_cluster_id: scope.scopeClusterId,
@@ -150,7 +169,7 @@ export class WorkflowRunRepository {
         node_count: Array.isArray(nodes) ? nodes.length : 0,
         edge_count: Array.isArray(edges) ? edges.length : 0,
       } as any)
-      .select()
+      .select("id,status,request_fingerprint")
       .single();
 
     if (error?.code === "23505" && scope.idempotencyKey) {

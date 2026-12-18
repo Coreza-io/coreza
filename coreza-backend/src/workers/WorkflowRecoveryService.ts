@@ -33,6 +33,8 @@ interface StaleRun {
   job_id?: string;
   initiated_by?: string;
   live_activation_id?: string;
+  workflow_version_id?: string | null;
+  source_workflow_revision?: number | null;
 }
 
 export class WorkflowRecoveryService {
@@ -110,7 +112,7 @@ export class WorkflowRecoveryService {
 
       const { data: staleRuns, error } = await supabase
         .from("workflow_runs")
-        .select("id, workflow_id, status, started_at, initiated_by, live_activation_id:scope_snapshot->>liveActivationId")
+        .select("id, workflow_id, status, started_at, initiated_by, workflow_version_id, source_workflow_revision, live_activation_id:scope_snapshot->>liveActivationId")
         .in("status", ["running", "queued"])
         // Backtest activations execute directly, outside the BullMQ job registry.
         .or("scope_snapshot->>executionMode.is.null,scope_snapshot->>executionMode.neq.backtest")
@@ -174,30 +176,25 @@ export class WorkflowRecoveryService {
   ): Promise<void> {
     const { id: runId, workflow_id: workflowId } = run;
 
-    if (run.live_activation_id) {
-      // A queued live run has one deterministic BullMQ id. A Redis error
-      // propagates to the recovery loop and leaves the SQL run unchanged.
+    if (run.live_activation_id || run.workflow_version_id) {
       const userId = run.initiated_by;
-      if (!userId) throw new Error("Queued live run has no owner");
+      if (!userId) throw new Error("Versioned workflow run has no owner");
+      // Only an authoritative lookup can establish that the queued job is gone.
       const job = await this.workflowQueue.getJob(`${userId}:${workflowId}:${runId}`);
       const state = await job?.getState();
       if (state && state !== "unknown" && state !== "failed" && state !== "completed") return;
-      if (run.status === "queued") {
-        await LiveStrategiesRepository.finishUnstartedRun(
-          userId, workflowId, runId, "failed", "Queued live job is no longer available",
-        );
-      } else {
-        logger.warn({ runId, workflowId }, "Interrupted live execution requires reconciliation before history can be cleared");
+      if (run.live_activation_id) {
+        if (run.status === "queued") {
+          await LiveStrategiesRepository.finishUnstartedRun(
+            userId, workflowId, runId, "failed", "Queued live job is no longer available",
+          );
+        } else {
+          logger.warn({ runId, workflowId }, "Interrupted live execution requires reconciliation before history can be cleared");
+        }
+        return;
       }
-      return;
-    }
-
-    // Check if there's still a BullMQ job for this run
-    if (await this.checkActiveJob(runId)) {
-      logger.debug(
-        { runId },
-        "Run still has active job, skipping recovery"
-      );
+    } else if (await this.checkActiveJob(runId)) {
+      logger.debug({ runId }, "Run still has active job, skipping recovery");
       stats.alreadyCompleted++;
       workflowRecoveryCounter.inc({ action: "already_active" });
       return;
@@ -217,7 +214,7 @@ export class WorkflowRecoveryService {
       );
     } else {
       // Mark as interrupted
-      await this.markInterrupted(runId);
+      await this.markInterrupted(run);
       stats.markedInterrupted++;
       workflowRecoveryCounter.inc({ action: "marked_interrupted" });
       logger.info({ runId, workflowId }, "Stale run marked as interrupted");
@@ -265,17 +262,16 @@ export class WorkflowRecoveryService {
   /**
    * Mark a run as interrupted in the database.
    */
-  private async markInterrupted(runId: string): Promise<void> {
+  private async markInterrupted(run: StaleRun): Promise<void> {
+    const { id: runId } = run;
     const now = new Date().toISOString();
 
-    const { error } = await supabase
-      .from("workflow_runs")
-      .update({
-        status: "interrupted",
-        error_message: "Workflow interrupted due to server restart",
-        completed_at: now,
-      })
-      .eq("id", runId);
+    const update = supabase.from("workflow_runs").update({
+      status: run.workflow_version_id ? "failed" : "interrupted",
+      error_message: "Workflow interrupted due to server restart",
+      completed_at: now,
+    }).eq("id", runId);
+    const { error } = await (run.workflow_version_id ? update.eq("status", run.status) : update);
 
     if (error) {
       throw new Error(`Failed to mark run as interrupted: ${error.message}`);
@@ -302,15 +298,33 @@ export class WorkflowRecoveryService {
       await LiveStrategiesRepository.getLegacyExecutionSnapshot(workflow.user_id, workflowId, workflow.active_execution_id);
     }
 
-    // Mark current run as interrupted before creating new one
-    await supabase
-      .from("workflow_runs")
-      .update({
-        status: "interrupted",
-        error_message: "Re-queued after server restart",
-        completed_at: new Date().toISOString(),
-      })
-      .eq("id", runId);
+    let { nodes, edges } = workflow;
+    if (run.workflow_version_id) {
+      if (run.initiated_by !== workflow.user_id || run.source_workflow_revision == null) {
+        throw new Error("Cannot retry workflow run with an invalid graph binding");
+      }
+      const { data: graph, error: graphError } = await (supabase as any).from("workflow_versions")
+        .select("nodes,edges")
+        .eq("id", run.workflow_version_id).eq("workflow_id", workflowId)
+        .eq("source_workflow_revision", run.source_workflow_revision).maybeSingle();
+      if (graphError || !Array.isArray(graph?.nodes) || !Array.isArray(graph?.edges)) {
+        throw new Error("Cannot retry workflow run without its original saved graph");
+      }
+      ({ nodes, edges } = graph);
+    }
+
+    const retirement = supabase.from("workflow_runs").update({
+      status: run.workflow_version_id ? "failed" : "interrupted",
+      error_message: "Re-queued after server restart",
+      completed_at: new Date().toISOString(),
+    }).eq("id", runId);
+    if (run.workflow_version_id) {
+      const { data: retired, error: retirementError } = await retirement.eq("status", run.status).select("id").maybeSingle();
+      if (retirementError) throw retirementError;
+      if (!retired) return;
+    } else {
+      await retirement;
+    }
 
     // Create new workflow run
     const { data: newRun, error: insertError } = await supabase
@@ -319,10 +333,14 @@ export class WorkflowRecoveryService {
         workflow_id: workflowId,
         status: "queued",
         initiated_by: workflow.user_id,
-        nodes: workflow.nodes,
-        edges: workflow.edges,
-        node_count: Array.isArray(workflow.nodes) ? workflow.nodes.length : 0,
-        edge_count: Array.isArray(workflow.edges) ? workflow.edges.length : 0,
+        ...(run.workflow_version_id ? {
+          workflow_version_id: run.workflow_version_id,
+          source_workflow_revision: run.source_workflow_revision,
+        } : {}),
+        nodes: run.workflow_version_id ? null : nodes,
+        edges: run.workflow_version_id ? null : edges,
+        node_count: Array.isArray(nodes) ? nodes.length : 0,
+        edge_count: Array.isArray(edges) ? edges.length : 0,
       })
       .select("id")
       .single();
@@ -338,12 +356,13 @@ export class WorkflowRecoveryService {
         runId: newRun.id,
         workflowId,
         userId: workflow.user_id,
-        nodes: workflow.nodes,
-        edges: workflow.edges,
+        nodes,
+        edges,
         trigger: "recovery_retry",
         executionMode: "manual",
       },
       {
+        ...(run.workflow_version_id ? { jobId: `${workflow.user_id}:${workflowId}:${newRun.id}` } : {}),
         removeOnComplete: 50,
         removeOnFail: 100,
       }

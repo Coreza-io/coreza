@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion, streamHistoryVersion } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -87,11 +87,11 @@ class CorezaSetup {
       validateRuntimeEnvs(this.projectRoot, file => values.get(file));
       this.ui?.signal.throwIfAborted();
       this.ui?.progress(4, "Verifying the database login and checking migrations…");
-      await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
+      const versions = await this.runSupabaseCli(initialState, environment.requiresArchiveContract);
       await this.acknowledgeOAuth();
       this.ui?.signal.throwIfAborted();
       this.ui?.progress(4, "Checking schema and publishing local configuration…");
-      await verifier.verifyContractAccess();
+      await verifier.verifyContractAccess(versions);
       await this.verifyProjectEncryption(this.config.projectId, undefined, false);
       delete this.config.supabaseAccessToken;
       this.ui?.signal.throwIfAborted();
@@ -988,12 +988,9 @@ VITE_INACTIVITY_TIMEOUT=600000
       throw new Error(`Supabase project ${ref} already has Auth users, Storage buckets or custom schemas. Choose an unused project or an existing Coreza installation.`);
     }
     const versions = state.history_present ? await management.migrationVersions(ref) : [];
-    if (versions.includes(retirementVersion)) {
-      if (!versions.includes(protectedHistoryVersion)) throw new Error("Protected history migration missing before retirement.");
-      await management.verifyProtectedRetirement(ref);
+    if (versions.includes(retirementVersion) && !versions.includes(protectedHistoryVersion)) {
+      throw new Error("Protected history migration missing before retirement.");
     }
-    if (versions.includes(queuedLiveGraphVersion)) await management.verifyQueuedLiveGraphs(ref);
-    if (versions.includes(streamHistoryVersion)) await management.verifyStreamHistoryLifecycle(ref);
     return { ...state, versions };
   }
 
@@ -1208,7 +1205,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       else this.verifyDatabaseContract(current, requiresArchiveContract || current.versions.includes(bootstrapVersions[1]));
       this.retainSupabaseCredentials();
       console.log("Existing project: database schema verified.");
-      return;
+      return current.versions;
     }
 
     if (this.ui && this.usesExistingProject() &&
@@ -1236,7 +1233,9 @@ VITE_INACTIVITY_TIMEOUT=600000
       throw error;
     }
     this.status.migrated = true;
-    verifyFresh(await this.inspectDatabase(), true);
+    const current = await this.inspectDatabase();
+    verifyFresh(current, true);
+    return current.versions;
   }
 
   async validateSetup() {

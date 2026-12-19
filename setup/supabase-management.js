@@ -360,16 +360,6 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       }
       return rows[0].existing_data;
     },
-    async verifyWorkflowHistoryUpgradeIdle(ref) {
-      const rows = await queryDatabase(ref, `
-        SELECT EXISTS (SELECT 1 FROM public.workflows WHERE is_active)
-          OR EXISTS (SELECT 1 FROM public.workflow_runs WHERE status IN ('pending','queued','running','cancelling')) AS busy
-      `);
-      if (!Array.isArray(rows) || rows.length !== 1 || typeof rows[0]?.busy !== "boolean") throw invalidPreflightResponse();
-      if (rows[0].busy) {
-        throw new Error("Stop active workflows and drain queued runs and buffered history before rerunning setup.");
-      }
-    },
     async migrationVersions(ref) {
       const rows = await queryDatabase(ref, "SELECT version FROM supabase_migrations.schema_migrations ORDER BY version");
       if (!Array.isArray(rows) || rows.some(row => !row || Object.keys(row).length !== 1 ||

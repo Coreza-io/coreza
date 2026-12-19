@@ -389,8 +389,7 @@ For an empty project, setup records its migration intent and stages
 `20261217080400_stream_history_lifecycle.sql` in that order in a temporary workspace.
 It rechecks that the project is empty immediately before pushing, then verifies
 the migration ledger and the base, archive, protected history, retirement, and
-workflow graph contracts. Setup previews and applies pending workflow graph history
-migrations for supported existing projects.
+workflow graph contracts.
 
 `node_executions` is no longer created or required by setup; existing copies are
 left in place. Per-node SQL history endpoints retain their empty response shape.
@@ -449,14 +448,7 @@ row. Setup stops on mixed keys, malformed or unsupported records, incomplete
 visibility, or an inventory exceeding 256 encrypted records or 32 KiB of encoded
 ciphertext per record.
 
-Setup automatically applies the missing supported workflow graph history migrations
-after previewing the upgrade and checking for active workflows and unfinished runs.
-Stop old writers and drain buffered history before running setup. It applies the
-known forward history migrations using the existing ledger, then rechecks the
-schema before continuing.
-
-For other missing prerequisites or an unrecognized migration ledger, use the
-explicit existing-project upgrade procedure:
+Apply any required existing-project upgrades separately before rerunning setup:
 
 1. Inspect the actual schema and remote migration ledger for the selected project.
    Distinguish projects bootstrapped by the installer from projects with the

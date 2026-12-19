@@ -1183,7 +1183,8 @@ VITE_INACTIVITY_TIMEOUT=600000
         }
         this.verifyDatabaseContract(current, current.versions.includes(bootstrapVersions[1]), undefined, false);
         const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
-        await management.verifyMigrationUpgradeIdle(linkedRef);
+        const hasActivationPins = current.versions.includes(queuedLiveGraphVersion);
+        await management.verifyMigrationUpgradeIdle(linkedRef, hasActivationPins);
 
         const files = manifest.files.filter(([name]) => missing.includes(name.split("_", 1)[0]));
         const stageUpgrade = stage(files, current.versions);
@@ -1195,7 +1196,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         if (beforePush.versions.join(",") !== current.versions.join(",")) {
           throw new Error("The migration ledger changed during setup. Rerun setup to recalculate pending migrations.");
         }
-        await management.verifyMigrationUpgradeIdle(linkedRef);
+        await management.verifyMigrationUpgradeIdle(linkedRef, hasActivationPins);
         await this.runOrThrow("Apply pending Coreza migrations", "push", [...push, "--yes"],
           "Could not apply the upgrade. Review which migrations applied before retrying setup.", stageUpgrade);
         current = await this.inspectDatabase();

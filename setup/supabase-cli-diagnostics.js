@@ -1,5 +1,7 @@
-// Never expose untrusted CLI text: it can contain database URLs, passwords, API keys,
-// bearer tokens, SQL or npm configuration. Only return static diagnostic categories.
+const { versions: installerVersions } = require("./bootstrap-manifest");
+
+// Never expose raw CLI text. Only return static diagnostics, known installer
+// versions, and fixed-format PostgreSQL error codes.
 const LIMIT = 16 * 1024;
 const RULES = [
   ["cli-cache", /npx.*(?:cancel(?:l)?ed|missing packages)|npm (?:error|err!).*(?:cancel(?:l)?ed|enoent)|missing packages and no yes option|no matching supabase cli binary package|could not determine executable to run|npm (?:error|err!) code (?:enotcached|e404)/i,
@@ -42,8 +44,18 @@ function createCliDiagnostics() {
       stdout.fill(0);
       stderr.fill(0);
       stdout = stderr = Buffer.alloc(0);
+      const version = Array.from(output.matchAll(/^Applying migration (\d{14})_[a-z0-9_]+\.sql\.\.\.[ \t\r]*$/gm)).at(-1)?.[1];
+      const migration = installerVersions.includes(version) ? version : undefined;
+      const sqlstate = /^[ \t]*(?:Error: )?(?:ERROR|FATAL|PANIC):[^\r\n]*\(SQLSTATE ([0-9A-Z]{5})\)[ \t\r]*$/m.exec(output)?.[1];
+      if (migration && sqlstate) {
+        return { category: "migration-sql", message: `PostgreSQL rejected migration ${migration} (SQLSTATE ${sqlstate}). Review the project's schema and migration ledger before retrying setup.` };
+      }
       for (const [category, pattern, message] of RULES) {
         if (pattern.test(output)) return { category, message };
+      }
+      if (migration || sqlstate) {
+        const detail = [migration && `migration ${migration}`, sqlstate && `SQLSTATE ${sqlstate}`].filter(Boolean).join(", ");
+        return { category: "database-operation", message: `The database command failed (${detail}). Review the project's schema and migration ledger before retrying setup.` };
       }
       return { category: "unknown", message: "CLI returned an unclassified error. Raw output is withheld because it may contain credentials. Check the selected project and CLI installation; report this diagnostic category to Coreza." };
     },

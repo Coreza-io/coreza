@@ -12,6 +12,8 @@ const RULES = [
     "Supabase authorization was rejected. Verify account permissions and reauthenticate if needed; do not reset the database password."],
   ["project-state", /project is paused|project not found|project.*not active|anon key not found/i,
     "Supabase reported an unavailable project or missing project API keys. Verify project readiness and keys in the dashboard."],
+  ["migration-history", /remote migration versions not found in local migrations directory|an applied migration disappeared from the project ledger/i,
+    "The project migration ledger changed during setup. Review the applied migration versions and rerun setup."],
   ["network", /econnrefused|econnreset|etimedout|enotfound|eai_again|certificate (?:has expired|verify failed)|unable to verify.*certificate|self.signed certificate|failed to fetch|network error|network request failed|connection refused|connection timed out|could not resolve host|tls handshake|socket hang up|ipv6 is not supported on your current network/i,
     "A network, DNS or TLS error was reported. Check connectivity, firewall, proxy and trusted certificates; do not disable TLS verification."],
   ["local-files", /permission denied|access is denied|eacces|eperm|enospc|cannot create|failed to write|failed to read|read.only file system|file is being used by another process/i,

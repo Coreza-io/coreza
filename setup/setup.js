@@ -1012,20 +1012,22 @@ VITE_INACTIVITY_TIMEOUT=600000
     });
   }
 
-  verifyDatabaseContract(state, requiresArchiveContract, requiresProtectedHistory = state.versions?.includes(protectedHistoryVersion)) {
+  verifyDatabaseContract(state, requiresArchiveContract, requiresProtectedHistory = state.versions?.includes(protectedHistoryVersion), publish = true) {
     if (state.missing.length) {
       throw new Error(`Database schema is not current: ${state.missing.join(", ")}. Follow docs/SETUP.md for an existing-project upgrade. Migration history was not repaired or rewritten.`);
     }
     if (requiresArchiveContract && state.archive_missing.length) {
       throw new Error(`Database history archive contract is missing: ${state.archive_missing.join(", ")}. See docs/SETUP.md for the explicit archive upgrade.`);
     }
-    if (state.protected_history_missing.length) {
+    if (state.protected_history_missing.length && (requiresProtectedHistory || publish)) {
       const message = `Protected live history schema is incomplete: ${state.protected_history_missing.join(", ")}. See docs/SETUP.md for migration ${protectedHistoryVersion}_protected_live_history.sql.`;
       if (requiresProtectedHistory) throw new Error(message);
       console.warn(message);
     }
-    this.status.schemaVerified = true;
-    console.log("✅ Current database contract verified");
+    if (publish) {
+      this.status.schemaVerified = true;
+      console.log("✅ Current database contract verified");
+    }
   }
 
   async verifySupabaseConnection() {
@@ -1087,7 +1089,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     const empty = state => state.public_objects === 0 && !state.history_present;
     const fresh = previous?.lineage === "fresh-bootstrap" || initialState.versions.includes(bootstrapVersions[0]) ||
       (!previous && empty(initialState));
-    const manifest = fresh ? bootstrapManifest(this.projectRoot) : undefined;
+    const manifest = bootstrapManifest(this.projectRoot);
     this.lineage = fresh ? { lineage: "fresh-bootstrap", manifest: previous?.manifest ?? manifest.identity }
       : { lineage: "existing-project" };
 
@@ -1122,7 +1124,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     fs.writeFileSync(path.join(this.projectRoot, "supabase", "config.toml"), config);
     const linkedRef = await this.verifySupabaseConnection();
 
-    const stage = workDir => {
+    const stage = files => workDir => {
       const stagedSupabase = path.join(workDir, "supabase");
       const migrationsDir = path.join(stagedSupabase, "migrations");
       const stagedLink = path.join(stagedSupabase, ".temp");
@@ -1134,7 +1136,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       // Keep the connection route available in the isolated workspace, including on IPv4-only networks.
       if (poolerUrl) fs.writeFileSync(path.join(stagedLink, "pooler-url"), poolerUrl, { mode: 0o600 });
       fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
-      for (const [name, sql] of manifest.files) fs.writeFileSync(path.join(migrationsDir, name), sql);
+      for (const [name, sql] of files) fs.writeFileSync(path.join(migrationsDir, name), sql);
     };
 
     const verifyFresh = (state, exact) => {
@@ -1159,16 +1161,47 @@ VITE_INACTIVITY_TIMEOUT=600000
     };
 
     if (!empty(initialState)) {
-      const current = await this.inspectDatabase();
-      if (fresh) verifyFresh(current, pendingFresh);
-      else {
-        if (current.versions.includes(bootstrapVersions[0])) {
-          throw new Error("The migration lineage changed during setup. Rerun setup to verify the bootstrap ledger.");
-        }
-        this.verifyDatabaseContract(current, requiresArchiveContract);
+      let current = await this.inspectDatabase();
+      if (fresh !== current.versions.includes(bootstrapVersions[0])) {
+        throw new Error("The migration lineage changed during setup. Review the bootstrap ledger in docs/SETUP.md.");
       }
+      const missing = bootstrapVersions.slice(1).filter(version => !current.versions.includes(version));
+      if (missing.length) {
+        if (!current.versions.length || (pendingFresh && current.versions.some(version => !bootstrapVersions.includes(version)))) {
+          throw new Error("Review the existing migration ledger and recovery instructions in docs/SETUP.md before upgrading.");
+        }
+        this.verifyDatabaseContract(current, current.versions.includes(bootstrapVersions[1]), undefined, false);
+        const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
+        await management.verifyMigrationUpgradeIdle(linkedRef);
+
+        const files = manifest.files.filter(([name]) => missing.includes(name.split("_", 1)[0]));
+        // Satisfy CLI history matching by version only. If the live ledger loses an
+        // applied version, the staged file fails on execution instead of replaying it.
+        for (const version of current.versions) {
+          files.push([`${version}_already_applied.sql`,
+            "DO $$ BEGIN RAISE EXCEPTION 'An applied migration disappeared from the project ledger'; END $$;"]);
+        }
+        const stageUpgrade = stage(files);
+        const push = ["db", "push", `--remote=${linkedRef}`, "--include-all", "--yes", "--skip-vault"];
+        console.log(`Applying pending Coreza migrations to ${linkedRef}: ${missing.join(", ")}`);
+        await this.runOrThrow("Preview pending Coreza migrations", "push", [...push, "--dry-run"],
+          "Could not preview the upgrade. Review the migration ledger in docs/SETUP.md.", stageUpgrade);
+        const beforePush = await this.inspectDatabase();
+        if (beforePush.versions.join(",") !== current.versions.join(",")) {
+          throw new Error("The migration ledger changed during setup. Rerun setup to recalculate pending migrations.");
+        }
+        await management.verifyMigrationUpgradeIdle(linkedRef);
+        await this.runOrThrow("Apply pending Coreza migrations", "push", push,
+          "Could not apply the upgrade. Review which migrations applied before retrying setup.", stageUpgrade);
+        current = await this.inspectDatabase();
+        const remaining = missing.filter(version => !current.versions.includes(version));
+        if (remaining.length) throw new Error(`Coreza migrations still pending: ${remaining.join(", ")}.`);
+        this.status.migrated = true;
+      }
+      if (fresh) verifyFresh(current, pendingFresh);
+      else this.verifyDatabaseContract(current, requiresArchiveContract || current.versions.includes(bootstrapVersions[1]));
       this.retainSupabaseCredentials();
-      console.log("Existing project: database schema verified. See docs/SETUP.md for upgrades.");
+      console.log("Existing project: database schema verified.");
       return;
     }
 
@@ -1190,7 +1223,7 @@ VITE_INACTIVITY_TIMEOUT=600000
         "Apply current fresh-install schema",
         "push", ["db", "push", `--remote=${linkedRef}`, "--yes", "--skip-vault"],
         "Fresh schema application failed. Inspect the database and docs/SETUP.md; verify what applied before retrying.",
-        stage,
+        stage(manifest.files),
       );
     } catch (error) {
       error.migrationInterrupted = true;

@@ -407,15 +407,18 @@ seed-file loading are disabled. Credential encryption stays in the backend using
 
 ## Existing project or repeat installation
 
-Setup checks the existing database against the same current contract and makes
-no schema or migration-history changes. Compatible projects can proceed to
-service startup. Missing tables, columns, functions, constraints, enabled triggers,
-RLS, grants, the partial schedule-key index or Realtime membership stop setup with a list of missing requirements.
-This catalog check does not exercise application behavior or prove owner isolation.
-Existing projects can still start legacy workflows when they lack the protected
-live-history schema. Setup reports the missing capability separately. A project
-whose migration ledger includes the protected history migration must satisfy its
-contract. Protected execution requires separate qualification.
+Setup verifies the existing Coreza schema, previews pending migrations in the
+installer manifest, applies them in order and verifies the resulting schema.
+On reinstall, it skips versions already recorded by Supabase. The original
+files for older applied versions can be absent from the checkout. Setup keeps
+their existing ledger entries and applies only the pending SQL in the manifest.
+Add future installer-supported migrations to `setup/bootstrap-manifest.js`.
+
+Before an upgrade, stop old writers, stop active workflows and drain queued
+runs and buffered history. Setup checks for active workflows and unfinished
+runs before applying migrations. Projects missing the required base schema or
+with an ambiguous migration ledger need the manual upgrade steps below.
+Protected execution still requires separate qualification.
 
 Keep the original Base64 `COREZA_ENCRYPTION_KEY` when adopting or
 maintaining a populated Coreza project. Existing keys must decode to at least
@@ -448,7 +451,8 @@ row. Setup stops on mixed keys, malformed or unsupported records, incomplete
 visibility, or an inventory exceeding 256 encrypted records or 32 KiB of encoded
 ciphertext per record.
 
-Apply any required existing-project upgrades separately before rerunning setup:
+For projects that need base-schema changes or migration history review, use
+these manual upgrade steps before rerunning setup:
 
 1. Inspect the actual schema and remote migration ledger for the selected project.
    Distinguish projects bootstrapped by the installer from projects with the
@@ -475,10 +479,9 @@ Apply any required existing-project upgrades separately before rerunning setup:
    `db push --remote --dry-run` before applying selected migrations. Reconcile
    missing ledger entries manually only after confirming their schema effects;
    setup never marks versions reverted or retries failed DDL automatically.
-4. Apply the retirement migrations separately after deployed consumers have
-   moved off the retired objects. Historical data is intentionally discarded;
-   no archive is required. Setup does not apply these migrations to existing
-   projects automatically.
+4. Apply historical migrations that drop retired objects separately after
+   deployed consumers have moved off those objects. Setup applies only the
+   installer manifest above automatically.
 5. Rerun `node setup/setup.js` to check the current contract and finish setup.
 
 Already-deployed legacy Edge Functions are not deleted by this installer. Their

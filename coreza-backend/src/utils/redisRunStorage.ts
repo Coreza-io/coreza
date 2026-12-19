@@ -98,6 +98,8 @@ export async function createRunInRedis(
 
   if (managedStreaming) {
     if (!executionId || !snapshot || !validLiveGraphReference(snapshot)) return false;
+    // An untouched variable scope starts at revision zero.
+    runData.variable_revision ??= "0";
     runData.history_activation_id = executionId;
     if (!reporting) runData.unlinked_history = "1";
     const admit = () => getRedisCache().eval(`

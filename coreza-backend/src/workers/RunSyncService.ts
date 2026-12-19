@@ -643,12 +643,14 @@ export class RunSyncService {
           if (!reference && data.source === "stream" && (data.nodes === undefined || data.edges === undefined)) {
             unresolved++; continue;
           }
+          // Older managed stream writers omitted this field until the first variable commit.
+          const variableRevision = data.variable_revision ?? (streaming ? "0" : "");
           if (reference && (!validLiveGraphReference({ workflow_version_id: data.workflow_version_id,
               source_workflow_revision: data.source_workflow_revision }) || data.source !== "stream" ||
               !data.execution_id || !data.workflow_id || data.nodes !== undefined || data.edges !== undefined ||
               !validDate(data.started_at) || !validDate(data.completed_at) || data.completed_at < data.started_at ||
               !uint(data.node_count) || !uint(data.edge_count) ||
-              !/^(0|[1-9][0-9]*)$/.test(data.variable_revision ?? ""))) { unresolved++; continue; }
+              !/^(0|[1-9][0-9]*)$/.test(variableRevision))) { unresolved++; continue; }
           const result = data.result ? JSON.parse(data.result) : null;
           if (reference && ((result !== null && (typeof result !== "object" || Array.isArray(result))) ||
               (data.status === "success" && result === null))) { unresolved++; continue; }
@@ -662,7 +664,7 @@ export class RunSyncService {
               execution_id: streaming && data.unlinked_history === "1" ? null : data.execution_id,
               ...(streaming ? { history_activation_id: data.history_activation_id } : {}),
               node_count: Number(data.node_count), edge_count: Number(data.edge_count),
-              variable_revision: data.variable_revision,
+              variable_revision: variableRevision,
             } : {
               ...(data.nodes ? { nodes: JSON.parse(data.nodes) } : {}),
               ...(data.edges ? { edges: JSON.parse(data.edges) } : {}),

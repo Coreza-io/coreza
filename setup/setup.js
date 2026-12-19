@@ -1124,7 +1124,7 @@ VITE_INACTIVITY_TIMEOUT=600000
     fs.writeFileSync(path.join(this.projectRoot, "supabase", "config.toml"), config);
     const linkedRef = await this.verifySupabaseConnection();
 
-    const stage = files => workDir => {
+    const stage = (files, appliedVersions = []) => workDir => {
       const stagedSupabase = path.join(workDir, "supabase");
       const migrationsDir = path.join(stagedSupabase, "migrations");
       const stagedLink = path.join(stagedSupabase, ".temp");
@@ -1136,7 +1136,18 @@ VITE_INACTIVITY_TIMEOUT=600000
       // Keep the connection route available in the isolated workspace, including on IPv4-only networks.
       if (poolerUrl) fs.writeFileSync(path.join(stagedLink, "pooler-url"), poolerUrl, { mode: 0o600 });
       fs.writeFileSync(path.join(stagedSupabase, "config.toml"), config);
-      for (const [name, sql] of files) fs.writeFileSync(path.join(migrationsDir, name), sql);
+      for (const [name, sql] of files) {
+        // CLI 3.0.0 records the version in the same transaction only when it
+        // owns the transaction. Remove the outer wrapper from the staged copy.
+        const transaction = /^((?:[ \t]*(?:--[^\r\n]*)?\r?\n)*)BEGIN;[ \t]*\r?\n([\s\S]+)\r?\nCOMMIT;\s*$/.exec(sql);
+        if (!transaction) throw new Error(`Installer migration ${name} must have a single outer BEGIN/COMMIT block.`);
+        fs.writeFileSync(path.join(migrationsDir, name), `${transaction[1]}${transaction[2]}\n`);
+      }
+      // Match already-applied versions without ever replaying their SQL.
+      for (const version of appliedVersions) {
+        fs.writeFileSync(path.join(migrationsDir, `${version}_already_applied.sql`),
+          "DO $$ BEGIN RAISE EXCEPTION 'An applied migration disappeared from the project ledger'; END $$;");
+      }
     };
 
     const verifyFresh = (state, exact) => {
@@ -1175,14 +1186,8 @@ VITE_INACTIVITY_TIMEOUT=600000
         await management.verifyMigrationUpgradeIdle(linkedRef);
 
         const files = manifest.files.filter(([name]) => missing.includes(name.split("_", 1)[0]));
-        // Satisfy CLI history matching by version only. If the live ledger loses an
-        // applied version, the staged file fails on execution instead of replaying it.
-        for (const version of current.versions) {
-          files.push([`${version}_already_applied.sql`,
-            "DO $$ BEGIN RAISE EXCEPTION 'An applied migration disappeared from the project ledger'; END $$;"]);
-        }
-        const stageUpgrade = stage(files);
-        const push = ["db", "push", `--remote=${linkedRef}`, "--include-all", "--yes", "--skip-vault"];
+        const stageUpgrade = stage(files, current.versions);
+        const push = ["db", "push", `--remote=${linkedRef}`, "--include-all", "--skip-vault"];
         console.log(`Applying pending Coreza migrations to ${linkedRef}: ${missing.join(", ")}`);
         await this.runOrThrow("Preview pending Coreza migrations", "push", [...push, "--dry-run"],
           "Could not preview the upgrade. Review the migration ledger in docs/SETUP.md.", stageUpgrade);
@@ -1191,7 +1196,7 @@ VITE_INACTIVITY_TIMEOUT=600000
           throw new Error("The migration ledger changed during setup. Rerun setup to recalculate pending migrations.");
         }
         await management.verifyMigrationUpgradeIdle(linkedRef);
-        await this.runOrThrow("Apply pending Coreza migrations", "push", push,
+        await this.runOrThrow("Apply pending Coreza migrations", "push", [...push, "--yes"],
           "Could not apply the upgrade. Review which migrations applied before retrying setup.", stageUpgrade);
         current = await this.inspectDatabase();
         const remaining = missing.filter(version => !current.versions.includes(version));

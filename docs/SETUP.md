@@ -413,6 +413,8 @@ On reinstall, it skips versions already recorded by Supabase. The original
 files for older applied versions can be absent from the checkout. Setup keeps
 their existing ledger entries and applies only the pending SQL in the manifest.
 Add future installer-supported migrations to `setup/bootstrap-manifest.js`.
+Use a single outer `BEGIN`/`COMMIT` block and statements that can run in a
+transaction. Setup lets the CLI commit each migration and its ledger entry together.
 
 Before an upgrade, stop old writers, stop active workflows and drain queued
 runs and buffered history. Setup checks for active workflows and unfinished

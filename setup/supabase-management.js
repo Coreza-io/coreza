@@ -362,7 +362,7 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
     },
     async verifyMigrationUpgradeIdle(ref) {
       const rows = await queryDatabase(ref, `
-        SELECT EXISTS (SELECT 1 FROM public.workflows WHERE is_active)
+        SELECT EXISTS (SELECT 1 FROM public.workflows WHERE is_active OR active_execution_id IS NOT NULL)
           OR EXISTS (SELECT 1 FROM public.workflow_runs WHERE status IN ('pending','queued','running','cancelling')) AS busy
       `);
       if (!Array.isArray(rows) || rows.length !== 1 || typeof rows[0]?.busy !== "boolean") throw invalidPreflightResponse();

@@ -360,9 +360,18 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       }
       return rows[0].existing_data;
     },
-    async verifyMigrationUpgradeIdle(ref) {
+    async verifyMigrationUpgradeIdle(ref, hasActivationPins) {
       const rows = await queryDatabase(ref, `
-        SELECT EXISTS (SELECT 1 FROM public.workflows WHERE is_active OR active_execution_id IS NOT NULL)
+        SELECT EXISTS (
+          SELECT 1 FROM public.workflows w
+          WHERE w.is_active
+            ${hasActivationPins ? "OR w.active_workflow_version_id IS NOT NULL" : ""}
+            OR EXISTS (
+              SELECT 1 FROM public.live_strategies a
+              WHERE a.workflow_id = w.id AND a.user_id = w.user_id
+                AND (a.id = w.active_execution_id OR a.execution_id = w.active_execution_id)
+            )
+        )
           OR EXISTS (SELECT 1 FROM public.workflow_runs WHERE status IN ('pending','queued','running','cancelling')) AS busy
       `);
       if (!Array.isArray(rows) || rows.length !== 1 || typeof rows[0]?.busy !== "boolean") throw invalidPreflightResponse();

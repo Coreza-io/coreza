@@ -1,5 +1,12 @@
 const { setTimeout: delay } = require("node:timers/promises");
 const { projectRef } = require("./supabase-management");
+const { retirementVersion, queuedLiveGraphVersion, streamHistoryVersion } = require("./bootstrap-manifest");
+
+const HISTORY_READINESS = [
+  [retirementVersion, "protected_live_retirement_ready", "Protected live retirement"],
+  [queuedLiveGraphVersion, "queued_live_graph_references_ready", "Queued live graph references"],
+  [streamHistoryVersion, "stream_history_lifecycle_ready", "Stream history lifecycle"],
+];
 
 function backendKeyHeaders(key) {
   if (/^sb_secret_[A-Za-z0-9_-]+$/.test(key)) return { apikey: key };
@@ -20,7 +27,7 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
   const backend = backendKeyHeaders(secretKey);
   const settingsPath = "/auth/v1/settings";
 
-  async function request(route, label, headers, method = "GET", expectedStatus = 200) {
+  async function request(route, label, headers, method = "GET", expectedStatus = 200, retryNotFound = false) {
     for (let attempt = 0; attempt < 3; attempt++) {
       let response;
       try {
@@ -31,6 +38,10 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
       if (response?.status === expectedStatus) return response;
       const status = response?.status;
       await response?.body?.cancel().catch(() => {});
+      if (retryNotFound && status === 404 && attempt < 2) {
+        await sleep(250 * 2 ** attempt);
+        continue;
+      }
       if (!status || [429, 502, 503, 504].includes(status)) {
         if (attempt < 2) {
           await sleep(250 * 2 ** attempt);
@@ -63,8 +74,17 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
       await verifySettings("Publishable key verification", { apikey: publishableKey });
       await verifySettings("Backend key verification", backend);
     },
-    async verifyContractAccess() {
+    async verifyContractAccess(versions = []) {
       await request("/rest/v1/users?select=id&limit=0", "Backend read-only Data API check", backend, "HEAD");
+      for (const [version, rpc, label] of HISTORY_READINESS) {
+        if (!versions.includes(version)) continue;
+        // These stable RPCs are granted to service_role. PostgREST may still
+        // be reloading its schema cache immediately after the migrations.
+        const response = await request(`/rest/v1/rpc/${rpc}`, `${label} verification`, backend, "GET", 200, true);
+        if (await response.json().catch(() => null) !== true) {
+          throw new Error(`${label} readiness check failed. Review the database schema before rerunning setup.`);
+        }
+      }
       await verifySettings("Frontend Auth connectivity check", { apikey: publishableKey });
     },
   };

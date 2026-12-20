@@ -182,6 +182,19 @@ export class WorkflowRecoveryService {
       const userId = run.initiated_by;
       if (!userId || !run.workflow_version_id) throw new Error("Versioned workflow run binding is incomplete");
       const job = await this.workflowQueue.getJob(`${userId}:${workflowId}:${runId}`);
+      if (job) {
+        const data = job.data;
+        const matchesGraph = run.live_activation_id
+          ? !data?.workflowVersionId && data?.liveGraph?.activationId === run.live_activation_id &&
+            data.liveGraph.versionId === run.workflow_version_id
+          : !data?.liveGraph && data?.workflowVersionId === run.workflow_version_id;
+        if (!matchesGraph || job.name !== "execute-workflow" || data.runId !== runId ||
+            data.userId !== userId || data.workflowId !== workflowId) {
+          workflowRecoveryCounter.inc({ action: "reconciliation_required" });
+          logger.warn({ runId, workflowId }, "Queued job binding mismatch requires reconciliation");
+          return;
+        }
+      }
       const state = await job?.getState();
       if (state && state !== "failed" && state !== "completed") {
         if (state === "unknown") logger.warn({ runId, workflowId }, "Unknown queued job state requires reconciliation");

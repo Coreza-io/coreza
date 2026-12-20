@@ -818,7 +818,9 @@ export class RunSyncService {
           if (lt ~= 'list' and lt ~= 'none') or (st ~= 'set' and st ~= 'none') then return 0 end
           if ARGV[3] == '1' and redis.call('HLEN', KEYS[1]) ~= (#ARGV - 3) / 2 then return 0 end
           if ARGV[3] ~= '1' and (redis.call('HEXISTS', KEYS[1], 'workflow_version_id') == 1
-            or redis.call('HEXISTS', KEYS[1], 'source_workflow_revision') == 1) then return 0 end
+            or redis.call('HEXISTS', KEYS[1], 'source_workflow_revision') == 1
+            or redis.call('HEXISTS', KEYS[1], 'history_activation_id') == 1
+            or redis.call('HEXISTS', KEYS[1], 'unlinked_history') == 1) then return 0 end
           for i = 4, #ARGV, 2 do
             if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i+1] then return 0 end
           end
@@ -880,9 +882,10 @@ export class RunSyncService {
       }
       while (page.offsets.size > 1024) page.offsets.delete(page.offsets.keys().next().value!);
       if (unresolved) logger.warn({ count: unresolved }, "Pending run history unresolved; retained for retry or reconciliation");
-    } catch (error) {
+    } catch {
       countLive(stage, "error");
-      logger.error({ err: error }, "RunSyncService error during sync");
+      // Redis errors can carry EVAL arguments, including the entire result.
+      logger.error({ streaming }, "RunSyncService error during sync");
     }
   }
 

@@ -46,8 +46,11 @@ export async function streamHistoryGate(
       return false
     end
     if action == 'open' and (phase == 'prepared' or phase == 'open') then
-      if redis.call('HEXISTS', key, 'startupOwner') ~= 1 or redis.call('HEXISTS', key, 'stopOwner') == 1 then return false end
-      if phase == 'prepared' and (redis.call('HGET', key, 'pending') ~= '0' or redis.call('HLEN', key) ~= 5) then return false end
+      local owner = redis.call('HGET', key, 'startupOwner')
+      if not owner or owner == '' or (token ~= '' and owner ~= token) or redis.call('HEXISTS', key, 'stopOwner') == 1 then return false end
+      -- Duplicate starts may observe an open activation. Only its preparer may open it.
+      if phase == 'open' then return 'open' end
+      if token == '' or redis.call('HGET', key, 'pending') ~= '0' or redis.call('HLEN', key) ~= 5 then return false end
       redis.call('HSET', key, 'phase', 'open')
       return 'open'
     end

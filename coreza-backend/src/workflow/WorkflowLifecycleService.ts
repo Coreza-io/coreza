@@ -125,6 +125,7 @@ export class WorkflowLifecycleService {
           claimedId ?? input.executionId,
           reporting,
           streamGraph,
+          startupToken,
         );
       }
 
@@ -134,13 +135,14 @@ export class WorkflowLifecycleService {
       if (!input.isActive) throw error;
       if (claimedId && trigger.kind === "streaming") {
         const current = await this.workflowRepo.getOwnedWorkflow(input.userId, workflow.id) as any;
-        if (current.active_execution_id !== claimedId) throw error;
+        if (!startupToken || current.active_execution_id !== claimedId) throw error;
+        const { binding } = await LiveStrategiesRepository.getExecutionGraph(input.userId, workflow.id, current);
+        if (!binding || `${binding.versionId}:${binding.revision}` !== streamGraph) throw error;
         const confirmed = current.is_active && (!reporting || await LiveStrategiesRepository.status(claimedId) === "running");
         if (confirmed) {
-          await streamHistoryGate(input.userId, workflow.id, claimedId, "open", "", streamGraph);
+          await streamHistoryGate(input.userId, workflow.id, claimedId, "open", startupToken, streamGraph);
           return { workflow: current, next_run_at: null, message: "Streaming activated. Saved edits take effect after reactivation." };
         }
-        if (!startupToken) throw error;
         const token = startupToken;
         await streamHistoryGate(input.userId, workflow.id, claimedId, "abort", token, streamGraph);
         try {
@@ -195,6 +197,7 @@ export class WorkflowLifecycleService {
     executionId?: string,
     reporting = false,
     streamGraph = "",
+    startupToken?: string,
   ): Promise<ActivationResult> {
     let cronToSave: string | null = null;
     let nextRun: string | null = null;
@@ -360,7 +363,7 @@ export class WorkflowLifecycleService {
         ? await LiveStrategiesRepository.completeStart(userId, workflow.id, executionId, cronToSave)
         : await this.workflowRepo.setActivationState(userId, workflow.id, true, cronToSave, executionId ?? null);
     if (trigger.kind === "streaming" && executionId) {
-      await streamHistoryGate(userId, workflow.id, executionId, "open", "", streamGraph);
+      await streamHistoryGate(userId, workflow.id, executionId, "open", startupToken, streamGraph);
     }
     message += ". Saved edits take effect after reactivation.";
     return {

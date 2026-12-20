@@ -85,10 +85,15 @@ export class LiveStrategiesRepository {
 
   static async admitQueuedRun(userId: string, workflowId: string,
     binding: { activationId: string; versionId: string; revision: number }, scheduleKey?: string) {
-    const { data, error } = await db.rpc("admit_queued_live_run", {
+    const { data, error, status } = await db.rpc("admit_queued_live_run", {
       p_user_id: userId, p_workflow_id: workflowId, p_activation_id: binding.activationId,
       p_version_id: binding.versionId, p_revision: binding.revision, p_schedule_key: scheduleKey ?? null,
     });
+    // PostgREST reports a lost transport response with status 0. A SQL rejection is definitive.
+    if (error && status === 0 && scheduleKey) {
+      const existing = await this.findQueuedScheduledRun(userId, workflowId, binding, scheduleKey);
+      if (existing) return existing;
+    }
     if (error) throw error;
     return data as string | null;
   }
@@ -139,7 +144,8 @@ export class LiveStrategiesRepository {
         .eq("workflow_version_id", binding.versionId).eq("status", from);
       const scoped = binding.activationId
         ? write.eq("scope_snapshot->>liveActivationId", binding.activationId)
-        : write.eq("scope_kind", "workflow").is("execution_id", null).is("scope_snapshot->>liveActivationId", null);
+        : write.eq("scope_kind", "workflow").is("execution_id", null)
+          .is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null);
       const reply = await Promise.resolve(scoped.select("id,scope_snapshot").maybeSingle()).catch(() => null);
       if (reply?.data?.id === runId && !reply.error) return;
       if (reply && !reply.error) continue;
@@ -150,8 +156,12 @@ export class LiveStrategiesRepository {
         .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
         .eq("workflow_version_id", binding.versionId).eq("status", outcome.status).eq("completed_at", now)
         .maybeSingle();
+      // Cancellation may have won before the running update whose reply was lost.
+      // The second update still requires this exact run to be in cancelling state.
+      if (!error && !data && !cancelling) continue;
       if (!error && data && (binding.activationId ? data.scope_snapshot?.liveActivationId === binding.activationId
-          : data.execution_id === null && data.scope_kind === "workflow" && data.scope_snapshot?.liveActivationId == null)
+          : data.execution_id === null && data.scope_kind === "workflow" && data.scope_snapshot?.liveActivationId == null
+            && data.scope_snapshot?.executionMode == null)
           && (!cancelling || Date.parse(data.cancel_acknowledged_at) === Date.parse(now))
           && data.error_message === outcome.error_message && isDeepStrictEqual(data.result, JSON.parse(JSON.stringify(result)))) return;
       throw new Error("Versioned run terminal write requires reconciliation");

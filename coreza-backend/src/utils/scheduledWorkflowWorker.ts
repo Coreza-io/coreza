@@ -73,11 +73,10 @@ export function createScheduledWorkflowWorker({
         try {
           runId = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding, job.id);
         } catch (error) {
-          // This request or a prior attempt may have committed admission before losing its
-          // queue response. Retry only that still-queued run and its exact pin.
+          if ((error as { code?: string })?.code !== "23505") throw error;
+          // A prior attempt may already own this occurrence. Retry only its exact queued run.
           runId = await LiveStrategiesRepository.findQueuedScheduledRun(userId, workflowId, binding, job.id);
           if (!runId) {
-            if ((error as { code?: string })?.code !== "23505") throw error;
             return createSuccessOutput(
               { skipped: true, schedule_key: job.id },
               { nodeName: "scheduler", category: "scheduled" },

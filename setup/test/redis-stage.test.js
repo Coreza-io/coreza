@@ -248,3 +248,35 @@ test("auto compatibility-only detection shows the reason before the method promp
   assert.match(errors[0], /durability or ACL/);
   assert.match(prompts[1].label, /Reuse it without changing its configuration/);
 });
+
+test("a port reserved by another checkout requires a separate free port and approval", async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { createPrivateDirectory } = require("../private-files");
+  const { writePrivate } = require("../redis-install");
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "coreza-redis-ports-")));
+  const directoryForPort = port => path.join(base, String(port));
+  const foreign = directoryForPort(6379);
+  try {
+    createPrivateDirectory(foreign);
+    const profile = JSON.stringify({ project: path.join(base, "other-checkout"), port: 6379, version: "8.4.7" });
+    writePrivate(path.join(foreign, "profile.json"), profile);
+    writePrivate(path.join(foreign, "connection.url"), "redis://127.0.0.1:6379/0");
+    const deps = { directoryForPort, auditEndpoint: async () => null, portIsFree: async port => port === 6380 };
+    await assert.rejects(prepareRedis(base, {}, {}, { method: "auto" }, deps), /reserved by another Coreza checkout/);
+    for (const [value, expected] of [["6379", /different Redis port/], ["6381", /in use/], ["6380", /not approved/]]) {
+      let approvals = 0;
+      await assert.rejects(prepareRedis(base, {}, {}, {
+        method: "native",
+        choosePort: async port => { assert.equal(port, 6379); return value; },
+        approveInstall: async () => { approvals++; return false; },
+      }, deps), expected);
+      assert.equal(approvals, value === "6380" ? 1 : 0);
+    }
+    assert.equal(fs.readFileSync(path.join(foreign, "profile.json"), "utf8"), profile);
+    assert.equal(fs.existsSync(directoryForPort(6380)), false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

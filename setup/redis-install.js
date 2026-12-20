@@ -253,6 +253,17 @@ async function provision(root, port, { signal, progress = console.log, onCreated
     fs.rmdirSync(lock);
   }
 }
+async function provisionSelectedPort(root, port, method, options) {
+  const provider = ["docker", "wsl"].includes(method)
+    ? await require("./redis-providers").detect(method, root, options) : null;
+  if (!options.approveInstall || !await options.approveInstall(method, provider)) {
+    throw new Error("Redis installation was not approved. Choose another method.");
+  }
+  return updatesFor(provider
+    ? await require("./redis-providers").provisionProvider(root, port, provider, options)
+    : await provision(root, port, options));
+}
+
 async function prepareRedis(root, backend, stream, options = {}, {
   auditEndpoint = audit, portIsFree = freePort, directoryForPort = profileDirectory,
 } = {}) {
@@ -295,8 +306,22 @@ async function prepareRedis(root, backend, stream, options = {}, {
       options.progress?.("Existing Coreza-managed Redis profile found; using its original installation method.");
       return updatesFor(saved.href);
     }
+    if (profile.project === fs.realpathSync(root)) {
+      throw new Error("This checkout’s Redis profile is incompatible. Preserve its data and reconcile the existing installation, or configure Manual.");
+    }
     if (method === "auto" && await auditEndpoint(root, local.href)) return updatesFor(local.href);
-    throw new Error("An existing Redis profile belongs to another checkout or is incompatible. Reconcile its ownership and data before changing it, or configure Manual explicitly.");
+    if (method === "auto" || !options.choosePort) {
+      throw new Error("Redis port " + port + " is reserved by another Coreza checkout. Choose a managed installation method to use a separate port, or select Manual to connect to a running Redis server.");
+    }
+    const selected = String(await options.choosePort(port)).trim();
+    const alternate = Number(selected);
+    if (!/^\d{4,5}$/.test(selected) || alternate < 1024 || alternate > 65535 || alternate === port) {
+      throw new Error("Choose a different Redis port between 1024 and 65535.");
+    }
+    if (fs.existsSync(directoryForPort(alternate)) || !await portIsFree(alternate)) {
+      throw new Error("Redis port " + alternate + " is in use or has an existing profile. Choose another port.");
+    }
+    return provisionSelectedPort(root, alternate, method, options);
   }
   const occupied = !await portIsFree(port);
   const existing = occupied ? await auditEndpoint(root, local.href) : null;
@@ -320,9 +345,7 @@ async function prepareRedis(root, backend, stream, options = {}, {
   if (plan.existing && !(await options.approveFresh?.())) {
     throw new Error("Existing Redis state has not been approved for a fresh installation. Preserve or migrate the data first.");
   }
-  const provider = ["docker", "wsl"].includes(method) ? await require("./redis-providers").detect(method, root, options) : null;
-  if (!options.approveInstall || !await options.approveInstall(method, provider)) throw new Error("Redis installation was not approved. Choose another method.");
-  return updatesFor(provider ? await require("./redis-providers").provisionProvider(root, port, provider, options) : await provision(root, port, options));
+  return provisionSelectedPort(root, port, method, options);
 }
 module.exports = { RELEASE, endpointPlan, updatesFor, profileDirectory, privateText, configLines, nativePath,
   bundleDigest, envForRedis, prepareRedis, provision, versionOf, freePort, writePrivate };

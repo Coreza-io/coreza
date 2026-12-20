@@ -165,6 +165,10 @@ async function configureRedisStage(setup, { prepare = prepareRedis, verify = ver
       const updates = await prepare(root, snapshots[0].values, snapshots[1].values, {
         method, signal: ui?.signal, progress,
         onCreated: record => { attempt.created = record; },
+        choosePort: async port => {
+          const label = "Port " + port + " belongs to another checkout. Enter an unused port for a separate, empty Redis instance (for example, 6380). The existing Redis data will be kept.";
+          return ui ? ui.ask(label, { kind: "text" }) : setup.ask(label);
+        },
         chooseDistro: async names => ui ? ui.ask("Choose an existing WSL2 distribution", { kind: "select",
           options: names.map(name => ({ value: name, label: name })), placeholder: "Select a distribution" }) :
           (await setup.ask("Choose an existing WSL2 distribution: " + names.join(", ") + ": ")).trim(),

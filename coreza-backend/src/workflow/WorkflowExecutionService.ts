@@ -7,6 +7,7 @@ import { ExecuteWorkflowInput } from "./schemas";
 import { createError } from "../middleware/errorHandler";
 import { createHash } from "crypto";
 import { BacktestLifecycleAdapter } from "../backtest/BacktestLifecycleAdapter";
+import { admissionUnconfirmed } from "../infra/jobQueue/addWorkflowJob";
 import type { IWorkflowJobQueue, WorkflowJobData } from "../infra/jobQueue/queueInterface";
 
 function requestError(code: string, statusCode: number) {
@@ -132,6 +133,14 @@ export class WorkflowExecutionService {
       | (ExistingRun & { idempotent_existing: true });
     if (runRecord.idempotent_existing) return reuse(runRecord);
     const runId = runRecord.id;
+    if (!plan) {
+      const versionId = runRecord.workflow_version_id;
+      if (!versionId) throw admissionUnconfirmed(runId);
+      // The RPC checks the revision under lock but returns only the version ID.
+      const status = await LiveStrategiesRepository.queuedRunStatus(userId, workflowId, runId,
+        { versionId, revision: workflow.revision }, { scheduleKey: null }).catch(() => { throw admissionUnconfirmed(runId); });
+      if (status !== "queued") return { run_id: runId, status, message: "Workflow execution status confirmed" };
+    }
     try {
       const receipt = await this.executionQueue.addWorkflowExecution(submission(runId, runRecord.workflow_version_id));
       if (runRecord.workflow_version_id) {
@@ -140,7 +149,7 @@ export class WorkflowExecutionService {
           message: receipt.runStatus === "queued" ? "Workflow execution queued" : "Workflow execution status confirmed" };
       }
     } catch (error) {
-      if (!runRecord.workflow_version_id) {
+      if (plan) {
         await this.runRepo.markRunFailed(runId, error instanceof Error ? error.message : "Failed to enqueue workflow run");
       }
       throw error;

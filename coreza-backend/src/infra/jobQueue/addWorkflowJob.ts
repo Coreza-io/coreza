@@ -1,11 +1,41 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Queue } from "bullmq";
+import { validate as isUuid } from "uuid";
 import { createError } from "../../middleware/errorHandler";
 import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepository";
 import type { WorkflowJobData } from "./queueInterface";
 
 export function workflowJobId({ userId, workflowId, runId }: Pick<WorkflowJobData, "userId" | "workflowId" | "runId">) {
   return `${userId}:${workflowId}:${runId}`;
+}
+
+export function admissionUnconfirmed(runId: string) {
+  return Object.assign(createError("Workflow admission requires reconciliation", 503), {
+    code: "workflow_admission_unconfirmed", details: { run_id: runId },
+  });
+}
+
+// The only unversioned execute-workflow job is an owned cluster plan.
+export function rootBinding(data: WorkflowJobData) {
+  const { runId, workflowId, userId, liveGraph, workflowVersionId, sourceRevision, trigger, scope } = data;
+  if (![userId, workflowId, runId].every(id => isUuid(id)) || data.executionMode !== "manual" ||
+      data.useRedisStorage || data.parentRunId !== undefined || data.isLoopAggregator !== undefined ||
+      data.loopId !== undefined || data.itemIndex !== undefined || data.totalItems !== undefined ||
+      !Array.isArray(data.nodes) || !Array.isArray(data.edges)) throw admissionUnconfirmed(runId);
+
+  if (trigger === "manual" && data.rootRunId === runId && liveGraph === undefined &&
+      data.reportingExecutionId === undefined && Number.isSafeInteger(sourceRevision) && (sourceRevision ?? -1) >= 0) {
+    if (scope?.kind === "cluster" && isUuid(scope.clusterId) && data.planHash && workflowVersionId === undefined) return null;
+    if (scope?.kind === "workflow" && workflowVersionId && isUuid(workflowVersionId) &&
+        Object.hasOwn(data, "initialInput")) return { versionId: workflowVersionId, revision: sourceRevision };
+  }
+  if (liveGraph && isUuid(liveGraph.activationId) && isUuid(liveGraph.versionId) &&
+      Number.isSafeInteger(liveGraph.revision) && liveGraph.revision >= 0 &&
+      workflowVersionId === undefined && scope === undefined && data.rootRunId === undefined &&
+      (data.reportingExecutionId === undefined || data.reportingExecutionId === liveGraph.activationId) &&
+      ((trigger === "scheduled" && data.initialInput === undefined) ||
+       (trigger === "webhook" && Object.hasOwn(data.initialInput ?? {}, "webhookPayload")))) return liveGraph;
+  throw admissionUnconfirmed(runId);
 }
 
 async function boundedQueueRequest<T>(request: Promise<T>): Promise<T> {
@@ -31,14 +61,11 @@ export async function addWorkflowJob(queue: Queue, data: WorkflowJobData, attemp
     jobId, removeOnComplete: 50, removeOnFail: 100, attempts,
     backoff: attempts > 1 ? { type: "exponential", delay: 2000 } : undefined,
   });
-  if (!data.liveGraph && !data.workflowVersionId) return add();
-
+  const binding = rootBinding(data);
+  if (!binding) return add();
   const { userId, workflowId, runId } = data;
-  const unresolved = () => Object.assign(createError("Workflow admission requires reconciliation", 503), {
-    code: "workflow_admission_unconfirmed", details: { run_id: runId },
-  });
-  const binding = data.liveGraph ?? (data.workflowVersionId ? { versionId: data.workflowVersionId, revision: data.sourceRevision } : null);
-  if (!binding || (data.liveGraph && data.workflowVersionId)) throw unresolved();
+  const unresolved = () => admissionUnconfirmed(runId);
+  if ((data.trigger === "scheduled") !== !!schedule?.key) throw unresolved();
   // A duplicate add can resolve with the caller's data while Redis still holds a different job.
   const submitted = JSON.parse(JSON.stringify(data));
   if (!schedule?.lookupOnly) {

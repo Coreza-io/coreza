@@ -307,10 +307,6 @@ export class LiveStrategiesRepository {
     return (await this.readSnapshot(userId, workflowId, executionId, false)).snapshot;
   }
 
-  static async getLegacyExecutionSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
-    return (await this.readSnapshot(userId, workflowId, executionId, true)).snapshot;
-  }
-
   static async resolveStreamingActivation(userId: string, workflowId: string, requestedId?: string) {
     const { data, error } = await supabase.from("workflows").select("active_execution_id,active_workflow_version_id")
       .eq("id", workflowId).eq("user_id", userId).single();

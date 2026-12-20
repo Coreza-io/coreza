@@ -132,7 +132,10 @@ export class WorkflowRunRepository {
       requestFingerprint?: string;
     } = { scopeKind: "workflow", scopeSnapshot: {} },
   ) {
-    const { data, error } = scope.scopeKind === "workflow" && sourceWorkflowRevision !== undefined
+    if (scope.scopeKind !== "cluster" && (scope.scopeKind !== "workflow" || !Number.isSafeInteger(sourceWorkflowRevision))) {
+      throw createError("Full workflow admission requires the saved revision", 409);
+    }
+    const { data, error } = scope.scopeKind === "workflow"
       ? await (supabase as any).rpc("create_workflow_reference_run", {
           p_user_id: userId,
           p_workflow_id: workflowId,
@@ -166,7 +169,12 @@ export class WorkflowRunRepository {
       if (existing) return { ...existing, idempotent_existing: true };
     }
     if (error?.code === "40001") throw Object.assign(createError("revision_conflict", 409), { code: "revision_conflict" });
-    if (error || !data) throw createError("Failed to create workflow run", 500);
+    if (error || !data) {
+      if (scope.scopeKind === "workflow") throw Object.assign(createError("Workflow admission requires reconciliation", 503), {
+        code: "workflow_admission_unconfirmed",
+      });
+      throw createError("Failed to create workflow run", 500);
+    }
 
     return data;
   }

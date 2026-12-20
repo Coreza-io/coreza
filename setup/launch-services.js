@@ -151,7 +151,10 @@ async function launchServices(root, { signal, progress = () => {} } = {}) {
   const executable = mode === "vscode" ? resolveCode() : undefined;
   const editor = mode === "vscode" ? await editorTarget() : undefined;
   progress("Checking configured Redis queue and cache connections…");
-  await verifyRedis(root, signal);
+  const CorezaSetup = require("./setup");
+  const setup = new CorezaSetup();
+  setup.projectRoot = root;
+  await setup.checkAndStartRedis({ signal, progress });
   signal?.throwIfAborted();
   if (editor) await ensureBridge(executable, root, env, { signal, progress });
   signal?.throwIfAborted();

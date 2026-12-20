@@ -138,6 +138,14 @@ async function startSetupUi() {
       status.tokenRevocation.names.push(name);
     },
     progress(step, message) { status.step = step; status.message = message; },
+    redisChoice(error) {
+      status.step = 1;
+      status.message = error || "Choose how to install or connect to Redis.";
+    },
+    redisProgress(message) {
+      status.step = 1;
+      status.message = message;
+    },
     ask(label, { kind = "text", options, url, placeholder } = {}) {
       controller.signal.throwIfAborted();
       status.prompt = { id: random(), kind, label, options, url, placeholder };

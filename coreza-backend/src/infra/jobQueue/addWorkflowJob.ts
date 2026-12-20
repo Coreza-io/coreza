@@ -11,27 +11,33 @@ export function workflowJobId({ userId, workflowId, runId }: Pick<WorkflowJobDat
 
 export function admissionUnconfirmed(runId: string) {
   return Object.assign(createError("Workflow admission requires reconciliation", 503), {
-    code: "workflow_admission_unconfirmed", details: { run_id: runId },
+    code: "workflow_admission_unconfirmed", details: { run_id: runId, stage: "admission" },
   });
 }
 
 // The only unversioned execute-workflow job is an owned cluster plan.
-export function rootBinding(data: WorkflowJobData) {
+export function rootBinding(data: WorkflowJobData): { versionId: string; revision: number; activationId?: string } | null {
   const { runId, workflowId, userId, liveGraph, workflowVersionId, sourceRevision, trigger, scope } = data;
   if (![userId, workflowId, runId].every(id => isUuid(id)) || data.executionMode !== "manual" ||
-      data.useRedisStorage || data.parentRunId !== undefined || data.isLoopAggregator !== undefined ||
-      data.loopId !== undefined || data.itemIndex !== undefined || data.totalItems !== undefined ||
+      (data.useRedisStorage !== undefined && data.useRedisStorage !== false) ||
+      data.parentRunId !== undefined || data.isLoopAggregator !== undefined || data.loopId !== undefined ||
+      data.itemIndex !== undefined || data.totalItems !== undefined || data.continueOnError !== undefined ||
       !Array.isArray(data.nodes) || !Array.isArray(data.edges)) throw admissionUnconfirmed(runId);
 
   if (trigger === "manual" && data.rootRunId === runId && liveGraph === undefined &&
-      data.reportingExecutionId === undefined && Number.isSafeInteger(sourceRevision) && (sourceRevision ?? -1) >= 0) {
-    if (scope?.kind === "cluster" && isUuid(scope.clusterId) && data.planHash && workflowVersionId === undefined) return null;
-    if (scope?.kind === "workflow" && workflowVersionId && isUuid(workflowVersionId) &&
-        Object.hasOwn(data, "initialInput")) return { versionId: workflowVersionId, revision: sourceRevision };
+      data.reportingExecutionId === undefined && typeof sourceRevision === "number" &&
+      Number.isSafeInteger(sourceRevision) && sourceRevision >= 0) {
+    if (scope?.kind === "cluster" && isUuid(scope.clusterId) && workflowVersionId === undefined &&
+        typeof data.planHash === "string" && data.planHash) return null;
+    if (scope?.kind === "workflow" && data.planHash === undefined && workflowVersionId && isUuid(workflowVersionId) &&
+        data.initialInput && typeof data.initialInput === "object" && !Array.isArray(data.initialInput)) {
+      return { versionId: workflowVersionId, revision: sourceRevision };
+    }
   }
   if (liveGraph && isUuid(liveGraph.activationId) && isUuid(liveGraph.versionId) &&
       Number.isSafeInteger(liveGraph.revision) && liveGraph.revision >= 0 &&
-      workflowVersionId === undefined && scope === undefined && data.rootRunId === undefined &&
+      workflowVersionId === undefined && sourceRevision === undefined && data.planHash === undefined &&
+      scope === undefined && data.rootRunId === undefined &&
       (data.reportingExecutionId === undefined || data.reportingExecutionId === liveGraph.activationId) &&
       ((trigger === "scheduled" && data.initialInput === undefined) ||
        (trigger === "webhook" && Object.hasOwn(data.initialInput ?? {}, "webhookPayload")))) return liveGraph;

@@ -559,7 +559,7 @@ export function createWorkflowWorker({
             const { data: started, error } = await supabase.from("workflow_runs")
               .update({ status: "running" })
               .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
-              .eq("workflow_version_id", binding.versionId).eq("source_workflow_revision", job.data.sourceRevision!)
+              .eq("workflow_version_id", binding.versionId).eq("source_workflow_revision", binding.revision)
               .is("execution_id", null)
               .is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null)
               .eq("scope_kind", "workflow").eq("status", "queued")

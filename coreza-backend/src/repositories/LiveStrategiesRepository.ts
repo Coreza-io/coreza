@@ -168,6 +168,7 @@ export class LiveStrategiesRepository {
       .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
       .eq("workflow_version_id", binding.versionId).eq("scope_kind", "workflow").eq("status", "queued")
       .is("scope_snapshot->>executionMode", null);
+    if (binding.revision !== undefined) write.eq("source_workflow_revision", binding.revision);
     const scoped = binding.activationId ? write.eq("scope_snapshot->>liveActivationId", binding.activationId)
       : write.is("scope_snapshot->>liveActivationId", null).is("execution_id", null);
     const reply = await Promise.resolve(scoped.select("id,status,scope_snapshot").maybeSingle()).catch(() => null);

@@ -158,7 +158,7 @@ export class WorkflowExecutionService {
     try {
       const receipt = await this.executionQueue.addWorkflowExecution(submission(runId, runRecord.workflow_version_id));
       if (runRecord.workflow_version_id) {
-        if (!("runStatus" in receipt)) throw requestError("workflow_admission_unconfirmed", 503);
+        if (!("runStatus" in receipt)) throw admissionUnconfirmed(runId);
         return { run_id: runId, status: receipt.runStatus,
           message: receipt.runStatus === "queued" ? "Workflow execution queued" : "Workflow execution status confirmed" };
       }

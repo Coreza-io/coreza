@@ -9,7 +9,7 @@
  */
 
 import { Queue } from "bullmq";
-import { readWorkflowJob, workflowJobId } from "../infra/jobQueue/addWorkflowJob";
+import { readWorkflowJob, rootBinding, workflowJobId } from "../infra/jobQueue/addWorkflowJob";
 import { supabase } from "../config/supabase";
 import { getRedisQueue, getRedisCache } from "../config/redis";
 import logger from "../utils/logger";
@@ -179,16 +179,17 @@ export class WorkflowRecoveryService {
       // A versioned queued run has one deterministic BullMQ id. A Redis error
       // propagates to the recovery loop and leaves the SQL run unchanged.
       const userId = run.initiated_by;
-      if (!userId || !run.workflow_version_id) throw new Error("Versioned workflow run binding is incomplete");
+      if (!userId || !run.workflow_version_id || run.source_workflow_revision == null) {
+        throw new Error("Versioned workflow run binding is incomplete");
+      }
       const jobId = workflowJobId({ userId, workflowId, runId });
       const stored = await readWorkflowJob(this.workflowQueue, jobId);
       const job = stored?.job;
       if (job) {
         const data = job.data;
-        const matchesGraph = run.live_activation_id
-          ? !data?.workflowVersionId && data?.liveGraph?.activationId === run.live_activation_id &&
-            data.liveGraph.versionId === run.workflow_version_id
-          : !data?.liveGraph && data?.workflowVersionId === run.workflow_version_id;
+        const graph = rootBinding(data);
+        const matchesGraph = graph && graph.activationId === (run.live_activation_id ?? undefined) &&
+          graph.versionId === run.workflow_version_id && graph.revision === run.source_workflow_revision;
         if (!matchesGraph || job.id !== jobId || job.name !== "execute-workflow" || data.runId !== runId ||
             data.userId !== userId || data.workflowId !== workflowId) {
           workflowRecoveryCounter.inc({ action: "reconciliation_required" });
@@ -197,7 +198,7 @@ export class WorkflowRecoveryService {
         }
       }
       const state = stored?.state;
-      const binding = { versionId: run.workflow_version_id, activationId: run.live_activation_id };
+      const binding = { versionId: run.workflow_version_id, activationId: run.live_activation_id, revision: run.source_workflow_revision };
       if (state && !["unknown", "completed", "failed"].includes(state)) return;
       const current = await LiveStrategiesRepository.queuedRunStatus(userId, workflowId, runId, binding);
       if (["cancelled", "failed", "success"].includes(current)) return;
@@ -222,7 +223,7 @@ export class WorkflowRecoveryService {
       if (stored && stored.job.id === jobId && stored.job.name === "execute-workflow" &&
           data?.userId === run.initiated_by && data.workflowId === workflowId && data.runId === runId &&
           data.scope?.kind === "cluster" && data.scope.clusterId === run.scope_cluster_id &&
-          data.sourceRevision === run.source_workflow_revision &&
+          data.sourceRevision === run.source_workflow_revision && rootBinding(data) === null &&
           ["waiting", "delayed", "prioritized", "active", "waiting-children"].includes(stored.state)) {
         workflowRecoveryCounter.inc({ action: "already_active" });
         return;

@@ -172,10 +172,10 @@ export class WorkflowRunRepository {
   }
 
   async findIdempotentRun(workflowId: string, userId: string, idempotencyKey: string) {
-    const { data, error } = await supabase.from("workflow_runs").select("id,status,request_fingerprint")
+    const { data, error } = await supabase.from("workflow_runs").select("id,status,request_fingerprint,workflow_version_id,source_workflow_revision,scope_kind,execution_id")
       .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("idempotency_key", idempotencyKey).maybeSingle();
     if (error) throw createError("Failed to inspect workflow run", 500);
-    return data as { id: string; status: string; request_fingerprint: string | null } | null;
+    return data;
   }
 
   async getOwnedRun(userId: string, workflowId: string, runId: string) {

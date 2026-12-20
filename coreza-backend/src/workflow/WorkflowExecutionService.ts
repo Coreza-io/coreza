@@ -7,17 +7,19 @@ import { ExecuteWorkflowInput } from "./schemas";
 import { createError } from "../middleware/errorHandler";
 import { createHash } from "crypto";
 import { BacktestLifecycleAdapter } from "../backtest/BacktestLifecycleAdapter";
-import type { IWorkflowJobQueue } from "../infra/jobQueue/queueInterface";
+import type { IWorkflowJobQueue, WorkflowJobData } from "../infra/jobQueue/queueInterface";
 
 function requestError(code: string, statusCode: number) {
   return Object.assign(createError(code, statusCode), { code });
 }
 
-function requestFingerprint(value: unknown): string {
+function requestFingerprint(value: unknown, canonical = false): string {
+  // Preserve the original comparator for clusters and pre-v2 fingerprints.
+  const compare = (a: string, b: string) => canonical ? (a < b ? -1 : a > b ? 1 : 0) : a.localeCompare(b);
   const normalize = (item: unknown): unknown => Array.isArray(item)
     ? item.map(normalize)
     : item !== null && typeof item === "object"
-      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)).map(([key, child]) => [key, normalize(child)]))
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => compare(a, b)).map(([key, child]) => [key, normalize(child)]))
       : item;
   return createHash("sha256").update(JSON.stringify(normalize(value))).digest("hex");
 }
@@ -65,7 +67,7 @@ export class WorkflowExecutionService {
     if (!plan && (request.boundary_inputs || request.reference_snapshots)) {
       throw requestError("scope_inputs_require_cluster", 400);
     }
-    const fingerprint = requestFingerprint({
+    const fields = {
       workflowId,
       sourceRevision: workflow.revision,
       scope: request.scope,
@@ -73,19 +75,45 @@ export class WorkflowExecutionService {
       boundaryInputs: request.boundary_inputs ?? {},
       referenceSnapshots: request.reference_snapshots ?? {},
       pinnedResults: plan?.pinnedResults ?? {},
-    });
-    if (request.idempotency_key) {
-      const existing = await this.runRepo.findIdempotentRun(workflowId, userId, request.idempotency_key);
-      if (existing) {
-        if (existing.request_fingerprint !== fingerprint) throw requestError("idempotency_key_conflict", 409);
-        return { run_id: existing.id, status: existing.status, message: "Existing workflow execution returned" };
-      }
-    }
-
+    };
+    const input = request.input_data ?? {};
+    const fingerprint = plan ? requestFingerprint(fields) : `v2:${requestFingerprint({ ...fields, input }, true)}`;
     const nodes = plan
       ? workflow.nodes.filter((node) => plan.memberNodeIds.includes(node.id))
       : workflow.nodes;
     const edges = plan ? [...plan.internalMainEdges, ...plan.internalAttachmentEdges] : workflow.edges;
+    const submission = (runId: string, versionId?: string | null): WorkflowJobData => ({
+      runId, rootRunId: runId, workflowId, userId, nodes, edges,
+      trigger: "manual", executionMode: "manual", initialInput: input,
+      scope: request.scope, sourceRevision: workflow.revision, planHash: plan?.planHash,
+      workflowVersionId: versionId ?? undefined,
+      failurePolicy: plan?.failurePolicy ?? "best-effort", entryActivations: plan?.entryActivations,
+      referenceContext: plan?.referenceContext, pinnedResults: plan?.pinnedResults,
+      boundaryOutputEdges: plan?.boundaryOutputEdges, allowedExecutableNodeIds: plan?.executableNodeIds,
+    });
+    type ExistingRun = NonNullable<Awaited<ReturnType<WorkflowRunRepository["findIdempotentRun"]>>>;
+    const reuse = async (existing: ExistingRun) => {
+      if (existing.request_fingerprint !== fingerprint) {
+        if (plan || existing.request_fingerprint !== requestFingerprint(fields)) {
+          throw requestError("idempotency_key_conflict", 409);
+        }
+        // Old digests omitted input. Only the original bound submission can supply it.
+        const evidence = existing.scope_kind === "workflow" && existing.execution_id === null &&
+          existing.source_workflow_revision === workflow.revision
+          ? await this.executionQueue.verifyManualSubmission(submission(existing.id, existing.workflow_version_id))
+          : "unverified";
+        if (evidence === "conflict") throw requestError("idempotency_key_conflict", 409);
+        if (evidence !== "match") throw Object.assign(requestError("idempotency_key_unverified", 409), {
+          details: { run_id: existing.id },
+        });
+      }
+      return { run_id: existing.id, status: existing.status, message: "Existing workflow execution returned" };
+    };
+    if (request.idempotency_key) {
+      const existing = await this.runRepo.findIdempotentRun(workflowId, userId, request.idempotency_key);
+      if (existing) return reuse(existing);
+    }
+
     const run = await this.runRepo.createRun(workflowId, userId, nodes, edges, workflow.node_clusters, workflow.revision, {
       scopeKind: request.scope.kind,
       scopeClusterId: plan?.clusterId,
@@ -100,33 +128,12 @@ export class WorkflowExecutionService {
       idempotencyKey: request.idempotency_key,
       requestFingerprint: fingerprint,
     });
-    const runRecord = run as unknown as {
-      id: string;
-      status?: string;
-      idempotent_existing?: boolean;
-      request_fingerprint?: string | null;
-      workflow_version_id?: string | null;
-    };
+    const runRecord = run as { id: string; workflow_version_id?: string | null; idempotent_existing?: false }
+      | (ExistingRun & { idempotent_existing: true });
+    if (runRecord.idempotent_existing) return reuse(runRecord);
     const runId = runRecord.id;
-    if (runRecord.idempotent_existing) {
-      if (runRecord.request_fingerprint !== fingerprint) throw requestError("idempotency_key_conflict", 409);
-      return {
-        run_id: runId,
-        status: runRecord.status ?? "queued",
-        message: "Existing workflow execution returned",
-      };
-    }
-
     try {
-      const receipt = await this.executionQueue.addWorkflowExecution({
-        runId, rootRunId: runId, workflowId, userId, nodes, edges,
-        trigger: "manual", executionMode: "manual", initialInput: request.input_data,
-        scope: request.scope, sourceRevision: workflow.revision, planHash: plan?.planHash,
-        workflowVersionId: runRecord.workflow_version_id ?? undefined,
-        failurePolicy: plan?.failurePolicy ?? "best-effort", entryActivations: plan?.entryActivations,
-        referenceContext: plan?.referenceContext, pinnedResults: plan?.pinnedResults,
-        boundaryOutputEdges: plan?.boundaryOutputEdges, allowedExecutableNodeIds: plan?.executableNodeIds,
-      });
+      const receipt = await this.executionQueue.addWorkflowExecution(submission(runId, runRecord.workflow_version_id));
       if (runRecord.workflow_version_id) {
         if (!("runStatus" in receipt)) throw requestError("workflow_admission_unconfirmed", 503);
         return { run_id: runId, status: receipt.runStatus,

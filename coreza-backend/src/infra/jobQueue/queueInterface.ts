@@ -91,6 +91,7 @@ export interface ParallelLoopOptions {
 }
 
 export interface IWorkflowJobQueue {
+  verifyManualSubmission(data: WorkflowJobData): Promise<"match" | "conflict" | "unverified">;
   addWorkflowExecution(data: WorkflowJobData): Promise<import("bullmq").Job | { runStatus: string }>;
   addParallelLoopExecution(
     parentRunId: string,

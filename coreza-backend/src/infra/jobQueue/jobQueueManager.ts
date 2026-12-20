@@ -19,7 +19,8 @@ import {
   ParallelLoopOptions,
   WorkflowRunCancellation,
 } from "./queueInterface";
-import { addWorkflowJob } from "./addWorkflowJob";
+import { isDeepStrictEqual } from "node:util";
+import { addWorkflowJob, readWorkflowJob, workflowJobId } from "./addWorkflowJob";
 import { createWorkflowWorker } from "../../utils/workflowWorker";
 import { createScheduledWorkflowWorker } from "../../utils/scheduledWorkflowWorker";
 import {
@@ -95,6 +96,17 @@ const scheduledWorker = createScheduledWorkflowWorker({
 
 // Queue management functions
 export class BullMQJobQueue implements IWorkflowJobQueue {
+  async verifyManualSubmission(data: WorkflowJobData): Promise<"match" | "conflict" | "unverified"> {
+    const jobId = workflowJobId(data);
+    const stored = await readWorkflowJob(workflowQueue, jobId).catch(() => null);
+    if (!stored || stored.state === "unknown" || stored.job.id !== jobId || stored.job.name !== "execute-workflow" ||
+        !stored.job.data || !Object.hasOwn(stored.job.data, "initialInput")) return "unverified";
+    const { initialInput, ...original } = stored.job.data;
+    const { initialInput: requested, ...expected } = JSON.parse(JSON.stringify(data));
+    if (!isDeepStrictEqual(original, expected)) return "unverified";
+    return isDeepStrictEqual(initialInput, requested) ? "match" : "conflict";
+  }
+
   async addWorkflowExecution(data: WorkflowJobData) {
     return addWorkflowJob(workflowQueue, data, WORKFLOW_JOB_ATTEMPTS);
   }

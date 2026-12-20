@@ -396,23 +396,25 @@ export class WorkflowRunnerManager {
       );
       void LiveStrategiesRepository.setStatus(runner.runnerInstanceId, userId, workflowId, "failed", error instanceof Error ? error.message : "Strategy runner failed")
         .catch(reportingError => console.error("Failed to record activation failure", reportingError));
-      void runner.stop().then(async () => {
+      void this.transition(workflowId, async () => {
+        if (this.runners.get(workflowId) !== runner) return;
+        await runner.stop();
         await FillSyncWorker.flushWorkflow(userId, workflowId, runner.runnerInstanceId);
-        if (this.runners.get(workflowId) === runner) this.runners.delete(workflowId);
+        this.runners.delete(workflowId);
       }).catch(() => console.warn("[WorkflowRunnerManager] Runner stop incomplete; recovery metadata retained"));
     });
   }
 
-  async stopStrategy(workflowId: string): Promise<void> {
-    return this.transition(workflowId, () => this.stopRunner(workflowId));
-  }
-
-  private async stopRunner(workflowId: string): Promise<void> {
-    const runner = this.runners.get(workflowId);
-    if (!runner) return;
-
-    await runner.stop();
-    this.runners.delete(workflowId);
+  async stopStrategy(workflowId: string, activationId?: string, stopToken?: string): Promise<void> {
+    return this.transition(workflowId, async () => {
+      const runner = this.runners.get(workflowId);
+      if (!runner) return; // Dedicated stop still requires the existing Redis proofs.
+      if (activationId && runner.runnerInstanceId !== activationId) {
+        throw new Error("Streaming runner ownership changed");
+      }
+      await runner.stop(stopToken);
+      this.runners.delete(workflowId);
+    });
   }
 
   isRunning(workflowId: string): boolean {

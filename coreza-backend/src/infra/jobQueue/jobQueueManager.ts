@@ -297,9 +297,9 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     await manager.startStrategy(workflowId, userId, nodes, edges, executionId);
   }
 
-  async stopWorkflowRunner(workflowId: string): Promise<void> {
+  async stopWorkflowRunner(workflowId: string, activationId?: string, stopToken?: string): Promise<void> {
     const manager = WorkflowRunnerManager.getInstance();
-    await manager.stopStrategy(workflowId);
+    await manager.stopStrategy(workflowId, activationId, stopToken);
   }
 
   async startBacktest(

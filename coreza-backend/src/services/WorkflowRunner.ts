@@ -5,6 +5,7 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { randomUUID } from "crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import {
   createDedicatedStreamConnection, getRedisQueue, getMarketStreamRedis,
   hasMarketStream, marketGeneration, marketStreamRoute, verifyMarketReader,
@@ -75,6 +76,11 @@ export class WorkflowRunner {
   private running = false;
   private interrupted = false;
   private startup?: Promise<void>;
+  private initialized = false;
+  private readerTask?: Promise<void>;
+  private stopRequested = false;
+  private readAttempted = false;
+  private proofPending = false;
   private activeMessage?: Promise<void>;
   private stopTask?: Promise<void>;
   private stopIncomplete = false;
@@ -136,31 +142,36 @@ export class WorkflowRunner {
     this.downstreamEntryIds = [...downstreamSet];
   }
 
-  async start(): Promise<void> {
-    if (this.running) return;
+  start(): Promise<void> {
+    if (this.stopRequested) return Promise.resolve();
+    return this.readerTask ??= this.runReader().catch(error => {
+      this.interrupted = true;
+      throw error;
+    });
+  }
+
+  private async runReader(): Promise<void> {
     await this.initialize();
+    if (this.stopRequested) return;
     if (this.graphReference) {
       while (!this.abortController.signal.aborted) {
         const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+        if (this.stopRequested) return;
         if (phase === "open") break;
         if (phase !== "prepared") return;
-        await this.sleep(100);
+        await wait(100, undefined, { signal: this.abortController.signal }).catch(error => {
+          if (!this.stopRequested) throw error;
+        });
       }
     }
-    if (this.abortController.signal.aborted) return;
+    if (this.stopRequested || this.abortController.signal.aborted) return;
     this.running = true;
-
-    try {
-      if (!hasMarketStream) await this.reclaimPendingMessages();
-      await this.pollLoop();
-    } catch (error) {
-      this.interrupted = true;
-      throw error;
-    }
+    if (!hasMarketStream) await this.reclaimPendingMessages();
+    if (!this.stopRequested) await this.pollLoop();
   }
 
   initialize(): Promise<void> {
-    return this.startup ??= this.prepare();
+    return this.startup ??= this.prepare().then(() => { this.initialized = true; });
   }
 
   private async prepare(): Promise<void> {
@@ -213,6 +224,7 @@ export class WorkflowRunner {
 
   private async reclaimPendingMessages(): Promise<void> {
     try {
+      this.readAttempted = true;
       const claimed = await (this.streamRedisClient as any).xautoclaim(
         this.streamKey,
         this.group,
@@ -254,6 +266,8 @@ export class WorkflowRunner {
       let readOutcome = "error";
 
       try {
+        if (this.stopRequested) break;
+        this.readAttempted = true;
         results = (await (this.streamRedisClient as any).xreadgroup(
           "GROUP",
           this.group,
@@ -269,7 +283,10 @@ export class WorkflowRunner {
         if (results?.length) readTiming = captureStreamRead("new");
         readOutcome = results?.length ? "data" : "idle";
       } catch (err) {
-        if (!this.running) break;
+        if (!this.running) {
+          if (hasMarketStream) this.interrupted = true;
+          break;
+        }
         if (hasMarketStream) {
           this.streamRedisClient.disconnect();
           this.recoveryRequired("Live group read uncertain");
@@ -674,20 +691,43 @@ export class WorkflowRunner {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  async stop(): Promise<void> {
+  async stop(stopToken?: string): Promise<void> {
     if (this.stopTask) return this.stopTask;
-    this.stopTask = this.stopRunner().catch(error => { this.stopIncomplete = true; this.stopTask = undefined; throw error; });
+    this.stopTask = this.stopRunner(stopToken).catch(error => {
+      this.stopIncomplete = this.stopRequested;
+      this.stopTask = undefined;
+      throw error;
+    });
     return this.stopTask;
   }
 
-  private async stopRunner(): Promise<void> {
+  private async verifyCutoff(stopToken: string): Promise<void> {
+    const graph = this.graphReference;
+    if (!graph) throw new Error("Streaming runner has no graph binding");
+    await streamHistoryGate(this.userId, this.workflowId, this.executionId, "verifyStop", stopToken,
+      `${graph.workflow_version_id}:${graph.source_workflow_revision}`);
+  }
+
+  private async stopRunner(stopToken?: string): Promise<void> {
+    if (!this.proofPending) await this.teardown(stopToken);
+    if (this.proofPending) await this.confirmStopMarker(stopToken);
+    if (this.usesVariables) {
+      // A successful teardown bounds the interruption marker; incomplete stops retain it.
+      await withActivationRedis(client => client.expire(RedisKeys.liveEphemeralActivation(this.userId, this.workflowId, this.executionId), 86400)).catch(() => { /* Retain the marker if expiry cannot be scheduled. */ });
+    }
+  }
+
+  private async teardown(stopToken?: string): Promise<void> {
+    if (stopToken) await this.verifyCutoff(stopToken);
     const wasRunning = this.running;
     const hadActiveMessage = !!this.activeMessage;
+    this.stopRequested = true;
     this.running = false;
-    const phase = this.graphReference
+    if (!hadActiveMessage) this.abortController.abort();
+    const phase = this.graphReference && !stopToken
       ? await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase").catch(() => undefined)
       : undefined;
-    const admissionClosed = phase === "closed" || phase === "drained";
+    const admissionClosed = !!stopToken || phase === "closed" || phase === "drained";
     if (!admissionClosed) this.abortController.abort();
     if (this.activeMessage) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -698,27 +738,52 @@ export class WorkflowRunner {
       } finally { if (timer) clearTimeout(timer); }
     }
     this.abortController.abort();
+    // Join the prepared wait and any outstanding read before teardown or stop attestation.
+    await this.readerTask?.catch(() => { this.interrupted = true; });
     await FillSyncWorker.flushWorkflow(this.userId, this.workflowId, this.executionId);
     this.engine.destroy();
     PortfolioManager.retireInstance(this.userId, this.executionId);
     await this.cleanupRunnerKeys();
     if (hasMarketStream) this.streamRedisClient.disconnect();
     else await this.streamRedisClient.quit();
-    // One lifecycle write, not a per-event handshake. Only a settled, normally
-    // stopped runner may attest its side of the group handoff. A failed write
-    // leaves reactivation conservative; the group and all input are retained.
-    // Aborting an active execution may leave uncertain external effects even
-    // if a terminal run record is subsequently written. Do not attest that stop.
-    if (hasMarketStream && wasRunning && (!hadActiveMessage || admissionClosed) && !this.interrupted && !this.stopIncomplete) {
-      try {
-        this.verifyRoute();
-        await getMarketStreamRedis().xgroup("CREATECONSUMER", this.streamKey, this.group, "coreza:runner-stopped");
-      } catch { process.stderr.write("Live runner stop proof unverified; reconcile before reactivation.\n"); }
+    const stoppedBeforeRead = this.initialized && !this.readAttempted && !!stopToken;
+    this.proofPending = hasMarketStream && (wasRunning || stoppedBeforeRead) && (!hadActiveMessage || admissionClosed) &&
+      !this.interrupted && !this.stopIncomplete && (!this.graphReference || !!stopToken);
+  }
+
+  private async confirmStopMarker(stopToken?: string): Promise<void> {
+    if (this.graphReference) {
+      if (!stopToken) throw new Error("Streaming stop requires the cutoff owner");
+      await this.verifyCutoff(stopToken);
     }
-    if (this.usesVariables) {
-      // A successful teardown bounds the interruption marker; incomplete stops retain it.
-      await withActivationRedis(client => client.expire(RedisKeys.liveEphemeralActivation(this.userId, this.workflowId, this.executionId), 86400)).catch(() => { /* Retain the marker if expiry cannot be scheduled. */ });
-    }
+    const check = async (verifyOnly: boolean) => {
+      this.verifyRoute();
+      const confirmed = await getMarketStreamRedis().eval(`
+        local groups = redis.call('XINFO', 'GROUPS', KEYS[1])
+        if #groups ~= 1 then return 0 end
+        local owned, stopped = false, false
+        for _, consumer in ipairs(redis.call('XINFO', 'CONSUMERS', KEYS[1], ARGV[1])) do
+          for i = 1, #consumer, 2 do
+            if consumer[i] == 'name' then
+              if consumer[i+1] ~= ARGV[2] and consumer[i+1] ~= 'coreza:runner-stopped'
+                and consumer[i+1] ~= 'coreza:producer-stopped' then return 0 end
+              owned = owned or consumer[i+1] == ARGV[2]
+              stopped = stopped or consumer[i+1] == 'coreza:runner-stopped'
+            end
+          end
+        end
+        if not owned then return 0 end
+        if ARGV[4] == 'unread' and redis.call('XPENDING', KEYS[1], ARGV[1])[1] ~= 0 then return 0 end
+        if stopped then return 1 end
+        if ARGV[3] == 'verify' then return 0 end
+        return redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], ARGV[1], 'coreza:runner-stopped')
+      `, 1, this.streamKey, this.group, this.consumerName, verifyOnly ? "verify" : "write", this.readAttempted ? "read" : "unread");
+      this.verifyRoute();
+      return confirmed === 1;
+    };
+    const confirmed = await check(false).catch(() => check(true)).catch(() => false);
+    if (!confirmed) throw new Error("Live runner stop proof unverified. Reconcile before reactivation.");
+    this.proofPending = false;
   }
 
   private async cleanupRunnerKeys(): Promise<void> {

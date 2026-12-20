@@ -109,7 +109,7 @@ export interface IWorkflowJobQueue {
     edges: any[],
     executionId?: string
   ): Promise<void>;
-  stopWorkflowRunner(workflowId: string): Promise<void>;
+  stopWorkflowRunner(workflowId: string, activationId?: string, stopToken?: string): Promise<void>;
   /** Cancel all queued/running jobs for a workflow and return count of cancelled jobs */
   cancelWorkflowJobs(userId: string, workflowId: string): Promise<number>;
   cancelWorkflowRun(userId: string, workflowId: string, runId: string): Promise<WorkflowRunCancellation>;

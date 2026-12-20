@@ -146,7 +146,7 @@ export class WorkflowLifecycleService {
         const token = startupToken;
         await streamHistoryGate(input.userId, workflow.id, claimedId, "abort", token, streamGraph);
         try {
-          await this.streaming.stopStreamingHistorySource(input.userId, workflow.id, claimedId, true);
+          await this.streaming.stopStreamingHistorySource(input.userId, workflow.id, claimedId, token, true);
           if (reporting) await LiveStrategiesRepository.setStatus(claimedId, input.userId, workflow.id, "failed", String(error));
           await streamHistoryGate(input.userId, workflow.id, claimedId, "drained", token, streamGraph);
           await LiveStrategiesRepository.finishStreamingStop(input.userId, workflow.id, claimedId, streamGraph);
@@ -410,7 +410,7 @@ export class WorkflowLifecycleService {
       const initialPhase = await streamHistoryGate(userId, workflow.id, activationId, "close", token, streamGraph);
       try {
         if (initialPhase !== "drained") {
-          await this.streaming.stopStreamingHistorySource(userId, workflow.id, activationId, !workflow.is_active);
+          await this.streaming.stopStreamingHistorySource(userId, workflow.id, activationId, token, !workflow.is_active);
           await runSync.syncPendingRuns(Date.now() + 2_000);
           await streamHistoryGate(userId, workflow.id, activationId, "drained", token, streamGraph);
         }

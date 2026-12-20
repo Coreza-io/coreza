@@ -3,7 +3,7 @@ import { createError } from "../middleware/errorHandler";
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
-type Action = "prepare" | "open" | "phase" | "close" | "abort" | "drained" | "unlock";
+type Action = "prepare" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
 
 export async function streamHistoryGate(
   userId: string,
@@ -73,7 +73,7 @@ export async function streamHistoryGate(
     end
     return false
   `, 1, gate, action, token, graph, verifyOnly ? "verify" : "");
-  const result = await evaluate(false).catch(error => {
+  const result = await evaluate(action === "verifyStop").catch(error => {
     // The reply can be lost after acquiring stop ownership. Never adopt a different owner's cutoff.
     if (action === "close" || action === "abort" || action === "drained") return evaluate(true);
     throw error;

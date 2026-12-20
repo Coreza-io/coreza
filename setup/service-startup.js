@@ -127,49 +127,29 @@ function acknowledged(root, id, batch) {
   } catch { return false; }
 }
 
-function redisOptions(values, usage) {
-  const base = { lazyConnect: true, family: 4, connectTimeout: 3000,
-    commandTimeout: 3000, maxRetriesPerRequest: 0, retryStrategy: () => null,
-    sentinelRetryStrategy: () => null, enableOfflineQueue: false };
-  const tls = { rejectUnauthorized: values.REDIS_TLS_REJECT_UNAUTHORIZED !== "false" };
-  if (values.REDIS_SENTINEL_HOSTS) {
-    const sentinels = values.REDIS_SENTINEL_HOSTS.split(",").map(host => {
-      const [hostname, port] = host.trim().split(":");
-      return { host: hostname, port: parseInt(port, 10) || 26379 };
-    });
-    return [{ ...base, sentinels, name: values["REDIS_SENTINEL_MASTER_" + usage.toUpperCase()] || "mymaster-" + usage,
-      sentinelPassword: values.REDIS_SENTINEL_PASSWORD, password: values.REDIS_PASSWORD,
-      ...(values.REDIS_TLS === "true" ? { tls, enableTLSForSentinelMode: true } : {}) }];
-  }
-  const normalize = raw => {
-    const normalized = (raw || "").replace(/%20/g, " ").trim();
-    return { url: normalized.match(/(rediss?:\/\/\S+)/)?.[1] || normalized, flag: /(^|\s)--tls(\s|$)/.test(normalized) };
-  };
-  const primary = normalize(values["REDIS_" + usage.toUpperCase() + "_URL"]);
-  const selected = primary.url ? primary : normalize(values.REDIS_URL);
-  if (!selected.url || !/^rediss?:\/\//.test(selected.url)) throw new Error("Missing or invalid Redis URL.");
-  return [selected.url, { ...base, ...(values.REDIS_TLS === "true" || selected.flag || selected.url.startsWith("rediss://") ? { tls } : {}) }];
-}
+const { redisOptions, openRedis } = require("./redis-connection");
 async function pingRedis(Redis, values, usage) {
   let client;
   let timer;
   try {
-    client = new Redis(...redisOptions(values, usage));
-    client.on("error", () => {}); // no credential-bearing error messages
+    client = openRedis(Redis, values, usage);
     const check = async () => { await client.connect(); return await client.ping() === "PONG"; };
     return await Promise.race([check(), new Promise(resolve => { timer = setTimeout(() => resolve(false), 4500); })]);
   } catch { return false; }
   finally { clearTimeout(timer); client?.disconnect(); }
 }
-async function verifyRedis(root, signal, ids = ["backend", "market-stream"]) {
+function redisTargets(root, ids = ["backend", "market-stream"]) {
   const { readRuntimeEnv } = require("./backendEnv");
   const locations = { backend: "coreza-backend", "market-stream": "coreza-backend/market-stream-service" };
-  const targets = ids.map(id => {
+  return ids.map(id => {
     const directory = path.join(root, locations[id]);
     const values = readRuntimeEnv(path.join(directory, ".env")).values;
     const Redis = require(require.resolve("ioredis", { paths: [directory] }));
     return { id, Redis, values };
   });
+}
+async function verifyRedis(root, signal, ids) {
+  const targets = redisTargets(root, ids);
   const deadline = Date.now() + 20_000;
   let failed;
   do {
@@ -239,4 +219,4 @@ async function waitForServices(root, ports, batch, { signal, progress = () => {}
   } while (Date.now() < deadline);
   throw new Error("Startup not confirmed for " + missing.join(", ") + ". Check the service terminals; the frontend was not opened.");
 }
-module.exports = { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, verifyRedis, redisOptions, serviceReadiness, waitForServices };
+module.exports = { queueRequests, consumeRequest, clearRequests, requestActive, acquireServiceLock, acknowledged, redisTargets, verifyRedis, redisOptions, serviceReadiness, waitForServices };

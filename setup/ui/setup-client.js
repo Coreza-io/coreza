@@ -73,12 +73,12 @@ function renderPrompt(prompt) {
     form.append(input);
   }
   const submit = document.createElement("button");
-  submit.textContent = { project: "Create project", confirm: "Approve", consent: "Approve Supabase sign-in", verification: "Verify and continue" }[prompt.kind] ?? "Continue";
+  submit.textContent = { project: "Create project", confirm: "Approve", "redis-confirm": "Approve and continue", consent: "Approve Supabase sign-in", verification: "Verify and continue" }[prompt.kind] ?? "Continue";
   form.append(submit);
-  const decline = prompt.kind === "consent" ? document.createElement("button") : undefined;
+  const decline = ["consent", "redis-confirm"].includes(prompt.kind) ? document.createElement("button") : undefined;
   if (decline) {
     decline.className = "secondary";
-    decline.textContent = "Cancel sign-in";
+    decline.textContent = prompt.kind === "redis-confirm" ? "Choose another method" : "Cancel sign-in";
     form.append(" ", decline);
   }
   form.onsubmit = async event => {

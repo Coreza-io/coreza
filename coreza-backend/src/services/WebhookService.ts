@@ -410,7 +410,7 @@ export class WebhookService {
             initialInput: { webhookPayload: normalizedPayload },
           });
         } catch (error) {
-          await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Webhook job could not be queued");
+          await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Webhook job could not be queued", binding.versionId);
           throw error;
         }
 

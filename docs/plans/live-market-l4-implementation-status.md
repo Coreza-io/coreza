@@ -1,5 +1,56 @@
 # L4 implementation — activation-time graph capture
 
+## Completion plan follow-up on dev c747b1cc
+
+[Plan and gates](live-market-l4-full-completion-and-redis-optimization.md). Source review only.
+The baseline is dev `c747b1cc266e2553486e7ef41241c293cf47664c`. No benchmark, build, test,
+migration, hosted operation or rollout was run. All V1–V20 runtime evidence remains open.
+
+| Task | Source evidence and decision | Open gate |
+| --- | --- | --- |
+| R0 | Offline workloads and optional local Redis counters below. The existing runner records create, outcome, ACK and cycle timing. RunSync now separates discovery, fetch, parse, SQL, cleanup and pass observations. | G0 needs matched windows and operator inventory. |
+| R1 | The manager resolves the activation once. The runner stores counts and the version/revision. Managed sync rejects unknown fields, invalid scope markers and mixed queues. The receipt RPC compares the complete SQL projection. The metadata and detail hooks retain version-aware reads. The owner-checked legacy runs endpoint still selects full root rows. | G1 needs reporting and unlinked receipt, hostile-role, legacy, scope and retention cases. No measured reason to change the legacy API. |
+| R2 | SQL claims already support exact verification. Gate transitions compare the pin and Redis incarnation. Lost cutoff/drain replies require the same stop owner. Cleanup checks the queue, registry, gate count, run marker and graph after SQL verification. A zero count cannot hide additional gate fields. Reporting retirement can be read back by activation and graph. | G2a needs crash and partial-write evidence. A missing gate, lost owner, uncertain unlinked release or absent stop proof still requires reconciliation. |
+| R3 | Scheduler occurrence lookup reuses the exact queued row. An ambiguous enqueue can recover the original job by deterministic ID and matching JSON. A queued-only conditional update fences unavailable unstarted jobs. Running and cancelling work stays reserved. Manual and activated jobs publish result and status together and check uncertain replies. | G2b needs restart, retry, cancellation and parity runs. Inactive unlinked queued pins lack durable evidence distinguishing interrupted startup from exclusive completed cleanup. Retain them. |
+| R4 | The 0800–0804 migrations remain in order. Setup now probes the base graph RPC directly alongside queued and streaming readiness under the backend role. | G2c needs isolated clean and upgrade replay, permissions, schema cache and protected projection checks. |
+| R5–R6 | Keep the 500-candidate pass, 20-user processing quota and 10-second timer. Preserve a discovery page across an expired stop deadline. The timer alone offers at most 50 candidates/s per class. The health endpoint calls the full queue count separately. | G3a and G3b remain open. The current full-page fetch and cleanup have no hard byte bound. SSCAN COUNT is a hint. No finite FULL envelope or approved overflow policy is available. |
+| R7–R8 | Keep the same Redis command sequence, ACK policy, script delivery, stream count, clients and credentials. The phase probe retains its atomic incarnation check without sending new stop logic. Defer protected FULL v2. The original authenticated FULL v1 evidence remains necessary and protected SQL projection stays off by default. | No measured benefit or separate protected-format approval. No throughput or CPU claim. |
+| R9 | Hold rollout. Use [setup](../SETUP.md) for the actual ledger and upgrade path. Stop and drain affected writers before cutover. On rollback close admission, retain compatible readers, schema and graph pins, and reconcile exact receipts before restart. | G5, L1 and L8 remain open. A new run UUID on delivery and ACK after an unconfirmed outcome remain L1 blockers. Never infer safe effect replay from history. |
+
+### Redis command inventory
+
+The runner checks the cache gate before the stream group read. The stream reader uses
+`XREADGROUP COUNT 10 BLOCK 5000` and handles each event serially. Managed admission and
+terminal publication each use one cache EVAL on success. A full queue repeats admission
+after 100 ms. The runner attempts XACK on the stream target. Count reclaim, invalid input,
+failure and capacity retries separately. Queue Redis controls BullMQ and producer cleanup.
+Standalone, Sentinel and dedicated stream routing need separate verification.
+
+Background discovery uses SSCAN and per-user LRANGE on cache Redis. HGETALL and conditional
+cleanup EVAL run in separate pipelines around SQL publication. A pipeline can carry hundreds
+of commands. Measure the added gate checks, including SISMEMBER permission, and cleanup
+script bytes. Never equate a pipeline count with command count or a Lua operation with
+host-loss durability.
+
+### Isolated baseline capture
+
+From `coreza-backend`, generate one fixture per shape and traffic pattern. These commands are
+for a later isolated qualification run. The generator only emits inputs. An isolated mock
+source must supply the saved graph and feed each event at its relative offset, preserving
+fixture ID and order. Never route this fixture to a broker.
+
+```sh
+node scripts/build-live-history-fixture.cjs small steady > workload.json
+node scripts/capture-live-metrics.cjs before http://localhost:8000/metrics http://localhost:8090/metrics cache=6379 queue=6379 market=6380
+```
+
+- Use `small`, `graph` and `variable` with `sparse`, `steady` and `burst`. The last variable event includes 4 MiB of UTF-8 padding. Check transport capacity first. Record actual received sizes and any rejected input. The 64-row and separate 4 MiB RESP reply and cleanup proposals are trial budgets only. SQL still targets 100 rows and 4 MiB with a single larger row allowed.
+- Pin the workload file, graph revision, reporting scope, mock settings, concurrency, hardware, code refs, Node/Redis versions, role routing, persistence, eviction, ACLs, migration ledger, SQL role, logging and clock evidence. Use [L0](../../coreza-backend/docs/live-tick-latency.md) with identical telemetry on both revisions. Separate cold and steady runs. Capture again in a fresh directory after the window and after drain. Reject process or Redis identity changes, counter resets and mismatched work.
+- Port arguments are optional and limited to isolated loopback Redis without authentication. Shared ports are sampled once. INFO deltas include observer and unrelated traffic. Use dedicated targets to attribute bytes and command CPU by role. Measure round trips separately. Compare RSS, GC, event loop lag, Redis allocation, queue depth and oldest pending age, SQL request and physical sizes. Keep private per-run evidence out of metrics.
+- With debug timing enabled, compare `coreza_live_events_total` for successful run creation against `coreza_live_history_rows_total` by queue and stage. Submitted and confirmed counts include retries. Managed confirmation requires a verified receipt. Legacy upsert success has weaker semantics. Cleaned counts require a successful cleanup reply. Reconcile by identity with `scripts/reconcile-live-events.cjs`, original FULL results, SQL rows, outstanding gate markers and source pending entries. Check ordering, errors, variable metadata and mock fills independently.
+- `coreza_live_history_bytes` measures result bytes per fetched terminal candidate and estimates UTF-8 RESP2 pipeline and SQL body sizes, excluding network overhead. Fetch reply estimates omit errored pipelines. `coreza_live_history_candidate_age_seconds` samples eligible terminal candidates with verified clocks. It cannot establish the oldest unseen item. Use `coreza_live_stage_seconds` for stage and pass latency and `coreza_live_events_total` for busy skips.
+- Record five or more matched windows with counts, p50/p95/p99 and variation. Require cleanup capacity above admitted rate under backlog. Estimate recovery time as backlog divided by the positive difference in rates. Include inflight work, outage headroom and actual allocation. Only trial bounded transport after G0 and the early managed G1 checkpoint. Require exact parity and measured gain beyond noise, and investigate unaffected tail regressions above 5% before retaining tuning.
+
 ## Expanded graph history scope
 
 Graph history applies to workflows with or without a trigger and with or without

@@ -17,7 +17,8 @@ import { streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
 import { validLiveGraphReference } from "../utils/redisRunStorage";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
-import { LIVE_TIMING_ENABLED, observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
+import { LIVE_TIMING_ENABLED, countHistory, countLive, observeHistoryBytes, observeHistoryCandidate,
+  observeHistoryPublish, observeStage, timingNow } from "../utils/liveTiming";
 import { IsolatedOwnershipJournal, MAX_SCOPES } from "../live/redis/isolatedOwnershipJournal";
 import { activationRootKey } from "../live/redis/activationBootstrap";
 import { financialAuthorityAnchor } from "../live/redis/protectedPortfolioContinuity";
@@ -44,6 +45,24 @@ export type ProtectedLifecycleOptions = Readonly<{
     observe: (order: OrderEvidence, signal: AbortSignal) => Promise<readonly unknown[]>;
   }>;
 }>;
+
+// RESP2 arrays of bulk strings, including the array header and both CRLFs per value.
+// Only used for diagnostics. The client has already materialized fetch replies.
+function respBytes(parts: string[]): number {
+  let bytes = 3 + String(parts.length).length;
+  for (const part of parts) {
+    const size = Buffer.byteLength(part);
+    bytes += size + String(size).length + 5;
+  }
+  return bytes;
+}
+
+// Only the managed writer's known descriptor can be projected without losing fields.
+const managedFields = new Set([
+  "id", "workflow_id", "initiated_by", "status", "started_at", "completed_at", "completed_clock_verified",
+  "source", "workflow_version_id", "source_workflow_revision", "node_count", "edge_count", "variable_revision",
+  "execution_id", "history_activation_id", "unlinked_history", "result", "error_message",
+]);
 
 type ApprovalPurpose = NonNullable<Parameters<IsolatedOwnershipOptions["authorize"]>[3]>;
 type OrderedApproval = NonNullable<RunnerApproval["scopes"][number]["ordered"]>;
@@ -147,12 +166,12 @@ export class RunSyncService {
     );
 
     // Run immediately on start
-    this.syncPendingRuns();
+    this.syncPendingRuns(Infinity, "startup");
     this.runProtectedPass();
 
     // Then run periodically
     this.syncInterval = setInterval(() => {
-      this.syncPendingRuns();
+      this.syncPendingRuns(Infinity, "timer");
       this.runProtectedPass();
     }, this.SYNC_INTERVAL_MS);
   }
@@ -562,8 +581,13 @@ export class RunSyncService {
   /**
    * Sync pending runs from Redis to Supabase
    */
-  async syncPendingRuns(deadline = Infinity): Promise<void> {
-    if (this.isRunning || Date.now() >= deadline) return;
+  async syncPendingRuns(deadline = Infinity, source: "startup" | "timer" | "flush" | "stop" = "stop"): Promise<void> {
+    const stage = `history_pass_${source}`;
+    if (this.isRunning || Date.now() >= deadline) {
+      countLive(stage, this.isRunning ? "busy" : "deadline");
+      return;
+    }
+    const startedAt = timingNow();
     this.isRunning = true;
     try {
       await this.syncPendingQueue(true, deadline);
@@ -578,11 +602,14 @@ export class RunSyncService {
       }
     } finally {
       this.isRunning = false;
+      observeStage(stage, startedAt, Date.now() >= deadline ? "deadline" : "settled");
     }
   }
 
   private async syncPendingQueue(streaming: boolean, deadline: number): Promise<void> {
     if (Date.now() >= deadline) return;
+    const stage = streaming ? "history_managed" : "history_legacy";
+    const scanStart = timingNow();
     const page = this.runPages[streaming ? 1 : 0];
     const redis = getRedisCache();
     const registry = RedisKeys.registryRunsPending(streaming);
@@ -595,32 +622,55 @@ export class RunSyncService {
         page.cursor = cursor;
         page.users = [...new Set(users)];
       }
-      const users = page.users.splice(0, 20);
+      // Keep the page until discovery finishes. A stop deadline must not discard unvisited users.
+      const users = page.users.slice(0, 20);
       if (!users.length) return;
       const quota = Math.max(1, Math.floor(this.BATCH_SIZE / users.length));
       const entries: Array<{ userId: string; runId: string }> = [];
       const fetchedByUser = new Map<string, number>();
+      let discoveryErrors = 0;
+      let requestBytes = 0;
       const fetchPipeline = redis.pipeline();
       for (const userId of users) {
         if (Date.now() >= deadline) return;
         const queue = RedisKeys.userRunsPending(userId, streaming);
         const offset = page.offsets.get(userId) ?? 0;
-        const ids = await redis.lrange(queue, -(offset + quota), -(offset + 1));
+        const ids = await redis.lrange(queue, -(offset + quota), -(offset + 1)).catch(() => {
+          discoveryErrors++;
+          return null;
+        });
+        if (!ids) continue;
         if (!ids.length) {
           page.offsets.delete(userId);
-          if (!offset) await redis.eval(emptyRegistry, 2, queue, registry, userId);
+          if (!offset && Date.now() < deadline) {
+            await redis.eval(emptyRegistry, 2, queue, registry, userId).catch(() => { discoveryErrors++; });
+          }
           continue;
         }
         const unique = [...new Set(ids)].reverse();
         fetchedByUser.set(userId, ids.length);
         for (const runId of unique) {
           entries.push({ userId, runId });
-          fetchPipeline.hgetall(RedisKeys.userRun(userId, runId));
+          const key = RedisKeys.userRun(userId, runId);
+          fetchPipeline.hgetall(key);
+          if (LIVE_TIMING_ENABLED) requestBytes += respBytes(["hgetall", key]);
         }
       }
-      if (!entries.length || Date.now() >= deadline) return;
+      if (discoveryErrors) logger.warn({ count: discoveryErrors, streaming }, "Pending queue discovery incomplete");
+      observeStage(`${stage}_scan`, scanStart, discoveryErrors ? "error" : "success");
+      if (Date.now() >= deadline) return;
+      page.users.splice(0, users.length);
+      if (!entries.length) return;
+      countHistory(streaming, "candidate", entries.length);
+      observeHistoryBytes(streaming, "fetch_request", requestBytes);
+      const fetchStart = timingNow();
       const results = await fetchPipeline.exec();
-      if (!results || results.length !== entries.length) return;
+      observeStage(`${stage}_fetch`, fetchStart, results?.length === entries.length ? "settled" : "error");
+      if (!results || results.length !== entries.length || Date.now() >= deadline) return;
+      const fetchedAt = Date.now();
+      const parseStart = timingNow();
+      let replyBytes = 0;
+      let completeReply = true;
       const pending: Pending[] = [];
       let unresolved = 0;
       const terminal = new Set(["success", "failed", "cancelled"]);
@@ -629,15 +679,32 @@ export class RunSyncService {
       const uint = (value: string | undefined): value is string =>
         typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value));
       for (let i = 0; i < entries.length; i++) {
+        if (Date.now() >= deadline) return;
         const [error, raw] = results[i];
         const { userId, runId } = entries[i];
         const data = raw as Record<string, string> | undefined;
+        if (LIVE_TIMING_ENABLED) {
+          if (error || !data) completeReply = false;
+          else {
+            const fields = Object.entries(data).flat();
+            if (fields.every(value => typeof value === "string")) replyBytes += respBytes(fields);
+            else completeReply = false;
+          }
+        }
         if (error || !data || data.id !== runId || data.initiated_by !== userId) { unresolved++; continue; }
         if (!terminal.has(data.status)) continue;
+        observeHistoryCandidate(streaming, data, fetchedAt);
         try {
           // Either reference field requires the complete immutable binding; never fall back on a damaged hash.
           const reference = data.workflow_version_id !== undefined || data.source_workflow_revision !== undefined;
-          if (streaming && (!reference || !data.history_activation_id || data.history_activation_id !== data.execution_id)) {
+          if (!streaming && (data.history_activation_id !== undefined || data.unlinked_history !== undefined)) {
+            unresolved++; continue;
+          }
+          if (streaming && (!reference || !data.history_activation_id || data.history_activation_id !== data.execution_id ||
+              (data.unlinked_history !== undefined && data.unlinked_history !== "1") ||
+              (data.completed_clock_verified !== undefined && !/^[01]$/.test(data.completed_clock_verified)) ||
+              data.result === "" || Object.keys(data).some(field => !managedFields.has(field)))) {
+            countLive(stage, "descriptor_mismatch");
             unresolved++; continue;
           }
           if (!reference && data.source === "stream" && (data.nodes === undefined || data.edges === undefined)) {
@@ -677,6 +744,8 @@ export class RunSyncService {
           pending.push({ userId, runId, data, row, reference, bytes: Buffer.byteLength(JSON.stringify(row)) + 1 });
         } catch { unresolved++; }
       }
+      observeStage(`${stage}_parse`, parseStart);
+      if (completeReply) observeHistoryBytes(streaming, "fetch_reply", replyBytes);
       // One aggregate row budget; split SQL by format and payload size. A single
       // larger existing result is sent alone, never truncated to meet the batch target.
       const verified: Pending[] = [];
@@ -687,8 +756,12 @@ export class RunSyncService {
         const publish = async () => {
           if (!batch.length) return;
           const current = batch;
+          // Row estimates include a comma per row. Remove the trailing comma and include the RPC wrapper.
+          const bodyBytes = bytes - 1 + (reference ? '{"p_rows":}'.length : 0);
           batch = []; bytes = 2;
           if (Date.now() >= deadline) { unresolved += current.length; return; }
+          countHistory(streaming, "submitted", current.length);
+          observeHistoryBytes(streaming, "sql_request", bodyBytes);
           const timeout = AbortSignal.timeout(Math.max(1, Math.min(5_000, deadline - Date.now())));
           const liveRuns = LIVE_TIMING_ENABLED ? current.filter(run => run.data.source === "stream") : [];
           const startedAt = liveRuns.length ? timingNow() : 0;
@@ -717,6 +790,7 @@ export class RunSyncService {
               }
             }
           }
+          countHistory(streaming, "confirmed", confirmed.length);
           verified.push(...confirmed);
           unresolved += current.length - confirmed.length;
         };
@@ -730,13 +804,15 @@ export class RunSyncService {
       // SQL exact receipt first, then scoped conditional cleanup. The comparison
       // deliberately uses the enumerated key and fetched fields, not hash-provided keys.
       if (Date.now() >= deadline) return; // SQL-verified hashes can be retried after restart.
+      let cleanupBytes = 0;
       const cleanup = redis.pipeline();
       for (const run of verified) {
+        if (Date.now() >= deadline) return;
         const fields = run.reference ? Object.entries(run.data) : [
           ["id", run.runId], ["initiated_by", run.userId], ["status", run.data.status],
           ...(run.data.completed_at !== undefined ? [["completed_at", run.data.completed_at]] : []),
         ];
-        cleanup.eval(`
+        const script = `
           local lt = redis.call('TYPE', KEYS[2]).ok
           local st = redis.call('TYPE', KEYS[3]).ok
           if (lt ~= 'list' and lt ~= 'none') or (st ~= 'set' and st ~= 'none') then return 0 end
@@ -746,33 +822,57 @@ export class RunSyncService {
           for i = 4, #ARGV, 2 do
             if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i+1] then return 0 end
           end
+          local removed
           if #KEYS == 4 then
+            local pending = redis.call('HGET', KEYS[4], 'pending')
+            local phase = redis.call('HGET', KEYS[4], 'phase')
+            local graph = redis.call('HGET', KEYS[1], 'workflow_version_id') .. ':' .. redis.call('HGET', KEYS[1], 'source_workflow_revision')
             if redis.call('HGET', KEYS[4], 'server') ~= ${streamHistoryRedisIdentity}
+              or redis.call('HGET', KEYS[4], 'graph') ~= graph or (phase ~= 'open' and phase ~= 'closed')
               or redis.call('HGET', KEYS[4], 'run:' .. ARGV[1]) ~= 'pending'
-              or (tonumber(redis.call('HGET', KEYS[4], 'pending')) or 0) < 1 then return 0 end
-            redis.call('HDEL', KEYS[4], 'run:' .. ARGV[1])
-            redis.call('HINCRBY', KEYS[4], 'pending', -1)
+              or not pending or not string.match(pending, '^[1-9]%d*$') or tonumber(pending) > 10000
+              or redis.call('HEXISTS', KEYS[4], 'startupOwner') ~= 1
+              or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending)
+              or redis.call('SISMEMBER', KEYS[3], ARGV[2]) ~= 1 then return 0 end
+            removed = redis.call('LREM', KEYS[2], 0, ARGV[1])
+            if removed == 0 then return 0 end
           end
           redis.call('DEL', KEYS[1])
-          local removed = redis.call('LREM', KEYS[2], 0, ARGV[1])
+          if not removed then removed = redis.call('LREM', KEYS[2], 0, ARGV[1]) end
           if redis.call('LLEN', KEYS[2]) == 0 then redis.call('SREM', KEYS[3], ARGV[2]) end
-          return removed + 1`, streaming ? 4 : 3, RedisKeys.userRun(run.userId, run.runId),
+          if #KEYS == 4 then
+            redis.call('HINCRBY', KEYS[4], 'pending', -1)
+            redis.call('HDEL', KEYS[4], 'run:' .. ARGV[1])
+          end
+          return removed + 1`;
+        const keys = streaming ? 4 : 3;
+        const args = [RedisKeys.userRun(run.userId, run.runId),
           RedisKeys.userRunsPending(run.userId, streaming), registry,
           ...(streaming ? [RedisKeys.streamHistoryGate(run.userId, run.data.workflow_id, run.data.history_activation_id)] : []),
           run.runId, run.userId, run.reference ? "1" : "0",
-          ...fields.flat());
+          ...fields.flat()];
+        if (LIVE_TIMING_ENABLED) cleanupBytes += respBytes(["eval", script, String(keys), ...args]);
+        cleanup.eval(script, keys, ...args);
       }
       const removedByUser = new Map<string, number>();
       if (verified.length) {
+        if (Date.now() >= deadline) return;
+        observeHistoryBytes(streaming, "cleanup_request", cleanupBytes);
+        const cleanupStart = timingNow();
         const replies = await cleanup.exec();
+        let cleaned = 0;
         for (let i = 0; i < verified.length; i++) {
           const [error, value] = replies?.[i] ?? [];
           if (!error && typeof value === "number" && value >= 1) {
+            cleaned++;
             const userId = verified[i].userId;
             removedByUser.set(userId, (removedByUser.get(userId) ?? 0) + value - 1);
           } else unresolved++;
         }
+        countHistory(streaming, "cleaned", cleaned);
+        observeStage(`${stage}_cleanup`, cleanupStart, cleaned === verified.length ? "success" : "error");
       }
+      countHistory(streaming, "unresolved", unresolved);
       for (const [userId, count] of fetchedByUser) {
         const next = (page.offsets.get(userId) ?? 0) + Math.max(0, count - (removedByUser.get(userId) ?? 0));
         page.offsets.delete(userId);
@@ -781,6 +881,7 @@ export class RunSyncService {
       while (page.offsets.size > 1024) page.offsets.delete(page.offsets.keys().next().value!);
       if (unresolved) logger.warn({ count: unresolved }, "Pending run history unresolved; retained for retry or reconciliation");
     } catch (error) {
+      countLive(stage, "error");
       logger.error({ err: error }, "RunSyncService error during sync");
     }
   }
@@ -797,7 +898,7 @@ export class RunSyncService {
         await new Promise(resolve => setTimeout(resolve, 100));
         continue;
       }
-      await this.syncPendingRuns(deadline);
+      await this.syncPendingRuns(deadline, "flush");
     }
     if (await pending() !== 0) {
       throw new Error("Run history flush incomplete; pending records retained");

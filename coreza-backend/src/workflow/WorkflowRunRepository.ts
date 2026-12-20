@@ -470,6 +470,7 @@ export class WorkflowRunRepository {
       .eq("workflow_id", workflowId)
       .is("scope_snapshot->>backtestParentRunId", null)
       .is("scope_snapshot->>liveActivationId", null)
+      .or("status.eq.queued,workflow_version_id.is.null,scope_snapshot->>executionMode.eq.backtest")
       // Started backtests with history must drain before their terminal transition.
       .or(WITHOUT_STARTED_BAR_HISTORY)
       .in("status", ["running", "queued"]);
@@ -477,6 +478,13 @@ export class WorkflowRunRepository {
     if (error) {
       throw createError("Failed to cancel workflow runs", 500);
     }
+    // A started manual reference owns its final result until the worker acknowledges cancellation.
+    const { error: cancellationError } = await supabase.from("workflow_runs")
+      .update({ status: "cancelling", cancel_requested_at: new Date().toISOString() })
+      .eq("workflow_id", workflowId).eq("scope_kind", "workflow").eq("status", "running")
+      .not("workflow_version_id", "is", null).is("execution_id", null)
+      .is(BACKTEST_PARENT, null).is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null);
+    if (cancellationError) throw createError("Failed to request manual workflow cancellation", 500);
   }
 
   async cancelActiveBacktests(workflowId: string) {

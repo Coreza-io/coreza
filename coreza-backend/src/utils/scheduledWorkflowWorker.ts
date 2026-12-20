@@ -1,3 +1,4 @@
+import { addWorkflowJob } from "../infra/jobQueue/addWorkflowJob";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -63,7 +64,8 @@ export function createScheduledWorkflowWorker({
 
         if (!activationId || activationId !== current.active_execution_id || !job.id) return;
         const { workflow, reportingExecutionId, binding } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current);
-        if (!binding || !("nodes" in workflow) || !("edges" in workflow)) {
+        if (!binding || !("nodes" in workflow) || !("edges" in workflow) ||
+            !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) {
           throw new Error("Scheduled live activation has no pinned graph");
         }
 
@@ -71,11 +73,11 @@ export function createScheduledWorkflowWorker({
         try {
           runId = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding, job.id);
         } catch (error) {
-          if ((error as { code?: string }).code !== "23505") throw error;
-          // The prior attempt may have committed admission before losing its
+          // This request or a prior attempt may have committed admission before losing its
           // queue response. Retry only that still-queued run and its exact pin.
           runId = await LiveStrategiesRepository.findQueuedScheduledRun(userId, workflowId, binding, job.id);
           if (!runId) {
+            if ((error as { code?: string })?.code !== "23505") throw error;
             return createSuccessOutput(
               { skipped: true, schedule_key: job.id },
               { nodeName: "scheduler", category: "scheduled" },
@@ -83,36 +85,23 @@ export function createScheduledWorkflowWorker({
           }
         }
         if (!runId) return;
-        const jobId = `${userId}:${workflowId}:${runId}`;
         const data = {
           runId,
           workflowId,
           userId,
           nodes: workflow.nodes,
           edges: workflow.edges,
-          trigger: "scheduled",
+          trigger: "scheduled" as const,
           executionMode: "manual" as const,
           reportingExecutionId,
           liveGraph: binding,
         };
 
         try {
-          await workflowQueue.add("execute-workflow", data, {
-            jobId,
-            removeOnComplete: 50,
-            removeOnFail: 100,
-            attempts: workflowJobAttempts,
-            backoff:
-              workflowJobAttempts > 1
-                ? {
-                    type: "exponential",
-                    delay: 2000,
-                  }
-                : undefined,
-          });
+          await addWorkflowJob(workflowQueue, data, workflowJobAttempts);
         } catch (error) {
           if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) {
-            await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Scheduled job could not be queued");
+            await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Scheduled job could not be queued", binding.versionId);
           }
           throw error;
         }

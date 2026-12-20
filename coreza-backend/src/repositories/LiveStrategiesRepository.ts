@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { createError } from "../middleware/errorHandler";
 import { supabase } from "../config/supabase";
@@ -40,12 +41,23 @@ export class LiveStrategiesRepository {
     if (verified?.data !== true) throw createError("Streaming activation claim could not be confirmed", 503);
   }
 
-  static async finishStreamingStop(userId: string, workflowId: string, executionId: string) {
-    const { data, error } = await db.rpc("finish_stream_history_stop", {
+  static async finishStreamingStop(userId: string, workflowId: string, executionId: string, graph: string) {
+    const reply = await Promise.resolve(db.rpc("finish_stream_history_stop", {
       p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId,
-    });
-    if (error || !data) throw createError(error?.message ?? "Streaming stop could not be confirmed", 409);
-    return data;
+    })).catch(() => null);
+    if (reply?.data && !reply.error) return reply.data;
+
+    // Only a reporting activation has an independent retirement receipt after the workflow pin clears.
+    const { data: receipt, error } = await db.from("live_strategies")
+      .select("workflow_version_id,source_workflow_revision")
+      .eq("id", executionId).eq("execution_id", executionId).eq("workflow_id", workflowId).eq("user_id", userId)
+      .eq("mode", "live").is("protected_live_source", null).eq("stream_history_drained", true).maybeSingle();
+    if (!error && receipt && `${receipt.workflow_version_id}:${receipt.source_workflow_revision}` === graph) {
+      const current = await db.from("workflows").select("*").eq("id", workflowId).eq("user_id", userId)
+        .eq("is_active", false).is("active_execution_id", null).is("active_workflow_version_id", null).maybeSingle();
+      if (!current.error && current.data) return current.data;
+    }
+    throw createError("Streaming stop could not be confirmed. Reconcile the activation before retrying.", 409);
   }
 
   static async claimQueued(userId: string, workflowId: string, executionId: string, revision: number, reporting: boolean) {
@@ -102,29 +114,49 @@ export class LiveStrategiesRepository {
     return data === true;
   }
 
-  static async finishUnstartedRun(userId: string, workflowId: string, runId: string, status: "failed" | "cancelled", message: string) {
+  static async finishUnstartedRun(userId: string, workflowId: string, runId: string, status: "failed" | "cancelled", message: string, versionId: string) {
+    if (!versionId) throw createError("Missing queued run version", 409);
     const { error } = await db.from("workflow_runs")
       .update({ status, completed_at: new Date().toISOString(), error_message: message })
-      .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId).eq("status", "queued");
+      .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
+      .eq("workflow_version_id", versionId).eq("status", "queued");
     if (error) throw error;
   }
 
   static async finishQueuedRun(userId: string, workflowId: string, runId: string,
+    binding: { versionId: string; activationId?: string },
     status: "success" | "failed" | "cancelled", result: unknown, message?: string) {
     const now = new Date().toISOString();
-    const update = (from: "running" | "cancelling", to: typeof status, errorMessage?: string) =>
-      db.from("workflow_runs").update({
-        status: to, completed_at: now, result, error_message: errorMessage ?? null,
-        ...(from === "cancelling" ? { cancel_acknowledged_at: now } : {}),
-      }).eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
-        .not("scope_snapshot->>liveActivationId", "is", null).eq("status", from).select("id").maybeSingle();
+    for (const from of ["running", "cancelling"] as const) {
+      const cancelling = from === "cancelling";
+      const outcome = {
+        status: cancelling ? "cancelled" : status, completed_at: now, result,
+        error_message: cancelling ? "Run cancelled by user" : message ?? null,
+        ...(cancelling ? { cancel_acknowledged_at: now } : {}),
+      };
+      const write = db.from("workflow_runs").update(outcome)
+        .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
+        .eq("workflow_version_id", binding.versionId).eq("status", from);
+      const scoped = binding.activationId
+        ? write.eq("scope_snapshot->>liveActivationId", binding.activationId)
+        : write.eq("scope_kind", "workflow").is("execution_id", null).is("scope_snapshot->>liveActivationId", null);
+      const reply = await Promise.resolve(scoped.select("id,scope_snapshot").maybeSingle()).catch(() => null);
+      if (reply?.data?.id === runId && !reply.error) return;
+      if (reply && !reply.error) continue;
 
-    const finished = await update("running", status, message);
-    if (finished.error) throw finished.error;
-    if (finished.data) return;
-    const cancelled = await update("cancelling", "cancelled", "Run cancelled by user");
-    if (cancelled.error) throw cancelled.error;
-    if (!cancelled.data) throw new Error("Queued live run terminal state could not be confirmed");
+      // A transport failure can follow a commit. Verify the original result without dispatching again.
+      const { data, error } = await db.from("workflow_runs")
+        .select("result,error_message,cancel_acknowledged_at,execution_id,scope_kind,scope_snapshot")
+        .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
+        .eq("workflow_version_id", binding.versionId).eq("status", outcome.status).eq("completed_at", now)
+        .maybeSingle();
+      if (!error && data && (binding.activationId ? data.scope_snapshot?.liveActivationId === binding.activationId
+          : data.execution_id === null && data.scope_kind === "workflow" && data.scope_snapshot?.liveActivationId == null)
+          && (!cancelling || Date.parse(data.cancel_acknowledged_at) === Date.parse(now))
+          && data.error_message === outcome.error_message && isDeepStrictEqual(data.result, JSON.parse(JSON.stringify(result)))) return;
+      throw new Error("Versioned run terminal write requires reconciliation");
+    }
+    throw new Error("Versioned run terminal state could not be confirmed");
   }
 
   /** Inactive startup. An exact registered C source and its independent journal precede SQL. */

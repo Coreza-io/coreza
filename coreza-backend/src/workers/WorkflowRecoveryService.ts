@@ -112,7 +112,8 @@ export class WorkflowRecoveryService {
       const { data: staleRuns, error } = await supabase
         .from("workflow_runs")
         .select("id, workflow_id, status, started_at, initiated_by, workflow_version_id, live_activation_id:scope_snapshot->>liveActivationId")
-        .in("status", ["running", "queued"])
+        .in("status", ["running", "queued", "cancelling"])
+        .or("status.neq.cancelling,workflow_version_id.not.is.null")
         // Backtest activations execute directly, outside the BullMQ job registry.
         .or("scope_snapshot->>executionMode.is.null,scope_snapshot->>executionMode.neq.backtest")
         .lt("started_at", thresholdTime)
@@ -179,19 +180,25 @@ export class WorkflowRecoveryService {
       // A versioned queued run has one deterministic BullMQ id. A Redis error
       // propagates to the recovery loop and leaves the SQL run unchanged.
       const userId = run.initiated_by;
-      if (!userId) throw new Error("Versioned workflow run has no owner");
+      if (!userId || !run.workflow_version_id) throw new Error("Versioned workflow run binding is incomplete");
       const job = await this.workflowQueue.getJob(`${userId}:${workflowId}:${runId}`);
       const state = await job?.getState();
-      if (state && state !== "unknown" && state !== "failed" && state !== "completed") return;
+      if (state && state !== "failed" && state !== "completed") {
+        if (state === "unknown") logger.warn({ runId, workflowId }, "Unknown queued job state requires reconciliation");
+        return;
+      }
       if (run.status === "queued") {
         await LiveStrategiesRepository.finishUnstartedRun(
-          userId, workflowId, runId, "failed", "Queued workflow job is no longer available",
+          userId, workflowId, runId, "failed", "Queued workflow job is no longer available", run.workflow_version_id,
         );
       } else {
-        logger.warn({ runId, workflowId }, "Interrupted workflow execution requires reconciliation before retry");
+        workflowRecoveryCounter.inc({ action: "reconciliation_required" });
+        logger.warn({ runId, workflowId, status: run.status }, "Interrupted workflow execution requires reconciliation before retry");
       }
       return;
     }
+
+    if (run.status === "cancelling") return;
 
     // Check if there's still a BullMQ job for this run
     if (await this.checkActiveJob(runId)) {

@@ -19,6 +19,7 @@ import {
   ParallelLoopOptions,
   WorkflowRunCancellation,
 } from "./queueInterface";
+import { addWorkflowJob } from "./addWorkflowJob";
 import { createWorkflowWorker } from "../../utils/workflowWorker";
 import { createScheduledWorkflowWorker } from "../../utils/scheduledWorkflowWorker";
 import {
@@ -95,20 +96,7 @@ const scheduledWorker = createScheduledWorkflowWorker({
 // Queue management functions
 export class BullMQJobQueue implements IWorkflowJobQueue {
   async addWorkflowExecution(data: WorkflowJobData): Promise<Job> {
-    const jobId = `${data.userId}:${data.workflowId}:${data.runId}`;
-    return await workflowQueue.add("execute-workflow", data, {
-      jobId,
-      removeOnComplete: 50,
-      removeOnFail: 100,
-      attempts: WORKFLOW_JOB_ATTEMPTS,
-      backoff:
-        WORKFLOW_JOB_ATTEMPTS > 1
-          ? {
-              type: "exponential",
-              delay: 2000,
-            }
-          : undefined,
-    });
+    return addWorkflowJob(workflowQueue, data, WORKFLOW_JOB_ATTEMPTS);
   }
 
   /**
@@ -519,6 +507,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
             .eq("id", job.data.runId)
             .is("scope_snapshot->>backtestParentRunId", null)
             .is("scope_snapshot->>liveActivationId", null)
+            .or("status.eq.queued,workflow_version_id.is.null,scope_snapshot->>executionMode.eq.backtest")
             .in("status", ["running", "queued"]);
         }
       } catch (err) {

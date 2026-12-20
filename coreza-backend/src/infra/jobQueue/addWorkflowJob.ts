@@ -54,6 +54,23 @@ export function readWorkflowJob(queue: Queue, jobId: string) {
     job ? { job, state: await job.getState() } : null));
 }
 
+async function submittedState(queue: Queue, jobId: string, submitted: unknown) {
+  const stored = await readWorkflowJob(queue, jobId).catch(() => null);
+  if (!stored) return null;
+  if (stored.job.name !== "execute-workflow" || stored.job.id !== jobId ||
+      !isDeepStrictEqual(stored.job.data, submitted)) return "mismatch";
+  return stored.state;
+}
+
+function acceptedState(state: string | null) {
+  return state === "active" || state === "waiting" || state === "prioritized" || state === "delayed";
+}
+
+export async function hasQueuedManualJob(queue: Queue, data: WorkflowJobData) {
+  if (data.trigger !== "manual" || !rootBinding(data)) return false;
+  return acceptedState(await submittedState(queue, workflowJobId(data), JSON.parse(JSON.stringify(data))));
+}
+
 export async function addWorkflowJob(queue: Queue, data: WorkflowJobData, attempts: number,
   schedule?: { key: string; lookupOnly: boolean }) {
   const jobId = workflowJobId(data);
@@ -71,17 +88,14 @@ export async function addWorkflowJob(queue: Queue, data: WorkflowJobData, attemp
   if (!schedule?.lookupOnly) {
     try { await boundedQueueRequest(add()); } catch { /* Only the stored job and SQL state can confirm admission. */ }
   }
-  const stored = await readWorkflowJob(queue, jobId).catch(() => null);
+  const state = await submittedState(queue, jobId, submitted);
   const runStatus = await LiveStrategiesRepository.queuedRunStatus(userId, workflowId, runId, binding, {
     reportingExecutionId: data.reportingExecutionId, scheduleKey: schedule?.key ?? null,
   }).catch(() => { throw unresolved(); });
-  if (stored && (stored.job.name !== "execute-workflow" || stored.job.id !== jobId ||
-      !isDeepStrictEqual(stored.job.data, submitted))) throw unresolved();
+  if (state === "mismatch") throw unresolved();
   if (runStatus !== "queued" && runStatus !== "running") return { runStatus };
-  if (!stored) throw unresolved();
-  if (stored.state === "active" ||
-      (runStatus === "queued" && ["waiting", "prioritized", "delayed"].includes(stored.state))) return { runStatus };
-  if (stored.state === "failed" && runStatus === "queued") {
+  if (state === "active" || (runStatus === "queued" && acceptedState(state))) return { runStatus };
+  if (state === "failed" && runStatus === "queued") {
     const status = await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId,
       "failed", "Workflow job failed before execution", binding);
     if (status !== "running") return { runStatus: status };

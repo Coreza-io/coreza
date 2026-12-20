@@ -94,21 +94,35 @@ export class WorkflowExecutionService {
     });
     type ExistingRun = NonNullable<Awaited<ReturnType<WorkflowRunRepository["findIdempotentRun"]>>>;
     const reuse = async (existing: ExistingRun) => {
-      if (existing.request_fingerprint !== fingerprint) {
-        if (plan || existing.request_fingerprint !== requestFingerprint(fields)) {
-          throw requestError("idempotency_key_conflict", 409);
-        }
-        // Old digests omitted input. Only the original bound submission can supply it.
-        const evidence = existing.scope_kind === "workflow" && existing.execution_id === null &&
-          existing.source_workflow_revision === workflow.revision
-          ? await this.executionQueue.verifyManualSubmission(submission(existing.id, existing.workflow_version_id))
-          : "unverified";
-        if (evidence === "conflict") throw requestError("idempotency_key_conflict", 409);
-        if (evidence !== "match") throw Object.assign(requestError("idempotency_key_unverified", 409), {
-          details: { run_id: existing.id },
-        });
+      const legacy = existing.request_fingerprint !== fingerprint;
+      if (legacy && (plan || existing.request_fingerprint !== requestFingerprint(fields))) {
+        throw requestError("idempotency_key_conflict", 409);
       }
-      return { run_id: existing.id, status: existing.status, message: "Existing workflow execution returned" };
+      const { id, workflow_version_id: versionId } = existing;
+      let status = existing.status;
+      if (!plan && (legacy || status === "queued")) {
+        const owned = existing.scope_kind === "workflow" && existing.execution_id === null &&
+          existing.source_workflow_revision === workflow.revision;
+        const graph = owned ? await LiveStrategiesRepository.manualSubmissionGraph(userId, workflowId, id, workflow.revision, versionId)
+          .catch(() => null) : null;
+        const original = graph && { ...submission(id, versionId), ...graph };
+        if (legacy) {
+          const evidence = original ? await this.executionQueue.verifyManualSubmission(original) : "unverified";
+          if (evidence === "conflict") throw requestError("idempotency_key_conflict", 409);
+          if (evidence !== "match") throw Object.assign(requestError("idempotency_key_unverified", 409), {
+            details: { run_id: id },
+          });
+        }
+        if (status === "queued" && versionId && owned) {
+          const accepted = original && await this.executionQueue.hasQueuedManualJob(original).catch(() => false);
+          // The worker may have claimed or completed this run while we inspected BullMQ.
+          status = await LiveStrategiesRepository.queuedRunStatus(userId, workflowId, id,
+            { versionId, revision: workflow.revision }, { scheduleKey: null }).catch(() => { throw admissionUnconfirmed(id); });
+          if (status === "queued" && !accepted) throw admissionUnconfirmed(id);
+        } else if (status === "queued") throw admissionUnconfirmed(id);
+      }
+      if (!plan && !versionId && ["pending", "running", "cancelling"].includes(status)) throw admissionUnconfirmed(id);
+      return { run_id: id, status, message: "Existing workflow execution returned" };
     };
     if (request.idempotency_key) {
       const existing = await this.runRepo.findIdempotentRun(workflowId, userId, request.idempotency_key);

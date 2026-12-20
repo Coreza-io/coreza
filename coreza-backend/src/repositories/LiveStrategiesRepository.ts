@@ -125,6 +125,21 @@ export class LiveStrategiesRepository {
     return data === true;
   }
 
+  static async manualSubmissionGraph(userId: string, workflowId: string, runId: string, revision: number, versionId: string | null) {
+    const query = db.from("workflow_runs").select(versionId
+      ? "workflow_versions!workflow_runs_workflow_version_id_fkey!inner(nodes,edges,source_workflow_revision,workflow_id)"
+      : "nodes,edges")
+      .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("id", runId)
+      .eq("source_workflow_revision", revision).eq("scope_kind", "workflow").is("execution_id", null)
+      .is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null);
+    const { data, error } = await (versionId ? query.eq("workflow_version_id", versionId) : query.is("workflow_version_id", null))
+      .abortSignal(AbortSignal.timeout(5000)).maybeSingle();
+    const graph = versionId ? data?.workflow_versions : data;
+    if (error || !Array.isArray(graph?.nodes) || !Array.isArray(graph?.edges) ||
+        (versionId && (graph.workflow_id !== workflowId || graph.source_workflow_revision !== revision))) return null;
+    return { nodes: graph.nodes, edges: graph.edges };
+  }
+
   static async queuedRunStatus(userId: string, workflowId: string, runId: string, binding: QueuedRunBinding,
     expected?: { reportingExecutionId?: string; scheduleKey?: string | null }): Promise<QueuedRunStatus> {
     let query = db.from("workflow_runs").select("status,completed_at")

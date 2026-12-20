@@ -20,7 +20,7 @@ import {
   WorkflowRunCancellation,
 } from "./queueInterface";
 import { isDeepStrictEqual } from "node:util";
-import { addWorkflowJob, readWorkflowJob, workflowJobId } from "./addWorkflowJob";
+import { addWorkflowJob, hasQueuedManualJob, readWorkflowJob, workflowJobId } from "./addWorkflowJob";
 import { createWorkflowWorker } from "../../utils/workflowWorker";
 import { createScheduledWorkflowWorker } from "../../utils/scheduledWorkflowWorker";
 import {
@@ -96,6 +96,10 @@ const scheduledWorker = createScheduledWorkflowWorker({
 
 // Queue management functions
 export class BullMQJobQueue implements IWorkflowJobQueue {
+  hasQueuedManualJob(data: WorkflowJobData) {
+    return hasQueuedManualJob(workflowQueue, data);
+  }
+
   async verifyManualSubmission(data: WorkflowJobData): Promise<"match" | "conflict" | "unverified"> {
     const jobId = workflowJobId(data);
     const stored = await readWorkflowJob(workflowQueue, jobId).catch(() => null);

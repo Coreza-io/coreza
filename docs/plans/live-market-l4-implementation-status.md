@@ -1,5 +1,24 @@
 # L4 implementation — activation-time graph capture
 
+## PR #1115 follow-up on 833e4ffc
+
+[Follow-up plan on dev](https://github.com/Coreza-io/coreza/blob/149110b92c211e18eb621377e067f7d01fe24a5b/docs/plans/live-market-l4-pr-1115-follow-up-fixes.md).
+Source review only. The following decisions supersede the earlier inline root and stop guidance.
+
+- Full manual, scheduled and active webhook jobs require the original version, revision and a confirmed SQL claim. Startup recovery retains unresolved obligations. Old inline roots and `recovery_retry` jobs cannot execute. Historical inline readers and the separate cluster, loop, editor and direct backtest paths remain.
+- Both manual reuse paths check the original submission. Queued status requires the exact job in waiting, prioritized, delayed or active state and a fresh bound SQL read. An advanced SQL status wins. Unconfirmed queued admission returns 503 `workflow_admission_unconfirmed` with the existing run ID. The legacy input checks below still apply.
+- Stop closes admission, requests activation-specific producer retirement and joins the original reader. A fresh cutoff owner may retry incomplete cleanup on the same runner. Dedicated proof requires the original group and consumer, both stop markers and zero pending deliveries. Shared groups use two activation-specific queue Redis records with a 24-hour TTL and server identity. Missing or expired evidence requires reconciliation.
+- A final delivery or batch tail without a confirmed ACK stays pending. Keep the gate closed and the pin intact on 409. No automatic disposition exists for an unadmitted delivery. L1 must bind the stream, group, activation, ID and verified cutoff and establish that execution never started. Never use local IDs alone to ACK, replay, trim or reset the group.
+
+### Upgrade and rollback
+
+1. Close root admission, exclude older API, scheduler, webhook, recovery and worker processes and coordinate the activation and history drain. Require the L4 schema and compatible backend and market service before reopening.
+2. Inventory waiting, delayed, active, stalled and retryable jobs against queued and other nonterminal SQL runs and live activations. Include random IDs, missing scopes and old recovery attempts. Preserve the original owner, inputs, graph and results.
+3. Let admitted work settle under its original identity. Cancel or fail only proven unstarted work after excluding surviving writers. Isolate unresolved work and keep the affected path closed. Do not replay, purge or relabel it. Clean installs need no historical backfill.
+4. On rollback retain the version guard, schema, compatible readers, pending entries and pins. Close affected admission and repair forward if older workers would accept inline roots.
+
+No rollout, live inventory, runtime verification or Redis batch trial was performed.
+
 ## PR #1115 corrective review
 
 The [corrective plan](https://github.com/Coreza-io/coreza/blob/9b214c8da12af6c527d30126a7f66f3eac33c38c/docs/plans/live-market-l4-pr-1115-fix-plan.md)

@@ -9,7 +9,8 @@
  */
 
 import type Redis from "ioredis";
-import { Job, Queue, Worker } from "bullmq";
+import { Job, Queue, UnrecoverableError, Worker } from "bullmq";
+import { workflowJobId } from "../infra/jobQueue/addWorkflowJob";
 import { v4 as uuidv4 } from "uuid";
 import { supabase } from "../config/supabase";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
@@ -23,6 +24,7 @@ import type { WorkflowJobData } from "../infra/jobQueue/queueInterface";
 import { RedisKeys } from "../infra/redisKeys";
 import type {
   WorkflowJobResult,
+  WorkflowCancelledResult,
   LoopItemResult,
 } from "../types/workflowJobResult";
 import { createNodeOutcomes, type WorkflowExecutionResult } from "../engine/types";
@@ -122,6 +124,19 @@ async function cleanupLoopKeys(
   console.log(`🧹 Cleaned up Redis keys for loop ${loopId}`);
 }
 
+function cancelledResult(runId: string, message?: string): WorkflowCancelledResult {
+  const reason = message?.toLowerCase() ?? "";
+  console.log(`🛑 Workflow run ${runId} cancelled`);
+  return { cancelled: true, reason: reason.includes("deactivated") ? "workflow_deactivated"
+    : reason.includes("by user") ? "user_request" : "unknown" };
+}
+
+function unclaimedResult(runId: string, status: string): WorkflowJobResult {
+  if (status === "cancelled") return cancelledResult(runId);
+  if (status === "success") return createSuccessOutput({ skipped: true, runId, status });
+  throw new UnrecoverableError(status === "failed" ? "Workflow run already failed" : "Workflow claim requires reconciliation");
+}
+
 export function createWorkflowWorker({
   redis,
   workflowQueue,
@@ -156,6 +171,23 @@ export function createWorkflowWorker({
         totalItems,
         continueOnError = false,
       } = job.data;
+
+      const { workflowVersionId, sourceRevision, reportingExecutionId } = job.data;
+      const binding = liveGraph ?? (workflowVersionId ? { versionId: workflowVersionId, revision: sourceRevision } : undefined);
+      if (liveGraph !== undefined || workflowVersionId !== undefined) {
+        const validScope = liveGraph
+          ? workflowVersionId === undefined && (trigger === "scheduled" || trigger === "webhook") &&
+            !job.data.scope && !job.data.rootRunId && !!liveGraph.activationId &&
+            (reportingExecutionId === undefined || reportingExecutionId === liveGraph.activationId) &&
+            (trigger === "scheduled" ? job.data.initialInput === undefined : Object.hasOwn(job.data.initialInput ?? {}, "webhookPayload"))
+          : trigger === "manual" && job.data.scope?.kind === "workflow" && job.data.rootRunId === runId &&
+            reportingExecutionId === undefined && Object.hasOwn(job.data, "initialInput");
+        if (!userId || !workflowId || !runId || !binding?.versionId || !Number.isSafeInteger(binding.revision) || !validScope || useRedisStorage ||
+            job.name !== "execute-workflow" || job.id !== workflowJobId(job.data) || job.data.executionMode !== "manual" ||
+            parentRunId || isLoopAggregator || loopId || !Array.isArray(nodes) || !Array.isArray(edges)) {
+          throw new UnrecoverableError("Invalid versioned workflow job binding");
+        }
+      }
 
       // Handle parallel loop item execution
       if (trigger === "loop_parallel" && !isLoopAggregator) {
@@ -502,33 +534,52 @@ export function createWorkflowWorker({
         `🚀 Processing workflow job ${job.id} for run ${runId} (Redis storage: ${useRedisStorage})`,
       );
 
-      const { workflowVersionId } = job.data;
-      const binding = liveGraph ?? (workflowVersionId ? { versionId: workflowVersionId } : undefined);
-      const hasGraphReference = Boolean(binding);
-      if (binding && (useRedisStorage || (liveGraph && workflowVersionId))) {
-        throw new Error("Conflicting workflow run history bindings");
-      }
-      if (binding && signal?.aborted) {
-        await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "cancelled", "Workflow cancelled by user", binding.versionId);
-        return { cancelled: true, reason: "user_request" };
-      }
-      if (liveGraph) {
-        if (!await LiveStrategiesRepository.startQueuedRun(userId, workflowId, runId, liveGraph)) {
-          return { success: true, skipped: true, reason: "live_run_no_longer_queued" };
+      const inlineRoot = !binding && !useRedisStorage && job.data.scope?.kind !== "cluster" &&
+        (trigger === "manual" || trigger === "scheduled" || trigger === "webhook");
+      if (binding) {
+        const readStatus = () => LiveStrategiesRepository.queuedRunStatus(userId, workflowId, runId, binding,
+          { reportingExecutionId, scheduleKey: trigger === "scheduled" ? undefined : null });
+        const current = await readStatus();
+        if (current !== "queued") return unclaimedResult(runId, current);
+        if (signal?.aborted) {
+          const status = await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId,
+            "cancelled", "Workflow cancelled by user", binding);
+          return unclaimedResult(runId, status);
         }
-      } else if (workflowVersionId) {
-        const { data: started, error } = await supabase.from("workflow_runs")
-          .update({ status: "running" })
-          .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
-          .eq("workflow_version_id", workflowVersionId).is("execution_id", null)
-          .is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null)
-          .eq("scope_kind", "workflow").eq("status", "queued")
-          .select("id,scope_snapshot").maybeSingle();
-        if (error) throw error;
-        if (!started) return { success: true, skipped: true, reason: "run_no_longer_queued" };
+
+        // Only the successful conditional claim authorizes dispatch. A running row alone never does.
+        let claimed = false;
+        try {
+          if (liveGraph) {
+            claimed = await LiveStrategiesRepository.startQueuedRun(userId, workflowId, runId, liveGraph);
+          } else {
+            const { data: started, error } = await supabase.from("workflow_runs")
+              .update({ status: "running" })
+              .eq("id", runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
+              .eq("workflow_version_id", binding.versionId).is("execution_id", null)
+              .is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null)
+              .eq("scope_kind", "workflow").eq("status", "queued")
+              .select("id,scope_snapshot").maybeSingle();
+            claimed = !error && started?.id === runId;
+          }
+        } catch { /* Verify disposition below without retrying an uncertain claim. */ }
+        if (!claimed) return unclaimedResult(runId, await readStatus());
       } else if (signal?.aborted) {
         console.log(`🛑 Job ${job.id} was cancelled before starting`);
         throw new Error("Workflow cancelled by user");
+      } else if (inlineRoot) {
+        // A damaged root job with both references missing must not claim a versioned row as inline.
+        const { data: inline, error } = await supabase.from("workflow_runs")
+          .update({ status: "running" }).eq("id", runId).eq("status", "queued")
+          .is("workflow_version_id", null).select("id").maybeSingle();
+        if (error) throw error;
+        if (!inline) {
+          const { data: current, error: lookupError } = await supabase.from("workflow_runs")
+            .select("workflow_version_id").eq("id", runId).single();
+          if (lookupError || !current || current.workflow_version_id) {
+            throw new UnrecoverableError("Inline workflow binding could not be confirmed");
+          }
+        }
       }
 
       let executionResult:
@@ -539,12 +590,8 @@ export function createWorkflowWorker({
         // Update run status to running
         if (useRedisStorage) {
           await updateRunStatusInRedis(userId, runId, "running");
-        } else if (!hasGraphReference) {
-          await supabase
-            .from("workflow_runs")
-            .update({ status: "running" })
-            .eq("id", runId)
-            .eq("status", "queued");
+        } else if (!binding && !inlineRoot) {
+          await supabase.from("workflow_runs").update({ status: "running" }).eq("id", runId).eq("status", "queued");
         }
 
         // Execute workflow using the unified engine
@@ -604,7 +651,9 @@ export function createWorkflowWorker({
         if (useRedisStorage) {
           await updateRunStatusInRedis(userId, runId, "success", { result });
         } else if (binding) {
-          await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, binding, "success", serializeWorkflowRunResult(result));
+          const confirmed = await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, binding,
+            "success", serializeWorkflowRunResult(result));
+          if (confirmed === "cancelled") return cancelledResult(runId);
         } else {
           // Persist snapshots independently so a concurrent cancellation does not discard
           // outputs that completed before the cancellation was acknowledged.
@@ -644,7 +693,7 @@ export function createWorkflowWorker({
         });
       } catch (error) {
         // A lost terminal response is not evidence that execution failed.
-        if (hasGraphReference && executionResult?.success) throw error;
+        if (binding && executionResult?.success) throw error;
         const errorOutput = createErrorOutput(error, {
           nodeName: "workflow",
           category: "execution",
@@ -676,11 +725,6 @@ export function createWorkflowWorker({
           executionResult = finalFailureResult;
         }
 
-        console.log(
-          `${isCancellation ? "🛑" : "❌"} Workflow run ${runId} ${status}:`,
-          errorMessage,
-        );
-
         // Save error with appropriate status
         if (useRedisStorage) {
           await updateRunStatusInRedis(userId, runId, status, {
@@ -688,8 +732,9 @@ export function createWorkflowWorker({
             result: executionResult,
           });
         } else if (binding) {
-          await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, binding, status,
+          const confirmed = await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, binding, status,
             serializeWorkflowRunResult(executionResult), errorMessage);
+          if (confirmed === "cancelled") return cancelledResult(runId, isCancellation ? errorMessage : undefined);
         } else {
           await supabase
             .from("workflow_runs")
@@ -706,11 +751,8 @@ export function createWorkflowWorker({
             .in("status", isCancellation ? ["running", "queued", "cancelling"] : ["running", "queued"]);
         }
 
-        // For cancellations, don't throw (job completed successfully by stopping)
-        if (isCancellation) {
-          return { cancelled: true, reason: errorMessage };
-        }
-
+        if (isCancellation) return cancelledResult(runId, errorMessage);
+        console.log(`❌ Workflow run ${runId} failed`);
         throw new Error(errorMessage);
       }
     },

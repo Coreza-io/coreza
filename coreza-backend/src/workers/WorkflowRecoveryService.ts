@@ -9,6 +9,7 @@
  */
 
 import { Queue } from "bullmq";
+import { readWorkflowJob, workflowJobId } from "../infra/jobQueue/addWorkflowJob";
 import { supabase } from "../config/supabase";
 import { getRedisQueue, getRedisCache } from "../config/redis";
 import logger from "../utils/logger";
@@ -181,32 +182,35 @@ export class WorkflowRecoveryService {
       // propagates to the recovery loop and leaves the SQL run unchanged.
       const userId = run.initiated_by;
       if (!userId || !run.workflow_version_id) throw new Error("Versioned workflow run binding is incomplete");
-      const job = await this.workflowQueue.getJob(`${userId}:${workflowId}:${runId}`);
+      const jobId = workflowJobId({ userId, workflowId, runId });
+      const stored = await readWorkflowJob(this.workflowQueue, jobId);
+      const job = stored?.job;
       if (job) {
         const data = job.data;
         const matchesGraph = run.live_activation_id
           ? !data?.workflowVersionId && data?.liveGraph?.activationId === run.live_activation_id &&
             data.liveGraph.versionId === run.workflow_version_id
           : !data?.liveGraph && data?.workflowVersionId === run.workflow_version_id;
-        if (!matchesGraph || job.name !== "execute-workflow" || data.runId !== runId ||
+        if (!matchesGraph || job.id !== jobId || job.name !== "execute-workflow" || data.runId !== runId ||
             data.userId !== userId || data.workflowId !== workflowId) {
           workflowRecoveryCounter.inc({ action: "reconciliation_required" });
           logger.warn({ runId, workflowId }, "Queued job binding mismatch requires reconciliation");
           return;
         }
       }
-      const state = await job?.getState();
-      if (state && state !== "failed" && state !== "completed") {
-        if (state === "unknown") logger.warn({ runId, workflowId }, "Unknown queued job state requires reconciliation");
-        return;
-      }
-      if (run.status === "queued") {
+      const state = stored?.state;
+      const binding = { versionId: run.workflow_version_id, activationId: run.live_activation_id };
+      if (state && !["unknown", "completed", "failed"].includes(state)) return;
+      const current = await LiveStrategiesRepository.queuedRunStatus(userId, workflowId, runId, binding);
+      if (["cancelled", "failed", "success"].includes(current)) return;
+      if (current === "queued" && (!state || state === "failed")) {
         await LiveStrategiesRepository.finishUnstartedRun(
-          userId, workflowId, runId, "failed", "Queued workflow job is no longer available", run.workflow_version_id,
+          userId, workflowId, runId, "failed", "Queued workflow job is no longer available",
+          binding,
         );
       } else {
         workflowRecoveryCounter.inc({ action: "reconciliation_required" });
-        logger.warn({ runId, workflowId, status: run.status }, "Interrupted workflow execution requires reconciliation before retry");
+        logger.warn({ runId, workflowId, status: current, state }, "Interrupted workflow execution requires reconciliation before retry");
       }
       return;
     }

@@ -95,7 +95,7 @@ const scheduledWorker = createScheduledWorkflowWorker({
 
 // Queue management functions
 export class BullMQJobQueue implements IWorkflowJobQueue {
-  async addWorkflowExecution(data: WorkflowJobData): Promise<Job> {
+  async addWorkflowExecution(data: WorkflowJobData) {
     return addWorkflowJob(workflowQueue, data, WORKFLOW_JOB_ATTEMPTS);
   }
 

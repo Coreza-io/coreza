@@ -30,7 +30,7 @@ export interface WorkflowJobData {
   initialInput?: any;
   executionMode?: ExecutionMode;
   reportingExecutionId?: string;
-  liveGraph?: { activationId: string; versionId: string };
+  liveGraph?: { activationId: string; versionId: string; revision: number };
   workflowVersionId?: string;
   scope?: ExecutionScope;
   sourceRevision?: number;
@@ -91,7 +91,7 @@ export interface ParallelLoopOptions {
 }
 
 export interface IWorkflowJobQueue {
-  addWorkflowExecution(data: WorkflowJobData): Promise<any>;
+  addWorkflowExecution(data: WorkflowJobData): Promise<import("bullmq").Job | { runStatus: string }>;
   addParallelLoopExecution(
     parentRunId: string,
     loopId: string,

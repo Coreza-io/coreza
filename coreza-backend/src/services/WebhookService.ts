@@ -393,31 +393,22 @@ export class WebhookService {
         );
 
         if (!binding) throw new Error("Active webhook has no pinned graph");
-        const runId = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding);
-        if (!runId) return;
+        const admission = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding);
+        if (!admission) return;
+        const { runId } = admission;
 
-        try {
-          await bullMqJobQueue.addWorkflowExecution({
-            runId,
-            workflowId,
-            userId,
-            nodes: workflow.nodes ?? [],
-            edges: workflow.edges ?? [],
-            trigger: "webhook",
-            executionMode: "manual",
-            reportingExecutionId,
-            liveGraph: binding,
-            initialInput: { webhookPayload: normalizedPayload },
-          });
-        } catch (error) {
-          await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Webhook job could not be queued", binding.versionId);
-          throw error;
-        }
-
-        logger.info(
-          { workflowId, nodeId, runId },
-          "Workflow queued for backend execution",
-        );
+        const receipt = await bullMqJobQueue.addWorkflowExecution({
+          runId, workflowId, userId,
+          nodes: workflow.nodes ?? [],
+          edges: workflow.edges ?? [],
+          trigger: "webhook",
+          executionMode: "manual",
+          reportingExecutionId,
+          liveGraph: binding,
+          initialInput: { webhookPayload: normalizedPayload },
+        });
+        if (!("runStatus" in receipt)) throw new Error("Webhook admission requires reconciliation");
+        logger.info({ workflowId, nodeId, runId, status: receipt.runStatus }, "Webhook workflow status confirmed");
       } else {
         // MODE 1: Push to frontend via WebSocket (Manual run)
         logger.info(

@@ -118,7 +118,7 @@ export class WorkflowExecutionService {
     }
 
     try {
-      await this.executionQueue.addWorkflowExecution({
+      const receipt = await this.executionQueue.addWorkflowExecution({
         runId, rootRunId: runId, workflowId, userId, nodes, edges,
         trigger: "manual", executionMode: "manual", initialInput: request.input_data,
         scope: request.scope, sourceRevision: workflow.revision, planHash: plan?.planHash,
@@ -127,12 +127,14 @@ export class WorkflowExecutionService {
         referenceContext: plan?.referenceContext, pinnedResults: plan?.pinnedResults,
         boundaryOutputEdges: plan?.boundaryOutputEdges, allowedExecutableNodeIds: plan?.executableNodeIds,
       });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to enqueue workflow run";
       if (runRecord.workflow_version_id) {
-        await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", message, runRecord.workflow_version_id);
-      } else {
-        await this.runRepo.markRunFailed(runId, message);
+        if (!("runStatus" in receipt)) throw requestError("workflow_admission_unconfirmed", 503);
+        return { run_id: runId, status: receipt.runStatus,
+          message: receipt.runStatus === "queued" ? "Workflow execution queued" : "Workflow execution status confirmed" };
+      }
+    } catch (error) {
+      if (!runRecord.workflow_version_id) {
+        await this.runRepo.markRunFailed(runId, error instanceof Error ? error.message : "Failed to enqueue workflow run");
       }
       throw error;
     }
@@ -148,11 +150,11 @@ export class WorkflowExecutionService {
       (run.workflow_version_id && run.scope_kind === "workflow" && run.scope_snapshot?.executionMode !== "backtest"));
     if (hasGraphReference && run.status === "queued") {
       if (!run.workflow_version_id) throw requestError("missing_workflow_version", 409);
-      await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "cancelled", "Run cancelled by user", run.workflow_version_id);
-      const current = await this.runRepo.getOwnedRun(userId, workflowId, runId);
-      if (current.status === "cancelled") {
-        await this.executionQueue.cancelWorkflowRun(userId, workflowId, runId);
-        return { run_id: runId, status: current.status, cancelled: true };
+      const status = await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "cancelled", "Run cancelled by user",
+        { versionId: run.workflow_version_id, activationId: run.scope_snapshot?.liveActivationId });
+      if (status === "cancelled") await this.executionQueue.cancelWorkflowRun(userId, workflowId, runId);
+      if (status === "success" || status === "failed" || status === "cancelled") {
+        return { run_id: runId, status, cancelled: status === "cancelled" };
       }
     }
     await this.runRepo.requestCancellation(runId);

@@ -15,10 +15,11 @@ import { NodeResult } from "../contracts/nodeResult";
 export type WorkflowCancellationReason =
   | "workflow_deactivated"
   | "user_request"
-  | "timeout";
+  | "timeout"
+  | "unknown";
 
 /**
- * Result when a workflow job is cancelled before execution
+ * Result when a workflow job is cancelled before or during execution
  */
 export interface WorkflowCancelledResult {
   cancelled: true;

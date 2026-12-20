@@ -2,7 +2,6 @@ import { withActivationRedis } from "../variables/ActivationRegistry";
 import { RedisKeys } from "../infra/redisKeys";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
-import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { RunSyncService, type ProtectedLifecycleOptions } from "../workers/RunSyncService";
 import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
@@ -350,6 +349,7 @@ export class WorkflowRunnerManager {
           `[WorkflowRunnerManager] Replacing runner for ${workflowId}: old session → new session ${executionId}`,
         );
         await existing.stop();
+        if (existing.requiresRecovery || this.runners.get(workflowId) !== existing) throw new Error("Previous activation requires reconciliation");
         this.runners.delete(workflowId);
       } else {
         return;
@@ -383,7 +383,7 @@ export class WorkflowRunnerManager {
     catch (error) {
       try {
         await runner.stop();
-        if (this.runners.get(workflowId) === runner) this.runners.delete(workflowId);
+        if (this.runners.get(workflowId) === runner && !runner.requiresRecovery) this.runners.delete(workflowId);
       } catch { console.warn("[WorkflowRunnerManager] Startup stop incomplete; runner retained for recovery"); }
       throw error;
     }
@@ -399,8 +399,7 @@ export class WorkflowRunnerManager {
       void this.transition(workflowId, async () => {
         if (this.runners.get(workflowId) !== runner) return;
         await runner.stop();
-        await FillSyncWorker.flushWorkflow(userId, workflowId, runner.runnerInstanceId);
-        this.runners.delete(workflowId);
+        if (this.runners.get(workflowId) === runner && !runner.requiresRecovery) this.runners.delete(workflowId);
       }).catch(() => console.warn("[WorkflowRunnerManager] Runner stop incomplete; recovery metadata retained"));
     });
   }
@@ -408,12 +407,12 @@ export class WorkflowRunnerManager {
   async stopStrategy(workflowId: string, activationId?: string, stopToken?: string): Promise<void> {
     return this.transition(workflowId, async () => {
       const runner = this.runners.get(workflowId);
-      if (!runner) return; // Dedicated stop still requires the existing Redis proofs.
+      if (!runner) return; // The adapter still requires surviving proof on the original route.
       if (activationId && runner.runnerInstanceId !== activationId) {
         throw new Error("Streaming runner ownership changed");
       }
       await runner.stop(stopToken);
-      this.runners.delete(workflowId);
+      if (this.runners.get(workflowId) === runner && !runner.requiresRecovery) this.runners.delete(workflowId);
     });
   }
 

@@ -21,6 +21,7 @@ import {
 } from "../utils/redisRunStorage";
 import { WorkflowExecutionResult } from "../engine/types";
 import { streamHistoryGate } from "../utils/streamHistoryGate";
+import { REDIS_CHANNELS } from "../config/redisChannels";
 import { RedisKeys } from "../infra/redisKeys";
 import { liveClocksHealthy } from "../utils/liveClockHealth";
 import {
@@ -71,7 +72,7 @@ export class WorkflowRunner {
   private readonly streamRedisClient: Redis;
   private readonly streamKey: string;
   private readonly group: string;
-  private readonly generation = hasMarketStream ? marketGeneration() : 0;
+  private readonly generation = marketGeneration();
   private readonly executionId: string;
   private running = false;
   private interrupted = false;
@@ -80,13 +81,26 @@ export class WorkflowRunner {
   private readerTask?: Promise<void>;
   private stopRequested = false;
   private readAttempted = false;
-  private proofPending = false;
+  // One read at a time. Only a positive ACK removes an ID, including during stop.
+  private readonly deliveries = new Map<string, "unadmitted" | "unknown" | "admitted">();
+  private stopProgress?: {
+    eligible: boolean;
+    active?: Promise<void>;
+    joined?: boolean;
+    flushed?: boolean;
+    destroyed?: boolean;
+    retired?: boolean;
+    cleaned?: boolean;
+    disconnected?: boolean;
+    confirmed?: boolean;
+  };
+  private stopOwner?: string;
   private activeMessage?: Promise<void>;
   private stopTask?: Promise<void>;
   private stopIncomplete = false;
   private readonly usesVariables: boolean;
   get runnerInstanceId(): string { return this.executionId; }
-  get requiresRecovery(): boolean { return this.stopIncomplete; }
+  get requiresRecovery(): boolean { return this.stopIncomplete || this.interrupted; }
   private readonly abortController: AbortController;
   private readonly consumerName: string;
   private readonly serializedSnapshot: RedisRunSnapshot;
@@ -167,7 +181,7 @@ export class WorkflowRunner {
     if (this.stopRequested || this.abortController.signal.aborted) return;
     this.running = true;
     if (!hasMarketStream) await this.reclaimPendingMessages();
-    if (!this.stopRequested) await this.pollLoop();
+    if (!this.stopRequested && !this.deliveries.size) await this.pollLoop();
   }
 
   initialize(): Promise<void> {
@@ -192,7 +206,7 @@ export class WorkflowRunner {
 
   // Local route continuity only. Full producer gap/admission fencing is L1A-3.
   private verifyRoute(messageId?: string): void {
-    if (!hasMarketStream) return;
+    if (!hasMarketStream && !this.graphReference) return;
     try {
       marketStreamRoute();
       if (this.generation === marketGeneration()) return;
@@ -222,6 +236,11 @@ export class WorkflowRunner {
     }
   }
 
+  private rememberBatch(messages: [string, string[]][], reclaimed = false): void {
+    if (!this.graphReference && !hasMarketStream) return;
+    for (const [id] of messages) this.deliveries.set(id, reclaimed ? "unknown" : "unadmitted");
+  }
+
   private async reclaimPendingMessages(): Promise<void> {
     try {
       this.readAttempted = true;
@@ -237,13 +256,19 @@ export class WorkflowRunner {
 
       // xautoclaim returns [nextStartId, [[id, fields], ...], deletedIds]
       const messages = claimed?.[1];
-      if (!messages?.length) return;
+      if (messages?.length) this.rememberBatch(messages, true);
+      if (this.graphReference && claimed?.[2]?.length) {
+        for (const id of claimed[2]) this.deliveries.set(id, "unknown");
+        this.recoveryRequired("Reclaimed stream entries missing");
+      }
+      if (!messages?.length || !this.running) return;
 
       const parsed = this.parseAndSortMessages(messages, captureStreamRead("reclaimed"));
 
       for (const item of parsed) {
         if (!this.running) break;
         await this.processMessage(item);
+        if (this.deliveries.has(item.messageId)) return;
       }
     } catch (err) {
       if (this.graphReference) throw err;
@@ -280,15 +305,17 @@ export class WorkflowRunner {
           this.streamKey,
           ">",
         )) as [string, [string, string[]][]][] | null;
-        if (results?.length) readTiming = captureStreamRead("new");
+        if (results?.length) {
+          readTiming = captureStreamRead("new");
+          for (const [, messages] of results) this.rememberBatch(messages);
+        }
         readOutcome = results?.length ? "data" : "idle";
       } catch (err) {
         if (!this.running) {
-          if (hasMarketStream) this.interrupted = true;
+          if (hasMarketStream || this.graphReference) this.interrupted = true;
           break;
         }
-        if (hasMarketStream) {
-          this.streamRedisClient.disconnect();
+        if (hasMarketStream || this.graphReference) {
           this.recoveryRequired("Live group read uncertain");
         }
         console.warn(
@@ -301,7 +328,8 @@ export class WorkflowRunner {
         observeStage("stream_read", readStartedAt, readOutcome);
       }
 
-      if (this.running) this.verifyRoute();
+      if (!this.running) break;
+      this.verifyRoute();
       if (!results?.length) continue;
 
       for (const [, messages] of results) {
@@ -311,6 +339,7 @@ export class WorkflowRunner {
           if (!this.running) break;
           this.verifyRoute(item.messageId);
           await this.processMessage(item);
+          if (this.deliveries.has(item.messageId)) return;
         }
       }
     }
@@ -400,6 +429,8 @@ export class WorkflowRunner {
     const admissionStartedAt = timingNow();
     let admissionOutcome = "error";
     try {
+      const previous = this.deliveries.get(messageId);
+      if (previous) this.deliveries.set(messageId, "unknown");
       const created = await createRunInRedis(
         this.userId,
         this.workflowId,
@@ -413,6 +444,7 @@ export class WorkflowRunner {
         this.reporting,
         this.abortController.signal,
       );
+      if (previous) this.deliveries.set(messageId, created ? "admitted" : previous);
       if (!created && this.graphReference) {
         if (this.abortController.signal.aborted) return;
         const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
@@ -670,6 +702,7 @@ export class WorkflowRunner {
         messageId,
       );
       outcome = acknowledged > 0 ? "success" : "missing";
+      if (acknowledged > 0) this.deliveries.delete(messageId);
     } catch (err) {
       console.warn(
         "[WorkflowRunner] ACK failed for",
@@ -692,11 +725,17 @@ export class WorkflowRunner {
   }
 
   async stop(stopToken?: string): Promise<void> {
-    if (this.stopTask) return this.stopTask;
+    if (this.stopTask) {
+      if (this.stopOwner !== stopToken) throw new Error("Streaming stop owner changed");
+      return this.stopTask;
+    }
+    this.stopOwner = stopToken;
     this.stopTask = this.stopRunner(stopToken).catch(error => {
-      this.stopIncomplete = this.stopRequested;
-      this.stopTask = undefined;
+      if (this.stopRequested) this.stopIncomplete = true;
       throw error;
+    }).finally(() => {
+      this.stopTask = undefined;
+      this.stopOwner = undefined;
     });
     return this.stopTask;
   }
@@ -704,60 +743,111 @@ export class WorkflowRunner {
   private async verifyCutoff(stopToken: string): Promise<void> {
     const graph = this.graphReference;
     if (!graph) throw new Error("Streaming runner has no graph binding");
-    await streamHistoryGate(this.userId, this.workflowId, this.executionId, "verifyStop", stopToken,
+    const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "verifyStop", stopToken,
       `${graph.workflow_version_id}:${graph.source_workflow_revision}`);
+    if (phase !== "closed") throw new Error("Streaming cutoff is no longer owned");
   }
 
   private async stopRunner(stopToken?: string): Promise<void> {
-    if (!this.proofPending) await this.teardown(stopToken);
-    if (this.proofPending) await this.confirmStopMarker(stopToken);
+    if (stopToken) await this.verifyCutoff(stopToken);
+    const progress: NonNullable<WorkflowRunner["stopProgress"]> = this.stopProgress ??= {
+      eligible: this.initialized && (this.running || !this.readAttempted),
+      active: this.activeMessage,
+    };
+    this.stopRequested = true;
+    this.running = false;
+    if (!progress.joined) {
+      if (!progress.active) this.abortController.abort();
+      if (!stopToken && progress.active) {
+        const phase = this.graphReference && await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+        if (phase !== "closed" && phase !== "drained") {
+          progress.eligible = false;
+          this.abortController.abort();
+        }
+      }
+      if (progress.active) {
+        await this.joinTask(progress.active, 2000);
+        progress.active = undefined;
+      }
+      this.abortController.abort();
+      if (this.readerTask) await this.joinTask(this.readerTask, POLL_BLOCK_MS + 1000);
+      progress.joined = true;
+    }
+    if (this.interrupted || this.deliveries.size) {
+      process.stderr.write(JSON.stringify({ activationId: this.executionId, workflowId: this.workflowId,
+        stage: "reader", deliveries: [...this.deliveries], recoveryRequired: true }) + "\n");
+      throw new Error("Live deliveries require reconciliation");
+    }
+    if (stopToken) {
+      await this.verifyCutoff(stopToken);
+      this.verifyRoute();
+    }
+    if (!progress.flushed) {
+      await FillSyncWorker.flushWorkflow(this.userId, this.workflowId, this.executionId);
+      progress.flushed = true;
+    }
+    try {
+      if (!progress.destroyed) {
+        this.engine.destroy();
+        progress.destroyed = true;
+      }
+      if (!progress.retired) {
+        PortfolioManager.retireInstance(this.userId, this.executionId);
+        progress.retired = true;
+      }
+    } catch {
+      this.recoveryRequired("Runner resource retirement uncertain");
+    }
+    if (!progress.cleaned) {
+      await this.cleanupRunnerKeys();
+      progress.cleaned = true;
+    }
+    if (!progress.disconnected) {
+      if (hasMarketStream) this.streamRedisClient.disconnect();
+      else if (this.streamRedisClient.status !== "end") await this.streamRedisClient.quit();
+      progress.disconnected = true;
+    }
+    if (this.graphReference && this.initialized && !stopToken) {
+      // Local process shutdown can release resources, but cannot attest a live cutoff.
+      this.stopIncomplete = true;
+      return;
+    }
+    if (stopToken && !progress.eligible) throw new Error("Live runner stop eligibility unverified");
+    if (progress.eligible && (hasMarketStream || stopToken)) {
+      await this.confirmStopMarker(stopToken, !!progress.confirmed);
+      progress.confirmed = true;
+    }
+    this.stopIncomplete = false;
     if (this.usesVariables) {
       // A successful teardown bounds the interruption marker; incomplete stops retain it.
       await withActivationRedis(client => client.expire(RedisKeys.liveEphemeralActivation(this.userId, this.workflowId, this.executionId), 86400)).catch(() => { /* Retain the marker if expiry cannot be scheduled. */ });
     }
   }
 
-  private async teardown(stopToken?: string): Promise<void> {
-    if (stopToken) await this.verifyCutoff(stopToken);
-    const wasRunning = this.running;
-    const hadActiveMessage = !!this.activeMessage;
-    this.stopRequested = true;
-    this.running = false;
-    if (!hadActiveMessage) this.abortController.abort();
-    const phase = this.graphReference && !stopToken
-      ? await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase").catch(() => undefined)
-      : undefined;
-    const admissionClosed = !!stopToken || phase === "closed" || phase === "drained";
-    if (!admissionClosed) this.abortController.abort();
-    if (this.activeMessage) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([this.activeMessage, new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Strategy stop incomplete: active event has not settled")), 2000);
-        })]);
-      } finally { if (timer) clearTimeout(timer); }
-    }
-    this.abortController.abort();
-    // Join the prepared wait and any outstanding read before teardown or stop attestation.
-    await this.readerTask?.catch(() => { this.interrupted = true; });
-    await FillSyncWorker.flushWorkflow(this.userId, this.workflowId, this.executionId);
-    this.engine.destroy();
-    PortfolioManager.retireInstance(this.userId, this.executionId);
-    await this.cleanupRunnerKeys();
-    if (hasMarketStream) this.streamRedisClient.disconnect();
-    else await this.streamRedisClient.quit();
-    const stoppedBeforeRead = this.initialized && !this.readAttempted && !!stopToken;
-    this.proofPending = hasMarketStream && (wasRunning || stoppedBeforeRead) && (!hadActiveMessage || admissionClosed) &&
-      !this.interrupted && !this.stopIncomplete && (!this.graphReference || !!stopToken);
+  private async joinTask(task: Promise<void>, timeout: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([task.catch(() => { this.interrupted = true; }), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Streaming reader has not settled")), timeout);
+      })]);
+    } finally { if (timer) clearTimeout(timer); }
   }
 
-  private async confirmStopMarker(stopToken?: string): Promise<void> {
-    if (this.graphReference) {
-      if (!stopToken) throw new Error("Streaming stop requires the cutoff owner");
-      await this.verifyCutoff(stopToken);
-    }
+  private async confirmStopMarker(stopToken: string | undefined, alreadyConfirmed: boolean): Promise<void> {
     const check = async (verifyOnly: boolean) => {
+      if (stopToken) await this.verifyCutoff(stopToken);
       this.verifyRoute();
+      if (!hasMarketStream) {
+        const key = REDIS_CHANNELS.sharedStopProof(this.userId, this.workflowId, this.executionId, "runner");
+        return await getRedisQueue().eval(`
+          local server = string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')
+          if not server or redis.call('XPENDING', KEYS[1], ARGV[1])[1] ~= 0 then return 0 end
+          if redis.call('GET', KEYS[2]) == server then return 1 end
+          if ARGV[2] == 'verify' then return 0 end
+          redis.call('SET', KEYS[2], server, 'EX', 86400)
+          return 1
+        `, 2, this.streamKey, key, this.group, verifyOnly ? "verify" : "write") === 1;
+      }
       const confirmed = await getMarketStreamRedis().eval(`
         local groups = redis.call('XINFO', 'GROUPS', KEYS[1])
         if #groups ~= 1 then return 0 end
@@ -773,17 +863,17 @@ export class WorkflowRunner {
           end
         end
         if not owned then return 0 end
-        if ARGV[4] == 'unread' and redis.call('XPENDING', KEYS[1], ARGV[1])[1] ~= 0 then return 0 end
+        if redis.call('XPENDING', KEYS[1], ARGV[1])[1] ~= 0 then return 0 end
         if stopped then return 1 end
         if ARGV[3] == 'verify' then return 0 end
         return redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], ARGV[1], 'coreza:runner-stopped')
-      `, 1, this.streamKey, this.group, this.consumerName, verifyOnly ? "verify" : "write", this.readAttempted ? "read" : "unread");
-      this.verifyRoute();
+      `, 1, this.streamKey, this.group, this.consumerName, verifyOnly ? "verify" : "write");
       return confirmed === 1;
     };
-    const confirmed = await check(false).catch(() => check(true)).catch(() => false);
+    const confirmed = await check(alreadyConfirmed).catch(() => check(true));
+    this.verifyRoute();
+    if (stopToken) await this.verifyCutoff(stopToken);
     if (!confirmed) throw new Error("Live runner stop proof unverified. Reconcile before reactivation.");
-    this.proofPending = false;
   }
 
   private async cleanupRunnerKeys(): Promise<void> {

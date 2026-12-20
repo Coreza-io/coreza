@@ -1,6 +1,6 @@
 import { resolveSymbols } from "../brokers/helpers";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { getRedisCache, getRedisQueue, getMarketStreamRedis, hasMarketStream, marketGeneration } from "../config/redis";
+import { getRedisCache, getRedisQueue, getMarketStreamRedis, hasMarketStream, marketGeneration, marketStreamRoute } from "../config/redis";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { createError } from "../middleware/errorHandler";
 import { getSourceMapping, MarketSource } from "../brokers";
@@ -14,6 +14,7 @@ import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
 import { SubscriptionService } from "../services/SubscriptionService";
 import { resolveStreamSourceId } from "./subscriptionPolicy";
 import { classifyTrigger, findStreamingDataNodes } from "./triggerClassifier";
+import { streamHistoryGate } from "../utils/streamHistoryGate";
 import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
 import { MAX_LISTENERS_PER_USER } from "../config/streaming";
@@ -392,7 +393,7 @@ export class StreamingLifecycleAdapter {
         onlyClosedBars: nodeValues.onlyClosedBars ?? true,
         interval: nodeValues.interval,
         isLive: true,
-        activationId: hasMarketStream ? executionId : undefined,
+        activationId: executionId,
         symbols: symbols,
         streamTypes: streamType,
       });
@@ -421,53 +422,86 @@ export class StreamingLifecycleAdapter {
     return sourceId;
   }
 
-  async deactivateStreaming(userId: string, workflowId: string, activationId: string, stopToken: string): Promise<void> {
-    await jobQueue.stopWorkflowRunner(workflowId, activationId, stopToken);
-    const redis = getRedisCache();
-
-    await redis.srem(
-      REDIS_CHANNELS.activeStreamingWorkflows(userId),
-      workflowId,
-    );
-    await redis.del(REDIS_CHANNELS.workflowStreamFilter(userId, workflowId));
-    await FillSyncWorker.flushWorkflow(userId, workflowId);
-    // Keep scoped order owners until their existing TTL so late fills retain identity.
-    await this.cleanupWorkflowListeners(userId, workflowId);
-    await this.cleanupWorkflowSubscriptions(userId, workflowId);
-  }
-
-  async stopStreamingHistorySource(userId: string, workflowId: string, activationId: string, stopToken: string, neverOpened = false): Promise<void> {
+  async stopStreamingHistorySource(userId: string, workflowId: string, activationId: string, stopToken: string,
+    graph: string, neverOpened = false): Promise<void> {
     const queue = getRedisQueue();
     const serverId = async () => (await queue.info("server")).match(/^run_id:(\w+)/m)?.[1];
     const generation = marketGeneration();
-    const before = await serverId();
-    if (!before) throw createError("Streaming producer continuity is unavailable", 409);
-    await this.deactivateStreaming(userId, workflowId, activationId, stopToken);
-    const deadline = Date.now() + 2_000;
-    while (await queue.zscore(REDIS_CHANNELS.workflowCleanupRequests, `${userId}:${workflowId}`) !== null) {
-      if (Date.now() >= deadline) throw createError("Streaming producer is still stopping", 409);
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    if (before !== await serverId()) throw createError("Streaming producer continuity changed during stop", 409);
-
-    if (hasMarketStream && !neverOpened) {
-      const stopped = await getMarketStreamRedis().eval(`
-        local consumers = redis.pcall('XINFO', 'CONSUMERS', KEYS[1], ARGV[1])
-        if consumers.err then return 0 end
-        local runner, producer = false, false
-        for _, consumer in ipairs(consumers) do
-          for i = 1, #consumer, 2 do
-            if consumer[i] == 'name' then
-              runner = runner or consumer[i+1] == 'coreza:runner-stopped'
-              producer = producer or consumer[i+1] == 'coreza:producer-stopped'
+    let stage = "cutoff";
+    try {
+      const route = marketStreamRoute();
+      const before = await serverId();
+      const verifyOwner = async () => {
+        const phase = await streamHistoryGate(userId, workflowId, activationId, "verifyStop", stopToken, graph);
+        if (!before || phase !== "closed" || route !== marketStreamRoute() || generation !== marketGeneration()) {
+          throw new Error("Streaming stop ownership changed");
+        }
+      };
+      await verifyOwner();
+      const retireProducer = async () => {
+        const deadline = Date.now() + 2_000;
+        const member = await RegistrationService.queueWorkflowSubscriptionCleanup(userId, workflowId, activationId);
+        while (await queue.zscore(REDIS_CHANNELS.workflowCleanupRequests, member) !== null) {
+          if (Date.now() >= deadline) throw new Error("Streaming producer is still stopping");
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (Date.now() >= deadline) throw new Error("Producer retirement timed out");
+      };
+      // Issue the retirement request before joining the blocking read. Keep the
+      // cutoff owner until both branches settle, even if one fails immediately.
+      const [producer, runner] = await Promise.allSettled([
+        retireProducer(), jobQueue.stopWorkflowRunner(workflowId, activationId, stopToken),
+      ]);
+      stage = "producer";
+      if (producer.status === "rejected") throw producer.reason;
+      stage = "runner";
+      if (runner.status === "rejected") throw runner.reason;
+      stage = "stop_proof";
+      await verifyOwner();
+      if (!neverOpened) {
+        const stream = RedisKeys.strategyStream(userId, workflowId);
+        if (hasMarketStream) {
+          const stopped = await getMarketStreamRedis().eval(`
+            if #redis.call('XINFO', 'GROUPS', KEYS[1]) ~= 1 then return 0 end
+            local consumers = redis.call('XINFO', 'CONSUMERS', KEYS[1], ARGV[1])
+            local runner, producer, owned = false, false, false
+            for _, consumer in ipairs(consumers) do
+              for i = 1, #consumer, 2 do
+                if consumer[i] == 'name' then
+                  local name = consumer[i+1]
+                  if name == 'coreza:runner-stopped' then runner = true
+                  elseif name == 'coreza:producer-stopped' then producer = true
+                  elseif name == ARGV[2] then owned = true
+                  else return 0 end
+                end
+              end
             end
-          end
-        end
-        return runner and producer and redis.call('XPENDING', KEYS[1], ARGV[1])[1] == 0 and 1 or 0
-      `, 1, RedisKeys.strategyStream(userId, workflowId), "strategy-group:" + activationId);
-      if (stopped !== 1 || generation !== marketGeneration()) {
-        throw createError("Streaming stop or pending deliveries require reconciliation", 409);
+            return owned and runner and producer and redis.call('XPENDING', KEYS[1], ARGV[1])[1] == 0 and 1 or 0
+          `, 1, stream, "strategy-group:" + activationId, `consumer-${workflowId}-${activationId}`);
+          if (stopped !== 1) throw new Error("Dedicated stream stop unverified");
+        } else {
+          const [runnerProof, producerProof] = await queue.mget(
+            REDIS_CHANNELS.sharedStopProof(userId, workflowId, activationId, "runner"),
+            REDIS_CHANNELS.sharedStopProof(userId, workflowId, activationId, "producer"));
+          const [pending] = await queue.xpending(stream, "strategy-group");
+          if (runnerProof !== before || producerProof !== before || pending !== 0) throw new Error("Shared stream stop unverified");
+        }
       }
+      if (before !== await serverId()) throw new Error("Streaming producer continuity changed");
+      await verifyOwner();
+      stage = "cleanup";
+      const redis = getRedisCache();
+      await redis.srem(REDIS_CHANNELS.activeStreamingWorkflows(userId), workflowId);
+      await redis.del(REDIS_CHANNELS.workflowStreamFilter(userId, workflowId));
+      await FillSyncWorker.flushWorkflow(userId, workflowId, activationId);
+      // Keep scoped order owners until their existing TTL so late fills retain identity.
+      await this.cleanupWorkflowListeners(userId, workflowId);
+      if (before !== await serverId()) throw new Error("Streaming producer continuity changed");
+      await verifyOwner();
+    } catch {
+      throw Object.assign(createError("Streaming stop incomplete. Reconcile before reactivation.", 409), {
+        details: { activation_id: activationId, stage },
+      });
     }
   }
 

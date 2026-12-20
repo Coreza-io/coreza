@@ -466,11 +466,12 @@ export class MarketControlHandler {
     workflowId: string;
     registrationId?: string;
     subscriptionWorkflowId?: string;
+    activationId?: string;
     cleanupSubscriptions?: boolean;
   }): Promise<void> {
     const { userId, workflowId, registrationId, subscriptionWorkflowId } = msg;
     if (msg.cleanupSubscriptions) {
-      await this.finishPendingWorkflowCleanup(`${userId}:${workflowId}`);
+      await this.finishPendingWorkflowCleanup(REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, msg.activationId));
       return;
     }
 
@@ -503,11 +504,17 @@ export class MarketControlHandler {
     const requests = REDIS_CHANNELS.workflowCleanupRequests;
     if (await this.redisPub.zscore(requests, member) === null) return;
 
-    const separator = member.indexOf(":");
-    const userId = member.slice(0, separator);
-    const workflowId = member.slice(separator + 1);
-    await MarketDataSubscriber.getInstance().unregisterWorkflow(userId, workflowId);
-    await this.releaseWorkflowSubscriptions(userId, workflowId);
+    const scoped = member.startsWith("live:");
+    const [userId, workflowId, activationId] = scoped
+      ? member.slice(5).split(":")
+      : [member.slice(0, member.indexOf(":")), member.slice(member.indexOf(":") + 1)];
+    if (!userId || !workflowId || (scoped && !activationId) ||
+        member !== REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, activationId)) {
+      throw new Error("Invalid workflow cleanup request");
+    }
+    const released = await MarketDataSubscriber.getInstance().unregisterWorkflow(userId, workflowId, undefined, activationId);
+    // Discard a stale request without touching the successor's subscription claims.
+    if (released) await this.releaseWorkflowSubscriptions(userId, workflowId);
     await this.redisPub.zrem(requests, member);
   }
 

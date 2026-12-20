@@ -447,17 +447,20 @@ export class RegistrationService {
     );
   }
 
-  static async queueWorkflowSubscriptionCleanup(userId: string, workflowId: string): Promise<void> {
+  static async queueWorkflowSubscriptionCleanup(userId: string, workflowId: string, activationId?: string): Promise<string> {
+    const member = REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, activationId);
     const result = await getRedisQueue().multi()
-      .zadd(REDIS_CHANNELS.workflowCleanupRequests, Date.now(), `${userId}:${workflowId}`)
+      .zadd(REDIS_CHANNELS.workflowCleanupRequests, Date.now(), member)
       .publish(REDIS_CHANNELS.controlUnregister, JSON.stringify({
         action: "unregister_workflow",
         userId,
         workflowId,
+        activationId,
         cleanupSubscriptions: true,
       })).exec();
     if (!result?.[0] || result[0][0]) throw new Error("Failed to queue workflow subscription cleanup");
     if (result[1]?.[0]) logger.warn({ workflowId }, "Workflow cleanup queued without notifying the market stream service");
+    return member;
   }
 
   static async publishUnregisterEditorListener(userId: string, workflowId: string, registrationId: string): Promise<void> {

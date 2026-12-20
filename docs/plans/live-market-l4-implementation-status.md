@@ -1,5 +1,33 @@
 # L4 implementation — activation-time graph capture
 
+## PR #1115 corrective review
+
+The [corrective plan](https://github.com/Coreza-io/coreza/blob/9b214c8da12af6c527d30126a7f66f3eac33c38c/docs/plans/live-market-l4-pr-1115-fix-plan.md)
+reviews `34e482e3`. The only subsequent change on dev through `9b214c8d` was the plan itself.
+The observations below come from source review. No failure reproductions or runtime checks were run.
+
+| Item | Change | Evidence still needed |
+| --- | --- | --- |
+| F0 · `512ea17d` | Corrected the guarded ACK description. Dispatch, replay and ACK policy are unchanged. | Count ACK attempts on guarded and legacy paths, including write errors and lost replies. |
+| F1 · `00d57dff` | Read back versioned root jobs after add, compare the entire JSON submission and state against scoped SQL, and require a successful worker claim. A conflicting or missing job alone cannot fail an admission. | Exercise BullMQ 5.67.2 duplicates, outages, removal races and stale recovery. The five-second limits on add and lookup bound caller waits only. A timed-out command can still finish. Measure readback cost. |
+| F2 · `b374348e` | The original runner joins startup and reads before teardown. Dedicated stop proof checks the consumer, group, cutoff owner and route. Lost marker replies allow readback and retry. Producer proof remains separate. | Verify zero-read stop and restart, cutoff under load, pending deliveries, failover, incomplete teardown and stale owners. |
+| F3 · `00d57dff` | Worker reporting follows the confirmed SQL outcome, including cancellation during success or failure. Results and acknowledgement commit together. | Exercise both cancellation orderings and lost terminal replies. |
+| F4 · `2531ff74` | Full manual requests include canonical input in `v2:` fingerprints. Initial lookup and unique-conflict recovery use the same comparison. Cluster fingerprints are unchanged. | Check concurrent requests, nested input types, legacy retained jobs, missing evidence and rollback. |
+
+A producer readback can race a worker. SQL fences the claimant, but cannot authenticate the entire
+original payload before dispatch. That stronger guarantee needs separate review of an admission-bound
+digest. Keep uncertain claims and interrupted unlinked pins fenced.
+
+For full manual requests, omitted input means `{}`. Changed input under the same key returns HTTP 409
+`idempotency_key_conflict`. For a matching old digest, an exact retained submission is required.
+Unavailable evidence returns HTTP 409 `idempotency_key_unverified` with `details.run_id` for status
+inspection. Do not automatically resubmit. Drain old API writers before switching to v2 and keep
+compatible key readers on rollback. No migration or rewrite of existing fingerprints is needed.
+
+F5 and F6 remain open, including Windows CI run 50650677426, installer and SQL role checks,
+mock effect counts, matched workload windows and actual serialized result sizes. No runtime
+limits, measured gains or release approval follow from this review.
+
 ## Completion plan follow-up on dev c747b1cc
 
 [Plan and gates](live-market-l4-full-completion-and-redis-optimization.md). Source review only.
@@ -11,10 +39,10 @@ migration, hosted operation or rollout was run. All V1–V20 runtime evidence re
 | R0 | Offline workloads and optional local Redis counters below. The existing runner records create, outcome, ACK and cycle timing. RunSync now separates discovery, fetch, parse, SQL, cleanup and pass observations. | G0 needs matched windows and operator inventory. |
 | R1 | The manager resolves the activation once. The runner stores counts and the version/revision. Managed sync rejects unknown fields, invalid scope markers and mixed queues. The receipt RPC compares the complete SQL projection. The metadata and detail hooks retain version-aware reads. The owner-checked legacy runs endpoint still selects full root rows. | G1 needs reporting and unlinked receipt, hostile-role, legacy, scope and retention cases. No measured reason to change the legacy API. |
 | R2 | SQL claims already support exact verification. Gate transitions compare the pin and Redis incarnation. Lost cutoff/drain replies require the same stop owner. Cleanup checks the queue, registry, gate count, run marker and graph after SQL verification. A zero count cannot hide additional gate fields. Reporting retirement can be read back by activation and graph. | G2a needs crash and partial-write evidence. A missing gate, lost owner, uncertain unlinked release or absent stop proof still requires reconciliation. |
-| R3 | Scheduler occurrence lookup reuses the exact queued row. An ambiguous enqueue can recover the original job by deterministic ID and matching JSON. A queued-only conditional update fences unavailable unstarted jobs. Running and cancelling work stays reserved. Manual and activated jobs publish result and status together and check uncertain replies. | G2b needs restart, retry, cancellation and parity runs. Inactive unlinked queued pins lack durable evidence distinguishing interrupted startup from exclusive completed cleanup. Retain them. |
+| R3 | Scheduler occurrence lookup reuses the original SQL identity. Queue acceptance checks deterministic ID, state and matching JSON. A queued-only conditional update fences unavailable unstarted jobs. Running and cancelling work stays reserved. Manual and activated jobs publish result and status together and check uncertain replies. | G2b needs restart, retry, cancellation and parity runs. Inactive unlinked queued pins lack durable evidence distinguishing interrupted startup from exclusive completed cleanup. Retain them. |
 | R4 | The 0800–0804 migrations remain in order. Setup now probes the base graph RPC directly alongside queued and streaming readiness under the backend role. | G2c needs isolated clean and upgrade replay, permissions, schema cache and protected projection checks. |
 | R5–R6 | Keep the 500-candidate pass, 20-user processing quota and 10-second timer. Preserve a discovery page across an expired stop deadline. The timer alone offers at most 50 candidates/s per class. The health endpoint calls the full queue count separately. | G3a and G3b remain open. The current full-page fetch and cleanup have no hard byte bound. SSCAN COUNT is a hint. No finite FULL envelope or approved overflow policy is available. |
-| R7–R8 | Keep the same Redis command sequence, ACK policy, script delivery, stream count, clients and credentials. The phase probe retains its atomic incarnation check without sending new stop logic. Defer protected FULL v2. The original authenticated FULL v1 evidence remains necessary and protected SQL projection stays off by default. | No measured benefit or separate protected-format approval. No throughput or CPU claim. |
+| R7–R8 | Keep the same per-event Redis command sequence, ACK policy, script delivery, stream count, clients and credentials. The phase probe retains its atomic incarnation check without sending new stop logic. Defer protected FULL v2. The original authenticated FULL v1 evidence remains necessary and protected SQL projection stays off by default. | No measured benefit or separate protected-format approval. No throughput or CPU claim. |
 | R9 | Hold rollout. Use [setup](../SETUP.md) for the actual ledger and upgrade path. Stop and drain affected writers before cutover. On rollback close admission, retain compatible readers, schema and graph pins, and reconcile exact receipts before restart. | G5, L1 and L8 remain open. Dedicated and graph-reference runners throw before ACK on an unconfirmed outcome. The legacy route lacks that guard. Per-delivery UUIDs, pending-entry reclaim and uncertain external effects remain L1 blockers. Never infer safe effect replay from history. |
 
 ### Redis command inventory

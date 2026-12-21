@@ -1,3 +1,4 @@
+import { paperGraph, rememberShadowRun, shadowSession } from "../live/history/LiveHistoryShadow";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { withActivationRedis } from "../variables/ActivationRegistry";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
@@ -71,6 +72,7 @@ export class WorkflowRunner {
   private readonly engine: WorkflowEngine;
   private readonly streamRedisClient: Redis;
   private readonly streamKey: string;
+  private readonly shadow?: ReturnType<typeof shadowSession>;
   private readonly group: string;
   private readonly generation = marketGeneration();
   private readonly executionId: string;
@@ -126,6 +128,10 @@ export class WorkflowRunner {
       `Strategy-${workflowId}`, true,
     );
     this.streamKey = RedisKeys.strategyStream(userId, workflowId);
+    if (graphReference && reporting && paperGraph(nodes)) {
+      this.shadow = shadowSession(userId, workflowId, this.executionId, graphReference, this.streamKey,
+        this.group, this.streamRedisClient.options.db ?? 0);
+    }
     this.abortController = new AbortController();
     this.consumerName = `consumer-${workflowId}-${this.executionId}`;
     this.serializedSnapshot = {
@@ -444,6 +450,7 @@ export class WorkflowRunner {
         this.reporting,
         this.abortController.signal,
       );
+      if (created && this.shadow) rememberShadowRun(this.shadow, runId, messageId);
       if (previous) this.deliveries.set(messageId, created ? "admitted" : previous);
       if (!created && this.graphReference) {
         if (this.abortController.signal.aborted) return;

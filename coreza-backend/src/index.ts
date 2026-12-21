@@ -19,6 +19,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import { supabase } from "./config/supabase";
+import { liveHistoryShadowStatus } from "./live/history/LiveHistoryShadow";
 import { backtestHistoryReadiness, pauseBacktestHistoryArchive, startBacktestHistoryArchive, stopBacktestHistoryArchive } from "./backtest/session/history/HistoryArchiveWorker";
 import { errorHandler } from "./middleware/errorHandler";
 import { requestLogger } from "./middleware/requestLogger";
@@ -131,6 +132,7 @@ app.get("/health", async (req, res) => {
     },
     workflowCache: WorkflowCache.getStats(),
     backtestHistory: backtestHistoryReadiness(),
+    liveHistory: liveHistoryShadowStatus(),
   });
 });
 

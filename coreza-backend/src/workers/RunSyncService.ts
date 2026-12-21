@@ -8,6 +8,7 @@
  * See the LICENSE file for details.
  */
 
+import { offerShadow } from "../live/history/LiveHistoryShadow";
 import { isDeepStrictEqual } from "node:util";
 import { getRedisCache } from "../config/redis";
 import { supabase } from "../config/supabase";
@@ -792,6 +793,7 @@ export class RunSyncService {
           }
           countHistory(streaming, "confirmed", confirmed.length);
           verified.push(...confirmed);
+          if (streaming && reference) for (const run of confirmed) offerShadow(run.data);
           unresolved += current.length - confirmed.length;
         };
         for (const run of pending) {

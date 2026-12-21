@@ -1,18 +1,19 @@
-# L5 live paper comparison and isolated trial
+# L5 live history comparison and isolated trial
 
 ## Run a comparison with live market data
 
-The backend automatically enables memory shadow comparison for eligible reporting-linked
-Alpaca paper streaming activations. No L5 environment variables, user UUIDs, workflow
-UUIDs, Storage bucket or other setup are required. Other workflows retain their ordinary
-SQL path. The observer inspects graph settings to identify paper workflows. It cannot
-authenticate credentials, prevent arbitrary external calls or redirect real orders.
+The backend automatically enables memory shadow comparison for reporting-linked
+streaming activations with an immutable graph reference, regardless of broker or paper/live
+environment. No L5 environment variables, user UUIDs, workflow UUIDs, Storage bucket or
+other setup are required. Other workflows retain their ordinary SQL path. Shadow processing
+adds bounded comparison work alongside SQL history. It uses no broker credentials and
+does not change execution or order routing. Prefer paper trading for validation.
 
 1. Stop the services, update to this branch and restart from the repository root with
    `node setup/setup.js --start-services`. Any previous L5 environment variables can be
    removed, as they are ignored.
-2. Activate an Alpaca paper streaming workflow with Alpaca broker nodes set to paper
-   and a Portfolio node in Alpaca broker mode. Use paper credentials.
+2. Activate a reporting-linked streaming workflow normally. Use paper credentials
+   for validation. No changes to node settings are required.
 3. After market events and the next SQL sync (normally every 10 seconds), run
 
    ```powershell
@@ -24,7 +25,8 @@ authenticate credentials, prevent arbitrary external calls or redirect real orde
    backend running until `awaitingSql`, `queued` and `inFlight` are zero. A clean
    comparison needs `verified == admitted > 0` with zero `failed` and `skipped`.
    Check `eligibleActivations` and `excludedByReason` if `admitted` remains zero
-   despite successful live runs. These counters describe runner construction since
+   despite successful live runs. Remaining exclusions are `graph_reference_missing`
+   and `reporting_unlinked`. These counters describe runner construction since
    backend startup. Counters aggregate all eligible workflows in this backend process. For a
    single-workflow comparison, run only that eligible workflow.
 

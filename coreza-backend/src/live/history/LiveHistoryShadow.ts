@@ -1,7 +1,6 @@
-// In-memory paper comparison only. SQL owns publication, recovery, cleanup and the visible history.
+// In-memory live history comparison only. SQL owns publication, recovery, cleanup and the visible history.
 // The observer has no source ACK or trading responsibility.
 import { randomUUID } from "node:crypto";
-import type { WorkflowNode } from "../../nodes/types";
 import type { LiveGraphReference } from "../../utils/redisRunStorage";
 import { parseRedisEntryId } from "../eventIdentity";
 import { buildLivePack, verifyLivePack } from "./LiveArchivePack";
@@ -17,37 +16,15 @@ const stats = {
   lastVerifiedAt: null as string | null, lastError: null as string | null,
 };
 
-// Observe the existing reporting-linked paper stream. Portfolio reporting eligibility
-// is already decided by the activation service. Keep this check independent of order routing.
-type ShadowExclusion = "graph_reference_missing" | "reporting_unlinked" |
-  "non_paper_environment" | "unsupported_broker_or_stream" | "paper_environment_missing" |
-  "alpaca_listener_missing";
+// Eligibility is based on history ownership, independently of broker and environment.
+type ShadowExclusion = "graph_reference_missing" | "reporting_unlinked";
 
 const excludedByReason: Partial<Record<ShadowExclusion, number>> = {};
 let eligibleActivations = 0;
 
-function paperGraphExclusion(nodes: WorkflowNode[]): ShadowExclusion | undefined {
-  let stream = false;
-  for (const node of nodes) {
-    const values = node.values ?? node.data?.values ?? {};
-    const kind = String(node.type ?? node.name ?? node.node_type).toLowerCase();
-    const category = String(node.category).toLowerCase();
-    const listener = kind === "alpacastreamlistener" || kind === "alpacastreamdata";
-    const alpaca = listener || kind === "alpaca" || kind === "alpacatrade" ||
-      kind === "alpacastreamsubscribe" || kind === "alpacasubscribe";
-    if (values.environment != null && values.environment !== "paper") return "non_paper_environment";
-    if (category === "broker" || category === "stream" || node.node_type === "trigger" || alpaca) {
-      if (!alpaca) return "unsupported_broker_or_stream";
-      if (values.environment !== "paper") return "paper_environment_missing";
-      if (listener) stream = true;
-    }
-  }
-  return stream ? undefined : "alpaca_listener_missing";
-}
-
-export function canObserveShadow(nodes: WorkflowNode[], graphReference: LiveGraphReference | undefined, reporting: boolean) {
+export function canObserveShadow(graphReference: LiveGraphReference | undefined, reporting: boolean) {
   const reason = !graphReference ? "graph_reference_missing" :
-    !reporting ? "reporting_unlinked" : paperGraphExclusion(nodes);
+    !reporting ? "reporting_unlinked" : undefined;
   if (reason) {
     excludedByReason[reason] = (excludedByReason[reason] ?? 0) + 1;
     return false;

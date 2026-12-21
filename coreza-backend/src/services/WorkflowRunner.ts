@@ -128,7 +128,7 @@ export class WorkflowRunner {
       `Strategy-${workflowId}`, true,
     );
     this.streamKey = RedisKeys.strategyStream(userId, workflowId);
-    if (canObserveShadow(nodes, graphReference, reporting) && graphReference) {
+    if (canObserveShadow(graphReference, reporting) && graphReference) {
       this.shadow = shadowSession(userId, workflowId, this.executionId, graphReference, this.streamKey,
         this.group, this.streamRedisClient.options.db ?? 0);
     }

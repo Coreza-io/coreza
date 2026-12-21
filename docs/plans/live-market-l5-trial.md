@@ -23,7 +23,9 @@ authenticate credentials, prevent arbitrary external calls or redirect real orde
    `admitted`, `verified` and `packs`. After stopping eligible workflows, leave the
    backend running until `awaitingSql`, `queued` and `inFlight` are zero. A clean
    comparison needs `verified == admitted > 0` with zero `failed` and `skipped`.
-   Counters aggregate all eligible workflows in this backend process. For a
+   Check `eligibleActivations` and `excludedByReason` if `admitted` remains zero
+   despite successful live runs. These counters describe runner construction since
+   backend startup. Counters aggregate all eligible workflows in this backend process. For a
    single-workflow comparison, run only that eligible workflow.
 
 The runner records the Redis entry ID for each admitted run. It takes the user and

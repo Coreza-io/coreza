@@ -1,4 +1,4 @@
-import { paperGraph, rememberShadowRun, shadowSession } from "../live/history/LiveHistoryShadow";
+import { canObserveShadow, rememberShadowRun, shadowSession } from "../live/history/LiveHistoryShadow";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { withActivationRedis } from "../variables/ActivationRegistry";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
@@ -128,7 +128,7 @@ export class WorkflowRunner {
       `Strategy-${workflowId}`, true,
     );
     this.streamKey = RedisKeys.strategyStream(userId, workflowId);
-    if (graphReference && reporting && paperGraph(nodes)) {
+    if (canObserveShadow(nodes, graphReference, reporting) && graphReference) {
       this.shadow = shadowSession(userId, workflowId, this.executionId, graphReference, this.streamKey,
         this.group, this.streamRedisClient.options.db ?? 0);
     }

@@ -98,8 +98,8 @@ export const REDIS_CHANNELS = {
   EditorSubscriptionOwner: (workflowId: string, registrationId: string) =>
     `editor~${workflowId}~${registrationId}`,
   workflowCleanupRequests: "md:workflow:cleanup",
-  workflowCleanupMember: (userId: string, workflowId: string, activationId?: string) =>
-    activationId ? `live:${userId}:${workflowId}:${activationId}` : `${userId}:${workflowId}`,
+  workflowCleanupMember: (userId: string, workflowId: string, activationId?: string, setup = false) =>
+    activationId ? `${setup ? "setup" : "live"}:${userId}:${workflowId}:${activationId}` : `${userId}:${workflowId}`,
   sharedStopProof: (userId: string, workflowId: string, activationId: string, role: "producer" | "runner") =>
     `md:workflow:stopped:${userId}:${workflowId}:${activationId}:${role}`,
   editorListenerDeadlines: "md:editor-listener:deadlines",

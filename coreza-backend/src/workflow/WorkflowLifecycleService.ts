@@ -96,7 +96,13 @@ export class WorkflowLifecycleService {
       else await LiveStrategiesRepository.claimStreaming(input.userId, workflow.id, claimedId, workflow.revision, reporting);
     } else if (!input.isActive && reporting && workflow.active_execution_id &&
       await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
-      throw createError("Activation is still starting; retry stop after startup settles", 409);
+      // An interrupted startup rollback can already own a closed cutoff. Let
+      // close acquire a fresh token, while still rejecting an in-flight start.
+      const phase = trigger.kind === "streaming"
+        ? await streamHistoryGate(input.userId, workflow.id, workflow.active_execution_id, "phase") : undefined;
+      if (phase !== "closed" && phase !== "drained") {
+        throw createError("Activation is still starting; retry stop after startup settles", 409);
+      }
     }
 
     try {
@@ -146,7 +152,7 @@ export class WorkflowLifecycleService {
         const token = startupToken;
         await streamHistoryGate(input.userId, workflow.id, claimedId, "abort", token, streamGraph);
         try {
-          await this.streaming.stopStreamingHistorySource(input.userId, workflow.id, claimedId, token, streamGraph, true);
+          await this.streaming.stopStreamingHistorySource(input.userId, workflow.id, claimedId, token, streamGraph);
           if (reporting) await LiveStrategiesRepository.setStatus(claimedId, input.userId, workflow.id, "failed", String(error));
           await streamHistoryGate(input.userId, workflow.id, claimedId, "drained", token, streamGraph);
           await LiveStrategiesRepository.finishStreamingStop(input.userId, workflow.id, claimedId, streamGraph);
@@ -226,6 +232,8 @@ export class WorkflowLifecycleService {
           workflow.nodes,
           workflow.edges,
           executionId ?? randomUUID(),
+          startupToken,
+          streamGraph,
         );
         message = `Workflow subscribed to streaming source ${sourceId}`;
         break;
@@ -409,8 +417,9 @@ export class WorkflowLifecycleService {
       const token = randomUUID();
       const initialPhase = await streamHistoryGate(userId, workflow.id, activationId, "close", token, streamGraph);
       try {
+        // Older cutoffs could drain with unread input. Recheck before releasing a retained pin.
+        await this.streaming.stopStreamingHistorySource(userId, workflow.id, activationId, token, streamGraph);
         if (initialPhase !== "drained") {
-          await this.streaming.stopStreamingHistorySource(userId, workflow.id, activationId, token, streamGraph, !workflow.is_active);
           await runSync.syncPendingRuns(Date.now() + 2_000);
           await streamHistoryGate(userId, workflow.id, activationId, "drained", token, streamGraph);
         }

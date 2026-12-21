@@ -207,7 +207,13 @@ export class MarketControlHandler {
           if (match) this.trackSubscriptionKey(match[1], key);
         }
         const pending = await this.redisPub.zrange(REDIS_CHANNELS.workflowCleanupRequests, 0, -1);
-        for (const member of pending) await this.finishPendingWorkflowCleanup(member);
+        for (const member of pending) {
+          try { await this.finishPendingWorkflowCleanup(member); }
+          catch {
+            // Keep unresolved requests visible to the bounded cleanup sweep.
+            await this.redisPub.zadd(REDIS_CHANNELS.workflowCleanupRequests, "XX", Date.now() + 10_000, member);
+          }
+        }
         await this.restoreFromRedis();
       });
       this.cleanupTimer = setInterval(() => {
@@ -468,10 +474,11 @@ export class MarketControlHandler {
     subscriptionWorkflowId?: string;
     activationId?: string;
     cleanupSubscriptions?: boolean;
+    setup?: boolean;
   }): Promise<void> {
     const { userId, workflowId, registrationId, subscriptionWorkflowId } = msg;
     if (msg.cleanupSubscriptions) {
-      await this.finishPendingWorkflowCleanup(REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, msg.activationId));
+      await this.finishPendingWorkflowCleanup(REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, msg.activationId, msg.setup));
       return;
     }
 
@@ -504,17 +511,23 @@ export class MarketControlHandler {
     const requests = REDIS_CHANNELS.workflowCleanupRequests;
     if (await this.redisPub.zscore(requests, member) === null) return;
 
-    const scoped = member.startsWith("live:");
+    const setup = member.startsWith("setup:");
+    const scoped = setup || member.startsWith("live:");
     const [userId, workflowId, activationId] = scoped
-      ? member.slice(5).split(":")
+      ? member.slice(setup ? 6 : 5).split(":")
       : [member.slice(0, member.indexOf(":")), member.slice(member.indexOf(":") + 1)];
     if (!userId || !workflowId || (scoped && !activationId) ||
-        member !== REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, activationId)) {
+        member !== REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, activationId, setup)) {
       throw new Error("Invalid workflow cleanup request");
     }
-    const released = await MarketDataSubscriber.getInstance().unregisterWorkflow(userId, workflowId, undefined, activationId);
-    // Discard a stale request without touching the successor's subscription claims.
-    if (released) await this.releaseWorkflowSubscriptions(userId, workflowId);
+    const subscriber = MarketDataSubscriber.getInstance();
+    // False is stale. Uncertain ownership or proof throws and retains the request.
+    const confirmed = await subscriber.unregisterWorkflow(userId, workflowId, undefined, activationId, setup);
+    if (confirmed) {
+      await this.releaseWorkflowSubscriptions(userId, workflowId);
+      // Lost acknowledgement of ZREM must not strand an already released owner.
+      if (activationId) subscriber.completeRetirement(workflowId, userId, activationId);
+    }
     await this.redisPub.zrem(requests, member);
   }
 
@@ -1286,11 +1299,15 @@ export class MarketControlHandler {
       // Keep the claim available for retries if a shared gateway's unsubscribe throws.
       if (matchingGateway && unclaimed.length) {
         const unclaimedOnGateway = unclaimed.filter(stream => matchingGateway.streams.has(stream));
-        if (unclaimedOnGateway.length < matchingGateway.streams.size) {
+        if (unclaimedOnGateway.length && unclaimedOnGateway.length < matchingGateway.streams.size) {
           matchingGateway.gateway.unsubscribeStreams(unclaimedOnGateway);
+          // A retry after a failed claim removal must not unsubscribe twice.
+          if (entireClaim) unclaimedOnGateway.forEach(stream => matchingGateway.streams.delete(stream));
         }
       }
-      await this.redisPub.srem(streamsKey, ...removed);
+      await this.redisPub.srem(streamsKey, ...removed).catch(async error => {
+        if (!entireClaim || await this.redisPub.scard(streamsKey) !== 0) throw error;
+      });
       if (removed.length === persistedStreams.length) this.forgetSubscriptionKey(userId, streamsKey);
 
       if (matchingGateway) {

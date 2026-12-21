@@ -3,7 +3,7 @@ import { createError } from "../middleware/errorHandler";
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
-type Action = "prepare" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
+type Action = "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
 
 export async function streamHistoryGate(
   userId: string,
@@ -30,18 +30,26 @@ export async function streamHistoryGate(
           and redis.call('HGET', key, 'startupOwner') == token and redis.call('HGET', key, 'graph') == graph then return 'prepared' end
         return false
       end
-      redis.call('HSET', key, 'server', server, 'phase', 'prepared', 'pending', '0', 'graph', graph, 'startupOwner', token)
+      redis.call('HSET', key, 'server', server, 'phase', 'prepared', 'pending', '0', 'graph', graph, 'startupOwner', token, 'beforeRegistration', '1')
       return 'prepared'
     end
     if redis.call('HGET', key, 'server') ~= server then return false end
     local phase = redis.call('HGET', key, 'phase')
     if action ~= 'unlock' and (graph == '' or redis.call('HGET', key, 'graph') ~= graph) then return false end
-    -- A retired gate has only server, phase, graph, startupOwner, pending and possibly stopOwner.
+    -- Only the preparer may cross the boundary where a group or producer can exist.
+    if action == 'reserve' or action == 'register' then
+      if phase ~= 'prepared' or token == '' or redis.call('HGET', key, 'startupOwner') ~= token
+        or redis.call('HGET', key, 'beforeRegistration') ~= '1' then return false end
+      if action == 'register' then redis.call('HDEL', key, 'beforeRegistration') end
+      return phase
+    end
+    local untouched = (phase == 'closed' or phase == 'drained') and redis.call('HGET', key, 'beforeRegistration') == '1'
     if (phase == 'drained' or action == 'drained') and
         (redis.call('HGET', key, 'pending') ~= '0' or redis.call('HEXISTS', key, 'startupOwner') ~= 1
-          or redis.call('HLEN', key) ~= 5 + redis.call('HEXISTS', key, 'stopOwner')) then return false end
+          or redis.call('HLEN', key) ~= 5 + redis.call('HEXISTS', key, 'stopOwner') + (untouched and 1 or 0)) then return false end
     if ARGV[4] == 'verify' then
       if token == '' or redis.call('HGET', key, 'stopOwner') ~= token then return false end
+      if action == 'verifyStop' and untouched then return phase == 'drained' and 'drainedSetup' or 'beforeRegistration' end
       if phase == 'drained' or (action ~= 'drained' and phase == 'closed') then return phase end
       return false
     end
@@ -87,7 +95,8 @@ export async function removeDrainedStreamHistoryGate(userId: string, workflowId:
     if redis.call('HGET', KEYS[1], 'server') == ${streamHistoryRedisIdentity}
       and redis.call('HGET', KEYS[1], 'phase') == 'drained'
       and redis.call('HGET', KEYS[1], 'pending') == '0'
-      and redis.call('HLEN', KEYS[1]) == 6 and redis.call('HEXISTS', KEYS[1], 'startupOwner') == 1
+      and redis.call('HLEN', KEYS[1]) == 6 + redis.call('HEXISTS', KEYS[1], 'beforeRegistration')
+      and redis.call('HEXISTS', KEYS[1], 'startupOwner') == 1
       and redis.call('HGET', KEYS[1], 'graph') == ARGV[2]
       and redis.call('HGET', KEYS[1], 'stopOwner') == ARGV[1] then redis.call('DEL', KEYS[1]) end
   `, 1, RedisKeys.streamHistoryGate(userId, workflowId, activationId), token, graph);

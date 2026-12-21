@@ -65,6 +65,38 @@ function isTradingSource(source: string): boolean {
   return checkIsTradingSource(source);
 }
 
+// Stop and the next reservation must agree on the same cursor, including
+// retained acknowledged history. XPENDING alone excludes undelivered entries.
+const streamCursor = `
+  local function drainedCursor(key, expected)
+    local groups = redis.call('XINFO', 'GROUPS', key)
+    if #groups ~= 1 then return nil end
+    local group = {}
+    for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
+    local name, cursor = group.name, group['last-delivered-id']
+    if not name or not cursor or (expected and name ~= expected) then return nil end
+    if redis.call('XPENDING', key, name)[1] ~= 0 then return nil end
+    if cursor ~= '0-0' and #redis.call('XRANGE', key, cursor, cursor, 'COUNT', 1) ~= 1 then return nil end
+    if #redis.call('XRANGE', key, '(' .. cursor, '+', 'COUNT', 1) ~= 0 then return nil end
+    return cursor, name
+  end
+  local function dedicatedStopped(key, name, owner)
+    local runner, producer, owned = false, false, false
+    for _, consumer in ipairs(redis.call('XINFO', 'CONSUMERS', key, name)) do
+      for i = 1, #consumer, 2 do
+        if consumer[i] == 'name' then
+          local id = consumer[i+1]
+          if id == 'coreza:runner-stopped' then runner = true
+          elseif id == 'coreza:producer-stopped' then producer = true
+          elseif id == owner then owned = true
+          else return false end
+        end
+      end
+    end
+    return runner and producer and owned
+  end
+`;
+
 export class StreamingLifecycleAdapter {
   private async deleteByPattern(pattern: string): Promise<void> {
     const redis = getRedisCache();
@@ -94,8 +126,7 @@ export class StreamingLifecycleAdapter {
     await FillSyncWorker.flushWorkflow(userId, workflowId);
     // A stop request does not prove the writer quiesced. Retain the stream and
     // order evidence, even when the pending count happens to be zero.
-    if (hasMarketStream && streaming) return;
-    await getRedisCache().del(RedisKeys.strategyStream(userId, workflowId));
+    if (streaming) return;
     await this.deleteByPattern(RedisKeys.order(userId, workflowId, "*"));
     await this.deleteByPattern(RedisKeys.orderReverse(userId, workflowId, "*"));
   }
@@ -106,10 +137,12 @@ export class StreamingLifecycleAdapter {
     triggerNode: WorkflowNode,
     allNodes: WorkflowNode[],
     allEdges: WorkflowEdge[],
-    requestedId?: string,
+    requestedId: string,
+    startupToken: string | undefined,
+    graph: string,
   ): Promise<string> {
     const executionId = requestedId;
-    if (!executionId) throw new Error("Streaming activation requires an execution ID");
+    if (!executionId || !startupToken) throw new Error("Streaming activation requires a prepared execution ID");
     await this.clearSessionData(userId, workflowId, true);
     const redis = getRedisCache();
     const nodeValues = ((
@@ -332,47 +365,34 @@ export class StreamingLifecycleAdapter {
             : undefined,
       });
 
-      if (hasMarketStream) {
-        if (!executionId) throw new Error("Live Redis requires a fresh activation ID.");
-        // Reuse a fully drained stream on ordinary stop/start, but do not delete
-        // unread or pending input. Replacing the group atomically rejects later
-        // appends/reads from the old activation. Full ownership is L1A-3.
-        const reserved = await getMarketStreamRedis().eval(`
-          local key = KEYS[1]
-          if redis.call('EXISTS', key) ~= 0 then
-            local groups = redis.call('XINFO', 'GROUPS', key)
-            if #groups ~= 1 then return 0 end
-            local group = {}
-            for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
-            if not group.name or not string.match(group.name, '^strategy%-group:') or group.name == ARGV[1] then return 0 end
-            -- An empty PEL alone cannot distinguish an interrupted producer or
-            -- runner from a clean stop. Both lifecycle proofs must exist.
-            local producerStopped = false
-            local runnerStopped = false
-            for _, fields in ipairs(redis.call('XINFO', 'CONSUMERS', key, group.name)) do
-              for i = 1, #fields, 2 do
-                if fields[i] == 'name' then
-                  if fields[i+1] == 'coreza:producer-stopped' then producerStopped = true end
-                  if fields[i+1] == 'coreza:runner-stopped' then runnerStopped = true end
-                end
-              end
-            end
-            if not producerStopped or not runnerStopped then return 0 end
-            local pending = redis.call('XPENDING', key, group.name)
-            local cursor = group['last-delivered-id']
-            if pending[1] ~= 0 or not cursor then return 0 end
-            if cursor ~= '0-0' and #redis.call('XRANGE', key, cursor, cursor) ~= 1 then return 0 end
-            if #redis.call('XRANGE', key, '(' .. cursor, '+', 'COUNT', 1) ~= 0 then return 0 end
-            -- Preserve the key and acknowledged input; initialize a new group at
-            -- the old cursor so acknowledged entries are not replayed.
-            redis.call('XGROUP', 'CREATE', key, ARGV[1], group['last-delivered-id'])
-            redis.call('XGROUP', 'DESTROY', key, group.name)
-            return 1
-          end
-          redis.call('XGROUP', 'CREATE', key, ARGV[1], '0', 'MKSTREAM')
-          return 1`, 1, RedisKeys.strategyStream(userId, workflowId), "strategy-group:" + executionId);
-        if (reserved !== 1) throw new Error("Pending, unread or unverified live stream requires reconciliation before reactivation. See docs/redis.md.");
+      await streamHistoryGate(userId, workflowId, executionId, "reserve", startupToken, graph);
+      const stream = RedisKeys.strategyStream(userId, workflowId);
+      const generation = marketGeneration();
+      const route = marketStreamRoute();
+      const client = hasMarketStream ? getMarketStreamRedis() : getRedisQueue();
+      const reserved = await client.eval(`${streamCursor}
+        local key, target = KEYS[1], ARGV[1]
+        if redis.call('EXISTS', key) == 0 then
+          redis.call('XGROUP', 'CREATE', key, target, '0', 'MKSTREAM')
+          return 1
+        end
+        local cursor, name = drainedCursor(key)
+        if not cursor then return 0 end
+        if target == 'strategy-group' then return name == target and 1 or 0 end
+        local old = string.match(name, '^strategy%-group:(.+)$')
+        if not old or name == target or not dedicatedStopped(key, name, ARGV[2] .. old) then return 0 end
+        -- Rotate the dedicated group only after validating the previous owner.
+        redis.call('XGROUP', 'CREATE', key, target, cursor)
+        redis.call('XGROUP', 'DESTROY', key, name)
+        return 1
+      `, 1, stream, hasMarketStream ? "strategy-group:" + executionId : "strategy-group", `consumer-${workflowId}-`);
+      if (reserved !== 1 || !route || generation !== marketGeneration() || route !== marketStreamRoute()) {
+        throw Object.assign(createError("Stream input requires reconciliation before startup", 409), {
+          details: { activation_id: executionId, stage: "unread_stream" },
+        });
       }
+      // No producer request can precede this durable, owner-checked boundary.
+      await streamHistoryGate(userId, workflowId, executionId, "register", startupToken, graph);
       // 3. NOW register the workflow (subscriptions are materialized)
       await RegistrationService.publishRegisterWorkflow({
         readinessChecks: [
@@ -423,7 +443,7 @@ export class StreamingLifecycleAdapter {
   }
 
   async stopStreamingHistorySource(userId: string, workflowId: string, activationId: string, stopToken: string,
-    graph: string, neverOpened = false): Promise<void> {
+    graph: string): Promise<void> {
     const queue = getRedisQueue();
     const serverId = async () => (await queue.info("server")).match(/^run_id:(\w+)/m)?.[1];
     const generation = marketGeneration();
@@ -431,16 +451,23 @@ export class StreamingLifecycleAdapter {
     try {
       const route = marketStreamRoute();
       const before = await serverId();
+      if (!hasMarketStream && route !== `legacy:${before}:${queue.options.db ?? 0}`) {
+        throw new Error("Shared stream route is unverified");
+      }
+      const cutoff = await streamHistoryGate(userId, workflowId, activationId, "verifyStop", stopToken, graph);
+      const beforeRegistration = cutoff === "beforeRegistration" || cutoff === "drainedSetup";
+      const drained = cutoff === "drained" || cutoff === "drainedSetup";
       const verifyOwner = async () => {
         const phase = await streamHistoryGate(userId, workflowId, activationId, "verifyStop", stopToken, graph);
-        if (!before || phase !== "closed" || route !== marketStreamRoute() || generation !== marketGeneration()) {
+        if (!route || !before || (!beforeRegistration && !drained && cutoff !== "closed") || phase !== cutoff ||
+            route !== marketStreamRoute() || generation !== marketGeneration()) {
           throw new Error("Streaming stop ownership changed");
         }
       };
       await verifyOwner();
       const retireProducer = async () => {
         const deadline = Date.now() + 2_000;
-        const member = await RegistrationService.queueWorkflowSubscriptionCleanup(userId, workflowId, activationId);
+        const member = await RegistrationService.queueWorkflowSubscriptionCleanup(userId, workflowId, activationId, beforeRegistration);
         while (await queue.zscore(REDIS_CHANNELS.workflowCleanupRequests, member) !== null) {
           if (Date.now() >= deadline) throw new Error("Streaming producer is still stopping");
           await new Promise(resolve => setTimeout(resolve, 100));
@@ -450,45 +477,41 @@ export class StreamingLifecycleAdapter {
       // Issue the retirement request before joining the blocking read. Keep the
       // cutoff owner until both branches settle, even if one fails immediately.
       const [producer, runner] = await Promise.allSettled([
-        retireProducer(), jobQueue.stopWorkflowRunner(workflowId, activationId, stopToken),
+        drained ? Promise.resolve() : retireProducer(),
+        drained || beforeRegistration ? Promise.resolve() : jobQueue.stopWorkflowRunner(workflowId, activationId, stopToken),
       ]);
+      await verifyOwner();
+      stage = "unread_stream";
+      const stream = RedisKeys.strategyStream(userId, workflowId);
+      const client = hasMarketStream ? getMarketStreamRedis() : queue;
+      const target = hasMarketStream ? "strategy-group:" + activationId : "strategy-group";
+      const stopped = await client.eval(`${streamCursor}
+        local key, target = KEYS[1], ARGV[1]
+        local untouched = ARGV[3] == 'setup'
+        if untouched and redis.call('EXISTS', key) == 0 then return 1 end
+        local cursor, name = drainedCursor(key)
+        if not cursor then return -1 end
+        if target == 'strategy-group' then return name == target and 1 or -1 end
+        local owner = string.match(name, '^strategy%-group:(.+)$')
+        if not owner or (not untouched and name ~= target) then return -1 end
+        return dedicatedStopped(key, name, ARGV[2] .. owner) and 1 or 0
+      `, 1, stream, target, `consumer-${workflowId}-`, beforeRegistration ? "setup" : "stop");
+      if (stopped === -1) throw new Error("Stream cursor or pending deliveries require reconciliation");
       stage = "producer";
       if (producer.status === "rejected") throw producer.reason;
       stage = "runner";
       if (runner.status === "rejected") throw runner.reason;
       stage = "stop_proof";
-      await verifyOwner();
-      if (!neverOpened) {
-        const stream = RedisKeys.strategyStream(userId, workflowId);
-        if (hasMarketStream) {
-          const stopped = await getMarketStreamRedis().eval(`
-            if #redis.call('XINFO', 'GROUPS', KEYS[1]) ~= 1 then return 0 end
-            local consumers = redis.call('XINFO', 'CONSUMERS', KEYS[1], ARGV[1])
-            local runner, producer, owned = false, false, false
-            for _, consumer in ipairs(consumers) do
-              for i = 1, #consumer, 2 do
-                if consumer[i] == 'name' then
-                  local name = consumer[i+1]
-                  if name == 'coreza:runner-stopped' then runner = true
-                  elseif name == 'coreza:producer-stopped' then producer = true
-                  elseif name == ARGV[2] then owned = true
-                  else return 0 end
-                end
-              end
-            end
-            return owned and runner and producer and redis.call('XPENDING', KEYS[1], ARGV[1])[1] == 0 and 1 or 0
-          `, 1, stream, "strategy-group:" + activationId, `consumer-${workflowId}-${activationId}`);
-          if (stopped !== 1) throw new Error("Dedicated stream stop unverified");
-        } else {
-          const [runnerProof, producerProof] = await queue.mget(
-            REDIS_CHANNELS.sharedStopProof(userId, workflowId, activationId, "runner"),
-            REDIS_CHANNELS.sharedStopProof(userId, workflowId, activationId, "producer"));
-          const [pending] = await queue.xpending(stream, "strategy-group");
-          if (runnerProof !== before || producerProof !== before || pending !== 0) throw new Error("Shared stream stop unverified");
-        }
+      if (stopped !== 1) throw new Error("Stream stop unverified");
+      if (!hasMarketStream && !beforeRegistration) {
+        const [runnerProof, producerProof] = await queue.mget(
+          REDIS_CHANNELS.sharedStopProof(userId, workflowId, activationId, "runner"),
+          REDIS_CHANNELS.sharedStopProof(userId, workflowId, activationId, "producer"));
+        if (runnerProof !== before || producerProof !== before) throw new Error("Shared stream stop unverified");
       }
       if (before !== await serverId()) throw new Error("Streaming producer continuity changed");
       await verifyOwner();
+      if (drained) return;
       stage = "cleanup";
       const redis = getRedisCache();
       await redis.srem(REDIS_CHANNELS.activeStreamingWorkflows(userId), workflowId);
@@ -666,7 +689,7 @@ export class StreamingLifecycleAdapter {
       }
     }
 
-    if (!hasMarketStream || !nodes.some(node => classifyTrigger(node) === "streaming")) {
+    if (!nodes.some(node => classifyTrigger(node) === "streaming")) {
       await OrderOwnerRegistry.cleanupByWorkflow(workflowId);
     }
 

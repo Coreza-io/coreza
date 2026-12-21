@@ -447,8 +447,8 @@ export class RegistrationService {
     );
   }
 
-  static async queueWorkflowSubscriptionCleanup(userId: string, workflowId: string, activationId?: string): Promise<string> {
-    const member = REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, activationId);
+  static async queueWorkflowSubscriptionCleanup(userId: string, workflowId: string, activationId?: string, setup = false): Promise<string> {
+    const member = REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, activationId, setup);
     const result = await getRedisQueue().multi()
       .zadd(REDIS_CHANNELS.workflowCleanupRequests, Date.now(), member)
       .publish(REDIS_CHANNELS.controlUnregister, JSON.stringify({
@@ -456,6 +456,7 @@ export class RegistrationService {
         userId,
         workflowId,
         activationId,
+        setup,
         cleanupSubscriptions: true,
       })).exec();
     if (!result?.[0] || result[0][0]) throw new Error("Failed to queue workflow subscription cleanup");

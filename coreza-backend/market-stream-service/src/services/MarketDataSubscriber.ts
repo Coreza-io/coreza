@@ -76,6 +76,7 @@ interface WorkflowRegistration {
   marketRoute?: string;
   activationId?: string;
   generation?: number;
+  restored?: boolean;
   deliveryPaused?: boolean;
 }
 
@@ -99,11 +100,19 @@ interface PersistedRegistration {
   deliveryPaused?: boolean;
 }
 
+interface ProducerRetirement {
+  registration: WorkflowRegistration;
+  deliveries: Promise<void>[];
+  stage: "removing" | "settling" | "quiescent" | "confirmed";
+  expiresAt: number;
+}
+
 export class MarketDataSubscriber {
   private static instance: MarketDataSubscriber;
 
   // workflowId → registration metadata
   private registrations = new Map<string, WorkflowRegistration>();
+  private readonly retirements = new Map<string, ProducerRetirement>();
 
   // stream → Set<workflowId> for fast lookup
   private streamWorkflows = new Map<string, Set<string>>();
@@ -127,7 +136,8 @@ export class MarketDataSubscriber {
     if (!this.redisSub || !this.redisPub) {
       const { pub, sub } = createRedisPubSub();
       // Order-owner keys are shared via queue Redis: backend writes, subscriber resolves via OrderOwnerRegistry/getRedisQueue.
-      if (hasMarketStream) sub.on("close", () => {
+      sub.on("close", () => {
+        for (const { registration } of this.retirements.values()) registration.deliveryPaused = true;
         for (const registration of this.registrations.values()) {
           if (registration.activationId) registration.deliveryPaused = true;
         }
@@ -206,6 +216,11 @@ export class MarketDataSubscriber {
     };
     try {
       assertCurrent();
+      if (isLive && this.retirements.has(workflowId)) throw new Error("Previous producer retirement is unresolved");
+      if (isLive && activationId && await this.ensureRedisConnections().pub.zscore(REDIS_CHANNELS.workflowCleanupRequests,
+          REDIS_CHANNELS.workflowCleanupMember(userId, workflowId, activationId)) !== null) {
+        throw new Error("Live activation is stopping");
+      }
       if (testListener && previous?.testListener
         && previous.nodeId !== nodeId
         && Date.now() < (previous.testListener.expiresAt ?? Infinity)) {
@@ -257,7 +272,7 @@ export class MarketDataSubscriber {
         onlyClosedBars: onlyClosedBars ?? true, // Default to true (only closed bars for Binance)
         interval,
         isLive: isLive ?? false,
-        marketRoute, activationId, generation,
+        marketRoute, activationId, generation, restored: requireActive,
         deliveryPaused,
         testListener,
       };
@@ -376,9 +391,9 @@ export class MarketDataSubscriber {
    * the internal routing table
    */
   async unregisterWorkflow(userId: string, workflowId: string, expectedRegistrationId?: string,
-    expectedActivationId?: string): Promise<boolean> {
+    expectedActivationId?: string, setup = false): Promise<boolean> {
     const release = await this.lockRegistration(workflowId);
-    let retired: WorkflowRegistration | undefined;
+    let retirement = this.retirements.get(workflowId);
     try {
       const registration = this.registrations.get(workflowId);
       if (expectedRegistrationId && !registration) {
@@ -395,55 +410,118 @@ export class MarketDataSubscriber {
         const { pub } = this.ensureRedisConnections();
         const saved = await pub.get(REDIS_CHANNELS.workflowRegistration(userId, workflowId));
         const persisted: PersistedRegistration | undefined = saved ? JSON.parse(saved) : undefined;
-        for (const owner of [registration, persisted]) {
-          if (!owner) continue;
-          if (owner.userId !== userId || (expectedActivationId && !owner.isLive) ||
-              owner.activationId !== expectedActivationId) return false;
-        }
-        if (expectedActivationId && !registration) {
-          // A retry can arrive while a successor is acquiring subscriptions, before registration.
+        if (expectedActivationId) {
+          // Absence of a local route is not proof. Check ownership even after a restart.
           const cache = this.getWorkflowCache();
           cache.invalidate(workflowId);
           const workflow = await cache.getWorkflow(workflowId);
-          if (!workflow) throw new Error("Cannot verify cleanup owner");
-          if (workflow.user_id !== userId || workflow.active_execution_id !== expectedActivationId) return false;
+          if (!workflow || workflow.user_id !== userId || workflow.active_execution_id === undefined) {
+            throw new Error("Cannot verify cleanup owner");
+          }
+          if (workflow.active_execution_id !== expectedActivationId) return false;
+          if (persisted && !registration && !retirement) throw new Error("Persisted producer retirement is unresolved");
+        }
+        for (const owner of [registration, persisted, retirement?.registration]) {
+          if (!owner) continue;
+          if (!expectedActivationId && owner.activationId) return false;
+          if (owner.userId !== userId || (expectedActivationId && !owner.isLive) ||
+              owner.activationId !== expectedActivationId || setup) throw new Error("Conflicting producer ownership");
+        }
+        if (setup) return true; // Verified rollback before registration was requested.
+        if (expectedActivationId && registration) {
+          if (retirement) throw new Error("Conflicting live retirement");
+          retirement = {
+            registration,
+            deliveries: [...this.deliveryQueues].filter(([key]) => key.startsWith(workflowId + ":")).map(([, task]) => task),
+            stage: "removing",
+            expiresAt: Date.now() + 86_400_000,
+          };
+          this.retirements.set(workflowId, retirement);
         }
       }
-      await this.unregisterWorkflowLocked(userId, workflowId);
-      if (expectedActivationId && registration?.isLive) retired = registration;
+      if (!expectedActivationId || retirement?.stage === "removing") {
+        await this.unregisterWorkflowLocked(userId, workflowId, retirement?.registration);
+        if (retirement) retirement.stage = "settling";
+      }
     } finally {
       release();
     }
-    // The registration has been retired; queued tasks will skip it. Wait outside
-    // the registration lock because an in-flight failed append may need that lock.
-    // The gateway holds its lifecycle lock through settlement and proof publication.
-    if (retired && expectedActivationId) {
-      const queues = [...this.deliveryQueues].filter(([key]) => key.startsWith(workflowId + ":")).map(([, task]) => task);
-      await Promise.all(queues);
-      if (!retired.deliveryPaused && retired.generation === marketGeneration() &&
-          this.redisSub?.status === "ready" && retired.marketRoute === marketStreamRoute()) {
-        if (hasMarketStream) {
-          await getMarketStreamRedis().xgroup("CREATECONSUMER", RedisKeys.strategyStream(userId, workflowId),
-            "strategy-group:" + expectedActivationId, "coreza:producer-stopped");
-        } else {
-          // The shared group outlives the activation. Scope its stop evidence separately.
-          const { pub } = this.ensureRedisConnections();
-          const server = (await pub.info("server")).match(/^run_id:(\w+)/m)?.[1];
-          if (!server) throw new Error("Missing producer continuity");
-          await pub.set(REDIS_CHANNELS.sharedStopProof(userId, workflowId, expectedActivationId, "producer"), server, "EX", 86400);
-        }
-      }
+    if (!expectedActivationId) return true;
+    // A failed append may need the registration lock. Routing is already gone.
+    if (retirement?.stage === "settling") {
+      await Promise.all(retirement.deliveries);
+      retirement.deliveries = [];
+      retirement.stage = "quiescent";
     }
+    await this.confirmProducerStop(userId, workflowId, expectedActivationId, retirement);
+    if (retirement) retirement.stage = "confirmed";
     return true;
   }
 
-  private async unregisterWorkflowLocked(userId: string, workflowId: string): Promise<void> {
+  private async confirmProducerStop(userId: string, workflowId: string, activationId: string,
+    retirement?: ProducerRetirement): Promise<void> {
+    const generation = marketGeneration();
+    const route = marketStreamRoute();
+    if (!route) throw new Error("Producer route unavailable");
+    const verify = () => {
+      const owner = retirement?.registration;
+      if (route !== marketStreamRoute() || generation !== marketGeneration() ||
+          this.registrations.has(workflowId) || this.retirements.get(workflowId) !== retirement ||
+          (owner && (owner.userId !== userId || owner.activationId !== activationId || owner.deliveryPaused ||
+            owner.restored || owner.marketRoute !== route || owner.generation !== generation ||
+            this.redisSub?.status !== "ready" || retirement?.stage === "removing"))) {
+        throw new Error("Producer retirement requires reconciliation");
+      }
+    };
+    const check = async (write: boolean) => {
+      verify();
+      if (hasMarketStream) {
+        return await getMarketStreamRedis().eval(`
+          if #redis.call('XINFO', 'GROUPS', KEYS[1]) ~= 1 then return 0 end
+          for _, fields in ipairs(redis.call('XINFO', 'CONSUMERS', KEYS[1], ARGV[1])) do
+            for i = 1, #fields, 2 do
+              if fields[i] == 'name' and fields[i+1] == 'coreza:producer-stopped' then return 1 end
+            end
+          end
+          if ARGV[2] ~= 'write' then return 0 end
+          return redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], ARGV[1], 'coreza:producer-stopped')
+        `, 1, RedisKeys.strategyStream(userId, workflowId), "strategy-group:" + activationId, write ? "write" : "verify");
+      }
+      // Shared delivery writes to cache and the runner reads queue. Match the
+      // registered server and DB before using a queue-local activation proof.
+      const { pub } = this.ensureRedisConnections();
+      const ttl = write && retirement ? retirement.expiresAt - Date.now() : 0;
+      return pub.eval(`
+        local server = string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')
+        if not server or 'legacy:' .. server .. ':' .. ARGV[1] ~= ARGV[2] then return 0 end
+        local saved = redis.call('GET', KEYS[1])
+        if saved then return saved == server and 1 or 0 end
+        if tonumber(ARGV[3]) <= 0 then return 0 end
+        redis.call('SET', KEYS[1], server, 'PX', ARGV[3])
+        return 1
+      `, 1, REDIS_CHANNELS.sharedStopProof(userId, workflowId, activationId, "producer"), String(pub.options.db ?? 0), route, ttl);
+    };
+    // A surviving marker is sufficient on retry. Only this process's settled
+    // registration may publish an absent marker, never a missing registration.
+    const confirmed = await check(retirement?.stage === "quiescent").catch(() => check(false));
+    verify();
+    if (confirmed !== 1) throw new Error("Producer stop proof unavailable");
+  }
+
+  completeRetirement(workflowId: string, userId: string, activationId: string): void {
+    const current = this.retirements.get(workflowId);
+    if (current?.stage === "confirmed" && current.registration.userId === userId &&
+        current.registration.activationId === activationId) this.retirements.delete(workflowId);
+  }
+
+  private async unregisterWorkflowLocked(userId: string, workflowId: string, retiring?: WorkflowRegistration): Promise<void> {
     try {
       console.log(
         `📊 [MarketDataSubscriber] Unregistering workflow ${workflowId}`,
       );
 
-      const registration = this.registrations.get(workflowId);
+      // Resume incomplete route removal without reinstalling the registration.
+      const registration = this.registrations.get(workflowId) ?? retiring;
       if (!registration) {
         console.warn(
           `⚠️  [MarketDataSubscriber] No registration found for workflow ${workflowId}`,
@@ -454,8 +532,7 @@ export class MarketDataSubscriber {
       }
 
       // Retire the registration before awaiting I/O so queued deliveries stop.
-      this.registrations.delete(workflowId);
-      this.tickAggregator.dispose(workflowId);
+      if (this.registrations.delete(workflowId)) this.tickAggregator.dispose(workflowId);
 
       // Remove from stream→workflow mapping
       for (const stream of this.getRedisSubscriptionStreams(registration)) {
@@ -1083,6 +1160,7 @@ export class MarketDataSubscriber {
       );
     });
     const trackedNext = next.catch((error) => {
+      if (registration.activationId) registration.deliveryPaused = true;
       logger.error(
         {
           err: error,

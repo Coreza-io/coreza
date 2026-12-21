@@ -1,3 +1,4 @@
+import { addWorkflowJob } from "../infra/jobQueue/addWorkflowJob";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -10,7 +11,7 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
  */
 
 import type Redis from "ioredis";
-import { Job, Queue, Worker } from "bullmq";
+import { Job, Queue, UnrecoverableError, Worker } from "bullmq";
 import { supabase } from "../config/supabase";
 import { createSuccessOutput, createErrorOutput } from "./nodeResultHelpers";
 
@@ -63,68 +64,37 @@ export function createScheduledWorkflowWorker({
 
         if (!activationId || activationId !== current.active_execution_id || !job.id) return;
         const { workflow, reportingExecutionId, binding } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, current);
-        if (!binding || !("nodes" in workflow) || !("edges" in workflow)) {
+        if (!binding || !("nodes" in workflow) || !("edges" in workflow) ||
+            !Array.isArray(workflow.nodes) || !Array.isArray(workflow.edges)) {
           throw new Error("Scheduled live activation has no pinned graph");
         }
 
-        let runId: string | null;
-        try {
-          runId = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding, job.id);
-        } catch (error) {
-          if ((error as { code?: string }).code !== "23505") throw error;
-          // The prior attempt may have committed admission before losing its
-          // queue response. Retry only that still-queued run and its exact pin.
-          runId = await LiveStrategiesRepository.findQueuedScheduledRun(userId, workflowId, binding, job.id);
-          if (!runId) {
-            return createSuccessOutput(
-              { skipped: true, schedule_key: job.id },
-              { nodeName: "scheduler", category: "scheduled" },
-            );
-          }
-        }
-        if (!runId) return;
-        const jobId = `${userId}:${workflowId}:${runId}`;
+        const admission = await LiveStrategiesRepository.admitQueuedRun(userId, workflowId, binding, job.id);
+        if (!admission) return;
+        const { runId, lookupOnly } = admission;
         const data = {
           runId,
           workflowId,
           userId,
           nodes: workflow.nodes,
           edges: workflow.edges,
-          trigger: "scheduled",
+          trigger: "scheduled" as const,
           executionMode: "manual" as const,
           reportingExecutionId,
           liveGraph: binding,
         };
 
-        try {
-          await workflowQueue.add("execute-workflow", data, {
-            jobId,
-            removeOnComplete: 50,
-            removeOnFail: 100,
-            attempts: workflowJobAttempts,
-            backoff:
-              workflowJobAttempts > 1
-                ? {
-                    type: "exponential",
-                    delay: 2000,
-                  }
-                : undefined,
-          });
-        } catch (error) {
-          if (job.attemptsMade + 1 >= (job.opts.attempts ?? 1)) {
-            await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId, "failed", "Scheduled job could not be queued");
-          }
-          throw error;
+        const receipt = await addWorkflowJob(workflowQueue, data, workflowJobAttempts, { key: job.id, lookupOnly })
+          .catch(() => { throw new UnrecoverableError("Scheduled workflow admission requires reconciliation"); });
+        if (!("runStatus" in receipt) || receipt.runStatus === "failed") {
+          throw new UnrecoverableError("Scheduled workflow admission failed");
         }
-
-        console.log(
-          `✅ Scheduled workflow run created for ${workflowId} (runId=${runId}, schedule_key=${job.id})`,
-        );
         return createSuccessOutput(
-          { runId, scheduleKey: job.id },
+          { runId, scheduleKey: job.id, status: receipt.runStatus },
           { nodeName: "scheduler", category: "scheduled" },
         );
       } catch (error) {
+        if (error instanceof UnrecoverableError) throw error;
         const errorOutput = createErrorOutput(error, {
           nodeName: "scheduler",
           category: "scheduled",

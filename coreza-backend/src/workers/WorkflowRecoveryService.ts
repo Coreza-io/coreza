@@ -9,6 +9,7 @@
  */
 
 import { Queue } from "bullmq";
+import { readWorkflowJob, rootBinding, workflowJobId } from "../infra/jobQueue/addWorkflowJob";
 import { supabase } from "../config/supabase";
 import { getRedisQueue, getRedisCache } from "../config/redis";
 import logger from "../utils/logger";
@@ -30,7 +31,9 @@ interface StaleRun {
   workflow_id: string;
   status: string;
   started_at: string;
-  job_id?: string;
+  scope_kind: string;
+  scope_cluster_id?: string | null;
+  source_workflow_revision?: number | null;
   initiated_by?: string;
   live_activation_id?: string;
   workflow_version_id?: string | null;
@@ -85,8 +88,7 @@ export class WorkflowRecoveryService {
 
   /**
    * Recover stale workflow runs on startup.
-   * Finds runs stuck in 'running' or 'queued' status older than threshold,
-   * marks them as 'interrupted', and optionally re-queues for retry.
+   * Reconcile the original job only. Uncertain work must never be reconstructed.
    */
   async recoverStaleRuns(): Promise<RecoveryStats> {
     const stats: RecoveryStats = {
@@ -111,8 +113,9 @@ export class WorkflowRecoveryService {
 
       const { data: staleRuns, error } = await supabase
         .from("workflow_runs")
-        .select("id, workflow_id, status, started_at, initiated_by, workflow_version_id, live_activation_id:scope_snapshot->>liveActivationId")
-        .in("status", ["running", "queued"])
+        .select("id, workflow_id, status, started_at, initiated_by, scope_kind, scope_cluster_id, source_workflow_revision, workflow_version_id, live_activation_id:scope_snapshot->>liveActivationId")
+        .in("status", ["running", "queued", "cancelling"])
+        .is("scope_snapshot->>backtestParentRunId", null)
         // Backtest activations execute directly, outside the BullMQ job registry.
         .or("scope_snapshot->>executionMode.is.null,scope_snapshot->>executionMode.neq.backtest")
         .lt("started_at", thresholdTime)
@@ -140,7 +143,7 @@ export class WorkflowRecoveryService {
       // Process each stale run
       for (const run of staleRuns as StaleRun[]) {
         try {
-          await this.recoverSingleRun(run, stats);
+          await this.recoverSingleRun(run);
         } catch (err) {
           logger.error(
             { err, runId: run.id },
@@ -169,191 +172,66 @@ export class WorkflowRecoveryService {
   /**
    * Recover a single stale run.
    */
-  private async recoverSingleRun(
-    run: StaleRun,
-    stats: RecoveryStats
-  ): Promise<void> {
+  private async recoverSingleRun(run: StaleRun): Promise<void> {
     const { id: runId, workflow_id: workflowId } = run;
 
-    if (run.live_activation_id || run.workflow_version_id) {
+    if (run.scope_kind === "workflow" && (run.live_activation_id || run.workflow_version_id)) {
       // A versioned queued run has one deterministic BullMQ id. A Redis error
       // propagates to the recovery loop and leaves the SQL run unchanged.
       const userId = run.initiated_by;
-      if (!userId) throw new Error("Versioned workflow run has no owner");
-      const job = await this.workflowQueue.getJob(`${userId}:${workflowId}:${runId}`);
-      const state = await job?.getState();
-      if (state && state !== "unknown" && state !== "failed" && state !== "completed") return;
-      if (run.status === "queued") {
+      if (!userId || !run.workflow_version_id || run.source_workflow_revision == null) {
+        throw new Error("Versioned workflow run binding is incomplete");
+      }
+      const jobId = workflowJobId({ userId, workflowId, runId });
+      const stored = await readWorkflowJob(this.workflowQueue, jobId);
+      const job = stored?.job;
+      if (job) {
+        const data = job.data;
+        const graph = rootBinding(data);
+        const matchesGraph = graph && graph.activationId === (run.live_activation_id ?? undefined) &&
+          graph.versionId === run.workflow_version_id && graph.revision === run.source_workflow_revision;
+        if (!matchesGraph || job.id !== jobId || job.name !== "execute-workflow" || data.runId !== runId ||
+            data.userId !== userId || data.workflowId !== workflowId) {
+          workflowRecoveryCounter.inc({ action: "reconciliation_required" });
+          logger.warn({ runId, workflowId }, "Queued job binding mismatch requires reconciliation");
+          return;
+        }
+      }
+      const state = stored?.state;
+      const binding = { versionId: run.workflow_version_id, activationId: run.live_activation_id, revision: run.source_workflow_revision };
+      if (state && !["unknown", "completed", "failed"].includes(state)) return;
+      const current = await LiveStrategiesRepository.queuedRunStatus(userId, workflowId, runId, binding);
+      if (["cancelled", "failed", "success"].includes(current)) return;
+      if (current === "queued" && (!state || state === "failed")) {
         await LiveStrategiesRepository.finishUnstartedRun(
           userId, workflowId, runId, "failed", "Queued workflow job is no longer available",
+          binding,
         );
       } else {
-        logger.warn({ runId, workflowId }, "Interrupted workflow execution requires reconciliation before retry");
+        workflowRecoveryCounter.inc({ action: "reconciliation_required" });
+        logger.warn({ runId, workflowId, status: current, state }, "Interrupted workflow execution requires reconciliation before retry");
       }
       return;
     }
 
-    // Check if there's still a BullMQ job for this run
-    if (await this.checkActiveJob(runId)) {
-      logger.debug(
-        { runId },
-        "Run still has active job, skipping recovery"
-      );
-      stats.alreadyCompleted++;
-      workflowRecoveryCounter.inc({ action: "already_active" });
-      return;
-    }
-
-    // Check if workflow has auto_retry_on_failure enabled
-    const shouldRetry = await this.checkAutoRetry(workflowId);
-
-    if (shouldRetry) {
-      // Re-queue the workflow for retry
-      await this.requeue(run);
-      stats.requeuedForRetry++;
-      workflowRecoveryCounter.inc({ action: "requeued" });
-      logger.info(
-        { runId, workflowId },
-        "Stale run re-queued for retry"
-      );
-    } else {
-      // Mark as interrupted
-      await this.markInterrupted(runId);
-      stats.markedInterrupted++;
-      workflowRecoveryCounter.inc({ action: "marked_interrupted" });
-      logger.info({ runId, workflowId }, "Stale run marked as interrupted");
-    }
-  }
-
-  /**
-   * Check if there's still an active BullMQ job for this run.
-   */
-  private async checkActiveJob(runId: string): Promise<boolean> {
-    try {
-      // Search for active jobs with this runId
-      const activeJobs = await this.workflowQueue.getJobs(["active"]);
-      return activeJobs.some((job) => job.data?.runId === runId);
-    } catch (error) {
-      logger.warn(
-        { err: error, runId },
-        "Failed to check active jobs"
-      );
-      return false;
-    }
-  }
-
-  /**
-   * Check if workflow has auto_retry_on_failure enabled.
-   */
-  private async checkAutoRetry(workflowId: string): Promise<boolean> {
-    try {
-      const { data: workflow, error } = await supabase
-        .from("workflows")
-        .select("auto_retry_on_failure")
-        .eq("id", workflowId)
-        .single();
-
-      if (error || !workflow) {
-        return false;
+    // Cluster jobs retain their own queue identity. Legacy roots may have a random
+    // ID or an old writer, so absence here cannot prove they were never dispatched.
+    if (run.scope_kind === "cluster" && run.scope_cluster_id && run.initiated_by) {
+      const jobId = workflowJobId({ userId: run.initiated_by, workflowId, runId });
+      const stored = await readWorkflowJob(this.workflowQueue, jobId);
+      const data = stored?.job.data;
+      if (stored && stored.job.id === jobId && stored.job.name === "execute-workflow" &&
+          data?.userId === run.initiated_by && data.workflowId === workflowId && data.runId === runId &&
+          data.scope?.kind === "cluster" && data.scope.clusterId === run.scope_cluster_id &&
+          data.sourceRevision === run.source_workflow_revision && rootBinding(data) === null &&
+          ["waiting", "delayed", "prioritized", "active", "waiting-children"].includes(stored.state)) {
+        workflowRecoveryCounter.inc({ action: "already_active" });
+        return;
       }
-
-      return (workflow as any).auto_retry_on_failure === true;
-    } catch {
-      return false;
     }
-  }
-
-  /**
-   * Mark a run as interrupted in the database.
-   */
-  private async markInterrupted(runId: string): Promise<void> {
-    const now = new Date().toISOString();
-
-    const { error } = await supabase
-      .from("workflow_runs")
-      .update({
-        status: "interrupted",
-        error_message: "Workflow interrupted due to server restart",
-        completed_at: now,
-      })
-      .eq("id", runId);
-
-    if (error) {
-      throw new Error(`Failed to mark run as interrupted: ${error.message}`);
-    }
-  }
-
-  /**
-   * Re-queue a stale run for retry.
-   */
-  private async requeue(run: StaleRun): Promise<void> {
-    const { id: runId, workflow_id: workflowId } = run;
-
-    // Get workflow details for re-execution
-    const { data: workflow, error } = await supabase
-      .from("workflows")
-      .select("nodes, edges, user_id, active_execution_id")
-      .eq("id", workflowId)
-      .single();
-
-    if (error || !workflow) {
-      throw new Error(`Failed to get workflow for requeue: ${error?.message}`);
-    }
-    if (workflow.active_execution_id) {
-      await LiveStrategiesRepository.getLegacyExecutionSnapshot(workflow.user_id, workflowId, workflow.active_execution_id);
-    }
-
-    // Mark current run as interrupted before creating new one
-    await supabase
-      .from("workflow_runs")
-      .update({
-        status: "interrupted",
-        error_message: "Re-queued after server restart",
-        completed_at: new Date().toISOString(),
-      })
-      .eq("id", runId);
-
-    // Create new workflow run
-    const { data: newRun, error: insertError } = await supabase
-      .from("workflow_runs")
-      .insert({
-        workflow_id: workflowId,
-        status: "queued",
-        initiated_by: workflow.user_id,
-        nodes: workflow.nodes,
-        edges: workflow.edges,
-        node_count: Array.isArray(workflow.nodes) ? workflow.nodes.length : 0,
-        edge_count: Array.isArray(workflow.edges) ? workflow.edges.length : 0,
-      })
-      .select("id")
-      .single();
-
-    if (insertError || !newRun) {
-      throw new Error(`Failed to create retry run: ${insertError?.message}`);
-    }
-
-    // Add to workflow queue
-    await this.workflowQueue.add(
-      "execute-workflow",
-      {
-        runId: newRun.id,
-        workflowId,
-        userId: workflow.user_id,
-        nodes: workflow.nodes,
-        edges: workflow.edges,
-        trigger: "recovery_retry",
-        executionMode: "manual",
-      },
-      {
-        removeOnComplete: 50,
-        removeOnFail: 100,
-      }
-    );
-
-    logger.info(
-      { originalRunId: runId, newRunId: newRun.id, workflowId },
-      "Workflow re-queued for retry after recovery"
-    );
+    workflowRecoveryCounter.inc({ action: "reconciliation_required" });
+    logger.warn({ runId, workflowId, scope: run.scope_kind, status: run.status },
+      "Unverified workflow obligation retained for reconciliation");
   }
 
   /**

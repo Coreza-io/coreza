@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { createError } from "../middleware/errorHandler";
 import { supabase } from "../config/supabase";
@@ -14,6 +15,9 @@ import { classifyTrigger } from "../workflow/triggerClassifier";
 import type { OutcomeGraph } from "../live/protectedOutcomeWorkflow";
 
 const db = supabase as any;
+
+export type QueuedRunStatus = "queued" | "running" | "cancelling" | "success" | "failed" | "cancelled";
+export type QueuedRunBinding = { versionId: string; activationId?: string; revision?: number };
 
 interface LiveWorkflowSnapshot {
   nodes: WorkflowNode[];
@@ -40,12 +44,23 @@ export class LiveStrategiesRepository {
     if (verified?.data !== true) throw createError("Streaming activation claim could not be confirmed", 503);
   }
 
-  static async finishStreamingStop(userId: string, workflowId: string, executionId: string) {
-    const { data, error } = await db.rpc("finish_stream_history_stop", {
+  static async finishStreamingStop(userId: string, workflowId: string, executionId: string, graph: string) {
+    const reply = await Promise.resolve(db.rpc("finish_stream_history_stop", {
       p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId,
-    });
-    if (error || !data) throw createError(error?.message ?? "Streaming stop could not be confirmed", 409);
-    return data;
+    })).catch(() => null);
+    if (reply?.data && !reply.error) return reply.data;
+
+    // Only a reporting activation has an independent retirement receipt after the workflow pin clears.
+    const { data: receipt, error } = await db.from("live_strategies")
+      .select("workflow_version_id,source_workflow_revision")
+      .eq("id", executionId).eq("execution_id", executionId).eq("workflow_id", workflowId).eq("user_id", userId)
+      .eq("mode", "live").is("protected_live_source", null).eq("stream_history_drained", true).maybeSingle();
+    if (!error && receipt && `${receipt.workflow_version_id}:${receipt.source_workflow_revision}` === graph) {
+      const current = await db.from("workflows").select("*").eq("id", workflowId).eq("user_id", userId)
+        .eq("is_active", false).is("active_execution_id", null).is("active_workflow_version_id", null).maybeSingle();
+      if (!current.error && current.data) return current.data;
+    }
+    throw createError("Streaming stop could not be confirmed. Reconcile the activation before retrying.", 409);
   }
 
   static async claimQueued(userId: string, workflowId: string, executionId: string, revision: number, reporting: boolean) {
@@ -73,21 +88,29 @@ export class LiveStrategiesRepository {
 
   static async admitQueuedRun(userId: string, workflowId: string,
     binding: { activationId: string; versionId: string; revision: number }, scheduleKey?: string) {
-    const { data, error } = await db.rpc("admit_queued_live_run", {
+    const { data, error, status } = await db.rpc("admit_queued_live_run", {
       p_user_id: userId, p_workflow_id: workflowId, p_activation_id: binding.activationId,
       p_version_id: binding.versionId, p_revision: binding.revision, p_schedule_key: scheduleKey ?? null,
     });
+    // Only a duplicate or lost transport response may reuse the exact scheduled occurrence.
+    if (error && scheduleKey && (status === 0 || error.code === "23505")) {
+      const existing = await this.findScheduledRun(userId, workflowId, binding, scheduleKey);
+      if (existing) {
+        const current = await this.queuedRunStatus(userId, workflowId, existing, binding);
+        return { runId: existing, lookupOnly: error.code === "23505" || current !== "queued" };
+      }
+    }
     if (error) throw error;
-    return data as string | null;
+    return typeof data === "string" ? { runId: data, lookupOnly: false } : null;
   }
 
-  static async findQueuedScheduledRun(userId: string, workflowId: string,
+  private static async findScheduledRun(userId: string, workflowId: string,
     binding: { activationId: string; versionId: string; revision: number }, scheduleKey: string) {
     const { data, error } = await db.from("workflow_runs").select("id")
       .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("schedule_key", scheduleKey)
       .eq("scope_snapshot->>liveActivationId", binding.activationId)
       .eq("workflow_version_id", binding.versionId).eq("source_workflow_revision", binding.revision)
-      .eq("status", "queued").maybeSingle();
+      .maybeSingle();
     if (error) throw error;
     return (data?.id as string | undefined) ?? null;
   }
@@ -102,29 +125,99 @@ export class LiveStrategiesRepository {
     return data === true;
   }
 
-  static async finishUnstartedRun(userId: string, workflowId: string, runId: string, status: "failed" | "cancelled", message: string) {
-    const { error } = await db.from("workflow_runs")
+  static async manualSubmissionGraph(userId: string, workflowId: string, runId: string, revision: number, versionId: string | null) {
+    const query = db.from("workflow_runs").select(versionId
+      ? "workflow_versions!workflow_runs_workflow_version_id_fkey!inner(nodes,edges,source_workflow_revision,workflow_id)"
+      : "nodes,edges")
+      .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("id", runId)
+      .eq("source_workflow_revision", revision).eq("scope_kind", "workflow").is("execution_id", null)
+      .is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null);
+    const { data, error } = await (versionId ? query.eq("workflow_version_id", versionId) : query.is("workflow_version_id", null))
+      .abortSignal(AbortSignal.timeout(5000)).maybeSingle();
+    const graph = versionId ? data?.workflow_versions : data;
+    if (error || !Array.isArray(graph?.nodes) || !Array.isArray(graph?.edges) ||
+        (versionId && (graph.workflow_id !== workflowId || graph.source_workflow_revision !== revision))) return null;
+    return { nodes: graph.nodes, edges: graph.edges };
+  }
+
+  static async queuedRunStatus(userId: string, workflowId: string, runId: string, binding: QueuedRunBinding,
+    expected?: { reportingExecutionId?: string; scheduleKey?: string | null }): Promise<QueuedRunStatus> {
+    let query = db.from("workflow_runs").select("status,completed_at")
+      .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
+      .eq("workflow_version_id", binding.versionId).eq("scope_kind", "workflow")
+      .is("scope_snapshot->>executionMode", null);
+    query = binding.activationId ? query.eq("scope_snapshot->>liveActivationId", binding.activationId)
+      : query.is("scope_snapshot->>liveActivationId", null).is("execution_id", null);
+    if (binding.revision !== undefined) query = query.eq("source_workflow_revision", binding.revision);
+    if (expected) {
+      query = expected.reportingExecutionId ? query.eq("execution_id", expected.reportingExecutionId) : query.is("execution_id", null);
+      query = expected.scheduleKey === undefined ? query.not("schedule_key", "is", null)
+        : expected.scheduleKey === null ? query.is("schedule_key", null) : query.eq("schedule_key", expected.scheduleKey);
+    }
+    const { data, error } = await query.abortSignal(AbortSignal.timeout(5000)).maybeSingle();
+    if (!error && data && (["queued", "running", "cancelling"].includes(data.status) ||
+        (data.completed_at && ["success", "failed", "cancelled"].includes(data.status)))) return data.status;
+    throw createError("Workflow run requires reconciliation", 503);
+  }
+
+  static async finishUnstartedRun(userId: string, workflowId: string, runId: string, status: "failed" | "cancelled",
+    message: string, binding: QueuedRunBinding): Promise<QueuedRunStatus> {
+    if (!binding.versionId) throw createError("Missing queued run version", 409);
+    const write = db.from("workflow_runs")
       .update({ status, completed_at: new Date().toISOString(), error_message: message })
-      .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId).eq("status", "queued");
-    if (error) throw error;
+      .eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
+      .eq("workflow_version_id", binding.versionId).eq("scope_kind", "workflow").eq("status", "queued")
+      .is("scope_snapshot->>executionMode", null);
+    if (binding.revision !== undefined) write.eq("source_workflow_revision", binding.revision);
+    const scoped = binding.activationId ? write.eq("scope_snapshot->>liveActivationId", binding.activationId)
+      : write.is("scope_snapshot->>liveActivationId", null).is("execution_id", null);
+    const reply = await Promise.resolve(scoped.select("id,status,scope_snapshot").maybeSingle()).catch(() => null);
+    if (!reply?.error && reply?.data?.id === runId && reply.data.status === status) return status;
+    const current = await this.queuedRunStatus(userId, workflowId, runId, binding);
+    if (current === "queued") throw createError("Queued run update requires reconciliation", 503);
+    return current;
   }
 
   static async finishQueuedRun(userId: string, workflowId: string, runId: string,
+    binding: { versionId: string; activationId?: string; revision: number; reportingExecutionId?: string },
     status: "success" | "failed" | "cancelled", result: unknown, message?: string) {
+    // Write and reconcile against the same identity that authorized dispatch.
+    const bound = (query: ReturnType<typeof db.from>) => {
+      const run = query.eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
+        .eq("workflow_version_id", binding.versionId).eq("source_workflow_revision", binding.revision)
+        .eq("scope_kind", "workflow").is("scope_snapshot->>executionMode", null);
+      if (binding.reportingExecutionId) run.eq("execution_id", binding.reportingExecutionId);
+      else run.is("execution_id", null);
+      return binding.activationId ? run.eq("scope_snapshot->>liveActivationId", binding.activationId)
+        : run.is("scope_snapshot->>liveActivationId", null);
+    };
     const now = new Date().toISOString();
-    const update = (from: "running" | "cancelling", to: typeof status, errorMessage?: string) =>
-      db.from("workflow_runs").update({
-        status: to, completed_at: now, result, error_message: errorMessage ?? null,
-        ...(from === "cancelling" ? { cancel_acknowledged_at: now } : {}),
-      }).eq("id", runId).eq("initiated_by", userId).eq("workflow_id", workflowId)
-        .not("scope_snapshot->>liveActivationId", "is", null).eq("status", from).select("id").maybeSingle();
+    for (const from of ["running", "cancelling"] as const) {
+      const cancelling = from === "cancelling";
+      const confirmedStatus = cancelling ? "cancelled" : status;
+      const outcome = {
+        status: confirmedStatus, completed_at: now, result,
+        error_message: cancelling ? "Run cancelled" : message ?? null,
+        ...(cancelling ? { cancel_acknowledged_at: now } : {}),
+      };
+      const scoped = bound(db.from("workflow_runs").update(outcome)).eq("status", from);
+      const reply = await Promise.resolve(scoped.select("id,status,scope_snapshot").maybeSingle()).catch(() => null);
+      if (reply?.data?.id === runId && reply.data.status === confirmedStatus && !reply.error) return confirmedStatus;
+      if (reply && !reply.error && !reply.data) continue;
 
-    const finished = await update("running", status, message);
-    if (finished.error) throw finished.error;
-    if (finished.data) return;
-    const cancelled = await update("cancelling", "cancelled", "Run cancelled by user");
-    if (cancelled.error) throw cancelled.error;
-    if (!cancelled.data) throw new Error("Queued live run terminal state could not be confirmed");
+      // A transport failure can follow a commit. Verify the original result without dispatching again.
+      const { data, error } = await bound(db.from("workflow_runs")
+        .select("result,error_message,cancel_acknowledged_at"))
+        .eq("status", outcome.status).eq("completed_at", now).maybeSingle();
+      // Cancellation may have won before the running update whose reply was lost.
+      // The second update still requires this exact run to be in cancelling state.
+      if (!error && !data && !cancelling) continue;
+      if (!error && data
+          && (cancelling ? Date.parse(data.cancel_acknowledged_at) === Date.parse(now) : data.cancel_acknowledged_at == null)
+          && data.error_message === outcome.error_message && isDeepStrictEqual(data.result, JSON.parse(JSON.stringify(result)))) return confirmedStatus;
+      throw new Error("Versioned run terminal write requires reconciliation");
+    }
+    throw new Error("Versioned run terminal state could not be confirmed");
   }
 
   /** Inactive startup. An exact registered C source and its independent journal precede SQL. */
@@ -228,10 +321,6 @@ export class LiveStrategiesRepository {
 
   static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
     return (await this.readSnapshot(userId, workflowId, executionId, false)).snapshot;
-  }
-
-  static async getLegacyExecutionSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
-    return (await this.readSnapshot(userId, workflowId, executionId, true)).snapshot;
   }
 
   static async resolveStreamingActivation(userId: string, workflowId: string, requestedId?: string) {

@@ -19,6 +19,8 @@ import {
   ParallelLoopOptions,
   WorkflowRunCancellation,
 } from "./queueInterface";
+import { isDeepStrictEqual } from "node:util";
+import { addWorkflowJob, hasQueuedManualJob, readWorkflowJob, workflowJobId } from "./addWorkflowJob";
 import { createWorkflowWorker } from "../../utils/workflowWorker";
 import { createScheduledWorkflowWorker } from "../../utils/scheduledWorkflowWorker";
 import {
@@ -94,21 +96,23 @@ const scheduledWorker = createScheduledWorkflowWorker({
 
 // Queue management functions
 export class BullMQJobQueue implements IWorkflowJobQueue {
-  async addWorkflowExecution(data: WorkflowJobData): Promise<Job> {
-    const jobId = `${data.userId}:${data.workflowId}:${data.runId}`;
-    return await workflowQueue.add("execute-workflow", data, {
-      jobId,
-      removeOnComplete: 50,
-      removeOnFail: 100,
-      attempts: WORKFLOW_JOB_ATTEMPTS,
-      backoff:
-        WORKFLOW_JOB_ATTEMPTS > 1
-          ? {
-              type: "exponential",
-              delay: 2000,
-            }
-          : undefined,
-    });
+  hasQueuedManualJob(data: WorkflowJobData) {
+    return hasQueuedManualJob(workflowQueue, data);
+  }
+
+  async verifyManualSubmission(data: WorkflowJobData): Promise<"match" | "conflict" | "unverified"> {
+    const jobId = workflowJobId(data);
+    const stored = await readWorkflowJob(workflowQueue, jobId).catch(() => null);
+    if (!stored || stored.state === "unknown" || stored.job.id !== jobId || stored.job.name !== "execute-workflow" ||
+        !stored.job.data || !Object.hasOwn(stored.job.data, "initialInput")) return "unverified";
+    const { initialInput, ...original } = stored.job.data;
+    const { initialInput: requested, ...expected } = JSON.parse(JSON.stringify(data));
+    if (!isDeepStrictEqual(original, expected)) return "unverified";
+    return isDeepStrictEqual(initialInput, requested) ? "match" : "conflict";
+  }
+
+  async addWorkflowExecution(data: WorkflowJobData) {
+    return addWorkflowJob(workflowQueue, data, WORKFLOW_JOB_ATTEMPTS);
   }
 
   /**
@@ -309,9 +313,9 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
     await manager.startStrategy(workflowId, userId, nodes, edges, executionId);
   }
 
-  async stopWorkflowRunner(workflowId: string): Promise<void> {
+  async stopWorkflowRunner(workflowId: string, activationId?: string, stopToken?: string): Promise<void> {
     const manager = WorkflowRunnerManager.getInstance();
-    await manager.stopStrategy(workflowId);
+    await manager.stopStrategy(workflowId, activationId, stopToken);
   }
 
   async startBacktest(
@@ -488,7 +492,6 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
       Number(Boolean(left.data?.isLoopAggregator)) -
       Number(Boolean(right.data?.isLoopAggregator)));
     for (const job of orderedJobs) {
-      // Fix: Use OR (||) not AND (&&) - we want jobs matching userId OR workflowId
       if (job.data?.userId !== userId || job.data?.workflowId !== workflowId)
         continue;
 
@@ -502,6 +505,9 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
           );
           cancelledCount++;
         } else {
+          // Keep legacy jobs for reconciliation. Active jobs still receive the stop signal.
+          if (job.data.trigger === "recovery_retry" || (job.name === "execute-workflow" &&
+              !job.data.workflowVersionId && !job.data.liveGraph && job.data.scope?.kind !== "cluster")) continue;
           // Waiting/delayed - remove from queue directly
           await job.remove();
           console.log(`🗑️ Removed waiting/delayed job ${job.id}`);
@@ -516,9 +522,10 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
               completed_at: new Date().toISOString(),
               error_message: "Workflow cancelled by user",
             })
-            .eq("id", job.data.runId)
+            .eq("id", job.data.runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
             .is("scope_snapshot->>backtestParentRunId", null)
             .is("scope_snapshot->>liveActivationId", null)
+            .or("scope_kind.eq.cluster,scope_snapshot->>executionMode.eq.backtest,and(status.eq.queued,workflow_version_id.not.is.null)")
             .in("status", ["running", "queued"]);
         }
       } catch (err) {
@@ -555,7 +562,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
    * Cancel a specific workflow run by runId.
    * Uses BullMQ native job cancellation for immediate AbortSignal triggering.
    */
-  async cancelWorkflowRun(userId: string, workflowId: string, runId: string): Promise<WorkflowRunCancellation> {
+  async cancelWorkflowRun(userId: string, workflowId: string, runId: string, signalOnly = false): Promise<WorkflowRunCancellation> {
     console.log(`🛑 Cancelling workflow run ${runId}`);
 
     const jobs = await workflowQueue.getJobs([
@@ -586,7 +593,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
             console.log(
               `🛑 Cancelled active run ${runId} via BullMQ AbortSignal`,
             );
-          } else {
+          } else if (!signalOnly) {
             // Waiting/delayed - remove from queue
             await job.remove();
             removedQueued = true;

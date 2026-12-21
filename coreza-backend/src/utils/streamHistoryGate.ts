@@ -3,7 +3,7 @@ import { createError } from "../middleware/errorHandler";
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
-type Action = "prepare" | "open" | "phase" | "close" | "abort" | "drained" | "unlock";
+type Action = "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
 
 export async function streamHistoryGate(
   userId: string,
@@ -13,7 +13,13 @@ export async function streamHistoryGate(
   token = "",
   graph = "",
 ): Promise<string> {
-  const result = await getRedisCache().eval(`
+  const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
+  // The runner's phase probe needs only the same atomic server and phase checks.
+  const evaluate = (verifyOnly: boolean) => action === "phase" ? getRedisCache().eval(`
+    local server = ${streamHistoryRedisIdentity}
+    if server and redis.call('HGET', KEYS[1], 'server') == server then return redis.call('HGET', KEYS[1], 'phase') end
+    return false
+  `, 1, gate) : getRedisCache().eval(`
     local key, action, token, graph = KEYS[1], ARGV[1], ARGV[2], ARGV[3]
     local server = ${streamHistoryRedisIdentity}
     if not server then return false end
@@ -24,13 +30,35 @@ export async function streamHistoryGate(
           and redis.call('HGET', key, 'startupOwner') == token and redis.call('HGET', key, 'graph') == graph then return 'prepared' end
         return false
       end
-      redis.call('HSET', key, 'server', server, 'phase', 'prepared', 'pending', '0', 'graph', graph, 'startupOwner', token)
+      redis.call('HSET', key, 'server', server, 'phase', 'prepared', 'pending', '0', 'graph', graph, 'startupOwner', token, 'beforeRegistration', '1')
       return 'prepared'
     end
     if redis.call('HGET', key, 'server') ~= server then return false end
     local phase = redis.call('HGET', key, 'phase')
-    if action == 'phase' then return phase end
+    if action ~= 'unlock' and (graph == '' or redis.call('HGET', key, 'graph') ~= graph) then return false end
+    -- Only the preparer may cross the boundary where a group or producer can exist.
+    if action == 'reserve' or action == 'register' then
+      if phase ~= 'prepared' or token == '' or redis.call('HGET', key, 'startupOwner') ~= token
+        or redis.call('HGET', key, 'beforeRegistration') ~= '1' then return false end
+      if action == 'register' then redis.call('HDEL', key, 'beforeRegistration') end
+      return phase
+    end
+    local untouched = (phase == 'closed' or phase == 'drained') and redis.call('HGET', key, 'beforeRegistration') == '1'
+    if (phase == 'drained' or action == 'drained') and
+        (redis.call('HGET', key, 'pending') ~= '0' or redis.call('HEXISTS', key, 'startupOwner') ~= 1
+          or redis.call('HLEN', key) ~= 5 + redis.call('HEXISTS', key, 'stopOwner') + (untouched and 1 or 0)) then return false end
+    if ARGV[4] == 'verify' then
+      if token == '' or redis.call('HGET', key, 'stopOwner') ~= token then return false end
+      if action == 'verifyStop' and untouched then return phase == 'drained' and 'drainedSetup' or 'beforeRegistration' end
+      if phase == 'drained' or (action ~= 'drained' and phase == 'closed') then return phase end
+      return false
+    end
     if action == 'open' and (phase == 'prepared' or phase == 'open') then
+      local owner = redis.call('HGET', key, 'startupOwner')
+      if not owner or owner == '' or (token ~= '' and owner ~= token) or redis.call('HEXISTS', key, 'stopOwner') == 1 then return false end
+      -- Duplicate starts may observe an open activation. Only its preparer may open it.
+      if phase == 'open' then return 'open' end
+      if token == '' or redis.call('HGET', key, 'pending') ~= '0' or redis.call('HLEN', key) ~= 5 then return false end
       redis.call('HSET', key, 'phase', 'open')
       return 'open'
     end
@@ -38,13 +66,12 @@ export async function streamHistoryGate(
         or (action == 'abort' and phase == 'prepared' and redis.call('HGET', key, 'startupOwner') == token) then
       local owner = redis.call('HGET', key, 'stopOwner')
       if token == '' or (owner and owner ~= token) then return false end
-      if phase ~= 'drained' then redis.call('HSET', key, 'phase', 'closed') end
-      redis.call('HSET', key, 'stopOwner', token)
-      return phase == 'drained' and 'drained' or 'closed'
+      local nextPhase = phase == 'drained' and 'drained' or 'closed'
+      redis.call('HSET', key, 'phase', nextPhase, 'stopOwner', token)
+      return nextPhase
     end
     if token == '' or redis.call('HGET', key, 'stopOwner') ~= token then return false end
-    if action == 'drained' and (phase == 'closed' or phase == 'drained')
-        and redis.call('HGET', key, 'pending') == '0' then
+    if action == 'drained' and (phase == 'closed' or phase == 'drained') then
       redis.call('HSET', key, 'phase', 'drained')
       return 'drained'
     end
@@ -53,16 +80,24 @@ export async function streamHistoryGate(
       return phase
     end
     return false
-  `, 1, RedisKeys.streamHistoryGate(userId, workflowId, activationId), action, token, graph);
-  if (typeof result !== "string") throw createError("Streaming history state could not be confirmed", 409);
+  `, 1, gate, action, token, graph, verifyOnly ? "verify" : "");
+  const result = await evaluate(action === "verifyStop").catch(error => {
+    // The reply can be lost after acquiring stop ownership. Never adopt a different owner's cutoff.
+    if (action === "close" || action === "abort" || action === "drained") return evaluate(true);
+    throw error;
+  });
+  if (typeof result !== "string") throw createError(`Streaming history ${action} could not be confirmed`, 409);
   return result;
 }
 
-export async function removeDrainedStreamHistoryGate(userId: string, workflowId: string, activationId: string, token: string): Promise<void> {
+export async function removeDrainedStreamHistoryGate(userId: string, workflowId: string, activationId: string, token: string, graph: string): Promise<void> {
   await getRedisCache().eval(`
     if redis.call('HGET', KEYS[1], 'server') == ${streamHistoryRedisIdentity}
       and redis.call('HGET', KEYS[1], 'phase') == 'drained'
       and redis.call('HGET', KEYS[1], 'pending') == '0'
+      and redis.call('HLEN', KEYS[1]) == 6 + redis.call('HEXISTS', KEYS[1], 'beforeRegistration')
+      and redis.call('HEXISTS', KEYS[1], 'startupOwner') == 1
+      and redis.call('HGET', KEYS[1], 'graph') == ARGV[2]
       and redis.call('HGET', KEYS[1], 'stopOwner') == ARGV[1] then redis.call('DEL', KEYS[1]) end
-  `, 1, RedisKeys.streamHistoryGate(userId, workflowId, activationId), token);
+  `, 1, RedisKeys.streamHistoryGate(userId, workflowId, activationId), token, graph);
 }

@@ -1,6 +1,12 @@
-const mockReader = { disconnect: jest.fn(), xack: jest.fn(), xreadgroup: jest.fn() };
-const mockMarket = { xgroup: jest.fn() };
+const mockReader = {
+  connect: jest.fn(), xgroup: jest.fn().mockResolvedValue(1), xpending: jest.fn().mockResolvedValue([0]),
+  disconnect: jest.fn(), xack: jest.fn(), xreadgroup: jest.fn(),
+};
+const mockMarket = { eval: jest.fn() };
+const mockGate = jest.fn();
+jest.mock("../src/utils/streamHistoryGate", () => ({ streamHistoryGate: mockGate }));
 const mockEngine = {
+  initialize: jest.fn(),
   getGraph: () => ({ entryNodeIds: [], getOutgoingEdges: () => [] }),
   resetForNextBar: jest.fn(), clearNodeTiming: jest.fn(), setRunId: jest.fn(), setLiveTiming: jest.fn(),
   setVariableEventId: jest.fn(), preloadResults: jest.fn(), executeFromEntries: jest.fn(), destroy: jest.fn(),
@@ -8,6 +14,7 @@ const mockEngine = {
 const mockOutcome = jest.fn();
 jest.mock("../src/config/redis", () => ({
   hasMarketStream: true, marketGeneration: () => 1, marketStreamRoute: () => "fixture",
+  verifyMarketReader: jest.fn(), getRedisQueue: () => ({ scan: async () => ["0", []] }),
   createDedicatedStreamConnection: () => mockReader, getMarketStreamRedis: () => mockMarket,
 }));
 jest.mock("../src/engine", () => ({ WorkflowEngine: class { constructor() { return mockEngine; } } }));
@@ -53,14 +60,40 @@ test("local route check requires no per-event Redis request", () => {
   expect(mockReader.xreadgroup).not.toHaveBeenCalled();
 });
 
-test.each(["idle", "active", "interrupted", "not-started"])("clean stop evidence is conservative (%s)", async mode => {
-  const runner: any = new WorkflowRunner("workflow", "owner", [], [], "activation");
-  runner.running = mode !== "not-started";
-  runner.interrupted = mode === "interrupted";
-  if (mode === "active") runner.activeMessage = Promise.resolve();
-  runner.cleanupRunnerKeys = jest.fn().mockResolvedValue(undefined);
+const reference = { workflow_version_id: "version", source_workflow_revision: "7" };
+
+test("an initialized idle owner confirms the guarded runner marker before its first read", async () => {
+  const runner = new WorkflowRunner("workflow", "owner", [], [], "activation", reference);
+  mockGate.mockResolvedValue("closed");
+  mockMarket.eval.mockResolvedValueOnce(1);
+  await runner.initialize();
+  await runner.stop("token");
+  expect(mockReader.xgroup).toHaveBeenCalledWith("CREATECONSUMER", expect.any(String),
+    "strategy-group:activation", "consumer-workflow-activation");
+  expect(mockReader.xreadgroup).not.toHaveBeenCalled();
+  expect(mockGate).toHaveBeenCalledWith("owner", "workflow", "activation", "verifyStop", "token", "version:7");
+  expect(mockMarket.eval).toHaveBeenCalledWith(expect.stringMatching(/XINFO[\s\S]*XPENDING[\s\S]*CREATECONSUMER.*coreza:runner-stopped/),
+    1, expect.any(String), "strategy-group:activation", "consumer-workflow-activation", "write");
+  expect(runner.requiresRecovery).toBe(false);
+});
+
+test("an interrupted read requires reconciliation and cannot publish a marker", async () => {
+  const runner = new WorkflowRunner("workflow", "owner", [], [], "activation", reference);
+  mockGate.mockResolvedValue("open");
+  await expect(runner.start()).rejects.toThrow("Live group read uncertain");
+  mockGate.mockResolvedValue("closed");
+  await expect(runner.stop("token")).rejects.toThrow("reconciliation");
+  expect(runner.requiresRecovery).toBe(true);
+  expect(mockMarket.eval).not.toHaveBeenCalled();
+});
+
+test.each(["active", "not-started"])("local stop cannot attest a cutoff (%s)", async mode => {
+  const runner = new WorkflowRunner("workflow", "owner", [], [], "activation", reference);
+  if (mode === "active") {
+    await runner.initialize();
+    mockGate.mockResolvedValue("open");
+    Object.assign(runner, { running: true, activeMessage: Promise.resolve() });
+  }
   await runner.stop();
-  if (mode === "idle") {
-    expect(mockMarket.xgroup).toHaveBeenCalledWith("CREATECONSUMER", expect.any(String), "strategy-group:activation", "coreza:runner-stopped");
-  } else expect(mockMarket.xgroup).not.toHaveBeenCalled();
+  expect(mockMarket.eval).not.toHaveBeenCalled();
 });

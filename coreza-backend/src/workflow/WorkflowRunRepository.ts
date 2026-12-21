@@ -15,9 +15,37 @@ import { readProtectedJson } from "../live/protectedJson";
 import { readVerifiedInlineArtifact } from "../live/redis/inlineRecords";
 import { encodeRecord } from "../live/redis/recordBytes";
 import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
+import { z } from "zod";
 import type { Database } from "../types/supabase";
 
 type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
+export type IdempotentRun = Pick<WorkflowRunRow, "id" | "status" | "request_fingerprint" |
+  "workflow_version_id" | "source_workflow_revision" | "scope_kind" | "execution_id">;
+
+type CreateRunResult =
+  | (IdempotentRun & { idempotent_existing: true })
+  | (Pick<IdempotentRun, "id" | "workflow_version_id"> & { idempotent_existing: false });
+
+const runReceipt = z.object({
+  id: z.string().uuid(),
+  status: z.enum(["pending", "queued", "running", "cancelling", "success", "failed", "cancelled", "interrupted"]),
+  request_fingerprint: z.string().nullable(),
+  workflow_version_id: z.string().uuid().nullable(),
+});
+const idempotentRun = runReceipt.extend({
+  source_workflow_revision: z.number().int().nonnegative().safe().nullable(),
+  scope_kind: z.enum(["workflow", "cluster"]),
+  execution_id: z.string().uuid().nullable(),
+});
+
+function unconfirmedReceipt(data: unknown) {
+  const known = runReceipt.pick({ id: true }).safeParse(data);
+  return Object.assign(createError("Workflow admission requires reconciliation", 503), {
+    code: "workflow_admission_unconfirmed",
+    details: { stage: "admission", run_id: known.success ? known.data.id : undefined },
+  });
+}
+
 const BACKTEST_PARENT = "scope_snapshot->>backtestParentRunId";
 const WITHOUT_STARTED_BAR_HISTORY = "scope_snapshot->>barHistory.is.null,scope_snapshot->>barHistory.neq.true,scope_snapshot->>backtestStarted.is.null,scope_snapshot->>backtestStarted.neq.true";
 const HISTORY_DELETE_BATCH_SIZE = 50;
@@ -131,8 +159,11 @@ export class WorkflowRunRepository {
       idempotencyKey?: string;
       requestFingerprint?: string;
     } = { scopeKind: "workflow", scopeSnapshot: {} },
-  ) {
-    const { data, error } = scope.scopeKind === "workflow" && sourceWorkflowRevision !== undefined
+  ): Promise<CreateRunResult> {
+    if (scope.scopeKind !== "cluster" && (scope.scopeKind !== "workflow" || !Number.isSafeInteger(sourceWorkflowRevision))) {
+      throw createError("Full workflow admission requires the saved revision", 409);
+    }
+    const { data, error } = scope.scopeKind === "workflow"
       ? await (supabase as any).rpc("create_workflow_reference_run", {
           p_user_id: userId,
           p_workflow_id: workflowId,
@@ -166,16 +197,25 @@ export class WorkflowRunRepository {
       if (existing) return { ...existing, idempotent_existing: true };
     }
     if (error?.code === "40001") throw Object.assign(createError("revision_conflict", 409), { code: "revision_conflict" });
-    if (error || !data) throw createError("Failed to create workflow run", 500);
+    const receipt = runReceipt.safeParse(data);
+    if (error || !receipt.success || receipt.data.status !== "queued" ||
+        receipt.data.request_fingerprint !== (scope.requestFingerprint ?? null) ||
+        (scope.scopeKind === "workflow") !== Boolean(receipt.data.workflow_version_id)) {
+      if (scope.scopeKind === "workflow") throw unconfirmedReceipt(data);
+      throw createError("Failed to create workflow run", 500);
+    }
 
-    return data;
+    return { idempotent_existing: false, id: receipt.data.id, workflow_version_id: receipt.data.workflow_version_id };
   }
 
-  async findIdempotentRun(workflowId: string, userId: string, idempotencyKey: string) {
-    const { data, error } = await supabase.from("workflow_runs").select("id,status,request_fingerprint")
+  async findIdempotentRun(workflowId: string, userId: string, idempotencyKey: string): Promise<IdempotentRun | null> {
+    const { data, error } = await supabase.from("workflow_runs").select("id,status,request_fingerprint,workflow_version_id,source_workflow_revision,scope_kind,execution_id")
       .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("idempotency_key", idempotencyKey).maybeSingle();
     if (error) throw createError("Failed to inspect workflow run", 500);
-    return data as { id: string; status: string; request_fingerprint: string | null } | null;
+    if (data === null) return null;
+    const existing = idempotentRun.safeParse(data);
+    if (!existing.success) throw unconfirmedReceipt(data);
+    return existing.data;
   }
 
   async getOwnedRun(userId: string, workflowId: string, runId: string) {
@@ -450,16 +490,18 @@ export class WorkflowRunRepository {
     const { error } = await supabase.from("workflow_runs").update({
       status: "cancelled", completed_at: now, error_message: "Workflow deactivated by user",
     }).eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_kind", "workflow").not("workflow_version_id", "is", null)
       .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "queued");
     if (error) throw error;
     const { error: cancellationError } = await supabase.from("workflow_runs")
       .update({ status: "cancelling", cancel_requested_at: now, error_message: "Workflow deactivated by user" })
       .eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_kind", "workflow").not("workflow_version_id", "is", null)
       .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "running");
     if (cancellationError) throw cancellationError;
   }
 
-  async cancelActiveRuns(workflowId: string): Promise<void> {
+  async cancelActiveRuns(userId: string, workflowId: string): Promise<void> {
     // A returned representation reapplies the JSON filter to the UPDATE's returned columns.
     const { error } = await (supabase.from("workflow_runs") as any)
       .update({
@@ -467,9 +509,10 @@ export class WorkflowRunRepository {
         completed_at: new Date().toISOString(),
         error_message: "Workflow deactivated by user",
       })
-      .eq("workflow_id", workflowId)
+      .eq("workflow_id", workflowId).eq("initiated_by", userId)
       .is("scope_snapshot->>backtestParentRunId", null)
       .is("scope_snapshot->>liveActivationId", null)
+      .or("scope_kind.eq.cluster,scope_snapshot->>executionMode.eq.backtest,and(status.eq.queued,workflow_version_id.not.is.null)")
       // Started backtests with history must drain before their terminal transition.
       .or(WITHOUT_STARTED_BAR_HISTORY)
       .in("status", ["running", "queued"]);
@@ -477,6 +520,13 @@ export class WorkflowRunRepository {
     if (error) {
       throw createError("Failed to cancel workflow runs", 500);
     }
+    // A started manual reference owns its final result until the worker acknowledges cancellation.
+    const { error: cancellationError } = await supabase.from("workflow_runs")
+      .update({ status: "cancelling", cancel_requested_at: new Date().toISOString() })
+      .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("scope_kind", "workflow").eq("status", "running")
+      .not("workflow_version_id", "is", null).is("execution_id", null)
+      .is(BACKTEST_PARENT, null).is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null);
+    if (cancellationError) throw createError("Failed to request manual workflow cancellation", 500);
   }
 
   async cancelActiveBacktests(workflowId: string) {

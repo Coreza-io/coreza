@@ -95,6 +95,19 @@ export const liveOrderDecisionToSubmit = histogram("coreza_live_order_decision_t
 export const liveStreamToRead = new client.Histogram({ name: "coreza_live_stream_to_read_seconds", help: "Approximate Redis stream append to runner read or reclaim; requires verified clocks", buckets: queueAgeBuckets, labelNames: ["event_kind", "outcome"] });
 export const liveRunnerByOrderPath = new client.Histogram({ name: "coreza_live_runner_by_order_path_seconds", help: "Runner cycle grouped by observed broker order path", buckets, labelNames: ["provider", "event_kind", "engine", "order_path", "outcome"] });
 const liveHistoryPublishDelay = new client.Histogram({ name: "coreza_live_history_publish_delay_seconds", help: "Approximate Redis run completion to successful SQL upsert response; requires verified clocks", buckets: queueAgeBuckets });
+const historyBytes = new client.Histogram({
+  name: "coreza_live_history_bytes", help: "UTF-8 result, estimated RESP2 pipeline or JSON request body bytes",
+  buckets: [256, 1024, 4096, 16384, 65536, 262144, 1048576, 2097152, 4194304, 8388608, 16777216, 67108864],
+  labelNames: ["queue", "stage"],
+});
+const historyRows = new client.Counter({
+  name: "coreza_live_history_rows_total", help: "RunSync observations including retries. Only cleaned counts confirmed removals",
+  labelNames: ["queue", "stage"],
+});
+const historyAge = new client.Histogram({
+  name: "coreza_live_history_candidate_age_seconds", help: "Age since terminal write timestamp at fetch, verified clocks only",
+  buckets: queueAgeBuckets, labelNames: ["queue"],
+});
 export const liveIndicatorDirtyKeys = new client.Histogram({ name: "coreza_live_indicator_dirty_keys", help: "Dirty keys at the start of each live indicator flush attempt", buckets: [0, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000] });
 export const liveStage = new client.Histogram({ name: "coreza_live_stage_seconds", help: "Local monotonic stage wall time; stages can be nested", buckets, labelNames: ["stage", "outcome"] });
 export const liveEvents = new client.Counter({ name: "coreza_live_events_total", help: "Observed live event dispositions; not proof of lossless provider delivery", labelNames: ["stage", "outcome"] });
@@ -125,6 +138,19 @@ export function observeStage(stage: string, startedAt: number, outcome = "succes
 }
 export function observeEpoch(metric: client.Histogram<string>, stage: string, from: unknown, to: number, eventKind: LiveEventKind, outcome = "success", timestampsVerified = true): void {
   observeCrossClock(metric, stage, from, to, { event_kind: eventKind, outcome }, timestampsVerified);
+}
+export function countHistory(streaming: boolean, stage: "candidate" | "submitted" | "confirmed" | "cleaned" | "unresolved", rows: number): void {
+  if (!LIVE_TIMING_ENABLED) return;
+  try { historyRows.inc({ queue: streaming ? "managed" : "legacy", stage }, rows); } catch { /* Observer isolation. */ }
+}
+export function observeHistoryBytes(streaming: boolean, stage: "result" | "fetch_request" | "fetch_reply" | "sql_request" | "cleanup_request", bytes: number): void {
+  observeLive(historyBytes, { queue: streaming ? "managed" : "legacy", stage }, bytes);
+}
+export function observeHistoryCandidate(streaming: boolean, data: Record<string, string>, fetchedAt: number): void {
+  if (!LIVE_TIMING_ENABLED) return;
+  if (typeof data.result === "string") observeHistoryBytes(streaming, "result", Buffer.byteLength(data.result));
+  observeCrossClock(historyAge, "history_candidate", Date.parse(data.completed_at), fetchedAt,
+    { queue: streaming ? "managed" : "legacy" }, data.completed_clock_verified === "1");
 }
 export function observeHistoryPublish(completedAt: string | undefined, publishedAt: number, sourceVerified: boolean): void {
   observeCrossClock(liveHistoryPublishDelay, "history_publish", completedAt ? Date.parse(completedAt) : undefined, publishedAt, {}, sourceVerified);

@@ -30,7 +30,7 @@ export interface WorkflowJobData {
   initialInput?: any;
   executionMode?: ExecutionMode;
   reportingExecutionId?: string;
-  liveGraph?: { activationId: string; versionId: string };
+  liveGraph?: { activationId: string; versionId: string; revision: number };
   workflowVersionId?: string;
   scope?: ExecutionScope;
   sourceRevision?: number;
@@ -91,7 +91,9 @@ export interface ParallelLoopOptions {
 }
 
 export interface IWorkflowJobQueue {
-  addWorkflowExecution(data: WorkflowJobData): Promise<any>;
+  hasQueuedManualJob(data: WorkflowJobData): Promise<boolean>;
+  verifyManualSubmission(data: WorkflowJobData): Promise<"match" | "conflict" | "unverified">;
+  addWorkflowExecution(data: WorkflowJobData): Promise<import("bullmq").Job | { runStatus: string }>;
   addParallelLoopExecution(
     parentRunId: string,
     loopId: string,
@@ -109,10 +111,10 @@ export interface IWorkflowJobQueue {
     edges: any[],
     executionId?: string
   ): Promise<void>;
-  stopWorkflowRunner(workflowId: string): Promise<void>;
+  stopWorkflowRunner(workflowId: string, activationId?: string, stopToken?: string): Promise<void>;
   /** Cancel all queued/running jobs for a workflow and return count of cancelled jobs */
   cancelWorkflowJobs(userId: string, workflowId: string): Promise<number>;
-  cancelWorkflowRun(userId: string, workflowId: string, runId: string): Promise<WorkflowRunCancellation>;
+  cancelWorkflowRun(userId: string, workflowId: string, runId: string, signalOnly?: boolean): Promise<WorkflowRunCancellation>;
   getQueueStats(): Promise<any>;
   cleanup(): Promise<void>;
 }

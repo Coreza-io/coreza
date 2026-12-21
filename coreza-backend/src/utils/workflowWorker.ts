@@ -130,6 +130,10 @@ function cancelledResult(runId: string, message?: string): WorkflowCancelledResu
     : reason.includes("by user") ? "user_request" : "unknown" };
 }
 
+function confirmedClaim(row: unknown, runId: string): boolean {
+  return typeof row === "object" && row !== null && "id" in row && row.id === runId;
+}
+
 function unclaimedResult(runId: string, status: string): WorkflowJobResult {
   if (status === "cancelled") return cancelledResult(runId);
   if (status === "success") return createSuccessOutput({ skipped: true, runId, status });
@@ -567,7 +571,7 @@ export function createWorkflowWorker({
               .is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null)
               .eq("scope_kind", "workflow").eq("status", "queued")
               .select("id,scope_snapshot").maybeSingle();
-            claimed = !error && started?.id === runId;
+            claimed = !error && confirmedClaim(started, runId);
           }
         } catch { /* Verify disposition below without retrying an uncertain claim. */ }
         if (!claimed) return unclaimedResult(runId, await readStatus());
@@ -581,7 +585,7 @@ export function createWorkflowWorker({
           .eq("source_workflow_revision", job.data.sourceRevision!).eq("scope_snapshot->>planHash", job.data.planHash!)
           .is("workflow_version_id", null).is("execution_id", null).eq("status", "queued")
           .select("id,scope_snapshot").maybeSingle();
-        if (error || claimed?.id !== runId) throw new UnrecoverableError("Cluster claim could not be confirmed");
+        if (error || !confirmedClaim(claimed, runId)) throw new UnrecoverableError("Cluster claim could not be confirmed");
       } else {
         throw new UnrecoverableError("Missing workflow root binding");
       }

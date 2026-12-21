@@ -2,7 +2,7 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
 import { ClusterWorkflowSnapshot, compileClusterExecutionPlan } from "./clusterExecution";
 import { WorkflowRepository } from "./WorkflowRepository";
-import { WorkflowRunRepository } from "./WorkflowRunRepository";
+import { type IdempotentRun, WorkflowRunRepository } from "./WorkflowRunRepository";
 import { ExecuteWorkflowInput } from "./schemas";
 import { createError } from "../middleware/errorHandler";
 import { createHash } from "crypto";
@@ -92,8 +92,7 @@ export class WorkflowExecutionService {
       referenceContext: plan?.referenceContext, pinnedResults: plan?.pinnedResults,
       boundaryOutputEdges: plan?.boundaryOutputEdges, allowedExecutableNodeIds: plan?.executableNodeIds,
     });
-    type ExistingRun = NonNullable<Awaited<ReturnType<WorkflowRunRepository["findIdempotentRun"]>>>;
-    const reuse = async (existing: ExistingRun) => {
+    const reuse = async (existing: IdempotentRun) => {
       const legacy = existing.request_fingerprint !== fingerprint;
       if (legacy && (plan || existing.request_fingerprint !== requestFingerprint(fields))) {
         throw requestError("idempotency_key_conflict", 409);
@@ -129,7 +128,7 @@ export class WorkflowExecutionService {
       if (existing) return reuse(existing);
     }
 
-    const run = await this.runRepo.createRun(workflowId, userId, nodes, edges, workflow.node_clusters, workflow.revision, {
+    const runRecord = await this.runRepo.createRun(workflowId, userId, nodes, edges, workflow.node_clusters, workflow.revision, {
       scopeKind: request.scope.kind,
       scopeClusterId: plan?.clusterId,
       scopeSnapshot: plan ? {
@@ -143,8 +142,6 @@ export class WorkflowExecutionService {
       idempotencyKey: request.idempotency_key,
       requestFingerprint: fingerprint,
     });
-    const runRecord = run as { id: string; workflow_version_id?: string | null; idempotent_existing?: false }
-      | (ExistingRun & { idempotent_existing: true });
     if (runRecord.idempotent_existing) return reuse(runRecord);
     const runId = runRecord.id;
     if (!plan) {

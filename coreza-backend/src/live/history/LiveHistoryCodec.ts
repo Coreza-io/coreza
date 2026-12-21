@@ -4,7 +4,7 @@ import { deriveEventIdentity, isCanonicalUuid, parseRedisEntryId } from "../even
 import type { SourceBinding } from "../eventLedger";
 import { isSourceBinding, protectedHistorySourceDigest } from "../protectedDelivery";
 
-// Limits for the isolated linked-stream experiment only. A larger frame gets its own block.
+// Limits shared by the trial and opt-in paper comparison. A larger frame gets its own block.
 export const MiB = 1024 * 1024;
 export const MAX_FRAME = 8 * MiB;
 const MAX_HEADER = 64 * 1024;
@@ -18,13 +18,13 @@ export const timestamp = z.string().datetime({ precision: 3 }).refine(s =>
 export const terminal = z.enum(["success", "failed", "cancelled"]);
 const count = z.number().int().nonnegative().max(2147483647);
 export type LiveScope = Readonly<{
-  source: SourceBinding; generation: string; sink: "linked-trial/v1" | "linked-runtime/v1";
+  source: SourceBinding; generation: string; sink: "linked-trial/v1" | "linked-runtime/v1" | "linked-shadow/v1";
 }>;
-const recordFormats = { "linked-trial/v1": "linked-full/v1", "linked-runtime/v1": "runtime-full/v1" } as const;
+const recordFormats = { "linked-trial/v1": "linked-full/v1", "linked-runtime/v1": "runtime-full/v1", "linked-shadow/v1": "shadow-full/v1" } as const;
 
 export function scopeDigest(scope: LiveScope): string {
   const { source, generation, sink } = scope;
-  if ((sink !== "linked-trial/v1" && sink !== "linked-runtime/v1") || !isSourceBinding(source) || !isCanonicalUuid(generation) ||
+  if ((sink !== "linked-trial/v1" && sink !== "linked-runtime/v1" && sink !== "linked-shadow/v1") || !isSourceBinding(source) || !isCanonicalUuid(generation) ||
       generation === source.provenance.generation || generation === source.provenance.activation.reportingActivationId ||
       generation === source.authority.epoch) throw new Error("Invalid live history binding");
   const revision = source.provenance.activation.graphRevision;
@@ -39,7 +39,7 @@ const outcome = z.object({
 }).strict();
 
 const header = outcome.extend({
-  format: z.enum(["linked-full/v1", "runtime-full/v1"]), scope: digest, sequence, event: digest, run: z.string().uuid(),
+  format: z.enum(["linked-full/v1", "runtime-full/v1", "shadow-full/v1"]), scope: digest, sequence, event: digest, run: z.string().uuid(),
   result: z.enum(["absent", "null", "json"]), bytes: z.number().int().min(0).max(MAX_FRAME), hash: digest,
 }).strict();
 
@@ -58,17 +58,21 @@ function checkResult(data: LiveHeader, result: Buffer): void {
 }
 
 // Only accept the already validated result bytes. Never rebuild FULL from parsed node outputs.
-export function encodeLiveRecord(scope: LiveScope, slot: string, input: LiveOutcome): Buffer {
+export function encodeLiveRecord(scope: LiveScope, slot: string, input: LiveOutcome, sqlRunId?: string): Buffer {
   const { result, ...fields } = input;
   const entry = parseRedisEntryId(fields.entry);
   if (!entry || (result != null && !Buffer.isBuffer(result)) || (result?.length ?? 0) > MAX_FRAME) {
     throw new Error("Invalid live artifact");
   }
   const { eventId, runId } = deriveEventIdentity(scope.source.provenance, entry);
+  // Managed SQL runs have independent UUIDs. Keep them only in the comparison format.
+  if (scope.sink === "linked-shadow/v1" ? !isCanonicalUuid(sqlRunId) : sqlRunId !== undefined) {
+    throw new Error("Invalid shadow run binding");
+  }
   const bytes = result ?? Buffer.alloc(0);
   const data = header.parse({
     ...outcome.parse(fields), format: recordFormats[scope.sink], scope: scopeDigest(scope), sequence: slot,
-    event: eventId, run: runId, result: result === undefined ? "absent" : result === null ? "null" : "json",
+    event: eventId, run: sqlRunId ?? runId, result: result === undefined ? "absent" : result === null ? "null" : "json",
     bytes: bytes.length, hash: sha256(bytes),
   });
   checkResult(data, bytes);
@@ -89,7 +93,7 @@ export function readLiveRecord(scope: LiveScope, slot: string, block: Buffer, of
   if (!entry || data.format !== recordFormats[scope.sink] || data.scope !== scopeDigest(scope) || data.sequence !== slot || end > block.length ||
       end - offset > MAX_FRAME) throw new Error("Invalid live frame binding");
   const identity = deriveEventIdentity(scope.source.provenance, entry);
-  if (identity.eventId !== data.event || identity.runId !== data.run) throw new Error("Invalid live source identity");
+  if (identity.eventId !== data.event || (scope.sink !== "linked-shadow/v1" && identity.runId !== data.run)) throw new Error("Invalid live source identity");
   const bytes = block.subarray(start, end);
   checkResult(data, bytes);
   return { data, end, result: data.result === "absent" ? undefined : data.result === "null" ? null : bytes };

@@ -1,4 +1,60 @@
-# L5 decision and isolated trial
+# L5 live paper comparison and isolated trial
+
+## Run a comparison with live market data
+
+Use one backend process and a fresh, inactive workflow with an Alpaca stream listener,
+Alpaca broker nodes set to paper and a Portfolio node in Alpaca broker mode.
+Use only paper credentials. The activation check inspects node settings. It cannot
+authenticate credentials, prevent arbitrary external calls or redirect real orders.
+
+1. Stop the services. In `coreza-backend/.env`, set the following values. Replace the
+   placeholders with the owner's Supabase Auth user ID and the saved workflow ID,
+   both lowercase UUIDs. The setup launcher filters shell environment overrides.
+
+   ```dotenv
+   LIVE_HISTORY_STORAGE_MODE=shadow
+   LIVE_HISTORY_SHADOW_USER_ID=<user-uuid>
+   LIVE_HISTORY_SHADOW_WORKFLOW_ID=<workflow-uuid>
+   LIVE_HISTORY_SHADOW_TARGET=memory
+   ```
+
+2. Start the configured installation from the repository root with
+   `node setup/setup.js --start-services`. In PowerShell, run
+   `(Invoke-RestMethod http://localhost:8000/health).liveHistory`.
+   Confirm `mode` is `shadow` and `target` is `memory` before activating the workflow.
+   These fields confirm configuration only.
+3. Activate the workflow normally. After market events and the next SQL sync
+   (normally every 10 seconds), check the same endpoint. Look for rising `admitted`,
+   `verified` and `packs`. After stopping the workflow, leave the backend running
+   until `awaitingSql`, `queued` and `inFlight` are zero. A clean comparison needs
+   `verified == admitted > 0` with zero `failed`, `skipped`, `unmatched` and
+   `cleanupErrors`. An unmatched SQL receipt can also indicate a cleanup retry.
+4. To disable, set `LIVE_HISTORY_STORAGE_MODE=sql` or remove the settings and restart.
+
+The runner records the Redis entry ID for each admitted run. After SQL confirms
+the corresponding linked row, the observer packs a copy of the serialized result,
+reads the pack back and checks frame hashes and SQL run IDs. A timer groups up to
+64 results with a 1 MiB target. A larger result goes alone subject to the 8 MiB
+frame limit. The observer caps pending correlations at 10,000 and its waiting
+queue at 1,024 samples or 16 MiB of estimated payload. Overload can lose samples.
+`rawBytes` counts verified frames, `packedBytes` includes the index, and `gzipBlocks`
+counts compressed data blocks. The codec keeps raw blocks when compression does
+not help. These figures measure extra work alongside the existing SQL writes.
+
+By default, comparison packs are discarded from memory. To include a Storage round
+trip, create a dedicated **private** Supabase bucket named `live-history-shadow`
+with no client access policies, set `LIVE_HISTORY_SHADOW_TARGET=supabase` and restart.
+This sends full results to Storage. The observer uploads, downloads and requests
+deletion of each temporary pack under `comparison/`. A cleanup error suspends
+further uploads. Inspect and remove leftovers after a crash or failure before restarting.
+
+SQL still owns visible history, cleanup and recovery. The observer never acknowledges
+an event or runs a strategy. Its IDs, pending samples and counters are process-local.
+Restarting loses them. This comparison does not provide a durable archive, independent
+SQL readback, production recovery or a compressed-only mode.
+
+## Original isolated trial at 549bf440
+
 
 Reviewed [the revised plan](live-market-l5-continuous-compressed-history.md) on
 [dev 4d597332](https://github.com/Coreza-io/coreza/tree/4d597332d18e2442feb33f1387826764af914f0a).

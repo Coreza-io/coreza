@@ -1,3 +1,4 @@
+import { paperGraph, selectedShadow } from "../live/history/LiveHistoryShadow";
 import { reserveBacktestJournal, type ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { HistoryAdmissionError } from "../backtest/session/history/HistoryAdmissionError";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
@@ -68,6 +69,10 @@ export class WorkflowLifecycleService {
     const reporting = workflow.is_active || !input.isActive
       ? existingReportingStatus !== null
       : trigger.kind !== "backtest" && isBrokerPortfolioWorkflow(workflow);
+    if (input.isActive && !workflow.is_active && selectedShadow(input.userId, workflow.id) &&
+        (trigger.kind !== "streaming" || !reporting || !paperGraph(workflow.nodes ?? []))) {
+      throw createError("L5 shadow requires an Alpaca paper stream and a broker-mode Alpaca Portfolio node", 409);
+    }
     const queuedLive = trigger.kind === "scheduler" || trigger.kind === "webhook";
     let claimedId: string | undefined;
     let startupToken: string | undefined;

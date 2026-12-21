@@ -19,6 +19,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import { supabase } from "./config/supabase";
+import { configureLiveHistoryShadow, liveHistoryShadowStatus } from "./live/history/LiveHistoryShadow";
 import { backtestHistoryReadiness, pauseBacktestHistoryArchive, startBacktestHistoryArchive, stopBacktestHistoryArchive } from "./backtest/session/history/HistoryArchiveWorker";
 import { errorHandler } from "./middleware/errorHandler";
 import { requestLogger } from "./middleware/requestLogger";
@@ -84,6 +85,7 @@ app.use((_request, response, next) => {
   }
   next();
 });
+configureLiveHistoryShadow();
 const PORT = process.env.PORT || 8000;
 
 // Collect default Node.js metrics (CPU, memory, event loop, etc.)
@@ -131,6 +133,7 @@ app.get("/health", async (req, res) => {
     },
     workflowCache: WorkflowCache.getStats(),
     backtestHistory: backtestHistoryReadiness(),
+    liveHistory: liveHistoryShadowStatus(),
   });
 });
 

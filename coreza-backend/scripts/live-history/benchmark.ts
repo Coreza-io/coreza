@@ -131,12 +131,14 @@ async function main() {
     if (BigInt(journal.state.captured) > end || (journal.state.closed && journal.state.captured !== String(end))) {
       throw new Error("Invalid mock source cutoff");
     }
-    if (resume) await archive.recover();
+    const captured = BigInt(journal.state.captured);
     const samples: number[] = [];
     const started = performance.now();
     let clock = 0;
     let rawResultBytes = 0, sqlRowJsonBytes = 0, largestFrame = 0;
     const cpu = process.cpuUsage();
+    // Verify the original source prefix before recovery is allowed to publish or release any bytes.
+    if (resume && captured === 0n) await archive.recover();
     for (let n = 1n; n <= end; n++) {
       const input = fixture(n, trace);
       const slot = String(n);
@@ -146,8 +148,10 @@ async function main() {
       largestFrame = Math.max(largestFrame, frame.length);
       const previousClock = clock;
       if (n > 1n) clock += trace === "sparse" ? 12000 : trace === "burst" ? (n % 100n === 1n ? 2000 : 0) : 1000;
-      if (n <= BigInt(journal.state.captured)) {
-        if ((await journal.describe(slot)).hash !== sha256(frame)) throw new Error("Changed synthetic trace");
+      if (n <= captured) {
+        const meta = await journal.describe(slot);
+        if (meta.bytes !== frame.length || meta.hash !== sha256(frame)) throw new Error("Changed synthetic trace");
+        if (n === captured) await archive.recover();
         continue;
       }
       for (let t = previousClock + 1000; t < clock; t += 1000) await archive.tick(t);
@@ -172,7 +176,7 @@ async function main() {
       node: process.version, zlib: process.versions.zlib, elapsedMs: performance.now() - started, cpu: process.cpuUsage(cpu),
       rawResultBytes, sqlRowJsonBytes, largestFrame, appendMs: { samples: samples.length, p50: percentile(.5), p95: percentile(.95), p99: percentile(.99) },
       aofBytes: [before.aofBytes, after.aofBytes], redisBytes: [before.usedMemory, after.usedMemory],
-      stopAndReadMs, beforeStop: { published: active.watermark, pending: active.pending }, history, recent: rows.length,
+      stopAndReadMs, beforeStop: { published: active.watermark, pending: active.pending, lastPublishedAt: active.lastPublishedAt }, history, recent: rows.length,
       detailRead: !!detail, ...archive.metrics }));
   } finally {
     client.disconnect();

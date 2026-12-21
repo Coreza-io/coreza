@@ -14,15 +14,17 @@ async function createObject(directory: string, path: string, bytes: Buffer) {
   const temporary = join(directory, randomUUID() + ".tmp");
   const file = await open(temporary, "wx", 0o600);
   try {
-    await file.writeFile(bytes);
-    await file.sync();
-  } finally {
-    await file.close();
-  }
-  try {
-    await link(temporary, path);
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    try {
+      await file.writeFile(bytes);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    try {
+      await link(temporary, path);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    }
   } finally {
     await unlink(temporary);
   }
@@ -101,21 +103,29 @@ export class TrialArchive {
     const d = readDirectory(scope, json);
     if (d.last !== s.sealed || d.level !== this.level || BigInt(d.first) > BigInt(s.reclaimed) + 1n ||
         BigInt(s.reclaimed) >= BigInt(d.last)) throw new Error("Invalid trial recovery range");
-    await this.verify(d);
+    const verified = await this.verify(d);
+    let pending = 0;
+    for (const [i, meta] of verified.entries()) {
+      if (BigInt(d.first) + BigInt(i) > BigInt(s.reclaimed)) pending += meta.bytes;
+    }
+    if (pending !== s.pendingBytes) throw new Error("Trial cleanup size mismatch");
     if (s.published !== d.last) await journal.publish(d.first, d.last, json);
     if (s.confirmed !== d.last) await journal.confirm(d.first, json);
-    await journal.reclaim(d.first, json);
+    await journal.reclaim(d.first, json, verified);
   }
 
   private async verify(d: LiveDirectory) {
     const start = performance.now();
     const stored = await this.reader(d, true)(0, d.bytes);
-    const hashes = await verifyLivePack(this.journal.scope, d, stored);
-    for (const [i, hash] of hashes.entries()) {
+    const verified = await verifyLivePack(this.journal.scope, d, stored);
+    for (const [i, row] of verified.entries()) {
       const meta = await this.journal.describe(String(BigInt(d.first) + BigInt(i)));
-      if (meta.hash !== hash) throw new Error("Trial source coverage mismatch");
+      if (meta.hash !== row.hash || meta.bytes !== row.bytes || meta.event !== row.event || meta.run !== row.run) {
+        throw new Error("Trial source coverage mismatch");
+      }
     }
     this.metrics.verifyMs += performance.now() - start;
+    return verified;
   }
 
   // A resumed fixture cannot continue on an unverifiable catalog, even if Redis kept the prefix.
@@ -126,8 +136,14 @@ export class TrialArchive {
       const json = await this.journal.published(String(first));
       const d = readDirectory(scope, json);
       if (BigInt(d.first) !== first || BigInt(d.last) > BigInt(state.published)) throw new Error("Trial recovery gap");
-      if (BigInt(d.last) <= BigInt(state.confirmed)) await this.journal.checkReceipt(d.first, json);
-      await this.verify(d);
+      if (state.claim && d.last === state.published && state.published === state.sealed) {
+        // publish() verifies this object before repairing a receipt or finishing cleanup.
+        if (json !== state.claim) throw new Error("Trial claim differs from catalog");
+      } else {
+        if (BigInt(d.last) > BigInt(state.confirmed)) throw new Error("Missing trial receipt");
+        await this.journal.checkReceipt(d.first, json);
+        await this.verify(d);
+      }
       first = BigInt(d.last) + 1n;
     }
     if (state.claim) await this.publish();
@@ -168,15 +184,18 @@ export class TrialArchive {
       recent.length = Math.min(limit, recent.length);
     }
     const total = totals.success + totals.failed + totals.cancelled;
-    const rows: LiveSummary[] = [];
+    const rows: (LiveSummary & { locator: { first: string; summary: LiveSummary } })[] = [];
+    let detail: Awaited<ReturnType<typeof readLiveDetail>> | undefined;
     for (const { row, pack } of recent) {
-      const error = row.deferredError ? (await readLiveDetail(scope, pack, row, this.reader(pack))).data.error_message
-        : row.error_message;
-      rows.push({ ...row, error_message: error, deferredError: false });
+      const resolved = row.deferredError || !rows.length
+        ? await readLiveDetail(scope, pack, row, this.reader(pack)) : undefined;
+      if (!rows.length) detail = resolved;
+      // Keep the bounded index entry intact for subsequent detail validation.
+      rows.push({ ...row, error_message: resolved ? resolved.data.error_message : row.error_message,
+        deferredError: false, locator: { first: pack.first, summary: row } });
     }
-    const detail = recent[0] && await readLiveDetail(scope, recent[0].pack, recent[0].row, this.reader(recent[0].pack));
     return { rows, detail, totals, total, successRate: total ? totals.success / total : 0, objects, storedBytes,
-      rawBytes, indexBytes, catalogBytes, watermark: state.published,
+      rawBytes, indexBytes, catalogBytes, watermark: state.published, lastPublishedAt: state.lastPublishedAt ?? null,
       pending: String(BigInt(state.captured) - BigInt(state.published)),
       complete: state.closed && state.captured === state.published && state.confirmed === state.published };
   }

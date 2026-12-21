@@ -11,7 +11,8 @@ const MAX_HEADER = 64 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 export const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 export const digest = z.string().regex(/^[a-f0-9]{64}$/);
-export const sequence = z.string().regex(/^[1-9][0-9]{0,18}$/).refine(s => BigInt(s) <= 9223372036854775807n);
+export const sequence = z.string().refine(s =>
+  /^[1-9][0-9]{0,18}$/.test(s) && BigInt(s) <= 9223372036854775807n);
 export const timestamp = z.string().datetime({ precision: 3 }).refine(s =>
   Number.isFinite(Date.parse(s)) && new Date(s).toISOString() === s);
 export const terminal = z.enum(["success", "failed", "cancelled"]);

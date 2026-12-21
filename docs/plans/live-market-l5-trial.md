@@ -39,13 +39,18 @@ the same Redis incarnation. It never reads source streams, issues permits, submi
   the oldest deadline, pressure or stop. A frozen claim binds the exact directory. It links a
   synced file without overwrite, verifies stored and decoded bytes against all descriptors, then
   publishes, confirms and releases staged bytes in batches of 64. Mappings, receipts and compact
-  metadata remain. Resume checks prior objects and receipts and resumes an incomplete claim.
+  metadata remain. Resume compares the captured source prefix with the original synthetic trace
+  before repairing claims. Each cleanup write checks the current state, publication, receipt,
+  entry mappings, verified descriptors and staged lengths together. This relies on the private
+  trial writer having exclusive control of the hash. It never overwrites a populated slot on append.
   The same Redis hash models the catalog. Local files model private objects. These cannot exercise
   cross-store SQL races, remote storage permissions or network costs.
 - [Driver](../../coreza-backend/scripts/live-history/benchmark.ts) runs one synthetic linked
   generation. It uses a virtual clock and serial scheduling between appends. It reads active and
   stopped history, sums exact counts, merges competitive indexes by time and ID for the last 50,
-  and reads detail. A closed empty trace has an explicit zero cutoff. It models reference row JSON
+  and reads detail. Hydrating long errors preserves the original index locator. The publication
+  timestamp is wall time, separate from virtual deadlines. Older trial snapshots have no timestamp
+  until the next publication. A closed empty trace has an explicit zero cutoff. It models reference row JSON
   size separately from framed data, indexes, objects and catalog metadata.
 
 For a future authorized run use a dedicated Linux standalone Redis 7.4.12+ on loopback, a

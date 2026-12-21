@@ -17,7 +17,7 @@ const checkpoint = z.object({
   scope: digest, policy: digest, revision: z.string().uuid(), captured: watermark, sealed: watermark,
   published: watermark, confirmed: watermark, reclaimed: watermark,
   pendingBytes: size, openBytes: size, oldest: z.number().int().nonnegative(), opened: z.number().int().nonnegative(),
-  closed: z.boolean(), claim: z.string().max(16384).nullable(),
+  lastPublishedAt: z.string().datetime().optional(), closed: z.boolean(), claim: z.string().max(16384).nullable(),
 }).strict();
 type State = z.infer<typeof checkpoint>;
 const descriptor = z.object({ hash: digest, bytes: size.positive(), event: digest, run: z.string().uuid() }).strict();
@@ -28,13 +28,31 @@ const change = `
 local previous = redis.call('HGET', KEYS[1], 'state')
 if (previous or '') ~= ARGV[1] or (not previous and redis.call('EXISTS', KEYS[1]) ~= 0)
   or redis.call('PTTL', KEYS[1]) >= 0 then return 0 end
-redis.call('HSET', KEYS[1], 'state', ARGV[2], unpack(ARGV, 3))
+-- New fields are immutable. Only a verified cleanup batch may replace FULL bytes.
+local fields = 4 + tonumber(ARGV[3])
+for i = 4, fields - 1, 2 do
+  if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i + 1] then return 0 end
+end
+for i = fields, #ARGV, 2 do
+  if ARGV[i + 1] == '' then
+    if string.sub(ARGV[i], 1, 5) ~= 'full:' or fields == 4 then return 0 end
+    local meta = redis.call('HGET', KEYS[1], 'meta:' .. string.sub(ARGV[i], 6))
+    if not meta or redis.call('HSTRLEN', KEYS[1], ARGV[i]) ~= cjson.decode(meta).bytes then return 0 end
+  elseif redis.call('HEXISTS', KEYS[1], ARGV[i]) == 1 then return 0 end
+end
+redis.call('HSET', KEYS[1], 'state', ARGV[2], unpack(ARGV, fields))
 return 1`;
+
+const readFrame = `
+if redis.call('HSTRLEN', KEYS[1], ARGV[1]) ~= tonumber(ARGV[2]) then return false end
+return redis.call('HGET', KEYS[1], ARGV[1])`;
 
 function validate(state: State) {
   checkpoint.parse(state);
   const stages = [state.reclaimed, state.confirmed, state.published, state.sealed, state.captured].map(s => BigInt(s));
   if (stages.some((n, i) => i > 0 && n < stages[i - 1]) || stages[4] - stages[0] > BigInt(MAX_ROWS) ||
+      (state.openBytes === 0) !== (state.sealed === state.captured) ||
+      (state.claim === null ? state.reclaimed !== state.published : state.sealed !== state.captured) ||
       state.openBytes > state.pendingBytes || (state.closed && state.sealed !== state.captured) ||
       (state.captured === state.reclaimed) !== (state.pendingBytes === 0)) throw new Error("Invalid live trial checkpoints");
 }
@@ -67,11 +85,11 @@ export class TrialJournal {
     await this.commit({});
   }
 
-  private async commit(update: Partial<State>, fields: (string | Buffer)[] = []) {
+  private async commit(update: Partial<State>, fields: (string | Buffer)[] = [], expected: string[] = []) {
     const next = { ...this.current, ...update, revision: randomUUID() };
     validate(next);
     const raw = JSON.stringify(next);
-    if (await this.client.eval(change, 1, this.key, this.previous, raw, ...fields) !== 1) {
+    if (await this.client.eval(change, 1, this.key, this.previous, raw, expected.length, ...expected, ...fields) !== 1) {
       throw new Error("Trial ownership changed");
     }
     requireLocalFsync(await this.client.call("WAITAOF", 1, 0, 2000));
@@ -126,9 +144,8 @@ export class TrialJournal {
       const meta = await this.describe(String(i));
       if (frames.length >= MAX_ROWS || meta.bytes > MAX_FRAME || meta.bytes > remaining) throw new Error("Trial over budget");
       const field = "full:" + i;
-      if (await this.client.hstrlen(this.key, field) !== meta.bytes) throw new Error("Invalid trial length");
-      const frame = await this.client.hgetBuffer(this.key, field);
-      if (!frame || frame.length !== meta.bytes || sha256(frame) !== meta.hash) throw new Error("Invalid trial FULL");
+      const frame = await this.client.callBuffer("EVAL", readFrame, 1, this.key, field, meta.bytes);
+      if (!Buffer.isBuffer(frame) || frame.length !== meta.bytes || sha256(frame) !== meta.hash) throw new Error("Invalid trial FULL");
       frames.push(frame);
       remaining -= frame.length;
     }
@@ -142,13 +159,14 @@ export class TrialJournal {
   }
 
   async claim(json: string) {
+    if (this.state.claim || !this.state.pendingBytes) throw new Error("Invalid trial claim");
     await this.commit({ claim: json });
   }
 
   async publish(first: string, last: string, json: string) {
     if (this.state.claim !== json || BigInt(first) !== BigInt(this.state.published) + 1n ||
         last !== this.state.sealed) throw new Error("Stale trial publication");
-    await this.commit({ published: last }, ["pack:" + first, json]);
+    await this.commit({ published: last, lastPublishedAt: new Date().toISOString() }, ["pack:" + first, json]);
   }
 
   async published(first: string) {
@@ -158,8 +176,8 @@ export class TrialJournal {
   }
 
   async confirm(first: string, json: string) {
-    if (this.state.claim !== json || await this.published(first) !== json) throw new Error("Trial receipt mismatch");
-    await this.commit({ confirmed: this.state.published }, ["receipt:" + first, sha256(json)]);
+    if (this.state.claim !== json || this.state.published !== this.state.sealed) throw new Error("Trial receipt mismatch");
+    await this.commit({ confirmed: this.state.published }, ["receipt:" + first, sha256(json)], ["pack:" + first, json]);
   }
 
   async checkReceipt(first: string, json: string) {
@@ -168,20 +186,27 @@ export class TrialJournal {
     }
   }
 
-  async reclaim(first: string, json: string) {
+  async reclaim(first: string, json: string, verified: readonly z.infer<typeof descriptor>[]) {
     if (this.state.claim !== json || this.state.confirmed !== this.state.captured) throw new Error("Trial still pending");
-    await this.checkReceipt(first, json);
+    const base = BigInt(first);
+    if (base > BigInt(this.state.reclaimed) + 1n || base + BigInt(verified.length) - 1n !== BigInt(this.state.confirmed)) {
+      throw new Error("Invalid cleanup range");
+    }
+    const receipt = sha256(json);
     while (this.state.reclaimed !== this.state.confirmed) {
       let end = BigInt(this.state.reclaimed);
       let pendingBytes = this.state.pendingBytes;
       const fields: string[] = [];
+      const expected = ["pack:" + first, json, "receipt:" + first, receipt];
       while (end < BigInt(this.state.confirmed) && fields.length < 128) {
         const slot = String(++end);
-        pendingBytes -= (await this.describe(slot)).bytes;
+        const meta = verified[Number(end - base)]; // Bounded array index within this pack.
+        expected.push("meta:" + slot, JSON.stringify(meta), "entry:" + slot + "-0", slot);
+        pendingBytes -= meta.bytes;
         fields.push("full:" + slot, "");
       }
       // Retain compact mappings and descriptors. Release only these already receipted payloads.
-      await this.commit({ reclaimed: String(end), pendingBytes, ...(pendingBytes === 0 && { claim: null }) }, fields);
+      await this.commit({ reclaimed: String(end), pendingBytes, ...(pendingBytes === 0 && { claim: null }) }, fields, expected);
     }
   }
 }

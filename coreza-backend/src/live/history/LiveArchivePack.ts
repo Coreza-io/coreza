@@ -179,18 +179,19 @@ export async function verifyLivePack(scope: LiveScope, d: LiveDirectory, bytes: 
   const read: ReadRange = async (offset, length) => bytes.subarray(offset, offset + length);
   const index = await readLiveIndex(scope, d, read);
   const coverage = createHash("sha256");
-  const hashes: string[] = [];
+  const verified: { hash: string; bytes: number; event: string; run: string }[] = [];
   let i = 0;
   for (const [block, part] of d.blocks.entries()) {
     const raw = await decode(read, part, d.count === 1 ? MAX_FRAME : BLOCK);
     coverage.update(raw);
     let start = 0;
     for (const row of records(scope, d, block, raw)) {
-      hashes.push(sha256(raw.subarray(start, row.end)));
+      verified.push({ hash: sha256(raw.subarray(start, row.end)), bytes: row.end - start,
+        event: row.data.event, run: row.data.run });
       start = row.end;
       if (!isDeepStrictEqual(index[i++], row.summary)) throw new Error("Live index mismatch");
     }
   }
   if (i !== d.count || coverage.digest("hex") !== d.coverage) throw new Error("Live coverage mismatch");
-  return hashes;
+  return verified;
 }

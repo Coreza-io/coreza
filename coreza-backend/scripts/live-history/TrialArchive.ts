@@ -3,8 +3,8 @@ import { constants } from "node:fs";
 import { link, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  buildLivePack, DATA, MAX_ROWS, readDirectory, readLiveDetail, readLiveIndex, verifyLivePack,
-  type GzipLevel, type LiveDirectory, type ReadRange,
+  buildLivePack, DATA, MAX_ROWS, readDirectory, readLiveDetails, readLiveIndex, verifyLivePack,
+  type GzipLevel, type LiveDirectory, type ReadRange, type readLiveDetail,
 } from "../../src/live/history/LiveArchivePack";
 import { MiB, type LiveSummary } from "../../src/live/history/LiveHistoryCodec";
 import type { TrialJournal } from "./TrialJournal";
@@ -32,10 +32,11 @@ async function createObject(directory: string, path: string, bytes: Buffer) {
 
 export class TrialArchive {
   readonly metrics = { encodeMs: 0, verifyMs: 0, verificationBytes: 0, rangeBytes: 0, ranges: 0,
-    activePacks: 0, peakPendingBytes: 0, maxAgeMs: 0, peakRss: 0 };
+    detailStoredBytes: 0, detailDecodedBytes: 0, detailBlockReuses: 0, activePacks: 0, peakPendingBytes: 0, maxAgeMs: 0, peakRss: 0 };
 
   constructor(private readonly journal: TrialJournal, private readonly directory: string,
-    private readonly level: GzipLevel, private readonly delay: number) {}
+    private readonly level: GzipLevel, private readonly delay: number,
+    private readonly beforeUpload?: () => Promise<void>) {}
 
   private path(d: LiveDirectory) {
     return join(this.directory, d.scope + "-" + d.first + "-" + d.hash + ".pack");
@@ -73,8 +74,8 @@ export class TrialArchive {
     const flush = stop || s.closed || !!s.claim || age >= this.delay ||
       count - BigInt(s.reclaimed) >= BigInt(MAX_ROWS) || s.pendingBytes + reserve > DATA ||
       reserve > 4 * MiB || s.pendingBytes > 4 * MiB && count - BigInt(s.reclaimed) === 1n;
-    if ((stop && !s.closed) || (s.openBytes && (flush || count - BigInt(s.sealed) >= 256n ||
-        s.openBytes >= MiB || now - s.opened >= 5000))) await this.journal.seal(stop);
+    if (!s.claim && ((stop && !s.closed) || (s.openBytes && (flush || count - BigInt(s.sealed) >= 256n ||
+        s.openBytes >= MiB || now - s.opened >= 5000)))) await this.journal.seal(stop);
     if (!s.pendingBytes || !flush) return;
     this.metrics.maxAgeMs = Math.max(this.metrics.maxAgeMs, age);
     await this.publish();
@@ -88,14 +89,15 @@ export class TrialArchive {
     let json = s.claim;
     if (!json || s.published !== s.sealed) {
       const first = String(BigInt(s.published) + 1n);
-      const frames = await journal.frames(first, s.sealed);
+      const frames = await journal.frames(first, s.sealed, s.pendingBytes - s.openBytes);
       const start = performance.now();
       const { bytes, metadata } = await buildLivePack(scope, first, frames, this.level);
       this.metrics.encodeMs += performance.now() - start;
       const candidate = JSON.stringify(metadata);
       if (json && json !== candidate) throw new Error("Incompatible trial rebuild");
-      if (!json) await journal.claim(candidate);
+      if (!json) await journal.claim(s.sealed, candidate);
       json = candidate;
+      await this.beforeUpload?.();
       await createObject(this.directory, this.path(metadata), bytes);
       const folder = await open(this.directory, "r");
       try { await folder.sync(); } finally { await folder.close(); }
@@ -108,7 +110,7 @@ export class TrialArchive {
     for (const [i, meta] of verified.entries()) {
       if (BigInt(d.first) + BigInt(i) > BigInt(s.reclaimed)) pending += meta.bytes;
     }
-    if (pending !== s.pendingBytes) throw new Error("Trial cleanup size mismatch");
+    if (pending !== s.pendingBytes - s.openBytes) throw new Error("Trial cleanup size mismatch");
     if (s.published !== d.last) await journal.publish(d.first, d.last, json);
     if (s.confirmed !== d.last) await journal.confirm(d.first, json);
     await journal.reclaim(d.first, json, verified);
@@ -146,13 +148,19 @@ export class TrialArchive {
       }
       first = BigInt(d.last) + 1n;
     }
-    if (state.claim) await this.publish();
-    else if (state.reclaimed !== state.published) throw new Error("Missing trial recovery claim");
-    else if (state.pendingBytes) await this.journal.frames(String(first), state.captured);
+    if (state.claim) {
+      if (state.openBytes) {
+        await this.journal.frames(String(BigInt(state.sealed) + 1n), state.captured, state.openBytes);
+      }
+      await this.publish();
+    } else if (state.pendingBytes) {
+      await this.journal.frames(String(first), state.captured, state.pendingBytes);
+    }
   }
 
   // Fixed snapshot for one bounded trace. Merge by the UI's stable time/ID order, including ties.
-  async history() {
+  async history(signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const limit = 50;
     const candidates: LiveDirectory[] = [];
     const { scope, state } = this.journal;
@@ -177,6 +185,7 @@ export class TrialArchive {
     }
     candidates.sort((a, b) => b.startedMax.localeCompare(a.startedMax));
     for (const d of candidates) {
+      signal?.throwIfAborted();
       if (recent.length === limit && recent[limit - 1].row.started_at > d.startedMax) break;
       const rows = await readLiveIndex(scope, d, this.reader(d));
       for (const row of rows) recent.push({ row, pack: d });
@@ -184,16 +193,28 @@ export class TrialArchive {
       recent.length = Math.min(limit, recent.length);
     }
     const total = totals.success + totals.failed + totals.cancelled;
-    const rows: (LiveSummary & { locator: { first: string; summary: LiveSummary } })[] = [];
-    let detail: Awaited<ReturnType<typeof readLiveDetail>> | undefined;
-    for (const { row, pack } of recent) {
-      const resolved = row.deferredError || !rows.length
-        ? await readLiveDetail(scope, pack, row, this.reader(pack)) : undefined;
-      if (!rows.length) detail = resolved;
-      // Keep the bounded index entry intact for subsequent detail validation.
-      rows.push({ ...row, error_message: resolved ? resolved.data.error_message : row.error_message,
-        deferredError: false, locator: { first: pack.first, summary: row } });
+    const rows = recent.map(({ row, pack }) => ({ ...row, locator: { first: pack.first, summary: row } }));
+    const groups = new Map<LiveDirectory, number[]>();
+    for (const [i, { row, pack }] of recent.entries()) {
+      if (i !== 0 && !row.deferredError) continue;
+      const group = groups.get(pack);
+      if (group) group.push(i);
+      else groups.set(pack, [i]);
     }
+    let detail: Awaited<ReturnType<typeof readLiveDetail>> | undefined;
+    for (const [pack, indices] of groups) {
+      await readLiveDetails(scope, pack, indices.map(i => recent[i].row), this.reader(pack), (resolved, index) => {
+        const i = indices[index];
+        rows[i].error_message = resolved.data.error_message;
+        rows[i].deferredError = false;
+        if (i === 0) detail = { ...resolved, result: resolved.result ? Buffer.from(resolved.result) : resolved.result };
+      }, { signal, onBlock: (stored, decoded, reused) => {
+        this.metrics.detailStoredBytes += stored;
+        this.metrics.detailDecodedBytes += decoded;
+        this.metrics.detailBlockReuses += reused;
+      } });
+    }
+    signal?.throwIfAborted();
     return { rows, detail, totals, total, successRate: total ? totals.success / total : 0, objects, storedBytes,
       rawBytes, indexBytes, catalogBytes, watermark: state.published, lastPublishedAt: state.lastPublishedAt ?? null,
       pending: String(BigInt(state.captured) - BigInt(state.published)),

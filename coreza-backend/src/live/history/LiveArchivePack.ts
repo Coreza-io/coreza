@@ -154,7 +154,7 @@ export async function readLiveIndex(scope: LiveScope, d: LiveDirectory, read: Re
   return rows;
 }
 
-function* records(scope: LiveScope, d: LiveDirectory, block: number, raw: Buffer) {
+function* records(scope: LiveScope, d: LiveDirectory, block: number, raw: Buffer): Generator<LiveDetail> {
   const part = d.blocks[block];
   let offset = 0;
   for (let i = 0; i < part.count; i++) {
@@ -165,13 +165,53 @@ function* records(scope: LiveScope, d: LiveDirectory, block: number, raw: Buffer
   if (offset !== raw.length) throw new Error("Trailing live block bytes");
 }
 
+type LiveDetail = ReturnType<typeof readLiveRecord> & { summary: LiveSummary };
+
+/** The caller supplies locators from the verified index of this authorized pack. */
+export async function readLiveDetails<T>(
+  scope: LiveScope, d: LiveDirectory, locators: readonly LiveSummary[], read: ReadRange,
+  select: (detail: LiveDetail, index: number) => T,
+  options?: { signal?: AbortSignal; onBlock?: (stored: number, decoded: number, reused: number) => void },
+): Promise<T[]> {
+  if (locators.length > MAX_ROWS || d.scope !== scopeDigest(scope)) throw new Error("Invalid live detail request");
+  const groups = new Map<number, Map<number, number[]>>();
+  for (const [i, input] of locators.entries()) {
+    const locator = summary.parse(input);
+    const part = d.blocks[locator.block];
+    if (!part || locator.record >= part.count ||
+        BigInt(locator.sequence) !== BigInt(part.first) + BigInt(locator.record)) {
+      throw new Error("Invalid live detail locator");
+    }
+    let block = groups.get(locator.block);
+    if (!block) groups.set(locator.block, block = new Map());
+    const matches = block.get(locator.record);
+    if (matches) matches.push(i);
+    else block.set(locator.record, [i]);
+  }
+
+  const results: T[] = [];
+  for (const [block, requested] of groups) {
+    options?.signal?.throwIfAborted();
+    const part = d.blocks[block];
+    const raw = await decode(read, part, d.count === 1 ? MAX_FRAME : BLOCK);
+    options?.signal?.throwIfAborted();
+    let resolved = 0;
+    for (const detail of records(scope, d, block, raw)) {
+      for (const i of requested.get(detail.summary.record) ?? []) {
+        if (!isDeepStrictEqual(detail.summary, locators[i])) throw new Error("Invalid live detail locator");
+        results[i] = select(detail, i);
+        resolved++;
+      }
+    }
+    options?.onBlock?.(part.bytes, raw.length, resolved - 1);
+  }
+  options?.signal?.throwIfAborted();
+  return results;
+}
+
 export async function readLiveDetail(scope: LiveScope, d: LiveDirectory, locator: LiveSummary, read: ReadRange) {
-  const part = d.blocks[locator.block];
-  if (!part || d.scope !== scopeDigest(scope)) throw new Error("Unknown live block");
-  const raw = await decode(read, part, d.count === 1 ? MAX_FRAME : BLOCK);
-  const match = Array.from(records(scope, d, locator.block, raw))[locator.record];
-  if (!match || !isDeepStrictEqual(match.summary, locator)) throw new Error("Invalid live detail locator");
-  return match;
+  const [detail] = await readLiveDetails(scope, d, [locator], read, row => row);
+  return detail;
 }
 
 export async function verifyLivePack(scope: LiveScope, d: LiveDirectory, bytes: Buffer) {

@@ -17,11 +17,14 @@ export const timestamp = z.string().datetime({ precision: 3 }).refine(s =>
   Number.isFinite(Date.parse(s)) && new Date(s).toISOString() === s);
 export const terminal = z.enum(["success", "failed", "cancelled"]);
 const count = z.number().int().nonnegative().max(2147483647);
-export type LiveScope = Readonly<{ source: SourceBinding; generation: string; sink: "linked-trial/v1" }>;
+export type LiveScope = Readonly<{
+  source: SourceBinding; generation: string; sink: "linked-trial/v1" | "linked-runtime/v1";
+}>;
+const recordFormats = { "linked-trial/v1": "linked-full/v1", "linked-runtime/v1": "runtime-full/v1" } as const;
 
 export function scopeDigest(scope: LiveScope): string {
   const { source, generation, sink } = scope;
-  if (sink !== "linked-trial/v1" || !isSourceBinding(source) || !isCanonicalUuid(generation) ||
+  if ((sink !== "linked-trial/v1" && sink !== "linked-runtime/v1") || !isSourceBinding(source) || !isCanonicalUuid(generation) ||
       generation === source.provenance.generation || generation === source.provenance.activation.reportingActivationId ||
       generation === source.authority.epoch) throw new Error("Invalid live history binding");
   const revision = source.provenance.activation.graphRevision;
@@ -36,7 +39,7 @@ const outcome = z.object({
 }).strict();
 
 const header = outcome.extend({
-  format: z.literal("linked-full/v1"), scope: digest, sequence, event: digest, run: z.string().uuid(),
+  format: z.enum(["linked-full/v1", "runtime-full/v1"]), scope: digest, sequence, event: digest, run: z.string().uuid(),
   result: z.enum(["absent", "null", "json"]), bytes: z.number().int().min(0).max(MAX_FRAME), hash: digest,
 }).strict();
 
@@ -64,7 +67,7 @@ export function encodeLiveRecord(scope: LiveScope, slot: string, input: LiveOutc
   const { eventId, runId } = deriveEventIdentity(scope.source.provenance, entry);
   const bytes = result ?? Buffer.alloc(0);
   const data = header.parse({
-    ...outcome.parse(fields), format: "linked-full/v1", scope: scopeDigest(scope), sequence: slot,
+    ...outcome.parse(fields), format: recordFormats[scope.sink], scope: scopeDigest(scope), sequence: slot,
     event: eventId, run: runId, result: result === undefined ? "absent" : result === null ? "null" : "json",
     bytes: bytes.length, hash: sha256(bytes),
   });
@@ -83,7 +86,7 @@ export function readLiveRecord(scope: LiveScope, slot: string, block: Buffer, of
   const data = header.parse(JSON.parse(utf8.decode(block.subarray(offset + 4, start))));
   const end = start + data.bytes;
   const entry = parseRedisEntryId(data.entry);
-  if (!entry || data.scope !== scopeDigest(scope) || data.sequence !== slot || end > block.length ||
+  if (!entry || data.format !== recordFormats[scope.sink] || data.scope !== scopeDigest(scope) || data.sequence !== slot || end > block.length ||
       end - offset > MAX_FRAME) throw new Error("Invalid live frame binding");
   const identity = deriveEventIdentity(scope.source.provenance, entry);
   if (identity.eventId !== data.event || identity.runId !== data.run) throw new Error("Invalid live source identity");

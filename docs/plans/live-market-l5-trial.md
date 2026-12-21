@@ -30,7 +30,11 @@ the same Redis incarnation. It never reads source streams, issues permits, submi
   [pack](../../coreza-backend/src/live/history/LiveArchivePack.ts) bind linked source, graph reference,
   generation, exact decimal sequence and deterministic event/run identity. Frames retain L3 result
   bytes separately from metadata. Each block and index chooses raw or asynchronous gzip. The
-  catalog carries the directory. A verified locator resolves one block, including deferred errors.
+  catalog carries the directory. A page reads each requested block once per immutable pack, even
+  when multiple rows need their long errors. The reader retains the original bounded locators and
+  counts range requests, stored bytes, decoded bytes and within-page block reuses separately.
+  The runtime envelope is versioned separately and supports actual nonconsecutive Redis entry IDs.
+  Existing trial frames retain their original binding and bytes.
 - [Journal](../../coreza-backend/scripts/live-history/TrialJournal.ts) uses one private hash per
   synthetic generation, no expiry, exact prior-state comparison, one HSET per transition, then
   same-connection WAITAOF and readback. A new revision fences competing attempts. The synthetic
@@ -40,13 +44,16 @@ the same Redis incarnation. It never reads source streams, issues permits, submi
   synced file without overwrite, verifies stored and decoded bytes against all descriptors, then
   publishes, confirms and releases staged bytes in batches of 64. Mappings, receipts and compact
   metadata remain. Resume compares the captured source prefix with the original synthetic trace
-  before repairing claims. Each cleanup write checks the current state, publication, receipt,
+  before repairing claims. Capture can append to the open tail during compression or upload of an
+  earlier sealed range. Only short journal transitions share a queue. A resumed writer fences the
+  old process through the existing Redis state comparison. Each cleanup write checks the current state, publication, receipt,
   entry mappings, verified descriptors and staged lengths together. This relies on the private
   trial writer having exclusive control of the hash. It never overwrites a populated slot on append.
   The same Redis hash models the catalog. Local files model private objects. These cannot exercise
   cross-store SQL races, remote storage permissions or network costs.
 - [Driver](../../coreza-backend/scripts/live-history/benchmark.ts) runs one synthetic linked
-  generation. It uses a virtual clock and serial scheduling between appends. It reads active and
+  generation. It defaults to a virtual clock and serial scheduling. An optional real-time timer
+  schedules archive work independently of appends, including during sparse input. It reads active and
   stopped history, sums exact counts, merges competitive indexes by time and ID for the last 50,
   and reads detail. Hydrating long errors preserves the original index locator. The publication
   timestamp is wall time, separate from virtual deadlines. Older trial snapshots have no timestamp
@@ -64,6 +71,11 @@ credentials, a shared instance, the backtest spool or real payloads.
 From `coreza-backend` the entry point is
 `./node_modules/.bin/tsx scripts/live-history/benchmark.ts steady 1 15 new`.
 Use `empty|sparse|steady|burst|large`, raw or gzip `0|1|3|6`, and `15|60|300` seconds.
+Append `--real-time` for the timer-driven trial. Parallel comparisons get distinct archive
+generations and reuse deterministic synthetic event identities. The regression suite is in
+[tests/live/liveHistoryPack.test.ts](../../coreza-backend/tests/live/liveHistoryPack.test.ts).
+Its Redis case uses the existing owned Linux fixture when `L5_FIXTURE_ARGS` supplies the JSON
+array of opt-in port and approved artifact arguments accepted by `readAuthorityFixtureArgs`.
 For process recovery replace `new` with the original generation directory UUID and keep the policy
 and environment fixed. Preserve failed attempts. Retire the disposable instance and private trial
 directory together after evidence review. There is no application cleanup command.
@@ -113,3 +125,19 @@ No runtime, fault, browser, performance, permission or rollback rehearsal was pe
 approved budgets, failure model and retention, then the plan's full qualification matrix. Keep new
 activations on SQL. If future expansion stops, retain every selected generation's original writer,
 reader, credentials, graph pins and recovery path. Never replay strategy effects to repair history.
+
+## PR 1116 follow-up status
+
+[Follow-up plan](live-market-l5-pr-1116-integration-and-fixes.md). F1 adds grouped detail reads,
+a separate runtime envelope, and regressions for locator reuse, scope, truncation and nonconsecutive
+IDs. F2 adds the concurrent prefix prototype and a blocked-upload regression covering a new append,
+takeover and stale cleanup. The prototype retains its per-event trial metadata. Bounded physical
+compaction and the production worker belong to the next increment. Prior fault probes and the
+partial-reclaim and lost-reply matrix still need committed coverage and execution.
+
+For the next comparison, pin the SQL baseline to the same graph, feed, credentials, warmup,
+resources and ordered trace. Confirm reporting linkage and ordinary streaming mode through the
+activation claim, then verify the actual Alpaca paper account and endpoint for every reachable
+order destination. Portfolio mode detection alone does not establish paper eligibility. The
+database catalog, mode binding, SQL-owned observer, production readers and L1 release gates
+remain open. Verification of this follow-up is limited to source and diff review.

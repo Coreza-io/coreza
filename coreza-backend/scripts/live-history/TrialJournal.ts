@@ -52,7 +52,7 @@ function validate(state: State) {
   const stages = [state.reclaimed, state.confirmed, state.published, state.sealed, state.captured].map(s => BigInt(s));
   if (stages.some((n, i) => i > 0 && n < stages[i - 1]) || stages[4] - stages[0] > BigInt(MAX_ROWS) ||
       (state.openBytes === 0) !== (state.sealed === state.captured) ||
-      (state.claim === null ? state.reclaimed !== state.published : state.sealed !== state.captured) ||
+      (state.claim === null && state.reclaimed !== state.published) ||
       state.openBytes > state.pendingBytes || (state.closed && state.sealed !== state.captured) ||
       (state.captured === state.reclaimed) !== (state.pendingBytes === 0)) throw new Error("Invalid live trial checkpoints");
 }
@@ -61,6 +61,8 @@ export class TrialJournal {
   private readonly key: string;
   private previous = "";
   private current: State;
+  private transition: Promise<unknown> = Promise.resolve();
+  private uncertain = false;
 
   constructor(private readonly client: Redis, readonly scope: LiveScope, policy: string) {
     const binding = scopeDigest(scope);
@@ -85,45 +87,71 @@ export class TrialJournal {
     await this.commit({});
   }
 
+  // Serialize only the short journal operations. Object I/O and compression happen outside this queue.
+  private mutate<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.transition.then(() => {
+      if (this.uncertain) throw new Error("Trial journal requires recovery");
+      return operation();
+    });
+    this.transition = next.catch(() => undefined);
+    return next;
+  }
+
+  canAppend(bytes: number): boolean {
+    const s = this.state;
+    return !s.closed && BigInt(s.captured) - BigInt(s.reclaimed) < BigInt(MAX_ROWS) &&
+      s.pendingBytes + bytes <= DATA &&
+      (bytes > 4 * MiB ? s.pendingBytes === 0 :
+        !(BigInt(s.captured) - BigInt(s.sealed) === 1n && s.openBytes > 4 * MiB) &&
+        !(BigInt(s.sealed) - BigInt(s.reclaimed) === 1n &&
+          s.pendingBytes - s.openBytes > 4 * MiB));
+  }
+
   private async commit(update: Partial<State>, fields: (string | Buffer)[] = [], expected: string[] = []) {
     const next = { ...this.current, ...update, revision: randomUUID() };
     validate(next);
     const raw = JSON.stringify(next);
-    if (await this.client.eval(change, 1, this.key, this.previous, raw, expected.length, ...expected, ...fields) !== 1) {
-      throw new Error("Trial ownership changed");
+    try {
+      if (await this.client.eval(change, 1, this.key, this.previous, raw, expected.length, ...expected, ...fields) !== 1) {
+        throw new Error("Trial ownership changed");
+      }
+      requireLocalFsync(await this.client.call("WAITAOF", 1, 0, 2000));
+      if (await this.client.hget(this.key, "state") !== raw) throw new Error("Unconfirmed trial transition");
+    } catch (error) {
+      this.uncertain = true;
+      throw error;
     }
-    requireLocalFsync(await this.client.call("WAITAOF", 1, 0, 2000));
-    if (await this.client.hget(this.key, "state") !== raw) throw new Error("Unconfirmed trial transition");
     this.current = next;
     this.previous = raw;
   }
 
   async append(input: LiveOutcome, now: number) {
-    const s = this.state;
-    const mapped = await this.client.hget(this.key, "entry:" + input.entry);
-    const slot = mapped === null ? String(BigInt(s.captured) + 1n) : sequence.parse(mapped);
-    const frame = encodeLiveRecord(this.scope, slot, input);
-    const hash = sha256(frame);
-    if (mapped !== null) {
-      if (BigInt(mapped) > BigInt(s.captured) || (await this.describe(slot)).hash !== hash) {
-        throw new Error("Conflicting trial redelivery");
+    return this.mutate(async () => {
+      const s = this.state;
+      const mapped = await this.client.hget(this.key, "entry:" + input.entry);
+      const slot = mapped === null ? String(BigInt(s.captured) + 1n) : sequence.parse(mapped);
+      const frame = encodeLiveRecord(this.scope, slot, input);
+      const hash = sha256(frame);
+      if (mapped !== null) {
+        if (BigInt(mapped) > BigInt(s.captured) || (await this.describe(slot)).hash !== hash) {
+          throw new Error("Conflicting trial redelivery");
+        }
+        await this.commit({});
+        return slot;
       }
-      await this.commit({});
+      // Only the contiguous mock trace uses ordinal-0 IDs. Never assume this on a real Redis stream.
+      if (input.entry !== slot + "-0" || !this.canAppend(frame.length)) {
+        throw new Error("Trial capture blocked");
+      }
+      const entry = parseRedisEntryId(input.entry);
+      if (!entry) throw new Error("Missing trial entry");
+      const { eventId, runId } = deriveEventIdentity(this.scope.source.provenance, entry);
+      const meta = JSON.stringify({ hash, bytes: frame.length, event: eventId, run: runId });
+      await this.commit({ captured: slot, pendingBytes: s.pendingBytes + frame.length, openBytes: s.openBytes + frame.length,
+        oldest: s.pendingBytes ? s.oldest : now, opened: s.openBytes ? s.opened : now },
+      ["entry:" + entry, slot, "meta:" + slot, meta, "full:" + slot, frame]);
       return slot;
-    }
-    // Only the contiguous mock trace uses ordinal-0 IDs. Never assume this on a real Redis stream.
-    if (s.closed || input.entry !== slot + "-0" || s.claim || s.published !== s.reclaimed ||
-        s.pendingBytes + frame.length > DATA || (s.pendingBytes && frame.length > 4 * MiB)) {
-      throw new Error("Trial capture blocked");
-    }
-    const entry = parseRedisEntryId(input.entry);
-    if (!entry) throw new Error("Missing trial entry");
-    const { eventId, runId } = deriveEventIdentity(this.scope.source.provenance, entry);
-    const meta = JSON.stringify({ hash, bytes: frame.length, event: eventId, run: runId });
-    await this.commit({ captured: slot, pendingBytes: s.pendingBytes + frame.length, openBytes: s.openBytes + frame.length,
-      oldest: s.pendingBytes ? s.oldest : now, opened: s.openBytes ? s.opened : now },
-    ["entry:" + entry, slot, "meta:" + slot, meta, "full:" + slot, frame]);
-    return slot;
+    });
   }
 
   async describe(slot: string) {
@@ -137,7 +165,7 @@ export class TrialJournal {
     return meta;
   }
 
-  async frames(first: string, last: string) {
+  async frames(first: string, last: string, expectedBytes: number) {
     const frames: Buffer[] = [];
     let remaining = DATA;
     for (let i = BigInt(first); i <= BigInt(last); i++) {
@@ -149,24 +177,31 @@ export class TrialJournal {
       frames.push(frame);
       remaining -= frame.length;
     }
-    if (DATA - remaining !== this.state.pendingBytes) throw new Error("Trial staging mismatch");
+    if (DATA - remaining !== expectedBytes) throw new Error("Trial staging mismatch");
     return frames;
   }
 
   async seal(close: boolean) {
-    const s = this.state;
-    await this.commit({ sealed: s.captured, openBytes: 0, closed: close || s.closed });
+    return this.mutate(async () => {
+      const s = this.state;
+      if (s.claim) throw new Error("Cannot reseal an outstanding trial claim");
+      await this.commit({ sealed: s.captured, openBytes: 0, closed: close || s.closed });
+    });
   }
 
-  async claim(json: string) {
-    if (this.state.claim || !this.state.pendingBytes) throw new Error("Invalid trial claim");
-    await this.commit({ claim: json });
+  async claim(last: string, json: string) {
+    return this.mutate(async () => {
+      if (this.state.claim || last !== this.state.sealed || last === this.state.published) throw new Error("Invalid trial claim");
+      await this.commit({ claim: json });
+    });
   }
 
   async publish(first: string, last: string, json: string) {
-    if (this.state.claim !== json || BigInt(first) !== BigInt(this.state.published) + 1n ||
-        last !== this.state.sealed) throw new Error("Stale trial publication");
-    await this.commit({ published: last, lastPublishedAt: new Date().toISOString() }, ["pack:" + first, json]);
+    return this.mutate(async () => {
+      if (this.state.claim !== json || BigInt(first) !== BigInt(this.state.published) + 1n ||
+          last !== this.state.sealed) throw new Error("Stale trial publication");
+      await this.commit({ published: last, lastPublishedAt: new Date().toISOString() }, ["pack:" + first, json]);
+    });
   }
 
   async published(first: string) {
@@ -176,8 +211,10 @@ export class TrialJournal {
   }
 
   async confirm(first: string, json: string) {
-    if (this.state.claim !== json || this.state.published !== this.state.sealed) throw new Error("Trial receipt mismatch");
-    await this.commit({ confirmed: this.state.published }, ["receipt:" + first, sha256(json)], ["pack:" + first, json]);
+    return this.mutate(async () => {
+      if (this.state.claim !== json || this.state.published !== this.state.sealed) throw new Error("Trial receipt mismatch");
+      await this.commit({ confirmed: this.state.published }, ["receipt:" + first, sha256(json)], ["pack:" + first, json]);
+    });
   }
 
   async checkReceipt(first: string, json: string) {
@@ -187,26 +224,31 @@ export class TrialJournal {
   }
 
   async reclaim(first: string, json: string, verified: readonly z.infer<typeof descriptor>[]) {
-    if (this.state.claim !== json || this.state.confirmed !== this.state.captured) throw new Error("Trial still pending");
+    if (this.state.claim !== json || this.state.confirmed !== this.state.sealed) throw new Error("Trial still pending");
     const base = BigInt(first);
     if (base > BigInt(this.state.reclaimed) + 1n || base + BigInt(verified.length) - 1n !== BigInt(this.state.confirmed)) {
       throw new Error("Invalid cleanup range");
     }
     const receipt = sha256(json);
     while (this.state.reclaimed !== this.state.confirmed) {
-      let end = BigInt(this.state.reclaimed);
-      let pendingBytes = this.state.pendingBytes;
-      const fields: string[] = [];
-      const expected = ["pack:" + first, json, "receipt:" + first, receipt];
-      while (end < BigInt(this.state.confirmed) && fields.length < 128) {
-        const slot = String(++end);
-        const meta = verified[Number(end - base)]; // Bounded array index within this pack.
-        expected.push("meta:" + slot, JSON.stringify(meta), "entry:" + slot + "-0", slot);
-        pendingBytes -= meta.bytes;
-        fields.push("full:" + slot, "");
-      }
-      // Retain compact mappings and descriptors. Release only these already receipted payloads.
-      await this.commit({ reclaimed: String(end), pendingBytes, ...(pendingBytes === 0 && { claim: null }) }, fields, expected);
+      await this.mutate(async () => {
+        if (this.state.claim !== json) throw new Error("Stale trial cleanup");
+        let end = BigInt(this.state.reclaimed);
+        let pendingBytes = this.state.pendingBytes;
+        const fields: string[] = [];
+        const expected = ["pack:" + first, json, "receipt:" + first, receipt];
+        while (end < BigInt(this.state.confirmed) && fields.length < 128) {
+          const slot = String(++end);
+          const meta = verified[Number(end - base)]; // Bounded array index within this pack.
+          expected.push("meta:" + slot, JSON.stringify(meta), "entry:" + slot + "-0", slot);
+          pendingBytes -= meta.bytes;
+          fields.push("full:" + slot, "");
+        }
+        // Retain compact mappings and descriptors. Release only these already receipted payloads.
+        const finished = end === BigInt(this.state.confirmed);
+        await this.commit({ reclaimed: String(end), pendingBytes,
+          ...(finished && { claim: null, oldest: this.state.opened }) }, fields, expected);
+      });
     }
   }
 }

@@ -444,7 +444,7 @@ export class WorkflowLifecycleService {
       const cancelledJobs = await this.scheduler.cancelJobs(userId, workflow.id);
 
       if (cancelledJobs > 0) {
-        await this.runRepo.cancelActiveRuns(workflow.id);
+        await this.runRepo.cancelActiveRuns(userId, workflow.id);
       }
 
       if (reportingId) {

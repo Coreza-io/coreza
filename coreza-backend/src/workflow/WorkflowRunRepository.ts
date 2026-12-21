@@ -458,16 +458,18 @@ export class WorkflowRunRepository {
     const { error } = await supabase.from("workflow_runs").update({
       status: "cancelled", completed_at: now, error_message: "Workflow deactivated by user",
     }).eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_kind", "workflow").not("workflow_version_id", "is", null)
       .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "queued");
     if (error) throw error;
     const { error: cancellationError } = await supabase.from("workflow_runs")
       .update({ status: "cancelling", cancel_requested_at: now, error_message: "Workflow deactivated by user" })
       .eq("workflow_id", workflowId).eq("initiated_by", userId)
+      .eq("scope_kind", "workflow").not("workflow_version_id", "is", null)
       .eq("scope_snapshot->>liveActivationId", activationId).eq("status", "running");
     if (cancellationError) throw cancellationError;
   }
 
-  async cancelActiveRuns(workflowId: string): Promise<void> {
+  async cancelActiveRuns(userId: string, workflowId: string): Promise<void> {
     // A returned representation reapplies the JSON filter to the UPDATE's returned columns.
     const { error } = await (supabase.from("workflow_runs") as any)
       .update({
@@ -475,10 +477,10 @@ export class WorkflowRunRepository {
         completed_at: new Date().toISOString(),
         error_message: "Workflow deactivated by user",
       })
-      .eq("workflow_id", workflowId)
+      .eq("workflow_id", workflowId).eq("initiated_by", userId)
       .is("scope_snapshot->>backtestParentRunId", null)
       .is("scope_snapshot->>liveActivationId", null)
-      .or("status.eq.queued,workflow_version_id.is.null,scope_snapshot->>executionMode.eq.backtest")
+      .or("scope_kind.eq.cluster,scope_snapshot->>executionMode.eq.backtest,and(status.eq.queued,workflow_version_id.not.is.null)")
       // Started backtests with history must drain before their terminal transition.
       .or(WITHOUT_STARTED_BAR_HISTORY)
       .in("status", ["running", "queued"]);
@@ -489,7 +491,7 @@ export class WorkflowRunRepository {
     // A started manual reference owns its final result until the worker acknowledges cancellation.
     const { error: cancellationError } = await supabase.from("workflow_runs")
       .update({ status: "cancelling", cancel_requested_at: new Date().toISOString() })
-      .eq("workflow_id", workflowId).eq("scope_kind", "workflow").eq("status", "running")
+      .eq("workflow_id", workflowId).eq("initiated_by", userId).eq("scope_kind", "workflow").eq("status", "running")
       .not("workflow_version_id", "is", null).is("execution_id", null)
       .is(BACKTEST_PARENT, null).is("scope_snapshot->>liveActivationId", null).is("scope_snapshot->>executionMode", null);
     if (cancellationError) throw createError("Failed to request manual workflow cancellation", 500);

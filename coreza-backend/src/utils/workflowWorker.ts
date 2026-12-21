@@ -537,7 +537,10 @@ export function createWorkflowWorker({
         `🚀 Processing workflow job ${job.id} for run ${runId} (Redis storage: ${useRedisStorage})`,
       );
 
-      const binding = validatedBinding;
+      const binding = validatedBinding && { ...validatedBinding, reportingExecutionId };
+      const unresolved = (): never => {
+        throw new UnrecoverableError(`Workflow disposition requires reconciliation for run ${runId}`);
+      };
       if (binding) {
         const readStatus = () => LiveStrategiesRepository.queuedRunStatus(userId, workflowId, runId, binding,
           { reportingExecutionId, scheduleKey: trigger === "scheduled" ? undefined : null })
@@ -546,7 +549,7 @@ export function createWorkflowWorker({
         if (current !== "queued") return unclaimedResult(runId, current);
         if (signal?.aborted) {
           const status = await LiveStrategiesRepository.finishUnstartedRun(userId, workflowId, runId,
-            "cancelled", "Workflow cancelled by user", binding);
+            "cancelled", "Workflow cancelled by user", binding).catch(unresolved);
           return unclaimedResult(runId, status);
         }
 
@@ -633,7 +636,7 @@ export function createWorkflowWorker({
         // Save successful result (only if not already cancelled)
         if (binding) {
           const confirmed = await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, binding,
-            "success", serializeWorkflowRunResult(result));
+            "success", serializeWorkflowRunResult(result)).catch(unresolved);
           if (confirmed === "cancelled") return cancelledResult(runId);
         } else {
           // Persist snapshots independently so a concurrent cancellation does not discard
@@ -709,7 +712,7 @@ export function createWorkflowWorker({
         // Save error with appropriate status
         if (binding) {
           const confirmed = await LiveStrategiesRepository.finishQueuedRun(userId, workflowId, runId, binding, status,
-            serializeWorkflowRunResult(executionResult), errorMessage);
+            serializeWorkflowRunResult(executionResult), errorMessage).catch(unresolved);
           if (confirmed === "cancelled") return cancelledResult(runId, isCancellation ? errorMessage : undefined);
         } else {
           await supabase

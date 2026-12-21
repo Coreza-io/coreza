@@ -176,6 +176,13 @@ export class WorkflowExecutionService {
     if (["success", "failed", "cancelled"].includes(run.status)) {
       return { run_id: runId, status: run.status, cancelled: run.status === "cancelled" };
     }
+    // A queue scan cannot establish that a retired root never dispatched.
+    if (!run.workflow_version_id && run.scope_kind === "workflow" && run.scope_snapshot?.executionMode !== "backtest") {
+      await this.executionQueue.cancelWorkflowRun(userId, workflowId, runId, true).catch(() => undefined);
+      throw Object.assign(createError("Legacy workflow cancellation requires reconciliation", 409), {
+        details: { run_id: runId, stage: "cancellation" },
+      });
+    }
     const hasGraphReference = Boolean(run.scope_snapshot?.liveActivationId ||
       (run.workflow_version_id && run.scope_kind === "workflow" && run.scope_snapshot?.executionMode !== "backtest"));
     if (hasGraphReference && run.status === "queued") {

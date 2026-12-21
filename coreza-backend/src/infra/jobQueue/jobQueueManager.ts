@@ -492,7 +492,6 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
       Number(Boolean(left.data?.isLoopAggregator)) -
       Number(Boolean(right.data?.isLoopAggregator)));
     for (const job of orderedJobs) {
-      // Fix: Use OR (||) not AND (&&) - we want jobs matching userId OR workflowId
       if (job.data?.userId !== userId || job.data?.workflowId !== workflowId)
         continue;
 
@@ -506,6 +505,9 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
           );
           cancelledCount++;
         } else {
+          // Keep legacy jobs for reconciliation. Active jobs still receive the stop signal.
+          if (job.data.trigger === "recovery_retry" || (job.name === "execute-workflow" &&
+              !job.data.workflowVersionId && !job.data.liveGraph && job.data.scope?.kind !== "cluster")) continue;
           // Waiting/delayed - remove from queue directly
           await job.remove();
           console.log(`🗑️ Removed waiting/delayed job ${job.id}`);
@@ -520,10 +522,10 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
               completed_at: new Date().toISOString(),
               error_message: "Workflow cancelled by user",
             })
-            .eq("id", job.data.runId)
+            .eq("id", job.data.runId).eq("workflow_id", workflowId).eq("initiated_by", userId)
             .is("scope_snapshot->>backtestParentRunId", null)
             .is("scope_snapshot->>liveActivationId", null)
-            .or("status.eq.queued,workflow_version_id.is.null,scope_snapshot->>executionMode.eq.backtest")
+            .or("scope_kind.eq.cluster,scope_snapshot->>executionMode.eq.backtest,and(status.eq.queued,workflow_version_id.not.is.null)")
             .in("status", ["running", "queued"]);
         }
       } catch (err) {
@@ -560,7 +562,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
    * Cancel a specific workflow run by runId.
    * Uses BullMQ native job cancellation for immediate AbortSignal triggering.
    */
-  async cancelWorkflowRun(userId: string, workflowId: string, runId: string): Promise<WorkflowRunCancellation> {
+  async cancelWorkflowRun(userId: string, workflowId: string, runId: string, signalOnly = false): Promise<WorkflowRunCancellation> {
     console.log(`🛑 Cancelling workflow run ${runId}`);
 
     const jobs = await workflowQueue.getJobs([
@@ -591,7 +593,7 @@ export class BullMQJobQueue implements IWorkflowJobQueue {
             console.log(
               `🛑 Cancelled active run ${runId} via BullMQ AbortSignal`,
             );
-          } else {
+          } else if (!signalOnly) {
             // Waiting/delayed - remove from queue
             await job.remove();
             removedQueued = true;

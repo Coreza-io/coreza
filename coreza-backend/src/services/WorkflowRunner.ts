@@ -1,3 +1,4 @@
+import { archiveReady, recordLiveAdmission } from "../live/history/LiveHistoryArchive";
 import { canObserveShadow, rememberShadowRun, shadowSession } from "../live/history/LiveHistoryShadow";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { withActivationRedis } from "../variables/ActivationRegistry";
@@ -72,6 +73,7 @@ export class WorkflowRunner {
   private readonly engine: WorkflowEngine;
   private readonly streamRedisClient: Redis;
   private readonly streamKey: string;
+  private readonly archive: boolean;
   private readonly shadow?: ReturnType<typeof shadowSession>;
   private readonly group: string;
   private readonly generation = marketGeneration();
@@ -128,7 +130,9 @@ export class WorkflowRunner {
       `Strategy-${workflowId}`, true,
     );
     this.streamKey = RedisKeys.strategyStream(userId, workflowId);
-    if (canObserveShadow(graphReference, reporting) && graphReference) {
+    const eligible = canObserveShadow(graphReference, reporting);
+    this.archive = eligible && archiveReady();
+    if (eligible && !this.archive && graphReference) {
       this.shadow = shadowSession(userId, workflowId, this.executionId, graphReference, this.streamKey,
         this.group, this.streamRedisClient.options.db ?? 0);
     }
@@ -443,6 +447,7 @@ export class WorkflowRunner {
         runId,
         {
           ...this.serializedSnapshot,
+          ...(this.archive ? { live_pack_entry: messageId } : {}),
           variable_revision: this.engine.variableRevision,
         },
         this.executionId,
@@ -450,6 +455,7 @@ export class WorkflowRunner {
         this.reporting,
         this.abortController.signal,
       );
+      if (created && this.archive) recordLiveAdmission();
       if (created && this.shadow) rememberShadowRun(this.shadow, runId, messageId);
       if (previous) this.deliveries.set(messageId, created ? "admitted" : previous);
       if (!created && this.graphReference) {

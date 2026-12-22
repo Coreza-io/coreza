@@ -3,6 +3,7 @@ import type { ArchiveActivation } from "../backtest/session/history/HistoryArchi
 import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
+import { hydrateLiveResults } from "../live/history/LiveHistoryArchive";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { createError } from "../middleware/errorHandler";
@@ -286,6 +287,7 @@ export class WorkflowRunRepository {
       throw createError("Failed to fetch workflow runs", 500);
     }
 
+    await hydrateLiveResults(data);
     return data;
   }
 
@@ -453,7 +455,7 @@ export class WorkflowRunRepository {
   async getRunStatus(workflowId: string, runId: string) {
     const { data, error } = await supabase
       .from("workflow_runs")
-      .select("id,workflow_id,status,error_message,result,source_workflow_revision,scope_kind,scope_cluster_id,scope_snapshot,started_at,completed_at")
+      .select("id,workflow_id,initiated_by,execution_id,workflow_version_id,status,error_message,result,source_workflow_revision,scope_kind,scope_cluster_id,scope_snapshot,started_at,completed_at")
       .eq("id", runId)
       .eq("workflow_id", workflowId)
       .single();
@@ -462,6 +464,7 @@ export class WorkflowRunRepository {
       throw createError("Workflow run not found", 404);
     }
 
+    await hydrateLiveResults([data]);
     return data;
   }
 

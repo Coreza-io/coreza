@@ -16,6 +16,7 @@ import {
   SystemMessage,
 } from "@langchain/core/messages";
 import { randomBytes } from "crypto";
+import { hydrateLiveResults } from "../../live/history/LiveHistoryArchive";
 import { supabase } from "../../config/supabase";
 
 interface AgentSession {
@@ -484,6 +485,7 @@ export class AgentSystem {
         .from("workflow_runs")
         .select("*")
         .eq("id", params.runId)
+        .eq("initiated_by", context.userId)
         .is("scope_snapshot->>backtestParentRunId", null)
         .single();
 
@@ -491,6 +493,7 @@ export class AgentSystem {
         return { success: false, error: error.message };
       }
 
+      if (data) await hydrateLiveResults([data]);
       const run = data as WorkflowRunStatusRow | null;
 
       if (!run) {

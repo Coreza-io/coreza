@@ -30,6 +30,7 @@ export type RedisRunSnapshot = {
   edge_count?: number;
   source?: string;
   variable_revision?: string;
+  live_pack_entry?: string;
 } & (LiveGraphReference & { nodes?: never; edges?: never } | {
   workflow_version_id?: never; source_workflow_revision?: never; nodes?: any; edges?: any;
 });
@@ -102,6 +103,7 @@ export async function createRunInRedis(
     runData.variable_revision ??= "0";
     runData.history_activation_id = executionId;
     if (!reporting) runData.unlinked_history = "1";
+    else if (snapshot.live_pack_entry) runData.live_pack_entry = snapshot.live_pack_entry;
     const admit = () => getRedisCache().eval(`
       local gate = KEYS[4]
       local count = tonumber(redis.call('HGET', gate, 'pending'))

@@ -33,7 +33,7 @@ export type GzipLevel = z.infer<typeof level>;
 type Range = z.infer<typeof range>;
 export type ReadRange = (offset: number, length: number) => Promise<Buffer>;
 
-async function encode(raw: Buffer, offset: number, setting: GzipLevel) {
+export async function encode(raw: Buffer, offset: number, setting: GzipLevel) {
   const encoded = setting ? await compress(raw, { level: setting }) : raw;
   const bytes = encoded.length < raw.length ? encoded : raw;
   const part: Range = { codec: bytes === raw ? "raw" : "gzip", offset, bytes: bytes.length,
@@ -41,7 +41,7 @@ async function encode(raw: Buffer, offset: number, setting: GzipLevel) {
   return { part, bytes };
 }
 
-async function decode(read: ReadRange, part: Range, limit: number) {
+export async function decode(read: ReadRange, part: Range, limit: number) {
   range.strip().parse(part);
   if (part.bytes > limit || part.rawBytes > limit) throw new Error("Live range exceeds budget");
   const bytes = await read(part.offset, part.bytes);

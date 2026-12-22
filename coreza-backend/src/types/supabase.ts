@@ -268,6 +268,15 @@ export interface Database {
         Args: { p_user_id: string; p_workflow_id: string; p_execution_id: string; p_expected_revision: number };
         Returns: undefined;
       };
+      live_history_packs_ready: { Args: Record<PropertyKey, never>; Returns: boolean };
+      publish_live_history_pack: {
+        Args: { p_rows: Record<string, unknown>[]; p_block: Record<string, unknown>; p_payload: string };
+        Returns: { id: string; status: string; inserted: boolean }[];
+      };
+      read_live_history_pack: {
+        Args: { p_run_id: string; p_owner: string; p_workflow: string; p_activation: string; p_version: string };
+        Returns: Record<string, unknown> | null;
+      };
       publish_reference_live_runs: {
         Args: { p_rows: Record<string, any>[] };
         Returns: { id: string; status: string }[];

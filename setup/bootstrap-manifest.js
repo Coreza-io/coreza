@@ -12,6 +12,7 @@ const migrations = [
   ["20261217080200_queued_live_graph_references.sql", "supabase/migrations/20261217080200_queued_live_graph_references.sql"],
   ["20261217080300_full_workflow_graph_references.sql", "supabase/migrations/20261217080300_full_workflow_graph_references.sql"],
   ["20261217080400_stream_history_lifecycle.sql", "supabase/migrations/20261217080400_stream_history_lifecycle.sql"],
+  ["20261222090000_live_history_packs.sql", "supabase/migrations/20261222090000_live_history_packs.sql"],
 ];
 const versions = migrations.map(([file]) => file.split("_", 1)[0]);
 
@@ -23,7 +24,7 @@ function manifestIdentity(files) {
 
 function bootstrapManifest(root) {
   const files = migrations.map(([name, source]) => [name, fs.readFileSync(path.join(root, source), "utf8")]);
-  return { files, identity: manifestIdentity(files), legacyIdentities: [2, 3, 4, 7, 8].map(count => manifestIdentity(files.slice(0, count))) };
+  return { files, identity: manifestIdentity(files), legacyIdentities: [2, 3, 4, 7, 8, 9].map(count => manifestIdentity(files.slice(0, count))) };
 }
 
-module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2], retirementVersion: versions[3], liveGraphVersion: versions[4], queuedLiveGraphVersion: versions[6], fullWorkflowGraphVersion: versions[7], streamHistoryVersion: versions[8] };
+module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2], retirementVersion: versions[3], liveGraphVersion: versions[4], queuedLiveGraphVersion: versions[6], fullWorkflowGraphVersion: versions[7], streamHistoryVersion: versions[8], livePacksVersion: versions[9] };

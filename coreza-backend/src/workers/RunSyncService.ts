@@ -8,6 +8,8 @@
  * See the LICENSE file for details.
  */
 
+import { parseRedisEntryId } from "../live/eventIdentity";
+import { isPackedRun, publishLivePack, recordLiveCleanup } from "../live/history/LiveHistoryArchive";
 import { offerShadow } from "../live/history/LiveHistoryShadow";
 import { isDeepStrictEqual } from "node:util";
 import { getRedisCache } from "../config/redis";
@@ -62,7 +64,7 @@ function respBytes(parts: string[]): number {
 const managedFields = new Set([
   "id", "workflow_id", "initiated_by", "status", "started_at", "completed_at", "completed_clock_verified",
   "source", "workflow_version_id", "source_workflow_revision", "node_count", "edge_count", "variable_revision",
-  "execution_id", "history_activation_id", "unlinked_history", "result", "error_message",
+  "execution_id", "history_activation_id", "unlinked_history", "result", "error_message", "live_pack_entry",
 ]);
 
 type ApprovalPurpose = NonNullable<Parameters<IsolatedOwnershipOptions["authorize"]>[3]>;
@@ -616,7 +618,7 @@ export class RunSyncService {
     const registry = RedisKeys.registryRunsPending(streaming);
     const emptyRegistry = "if redis.call('LLEN', KEYS[1]) == 0 then return redis.call('SREM', KEYS[2], ARGV[1]) end return 0";
     type Pending = { userId: string; runId: string; data: Record<string, string>;
-      row: Record<string, any> & { workflow_id: string; status: string }; reference: boolean; bytes: number };
+      row: Record<string, any> & { workflow_id: string; status: string }; reference: boolean; packed: boolean; bytes: number };
     try {
       if (!page.users.length) {
         const [cursor, users] = await redis.sscan(registry, page.cursor, "COUNT", 20);
@@ -698,6 +700,8 @@ export class RunSyncService {
         try {
           // Either reference field requires the complete immutable binding; never fall back on a damaged hash.
           const reference = data.workflow_version_id !== undefined || data.source_workflow_revision !== undefined;
+          if (data.live_pack_entry !== undefined && (!streaming || data.unlinked_history !== undefined ||
+              !parseRedisEntryId(data.live_pack_entry))) { unresolved++; continue; }
           if (!streaming && (data.history_activation_id !== undefined || data.unlinked_history !== undefined)) {
             unresolved++; continue;
           }
@@ -742,7 +746,10 @@ export class RunSyncService {
               ...(data.variable_revision ? { variable_revision: data.variable_revision } : {}),
             }),
           };
-          pending.push({ userId, runId, data, row, reference, bytes: Buffer.byteLength(JSON.stringify(row)) + 1 });
+          const packed = isPackedRun(data);
+          pending.push({ userId, runId, data, row, reference, packed,
+            bytes: packed ? Buffer.byteLength(data.result ?? "null") + Buffer.byteLength(JSON.stringify({ ...row, result: null })) + 192
+              : Buffer.byteLength(JSON.stringify(row)) + 1 });
         } catch { unresolved++; }
       }
       observeStage(`${stage}_parse`, parseStart);
@@ -762,13 +769,16 @@ export class RunSyncService {
           batch = []; bytes = 2;
           if (Date.now() >= deadline) { unresolved += current.length; return; }
           countHistory(streaming, "submitted", current.length);
-          observeHistoryBytes(streaming, "sql_request", bodyBytes);
+          if (!current[0].packed) observeHistoryBytes(streaming, "sql_request", bodyBytes);
           const timeout = AbortSignal.timeout(Math.max(1, Math.min(5_000, deadline - Date.now())));
           const liveRuns = LIVE_TIMING_ENABLED ? current.filter(run => run.data.source === "stream") : [];
           const startedAt = liveRuns.length ? timingNow() : 0;
           const confirmed: Pending[] = [];
           try {
-            if (reference) {
+            if (current[0].packed) {
+              await publishLivePack(current, timeout, size => observeHistoryBytes(true, "sql_request", size));
+              confirmed.push(...current);
+            } else if (reference) {
               const { data, error } = await supabase.rpc("publish_reference_live_runs", { p_rows: current.map(run => run.row) })
                 .abortSignal(timeout);
               if (!error && Array.isArray(data) && data.length === current.length) {
@@ -793,12 +803,17 @@ export class RunSyncService {
           }
           countHistory(streaming, "confirmed", confirmed.length);
           verified.push(...confirmed);
-          if (streaming && reference) for (const run of confirmed) offerShadow(run.data);
+          if (streaming && reference) for (const run of confirmed) {
+            if (run.data.live_pack_entry === undefined) offerShadow(run.data);
+          }
           unresolved += current.length - confirmed.length;
         };
         for (const run of pending) {
           if (run.reference !== reference) continue;
-          if (batch.length && (batch.length >= 100 || bytes + run.bytes > MAX_BATCH_BYTES)) await publish();
+          const first = batch[0];
+          if (first && (first.packed !== run.packed || (run.packed
+            ? first.data.execution_id !== run.data.execution_id || batch.length >= 64 || bytes + run.bytes > 1024 * 1024
+            : batch.length >= 100 || bytes + run.bytes > MAX_BATCH_BYTES))) await publish();
           batch.push(run); bytes += run.bytes;
         }
         await publish();
@@ -822,6 +837,7 @@ export class RunSyncService {
           if ARGV[3] ~= '1' and (redis.call('HEXISTS', KEYS[1], 'workflow_version_id') == 1
             or redis.call('HEXISTS', KEYS[1], 'source_workflow_revision') == 1
             or redis.call('HEXISTS', KEYS[1], 'history_activation_id') == 1
+            or redis.call('HEXISTS', KEYS[1], 'live_pack_entry') == 1
             or redis.call('HEXISTS', KEYS[1], 'unlinked_history') == 1) then return 0 end
           for i = 4, #ARGV, 2 do
             if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i+1] then return 0 end
@@ -869,6 +885,7 @@ export class RunSyncService {
           const [error, value] = replies?.[i] ?? [];
           if (!error && typeof value === "number" && value >= 1) {
             cleaned++;
+            if (verified[i].data.live_pack_entry !== undefined) recordLiveCleanup(verified[i].packed);
             const userId = verified[i].userId;
             removedByUser.set(userId, (removedByUser.get(userId) ?? 0) + value - 1);
           } else unresolved++;

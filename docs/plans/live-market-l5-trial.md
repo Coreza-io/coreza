@@ -1,54 +1,52 @@
-# L5 live history comparison and isolated trial
+# L5 live history
 
-## Run a comparison with live market data
+## Continuous PostgreSQL archive
 
-The backend automatically enables memory shadow comparison for reporting-linked
-streaming activations with an immutable graph reference, regardless of broker or paper/live
-environment. No L5 environment variables, user UUIDs, workflow UUIDs, Storage bucket or
-other setup are required. Other workflows retain their ordinary SQL path. Shadow processing
-adds bounded comparison work alongside SQL history. It uses no broker credentials and
-does not change execution or order routing. Prefer paper trading for validation.
+Run the normal [database upgrade](../SETUP.md) through
+`20261222090000_live_history_packs.sql` after the stream history lifecycle migration.
+Drain old workers and upgrade readers and writers together before starting new activations.
+No L5 environment settings or Storage bucket are needed. At startup, the backend checks
+`live_history_packs_ready`. A missing or failed check leaves new activations on inline
+SQL plus memory shadow until restart. Already tagged pending records keep their format
+and wait for the pack RPC if it is unavailable.
 
-1. Stop the services, update to this branch and restart from the repository root with
-   `node setup/setup.js --start-services`. Any previous L5 environment variables can be
-   removed, as they are ignored.
-2. Activate a reporting-linked streaming workflow normally. Use paper credentials
-   for validation. No changes to node settings are required.
-3. After market events and the next SQL sync (normally every 10 seconds), run
+Reporting-linked streaming activations with a pinned graph use the archive across brokers
+and environments. Other paths and existing inline rows stay unchanged. The existing
+managed Redis queue holds terminal results pending SQL confirmation. Durability before
+publication still depends on the existing Redis persistence and recovery configuration.
+This change does not add a separate pre-ACK journal or alter broker actions.
 
-   ```powershell
-   (Invoke-RestMethod http://localhost:8000/health).liveHistory
-   ```
+The sync worker packs up to 64 results from one activation with a 1 MiB batch target.
+A larger single result can fill a block up to 8 MiB. Larger results retain inline SQL.
+The worker verifies a GZIP level 1 round trip and keeps raw bytes if smaller or equal.
+A single transaction commits the private PostgreSQL block, offsets and small run summaries.
+The stable run receipt allows retries even if the next batch differs. Deleting the last
+member releases the block. Lists and counts still use one run row per event.
 
-   The endpoint reports `mode: shadow` and `target: memory`. Look for rising
-   `admitted`, `verified` and `packs`. After stopping eligible workflows, leave the
-   backend running until `awaitingSql`, `queued` and `inFlight` are zero. A clean
-   comparison needs `verified == admitted > 0` with zero `failed` and `skipped`.
-   Check `eligibleActivations` and `excludedByReason` if `admitted` remains zero
-   despite successful live runs. Remaining exclusions are `graph_reference_missing`
-   and `reporting_unlinked`. These counters describe runner construction since
-   backend startup. Counters aggregate all eligible workflows in this backend process. For a
-   single-workflow comparison, run only that eligible workflow.
+For packed runs, direct SQL access to `workflow_runs.result` returns a receipt.
+Use the authenticated workflow run status endpoint for detail. The backend validates
+ownership, activation, version and block and result checksums. Keep the migration and
+a pack-aware reader after any rollback. An older backend cannot drain tagged runs or
+read packed details. Do not replay orders to rebuild history.
 
-The runner records the Redis entry ID for each admitted run. It takes the user and
-workflow IDs from the existing execution context. The observer binds each sample
-to its tenant, workflow, activation and graph version, and processes only SQL-confirmed
-rows that match a recorded run. Receipts for unrelated workflows and repeat cleanup
-attempts are ignored.
+### Health
 
-A timer groups up to 64 results of the same session with a 1 MiB target. A larger
-result goes alone subject to the 8 MiB frame limit. The observer caps pending
-correlations across all workflows at 10,000 and its waiting queue at 1,024 samples
-or 16 MiB of estimated payload. Overload can lose samples. `rawBytes` counts
-verified frames, `packedBytes` includes the index, and `gzipBlocks` counts
-compressed data blocks. The codec keeps raw blocks when compression does not help.
-These figures measure extra work alongside the existing SQL writes.
+```powershell
+(Invoke-RestMethod http://localhost:8000/health).liveHistory
+```
 
-Comparison packs are verified in memory and discarded. SQL still owns visible
-history, cleanup and recovery. The observer never acknowledges an event or runs
-a strategy. Its IDs, pending samples and counters are process-local. Restarting
-loses them. This comparison does not provide a durable archive, independent SQL
-readback, production recovery or a compressed-only mode.
+Expect `mode: compressed` and `target: postgres` once ready. While running, check
+`admitted` and `verified` after the next sync. Verified counts packed results after
+SQL confirmation and successful Redis cleanup. Oversize inline writes count separately
+in `inlineOversize`. Retries can increase `retried` without creating a new pack.
+Check `failed`, `lastError`, `reads` and `readErrors` for publication and detail issues.
+Counters reset on restart and can include work recovered from a previous process.
+Byte counters cover acknowledged new block payloads only. They exclude SQL metadata,
+indexes, network framing and Redis. They do not measure execution latency.
+
+The sections below record the original trial and its proposed Storage architecture.
+They are historical context. This PostgreSQL implementation has not been qualified
+for live deployment.
 
 ## Original isolated trial at 549bf440
 

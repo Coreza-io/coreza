@@ -429,6 +429,21 @@ export function useExecutionHistory(
           if (scope.runKind === "live" && scope.scopeId) query = query.eq("execution_id", scope.scopeId).is(BAR_PARENT, null);
           const { data, error: queryError } = await query.single();
           if (queryError) throw queryError;
+          if (data.scope_snapshot && typeof data.scope_snapshot === "object" &&
+              "streamHistoryActivationId" in data.scope_snapshot && data.result &&
+              typeof data.result === "object" && "corezaLivePackV1" in data.result) {
+            const response = await apiClient.request(
+              `/workflows/${encodeURIComponent(scope.workflowId!)}/runs/${encodeURIComponent(runId)}/status`,
+              { token: session?.access_token },
+            );
+            const body = await response.json();
+            if (!response.ok || body?.run?.id !== runId || body.run.workflow_id !== scope.workflowId ||
+                body.run.initiated_by !== scope.owner || body.run.execution_id !== data.execution_id ||
+                body.run.workflow_version_id !== data.workflow_version_id || !("result" in body.run)) {
+              throw new Error("Live history detail is unavailable. Refresh and retry.");
+            }
+            data.result = body.run.result;
+          }
           next = { ...(data as Omit<ExecutionRun, keyof ReturnType<typeof barMetadata>>), ...barMetadata(data?.scope_snapshot) };
         }
         if (!isCurrent() || request !== detailRequest.current || selection.current !== runId) return;

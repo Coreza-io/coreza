@@ -629,6 +629,88 @@ test("reinstall repairs only an owned regular retained setup file, preserves byt
   }
 });
 
+
+test("ordinary setup-state permissions allow startup and repeated setup without weakening state validation", t => {
+  const { readSetupState, writeSetupState, runtimeBinding, validateStartup } = require("../setup-state");
+  const { readFileSnapshot, assertPrivateSetupFile } = require("../private-files");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-state-permissions-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, ".coreza-setup-state.json");
+  fs.mkdirSync(path.join(root, "setup"));
+  fs.mkdirSync(path.join(root, "supabase"));
+  fs.mkdirSync(path.join(root, "coreza-backend", "market-stream-service"), { recursive: true });
+  fs.writeFileSync(path.join(root, "setup", "database-contract.sql"), "select 1;\n");
+  fs.writeFileSync(path.join(root, "supabase", "config.toml"), 'project_id = "' + project + '"\n');
+  const url = "https://" + project + ".supabase.co";
+  fs.writeFileSync(path.join(root, ".env"), [
+    "VITE_SUPABASE_URL=" + url, "VITE_SUPABASE_PROJECT_ID=" + project,
+    "VITE_SUPABASE_PUBLISHABLE_KEY=fixture-public",
+  ].join("\n") + "\n");
+  const serviceEnv = [
+    "SUPABASE_URL=" + url, "SUPABASE_PROJECT_ID=" + project,
+    "SUPABASE_PUBLISHABLE_KEY=fixture-public", "SUPABASE_SECRET_KEY=fixture-secret",
+    "COREZA_ENCRYPTION_KEY=fixture-key", "REDIS_URL=redis://localhost:6379",
+  ].join("\n") + "\n";
+  fs.writeFileSync(path.join(root, "coreza-backend", ".env"), serviceEnv);
+  fs.writeFileSync(path.join(root, "coreza-backend", "market-stream-service", ".env"), serviceEnv);
+  const state = { version: 2, phase: "complete", lineage: "existing-project", ...runtimeBinding(root, 2, {}) };
+  assert.deepEqual(readSetupState(root), {});
+  assert.throws(() => validateStartup(root, {}), /publication is incomplete/);
+  const fresh = writeSetupState(root, {}, state);
+  assert.deepEqual(fresh.state, state);
+  assert.doesNotThrow(() => validateStartup(root, {}));
+  if (process.platform === "win32") {
+    const script = `$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath $env:COREZA_TEST_FILE; $acl.SetAccessRuleProtection($false, $false); Set-Acl -LiteralPath $env:COREZA_TEST_FILE -AclObject $acl`;
+    const result = require("node:child_process").spawnSync(
+      path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+      { env: { ...process.env, COREZA_TEST_FILE: file }, timeout: 10000, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  } else {
+    fs.chmodSync(file, 0o644);
+  }
+  // Reproduce the old owner-only policy failure; the generic private-file policy remains strict.
+  assert.throws(() => readFileSnapshot(file, assertPrivateSetupFile), /Restrict/);
+  const original = readSetupState(root);
+  assert.deepEqual(original.state, state);
+  assert.doesNotThrow(() => validateStartup(root, {}));
+  assert.doesNotThrow(() => validateStartup(root, {}));
+  const unchanged = writeSetupState(root, original, state);
+  assert.equal(unchanged.snapshot.stat.ctimeNs, original.snapshot.stat.ctimeNs);
+  assert.throws(() => readFileSnapshot(file, assertPrivateSetupFile), /Restrict/);
+  fs.appendFileSync(file, " ");
+  assert.throws(() => writeSetupState(root, unchanged, { ...state, phase: "publishing" }), /changed during setup/);
+  const pending = writeSetupState(root, readSetupState(root), { ...state, phase: "publishing" });
+  assert.throws(() => validateStartup(root, {}), /publication is incomplete/);
+  const completed = writeSetupState(root, pending, state);
+  assert.doesNotThrow(() => validateStartup(root, {}));
+  assert.throws(() => writeSetupState(root, completed, { ...state, contract: "invalid" }), /invalid local setup state/);
+  const backendFile = path.join(root, "coreza-backend", ".env");
+  const streamFile = path.join(root, "coreza-backend", "market-stream-service", ".env");
+  const changedEnv = serviceEnv.replace("fixture-key", "different-key");
+  fs.writeFileSync(backendFile, changedEnv);
+  fs.writeFileSync(streamFile, changedEnv);
+  assert.throws(() => validateStartup(root, {}), /contract or runtime binding has changed/);
+  fs.writeFileSync(backendFile, serviceEnv);
+  fs.writeFileSync(streamFile, serviceEnv);
+  assert.doesNotThrow(() => validateStartup(root, {}));
+  fs.appendFileSync(path.join(root, "setup", "database-contract.sql"), "select 2;\n");
+  assert.throws(() => validateStartup(root, {}), /contract or runtime binding has changed/);
+
+  const alias = path.join(root, "state-alias");
+  fs.linkSync(file, alias);
+  assert.throws(() => readSetupState(root), /hard links/);
+  assert.throws(() => writeSetupState(root, completed, state), /hard links/);
+  fs.unlinkSync(alias);
+  if (process.platform !== "win32") {
+    fs.renameSync(file, alias);
+    fs.symlinkSync(alias, file);
+    assert.throws(() => readSetupState(root), /regular files/);
+    fs.unlinkSync(alias);
+    assert.throws(() => readSetupState(root), /regular files/);
+  }
+});
+
 test("reinstall invalid local keys defer to credential inventory, preserve valid originals, and never silently rotate", async t => {
   const CorezaSetup = require("../setup");
   const { validMasterKey } = require("../supabase-encryption-verification");

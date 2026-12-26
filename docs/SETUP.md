@@ -508,7 +508,11 @@ an entire node_modules directory automatically.
   the confirmed resource identifier for that operation. Setup checks it against
   the saved intent. If you cannot identify the resource, stop and resolve the
   request with Supabase before making another creation attempt.
-- Keep `.coreza-setup-state.json`. A lock from a dead installer is automatically
+- Keep `.coreza-setup-state.json`. This installation metadata accepts normal OS
+  file permissions, including Windows inheritance. Use a checkout you control;
+  do not allow untrusted users to modify the installation directory. Setup
+  credentials and installer locks retain their existing private-file checks.
+  A lock from a dead installer is automatically
   removed only if its recorded phase is quiescent (no outstanding child work).
   Active, legacy, malformed or uncertain-work locks are not deleted automatically.
   If `.coreza-setup.lock` or `.coreza-setup.lock.recovery` remains, confirm all

@@ -25,6 +25,10 @@ export async function catalog<T>(action: string, input: object, signal?: AbortSi
   const { data, error } = await supabase.rpc(read ? "live_journal_read" : "live_journal_change",
     { p_action: action, p_input: input }).abortSignal(signal ? AbortSignal.any([timeout, signal]) : timeout);
   if (error) throw createError(error.code === "P0004" ? "Live journal quota exceeded" : "Live journal unavailable", 503);
+  // A successful HTTP response alone is insufficient for binding, reclamation or stop.
+  if (!read && action !== "reserve" && action !== "publish" && data !== true) {
+    throw createError("Live journal transition unconfirmed", 503);
+  }
   return data as T;
 }
 

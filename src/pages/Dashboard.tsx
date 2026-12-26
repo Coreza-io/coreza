@@ -43,6 +43,7 @@ const Dashboard = () => {
   const { user, session } = useAuth();
   const owner = useRef(user?.id);
   owner.current = user?.id;
+  const historyRequest = useRef(0);
   const token = session?.access_token;
   const performance = useDashboardPerformance();
   const [loading, setLoading] = useState(true);
@@ -53,9 +54,9 @@ const Dashboard = () => {
     totalWorkflows: 0,
     recentWorkflows: [] as any[],
     successRate: 0,
-    totalRuns: 0,
+    totalRuns: null as number | null,
   });
-  const [executionHistory, setExecutionHistory] = useState<any[]>([]);
+  const [executionHistory, setExecutionHistory] = useState<any[] | null>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [activeWorkflowsData, setActiveWorkflowsData] = useState<any[]>([]);
   const [activeWorkflowsLoading, setActiveWorkflowsLoading] = useState(false);
@@ -66,8 +67,9 @@ const Dashboard = () => {
   // Fetch dashboard data
   useEffect(() => {
     let disposed = false;
+    setHistoryLoading(false);
     setExecutionHistory([]);
-    setDashboardData({ activeWorkflows: 0, totalWorkflows: 0, recentWorkflows: [], successRate: 0, totalRuns: 0 });
+    setDashboardData({ activeWorkflows: 0, totalWorkflows: 0, recentWorkflows: [], successRate: 0, totalRuns: null });
     if (!user) { setLoading(false); return; }
     const fetchDashboardData = async () => {
       setLoading(true);
@@ -108,7 +110,7 @@ const Dashboard = () => {
           totalWorkflows: workflows?.length || 0,
           recentWorkflows: workflows?.slice(0, 3) || [],
           successRate,
-          totalRuns,
+          totalRuns: history?.ok ? totalRuns : null,
         });
 
       } catch (error) {
@@ -125,21 +127,25 @@ const Dashboard = () => {
     };
 
     void fetchDashboardData();
-    return () => { disposed = true; };
+    return () => { disposed = true; historyRequest.current++; };
   }, [user?.id, toast, token]);
 
   // Fetch detailed execution history
   const fetchExecutionHistory = async () => {
     if (!user) return;
     
+    const request = ++historyRequest.current;
+    const isCurrent = () => request === historyRequest.current && owner.current === user.id;
     setExecutionHistory([]);
     setHistoryLoading(true);
     try {
       const response = await apiClient.request("/workflows/dashboard/history?recent=1", { token });
       if (!response.ok) throw new Error("Failed to load execution history");
       const { runs } = await response.json();
-      if (owner.current === user.id) setExecutionHistory(runs);
+      if (isCurrent()) setExecutionHistory(runs);
     } catch (error) {
+      if (!isCurrent()) return;
+      setExecutionHistory(null);
       console.error('Error fetching execution history:', error);
       toast({
         title: "Error",
@@ -147,7 +153,7 @@ const Dashboard = () => {
         variant: "destructive",
       });
     } finally {
-      setHistoryLoading(false);
+      if (isCurrent()) setHistoryLoading(false);
     }
   };
 
@@ -266,8 +272,8 @@ const Dashboard = () => {
     },
     {
       title: "Success Rate",
-      value: loading ? "..." : dashboardData.totalRuns > 0 ? `${dashboardData.successRate}%` : "No data",
-      change: dashboardData.totalRuns > 0 ? `${dashboardData.totalRuns} total runs` : "No executions yet",
+      value: loading ? "..." : dashboardData.totalRuns === null ? "Unavailable" : dashboardData.totalRuns > 0 ? `${dashboardData.successRate}%` : "No data",
+      change: dashboardData.totalRuns === null ? "" : dashboardData.totalRuns > 0 ? `${dashboardData.totalRuns} total runs` : "No executions yet",
       icon: TrendingUp,
       trend: dashboardData.successRate >= 80 ? "up" as const : dashboardData.successRate >= 60 ? "neutral" as const : "down" as const
     },
@@ -499,7 +505,7 @@ const Dashboard = () => {
                   <CardContent><div className="text-2xl font-bold">{stat.value}</div><p className="text-xs text-muted-foreground">{stat.change}</p></CardContent>
                 </Card>
               </Link>
-            ) : stat.title === "Success Rate" && dashboardData.totalRuns > 0 ? (
+            ) : stat.title === "Success Rate" && (dashboardData.totalRuns ?? 0) > 0 ? (
               <Dialog onOpenChange={(open) => {
                 if (open) {
                   fetchExecutionHistory();
@@ -531,6 +537,8 @@ const Dashboard = () => {
                         <Loader2 className="h-6 w-6 animate-spin" />
                         <span className="ml-2">Loading execution history...</span>
                       </div>
+                    ) : executionHistory === null ? (
+                      <p role="alert">Execution history is unavailable. Reopen to retry.</p>
                     ) : (
                       <Table>
                         <TableHeader>

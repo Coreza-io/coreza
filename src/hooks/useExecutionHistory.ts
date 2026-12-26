@@ -305,6 +305,7 @@ export function useExecutionHistory(
   const [hasMore, setHasMore] = useState(false);
   const [continuingSearch, setContinuingSearch] = useState(false);
   const journalSearch = useRef<JournalSearch>();
+  const browsingLiveSnapshot = useRef(false);
   const archiveSnapshot = useRef<string>();
   const journalPageSource = useRef<"local" | "remote">();
   const hasMoreRef = useRef(hasMore);
@@ -556,6 +557,7 @@ export function useExecutionHistory(
     for (const request of journalPageRequests.current) request.abort();
     cursor.current = firstRow.current = null;
     archiveSnapshot.current = undefined;
+    browsingLiveSnapshot.current = false;
     journalPageSource.current = undefined;
     updateJournalSearch();
     detailRequest.current++;
@@ -581,7 +583,7 @@ export function useExecutionHistory(
     if (journalPath && manual) resetJournalSnapshot();
     if (firstFlight.current) return;
     if (journalPath && !manual && journalPageSource.current === "local") return;
-    if (!manual && journalPath && (journalSearch.current || pageFlight.current)) return;
+    if (!manual && journalPath && (browsingLiveSnapshot.current || journalSearch.current || pageFlight.current)) return;
     if (manual) {
       pageFlight.current = null;
       for (const request of journalPageRequests.current) request.abort();
@@ -682,6 +684,7 @@ export function useExecutionHistory(
     const pending = journalSearch.current;
     if (!isCurrent() || !canRead || !workflowId || !scope.owner || !hasMore || pageFlight.current || firstFlight.current
       || (!cursor.current && !pending)) return;
+    if (journalPath && runKind === "live") browsingLiveSnapshot.current = true;
     const flight = {}; pageFlight.current = flight;
     const after = pending ? pending.after : cursor.current ?? undefined;
     setLoadingMore(true); setError(null);
@@ -733,6 +736,7 @@ export function useExecutionHistory(
       previousAscending.current = ascending;
       cursor.current = firstRow.current = null;
       archiveSnapshot.current = undefined;
+      browsingLiveSnapshot.current = false;
       journalPageSource.current = undefined;
       updateJournalSearch();
       setExecutions([]); setHasMore(false); setError(null);
@@ -750,9 +754,13 @@ export function useExecutionHistory(
   const liveCutoff = useRef<string>();
   useEffect(() => {
     const previous = liveCutoff.current;
+    const changed = live?.published !== undefined && previous !== undefined && previous !== live.published;
+    // Keep a paged snapshot until explicit refresh. Let an in-flight first page or detail finish.
+    const refresh = changed && canRead && !browsingLiveSnapshot.current;
+    if (refresh && (firstFlight.current || detailFlight.current || journalSearch.current)) return;
     liveCutoff.current = live?.published;
-    if (live?.published !== undefined && previous !== undefined && previous !== live.published && canRead) void fetchExecutions(true);
-  }, [live?.published, canRead, fetchExecutions]);
+    if (refresh) void fetchExecutions(true);
+  }, [live?.published, canRead, loading, detailLoading, continuingSearch, fetchExecutions]);
 
   const archivedEvents = runScope?.journal?.archivedEvents ?? 0;
   const readSource = runScope?.journal?.readSource;

@@ -25,14 +25,15 @@ CREATE TABLE public.live_journal_segments (
   last_seq bigint NOT NULL, descriptor jsonb NOT NULL, object_key text UNIQUE NOT NULL, claim uuid NOT NULL,
   -- One bounded UUID locator array per pack. No individual event rows or payloads.
   runs uuid[] NOT NULL, bytes integer NOT NULL CHECK(bytes BETWEEN 1 AND 16777216),
-  earliest timestamptz NOT NULL, latest timestamptz NOT NULL, expires_at timestamptz NOT NULL,
+  earliest timestamptz NOT NULL, latest timestamptz NOT NULL, latest_run uuid NOT NULL CHECK (latest_run=ANY(runs)),
+  expires_at timestamptz NOT NULL,
   published_at timestamptz, retries integer NOT NULL DEFAULT 0, remove_after timestamptz, removed_at timestamptz,
   PRIMARY KEY(generation, first_seq),
   CHECK (last_seq >= first_seq AND last_seq-first_seq < 1536 AND cardinality(runs)=last_seq-first_seq+1 AND earliest <= latest)
 );
 CREATE UNIQUE INDEX live_journal_one_claim ON public.live_journal_segments(generation) WHERE published_at IS NULL;
 CREATE INDEX live_journal_by_run ON public.live_journal_segments USING gin(runs);
-CREATE INDEX live_journal_recent ON public.live_journal_segments(generation,latest DESC);
+CREATE INDEX live_journal_recent ON public.live_journal_segments(generation,latest DESC,latest_run DESC);
 CREATE INDEX live_journal_cleanup ON public.live_journal_segments(remove_after) WHERE removed_at IS NULL;
 CREATE TABLE public.live_journal_usage (
   owner_id uuid PRIMARY KEY, reserved bigint NOT NULL DEFAULT 0 CHECK(reserved >= 0),
@@ -80,6 +81,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
 DECLARE g public.live_journal_generations; s public.live_journal_segments;
   d jsonb := p_input->'directory'; lo bigint := (d->>'first')::bigint; hi bigint := (d->>'last')::bigint;
   n integer := (d->>'bytes')::int; token uuid := (p_input->>'claim')::uuid;
+  newest uuid := (p_input->>'latestRun')::uuid;
   ids uuid[]; final bigint := (p_input->>'cutoff')::bigint;
 BEGIN
   SELECT * INTO STRICT g FROM public.live_journal_generations WHERE id=(p_input->>'generation')::uuid
@@ -103,7 +105,8 @@ BEGIN
     WHERE a.id=g.activation AND a.execution_id=g.activation AND a.user_id=g.owner_id AND a.workflow_id=g.workflow
       AND a.workflow_version_id=g.version_id AND a.source_workflow_revision=g.revision AND v.source_workflow_revision=g.revision
       AND a.history_cleared_at IS NULL AND a.protected_live_source IS NULL AND a.mode='live'
-      AND (g.state='settled' OR w.active_execution_id=g.activation))
+      AND a.metrics_context->>'journalGeneration'=g.id::text
+      AND (g.state='settled' OR (w.is_active AND w.active_execution_id=g.activation)))
     THEN RAISE EXCEPTION 'Journal ownership lost'; END IF;
   IF p_action='bind' AND g.state='claimed' AND p_input->>'binding' IS NOT NULL THEN
     UPDATE public.live_journal_generations SET binding=p_input->>'binding',state='open' WHERE id=g.id;
@@ -133,7 +136,7 @@ BEGIN
   ids := ARRAY(SELECT jsonb_array_elements_text(p_input->'runs')::uuid);
   SELECT * INTO s FROM public.live_journal_segments WHERE generation=g.id AND first_seq=lo;
   IF FOUND THEN
-    IF (s.claim,s.descriptor,s.runs) IS DISTINCT FROM (token,d,ids) THEN RAISE EXCEPTION 'Conflicting journal range'; END IF;
+    IF (s.claim,s.descriptor,s.runs,s.latest_run) IS DISTINCT FROM (token,d,ids,newest) THEN RAISE EXCEPTION 'Conflicting journal range'; END IF;
   ELSE
     IF p_action<>'reserve' OR g.confirmed<>g.published OR lo<>g.published+1 OR cardinality(ids)<>(SELECT count(DISTINCT x) FROM unnest(ids) x)
       OR EXISTS (SELECT FROM public.live_journal_segments WHERE runs && ids)
@@ -141,9 +144,9 @@ BEGIN
     INSERT INTO public.live_journal_usage(owner_id) VALUES(g.owner_id) ON CONFLICT DO NOTHING;
     UPDATE public.live_journal_usage SET reserved=reserved+n WHERE owner_id=g.owner_id AND stored+reserved+n<=4294967296;
     IF NOT FOUND THEN RAISE EXCEPTION 'Journal quota exceeded' USING ERRCODE='P0004'; END IF;
-    INSERT INTO public.live_journal_segments(generation,first_seq,last_seq,descriptor,object_key,claim,runs,bytes,earliest,latest,expires_at)
+    INSERT INTO public.live_journal_segments(generation,first_seq,last_seq,descriptor,object_key,claim,runs,bytes,earliest,latest,latest_run,expires_at)
       VALUES(g.id,lo,hi,d,g.id::text||'/'||lo||'-'||hi||'-'||(d->>'hash')||'.pack',token,ids,n,
-        (d->>'startedMin')::timestamptz,(d->>'startedMax')::timestamptz,now()+interval '2 minutes') RETURNING * INTO s;
+        (d->>'startedMin')::timestamptz,(d->>'startedMax')::timestamptz,newest,now()+interval '2 minutes') RETURNING * INTO s;
   END IF;
   IF p_action='reserve' AND s.published_at IS NULL THEN
     UPDATE public.live_journal_segments SET expires_at=now()+interval '2 minutes' WHERE generation=g.id AND first_seq=lo;
@@ -172,8 +175,8 @@ BEGIN
       UPDATE public.live_journal_segments SET remove_after=greatest(now(),expires_at) WHERE generation=g.id;
     ELSIF NEW.metrics_context->>'journalGeneration' IS DISTINCT FROM g.id::text
       OR NEW.stream_history_drained AND g.state<>'settled' OR
-      (NEW.id,NEW.execution_id,NEW.workflow_id,NEW.user_id,NEW.workflow_version_id,NEW.source_workflow_revision,NEW.protected_live_source)
-       IS DISTINCT FROM (OLD.id,OLD.execution_id,OLD.workflow_id,OLD.user_id,OLD.workflow_version_id,OLD.source_workflow_revision,OLD.protected_live_source)
+      (NEW.id,NEW.mode,NEW.execution_id,NEW.workflow_id,NEW.user_id,NEW.workflow_version_id,NEW.source_workflow_revision,NEW.protected_live_source)
+       IS DISTINCT FROM (OLD.id,OLD.mode,OLD.execution_id,OLD.workflow_id,OLD.user_id,OLD.workflow_version_id,OLD.source_workflow_revision,OLD.protected_live_source)
       THEN RAISE EXCEPTION 'Journal binding retained' USING ERRCODE='40001'; END IF;
   END IF;
   IF TG_OP='DELETE' THEN RETURN OLD; END IF;
@@ -214,7 +217,7 @@ BEGIN
       JOIN public.workflow_versions v ON v.id=g.version_id AND v.workflow_id=g.workflow AND v.source_workflow_revision=g.revision
       WHERE g.owner_id=uid AND g.workflow=wid AND g.activation=aid AND a.user_id=uid AND a.workflow_id=wid
       AND a.execution_id=aid AND a.workflow_version_id=g.version_id AND a.source_workflow_revision=g.revision
-      AND a.history_cleared_at IS NULL AND g.state<>'cleared' AND a.metrics_context->>'journalGeneration'=g.id::text;
+      AND a.mode='live' AND a.protected_live_source IS NULL AND a.history_cleared_at IS NULL AND g.state<>'cleared' AND a.metrics_context->>'journalGeneration'=g.id::text;
     RETURN result;
   END IF;
   IF p_action='recent' THEN
@@ -243,28 +246,21 @@ BEGIN
     JOIN public.live_strategies a ON a.id=g.activation AND a.execution_id=g.activation AND a.user_id=g.owner_id
       AND a.workflow_id=g.workflow AND a.workflow_version_id=g.version_id AND a.source_workflow_revision=g.revision
     JOIN public.workflows w ON w.id=g.workflow AND w.user_id=g.owner_id
-    WHERE g.owner_id=uid AND (wid IS NULL OR g.workflow=wid) AND (aid IS NULL OR g.activation=aid)
+    JOIN public.workflow_versions v ON v.id=g.version_id AND v.workflow_id=g.workflow AND v.source_workflow_revision=g.revision
+    WHERE a.mode='live' AND a.protected_live_source IS NULL AND g.owner_id=uid AND (wid IS NULL OR g.workflow=wid) AND (aid IS NULL OR g.activation=aid)
       AND g.state<>'cleared' AND a.history_cleared_at IS NULL AND s.published_at IS NOT NULL
       AND a.metrics_context->>'journalGeneration'=g.id::text
       AND s.last_seq<=least(g.published,(p_input->>'cutoff')::bigint)
       AND (rid IS NULL OR s.runs @> ARRAY[rid])
+      AND (NOT (p_input ? 'keys') OR (p_input->'keys') ? s.object_key)
       AND (p_input->>'from' IS NULL OR s.latest>=(p_input->>'from')::timestamptz)
       AND (p_input->>'to' IS NULL OR s.earliest<(p_input->>'to')::timestamptz)
-    ORDER BY CASE WHEN asc_order THEN s.earliest END, CASE WHEN NOT asc_order THEN s.latest END DESC,g.id,s.first_seq
+    ORDER BY CASE WHEN asc_order THEN s.earliest END, CASE WHEN NOT asc_order THEN s.latest END DESC,
+      CASE WHEN NOT asc_order THEN s.latest_run END DESC,g.id,s.first_seq
     LIMIT least(65,coalesce((p_input->>'limit')::int,5)) OFFSET coalesce((p_input->>'skip')::int,0)
   ) ranges;
   RETURN result;
 END $$;
-
-CREATE FUNCTION public.guard_journal_run() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
-BEGIN
-  IF EXISTS (SELECT FROM public.live_journal_generations WHERE activation=NEW.execution_id) THEN
-    RAISE EXCEPTION 'Journal history cannot also publish SQL runs' USING ERRCODE='40001';
-  END IF;
-  RETURN NEW;
-END $$;
-CREATE TRIGGER guard_journal_run BEFORE INSERT OR UPDATE OF execution_id ON public.workflow_runs
-  FOR EACH ROW WHEN (NEW.execution_id IS NOT NULL) EXECUTE FUNCTION public.guard_journal_run();
 
 CREATE FUNCTION public.live_journal_ready() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
   SELECT public.live_history_packs_ready()

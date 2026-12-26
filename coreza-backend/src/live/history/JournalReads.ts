@@ -116,25 +116,26 @@ export function journalDetail(owner: string, run: string, workflow?: string, act
   });
 }
 
-// Require a strict time bound before dropping a pack. If the bounded read
-// cannot establish the newest 50 (including ties), report an error.
+// SQL orders by each pack's newest (time, UUID). Every omitted pack has
+// at least 50 distinct runs ahead of it, even when all timestamps tie.
 export function recentJournal(owner: string, workflow?: string) {
   return bounded(async () => {
     const signal = AbortSignal.timeout(25_000);
-    const query = { owner, workflow, limit: 51 };
+    const query = { owner, workflow, limit: 50 };
     const packs = await catalog<Pack[]>("packs", query, signal);
     const newest: (LiveSummary & { workflows: { name: string } })[] = [];
     for (const pack of packs) {
       if (newest.length === 50 && newest[49].started_at > pack.directory.startedMax) break;
-      if (pack === packs[50]) throw createError("Live history read budget exceeded", 503);
       const { scope, d, read } = openPack(pack, owner, signal);
       for (const row of await readLiveIndex(scope, d, read)) newest.push({ ...row, workflows: { name: pack.name } });
       newest.sort((a, b) => compare(b, a));
       newest.splice(50);
     }
     if (packs.length) {
-      const current = await catalog<Pack[]>("packs", query, signal);
-      if (JSON.stringify(packs.map(p => p.key)) !== JSON.stringify(current.map(p => p.key))) throw stale();
+      // Recheck this snapshot's membership without invalidating it on a concurrent append.
+      const keys = packs.map(p => p.key);
+      const current = await catalog<Pack[]>("packs", { ...query, keys }, signal);
+      if (current.length !== keys.length || current.some((p, i) => p.key !== keys[i])) throw stale();
     }
     return newest;
   });

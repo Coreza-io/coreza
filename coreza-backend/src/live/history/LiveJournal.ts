@@ -14,7 +14,7 @@ import { openVolume, type Changes, type Volume } from "./JournalVolume";
 type Receipt = {
   binding: string; event: string; run: string; sequence: string; hash: string; bytes: number; at: number;
 };
-type Seal = { directory: LiveDirectory; claim: string; runs: string[] };
+type Seal = { directory: LiveDirectory; latestRun: string; claim: string; runs: string[] };
 type State = {
   scope: LiveScope; spool: string; fence: string; binding: string;
   nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
@@ -206,6 +206,11 @@ class LiveJournal {
         state.pending.push({ ...receipt });
         return { ["frame-" + slot]: frame, ["event-" + event]: json(receipt) };
       });
+      // Wake the idle worker before the sparse-pack age limit.
+      if (!s.pending.length && !this.work) {
+        clearTimeout(this.timer);
+        this.schedule(250);
+      }
       activity.inc({ operation: "append" });
       return receipt;
     } finally { done(); this.busy = false; }
@@ -216,7 +221,12 @@ class LiveJournal {
       throw new Error("Unsettled live journal");
     }
     this.paused = true;
-    await this.mutate(s => { s.closing = true; return {}; });
+    // A claim may have reached disk just before the initial bind request failed.
+    // Resolve that transition before irreversibly closing local admission.
+    if (!this.current.closing) {
+      await catalog("bind", prefix(this.current));
+      await this.mutate(s => { s.closing = true; return {}; });
+    }
     while (!this.current.settled && !this.stopping) {
       await this.flush();
       if (this.retries) throw new Error("Journal close pending recovery");
@@ -237,7 +247,7 @@ class LiveJournal {
       }
       const built = await buildLivePack(s.scope, next(s.confirmed), frames, 1);
       bytes = built.bytes;
-      seal = { directory: built.metadata, claim: randomUUID(), runs: s.pending.slice(0, frames.length).map(row => row.run) };
+      seal = { directory: built.metadata, latestRun: built.latestRun, claim: randomUUID(), runs: s.pending.slice(0, frames.length).map(row => row.run) };
       await this.mutate(state => { state.seal = seal; return { staged: bytes }; });
     } else {
       const saved = await this.volume.get("staged");
@@ -251,7 +261,7 @@ class LiveJournal {
     const key = objectKey(s.scope.generation, d);
     type Reply = { key: string; published: boolean };
     const claim = await catalog<Reply>("reserve", args);
-    if (claim.key !== key) throw new Error("Invalid journal key");
+    if (claim.key !== key || typeof claim.published !== "boolean") throw new Error("Invalid journal key");
     if (!claim.published) {
       const stored = Buffer.alloc(bytes.length);
       await uploadVerifiedPack("live-history/" + key, bytes, d.hash, AbortSignal.timeout(45_000), undefined, stored);
@@ -264,7 +274,7 @@ class LiveJournal {
         return !r || r.event !== v.event || r.run !== v.run || r.hash !== v.hash || r.bytes !== v.bytes || runs[i] !== v.run;
       })) throw new Error("Journal coverage mismatch");
       const reply = await catalog<Reply>("publish", args);
-      if (reply.key !== key || !reply.published) throw new Error("Unconfirmed journal publication");
+      if (reply.key !== key || reply.published !== true) throw new Error("Unconfirmed journal publication");
     }
     this.published = d.last;
     await this.mutate(state => {
@@ -282,6 +292,7 @@ class LiveJournal {
     if (!s.closing && !s.seal && s.pending.length < 512 && pendingBytes(s) < 4 * MiB && age(s) < 5000) return;
     const remote = await resolveJournal(membership(s.scope));
     if (!remote || remote.generation !== s.scope.generation || remote.epoch !== 0 ||
+        (remote.cutoff !== null && (!s.closing || remote.cutoff !== s.captured)) ||
         remote.binding !== s.binding || BigInt(remote.published) < BigInt(s.confirmed) ||
         (remote.published !== s.confirmed && remote.published !== s.seal?.directory.last)) {
       this.paused = true;
@@ -291,8 +302,9 @@ class LiveJournal {
     const input = { ...prefix(s), cutoff: s.captured };
     if (s.closing && remote.state === "open") await catalog("close", input);
     if (s.reclaimed !== s.confirmed) {
-      const d = s.seal?.directory;
-      if (!d || d.first !== next(s.reclaimed) || d.last !== s.confirmed || !s.proof || s.proof.last !== d.last || s.proof.key !== objectKey(s.scope.generation, d)) {
+      const d = s.seal && readDirectory(s.scope, JSON.stringify(s.seal.directory));
+      if (!d || d.first !== next(s.reclaimed) || d.last !== s.confirmed || s.pending[d.count - 1]?.sequence !== d.last ||
+          !s.proof || s.proof.last !== d.last || s.proof.key !== objectKey(s.scope.generation, d)) {
         throw new Error("Invalid reclamation proof");
       }
       await catalog("confirm", { ...input, cutoff: s.confirmed, key: s.proof.key });

@@ -11,7 +11,7 @@
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
 import { createSuccessOutput, createErrorOutput } from "../../utils/nodeResultHelpers";
 
-import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "../workflow/httpCredentialPolicy";
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "../../workflow/httpCredentialPolicy";
 
 export class UtilityExecutor implements INodeExecutor {
   readonly category = "Utility";

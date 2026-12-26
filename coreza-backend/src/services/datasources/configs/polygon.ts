@@ -43,7 +43,7 @@ export const polygonDataSourceConfig: DataSourceConfig = {
       if (error.response?.status === 401 || error.response?.status === 403) {
         return { valid: false, error: "Invalid Polygon API key" };
       }
-      return { valid: false, error: error.message || "Validation failed" };
+      return { valid: false, error: "Credential validation request failed" };
     }
   },
 

@@ -1,3 +1,4 @@
+import { hasInlineHttpAuth } from "../../coreza-backend/src/workflow/httpCredentialPolicy";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -43,6 +44,7 @@ export const useWorkflowVersioning = () => {
 
         const nodes = current.nodes as any[];
         const edges = current.edges as any[];
+        if (nodes?.some(hasInlineHttpAuth)) return false;
 
         // Don't create version if current state is empty
         if (!nodes || nodes.length === 0) {

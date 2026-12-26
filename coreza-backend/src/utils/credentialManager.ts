@@ -165,6 +165,7 @@ class CredentialManager {
     credentialName?: string,
     options?: {
       useCache?: boolean;
+      lookupById?: boolean;
     },
   ): Promise<{ credentials?: any; created_at?: string; error?: string }> {
     try {
@@ -175,11 +176,11 @@ class CredentialManager {
         .eq("service_type", serviceType)
         .order("updated_at", { ascending: false });
 
-      if (credentialName) query = query.eq("name", credentialName);
+      if (credentialName) query = query.eq(options?.lookupById ? "id" : "name", credentialName);
 
       const { data, error } = await query;
       if (error)
-        return { error: `Failed to fetch credentials: ${error.message}` };
+        return { error: "Failed to fetch credentials" };
       if (!data || data.length === 0) return { error: "Credentials not found" };
       if (!credentialName && data.length > 1) {
         return { error: "Multiple credentials found; specify credentialName" };
@@ -197,18 +198,18 @@ class CredentialManager {
         const authTag = this.bufferToBase64(credential.auth_tag);
         credentials = await this.decryptData(userId, encPayload, iv, authTag);
       } catch (e: any) {
-        console.error("Failed to decrypt frontend data:", e);
-        return { error: `Frontend decryption failed: ${e.message}` };
+        console.error("Failed to decrypt frontend data:");
+        return { error: "Frontend decryption failed" };
       }
 
       if (!credentials) return { error: "No valid credential data found" };
-      if (options?.useCache ?? true) {
+      if (!options?.lookupById && (options?.useCache ?? true)) {
         const cache = CredentialCache.getInstance();
         await cache.set(userId, serviceType, credentialName, credentials);
       }
       return { credentials, created_at: credential.created_at };
     } catch (error: any) {
-      return { error: error?.message ?? "Unknown error" };
+      return { error: "Credential lookup failed" };
     }
   }
 
@@ -243,7 +244,7 @@ class CredentialManager {
 
           // Envelope or v2 (decide by version)
           console.log(
-            `🔓 Decrypting v2 (frontend) ${record.service_type}:${record.name}`,
+            "🔓 Decrypting v2 (frontend)",
           );
           const encPayload = this.bufferToBase64(record.enc_payload);
           const iv = this.bufferToBase64(record.iv);
@@ -261,14 +262,14 @@ class CredentialManager {
             credentials,
           });
         } catch (e) {
-          console.error(`Failed to decrypt credential ${record.id}:`, e);
+          console.error("Failed to decrypt credential");
           // continue to next
         }
       }
 
       return out;
     } catch (e) {
-      console.error("Error in getCredentialRecords:", e);
+      console.error("Error in getCredentialRecords:");
       throw e;
     }
   }
@@ -301,7 +302,7 @@ class CredentialManager {
           ? await cache.get(userId, serviceType, credentialName, options.onLookup)
           : await cache.get(userId, serviceType, credentialName);
         if (cached !== null) {
-          console.log(`📦 Cache HIT: ${serviceType}:${credentialName}`);
+          console.log("📦 Cache HIT");
           return {
             bot_token: null,
             credentials: { client_json: cached, token_json: {} },
@@ -310,10 +311,10 @@ class CredentialManager {
       } else {
         reportCredentialLookup(options?.onLookup, { source: "l1_memory", outcome: "bypass", stage: "cache_lookup", durationMs: 0 });
         reportCredentialLookup(options?.onLookup, { source: "l2_redis", outcome: "bypass", stage: "cache_lookup", durationMs: 0 });
-        console.log(`📦 Cache BYPASS: ${serviceType}:${credentialName}`);
+        console.log("📦 Cache BYPASS");
       }
 
-      console.log(`📦 Cache MISS: ${serviceType}:${credentialName}`);
+      console.log("📦 Cache MISS");
       const databaseStarted = options?.onLookup ? performance.now() : 0;
       const result = await this.getDecryptedCredentials(
         userId,
@@ -348,9 +349,7 @@ class CredentialManager {
       };
     } catch (e: any) {
       throw new Error(
-        `Failed to get ${serviceType} credentials: ${
-          e?.message ?? "Unknown error"
-        }`,
+        "Failed to get credentials",
       );
     }
   }
@@ -379,7 +378,7 @@ class CredentialManager {
 
     try {
       console.log(
-        `🔐 Encrypting credentials for ${sanitizedServiceType}:${sanitizedCredentialName}`,
+        "🔐 Encrypting credentials",
       );
 
       const encrypted = await ClientEncryption.encrypt(userId, credentials);
@@ -407,7 +406,7 @@ class CredentialManager {
         });
 
       if (error) {
-        throw new Error(`Failed to store credentials: ${error.message}`);
+        throw new Error("Failed to store credentials");
       }
 
       // Invalidate cache after successful store
@@ -417,10 +416,10 @@ class CredentialManager {
         sanitizedCredentialName,
       );
       console.log(
-        `✅ Successfully stored encrypted credentials for ${sanitizedServiceType}:${sanitizedCredentialName}`,
+        "✅ Successfully stored encrypted credentials",
       );
     } catch (e) {
-      console.error("Error storing credentials:", e);
+      console.error("Error storing credentials:");
       throw e;
     }
   }
@@ -476,9 +475,9 @@ class CredentialManager {
 
       // Invalidate all cache for user after delete
       await CredentialCache.getInstance().invalidate(userId);
-      console.log(`🗑️ Deleted credential ${credentialId}`);
+      console.log("Deleted credential");
     } catch (e) {
-      console.error("Error in deleteCredential:", e);
+      console.error("Error in deleteCredential:");
       throw e;
     }
   }
@@ -502,7 +501,7 @@ class CredentialManager {
       if (error) throw new Error("Failed to list credentials");
       return data || [];
     } catch (e) {
-      console.error("Error in listCredentials:", e);
+      console.error("Error in listCredentials:");
       throw e;
     }
   }

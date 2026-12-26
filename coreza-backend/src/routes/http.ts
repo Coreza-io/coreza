@@ -1,4 +1,4 @@
-import { resultFailure, resultSuccess } from "../contracts/nodeResult";
+import { resultFailure } from "../contracts/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -10,29 +10,52 @@ import { resultFailure, resultSuccess } from "../contracts/nodeResult";
  */
 
 import express from 'express';
-import { HttpService } from '../nodes/logic/http';
+import { executeHttpRequest } from '../nodes/executors/HttpRequestExecutor';
 import { requireAuth } from '../middleware/jwtAuth';
+import CredentialManager from '../utils/credentialManager';
+import { HTTP_CREDENTIAL_SERVICE } from '../workflow/httpCredentialPolicy';
 
 const router = express.Router();
 
 // Apply JWT authentication to all routes
 router.use(requireAuth);
 
+router.post('/auth', async (req, res) => {
+  const userId = req.user?.id;
+  if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+  const { credential_name, origin, username, secret } = req.body ?? {};
+  if (typeof credential_name !== 'string' || !credential_name.trim() || credential_name.length > 100 ||
+      typeof origin !== 'string' || typeof secret !== 'string' || !secret ||
+      (username !== undefined && typeof username !== 'string')) {
+    return res.status(400).json({ error: 'Credential label, provider origin and secret are required' });
+  }
+
+  let provider: URL;
+  try {
+    provider = new URL(origin);
+    if (provider.protocol !== 'https:' || provider.username || provider.password ||
+        provider.pathname !== '/' || provider.search || provider.hash) throw new Error();
+  } catch {
+    return res.status(400).json({ error: 'Enter an HTTPS origin without a path, query or credentials' });
+  }
+
+  try {
+    const credentialId = await CredentialManager.storeCredentials(userId, HTTP_CREDENTIAL_SERVICE,
+      credential_name.trim(), { origin: provider.origin, username, secret });
+    return res.json({ success: true, credential_id: credentialId });
+  } catch {
+    return res.status(500).json({ error: 'Failed to store the HTTP credential' });
+  }
+});
+
 // HTTP Request handler
 router.post('/request', async (req, res) => {
   try {
-    const result = await HttpService.execute(req.body);
+    const result = await executeHttpRequest(req.body, req.user?.id);
 
-    if (result.success) {
-      res.json(resultSuccess(result.data, { meta: { http: { status: result.status, statusText: result.statusText, headers: result.headers } } }));
-    } else {
-      res.status(result.status || 500).json(resultFailure(result.error || "HTTP request failed", {
-        data: result.data, details: { status: result.status },
-        meta: { http: { status: result.status, statusText: result.statusText, headers: result.headers } },
-      }));
-    }
-  } catch (error) {
-    res.status(500).json(resultFailure(error instanceof Error ? error.message : "Failed to make HTTP request"));
+    res.status(result.status === "success" ? 200 : result.details?.status || 500).json(result);
+  } catch {
+    res.status(500).json(resultFailure("Failed to make HTTP request"));
   }
 });
 

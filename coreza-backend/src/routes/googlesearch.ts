@@ -1,4 +1,4 @@
-import { resultSuccess, resultFailure, safeErrorDetails } from "../contracts/nodeResult";
+import { resultSuccess, resultFailure } from "../contracts/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -93,14 +93,10 @@ router.post("/auth", async (req, res, next) => {
           .status(401)
           .json({ error: "Invalid Google Search API credentials" });
       }
-    } catch (error: any) {
-      console.error(
-        "Google Search API validation error:",
-        error.response?.data || error.message
-      );
+    } catch {
+      console.error("Google Search API validation error:");
       return res.status(401).json({
         error: "Invalid Google Search API credentials or API quota exceeded",
-        details: error.response?.data?.error?.message,
       });
     }
 
@@ -195,11 +191,8 @@ router.post("/execute", async (req, res, next) => {
     if (error instanceof z.ZodError) {
       return res.status(400).json(resultFailure(error.errors[0].message, { data: null }));
     }
-    console.error(
-      "Google Search execution error:",
-      error.response?.data || error.message
-    );
-    res.status(500).json(resultFailure("Search execution failed", { data: null, details: safeErrorDetails({ ...safeErrorDetails((error.response?.data?.error?.message || error.message)) }) }));
+    console.error("Google Search execution error:");
+    res.status(500).json(resultFailure("Search execution failed", { data: null }));
   }
 });
 

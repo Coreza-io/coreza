@@ -380,7 +380,7 @@ export class AIAgentExecutor implements INodeExecutor {
       createToolExecutionTrace({ runId: executionId, agentInvocationId: activity.invocationId, workflowNodeId: node.id })
         ('agent_error', () => ({ status: 'failed', failure: safeToolError(error) }));
       const errOutput = createErrorOutput(
-        error.message || "AI Agent execution failed",
+        "AI Agent execution failed",
       );
       return errOutput;
     } finally {
@@ -970,7 +970,7 @@ export class AIAgentExecutor implements INodeExecutor {
 
       // Utilities / tools
       GoogleWebSearch: "Tool",
-      HttpRequest: "Utility",
+      HttpRequest: node.values?.credential_id ? "HttpRequest" : "Utility",
       DocumentExtract: "Document",
       Math: "ControlFlow",
       Transform: "ControlFlow",

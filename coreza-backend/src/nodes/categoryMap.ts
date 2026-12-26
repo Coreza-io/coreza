@@ -28,5 +28,6 @@ export const CATEGORY_MAP: Record<string, string> = {
 };
 
 export function resolveCategory(node: WorkflowNode): string {
+  if (node.name?.toLowerCase() === "httprequest" && node.values?.credential_id) return "HttpRequest";
   return CATEGORY_MAP[node.name ?? ""] ?? node.category;
 }

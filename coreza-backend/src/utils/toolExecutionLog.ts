@@ -1,12 +1,14 @@
 import axios, { AxiosStatic } from 'axios';
 import { createLogger } from './logger';
+import { safeTransportError as safeToolError } from './credentialDiagnostics';
+export { safeToolError };
 
 const logger = createLogger('ToolExecution');
 type Fields = Record<string, unknown>;
 type Level = 'info' | 'debug';
 export type ToolExecutionTrace = (phase: string, fields: Fields | (() => Fields), level?: Level) => void;
 
-const secretKey = /authorization|apikey|secret|password|token|cookie|credential|signature|privatekey|clientjson|clientid|account|customer|email|phone|address|firstname|lastname|fullname|username|userid|orderid|clientorder|idempotency|prompt|messages|headers|notes|comment|payload/;
+const secretKey = /authorization|apikey|secret|password|token|cookie|credential|signature|privatekey|clientjson|clientid|account|customer|email|phone|address|firstname|lastname|fullname|username|userid|orderid|clientorder|idempotency|prompt|messages|headers|notes|comment|payload|rawbody|jsonbody|formdata|basicusername|destination|url|requestpath/;
 const keyName = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /** No toJSON calls, getters, raw Error objects or unbounded payload traversal. */
@@ -76,22 +78,6 @@ export function redactToolFields(value: unknown): unknown {
     return output;
   };
   try { return visit(value, 0); } catch { return '[Log fields unavailable]'; }
-}
-
-/** Transport errors often embed headers, signed URLs, request bodies and responses. */
-export function safeToolError(error: any): Fields {
-  try {
-    const own = (value: any, key: string) => value && typeof value === 'object'
-      ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
-    const name = own(error, 'name') ?? own(Object.getPrototypeOf(error), 'name');
-    const code = own(error, 'code');
-    const status = own(own(error, 'response'), 'status');
-    return {
-      type: typeof name === 'string' && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(name) ? name : 'Error',
-      code: typeof code === 'string' && /^[A-Z][A-Z_0-9]{0,63}$/.test(code) ? code : undefined,
-      httpStatus: typeof status === 'number' ? status : undefined,
-    };
-  } catch { return { type: 'Error' }; }
 }
 
 export function createToolExecutionTrace(identity: Fields): ToolExecutionTrace {
@@ -173,34 +159,8 @@ export function toolInputFields(input: any, operation?: unknown, body = false): 
   return { ...output, omittedFieldCount };
 }
 
-function requestFields(config: any, operation: unknown): Fields {
-  let host: string | undefined, path: string | undefined;
-  const embeddedQuery: Fields = Object.create(null);
-  const queryFields = (params: URLSearchParams): Fields => {
-    const fields: Fields = Object.create(null);
-    params.forEach((value, key) => {
-      const previous = fields[key];
-      fields[key] = previous === undefined ? value : Array.isArray(previous) ? [...previous, value] : [previous, value];
-    });
-    return fields;
-  };
-  try {
-    const url = new URL(String(config.url), config.baseURL);
-    host = url.hostname;
-    path = url.pathname.replace(/\/(accounts?|orders?|users?|customers?)\/[^/]+/gi, '/$1/[REDACTED]')
-      .split('/').map(part => /\d/.test(part) && !/^v\d+$/.test(part) ? '[identifier]' : part).join('/');
-    url.searchParams.forEach((value, key) => {
-      const previous = embeddedQuery[key];
-      embeddedQuery[key] = previous === undefined ? value : Array.isArray(previous) ? [...previous, value] : [previous, value];
-    });
-  } catch { /* Malformed or opaque URLs are omitted, never printed raw. */ }
-  const query = config.params instanceof URLSearchParams ? queryFields(config.params)
-    : typeof config.params === 'string' ? queryFields(new URLSearchParams(config.params))
-    : config.params && typeof config.params === 'object' ? config.params : undefined;
-  return { host, path, method: String(config.method || 'get').toUpperCase(), timeoutMs: config.timeout,
-    customParamsSerializer: !!config.paramsSerializer,
-    urlQuery: toolInputFields(embeddedQuery, operation), query: toolInputFields(query, operation),
-    body: config.data == null ? undefined : toolInputFields(config.data, operation, true) };
+function requestFields(config: any): Fields {
+  return { method: typeof config.method === "string" && /^(get|put|post|patch|delete|head|options)$/i.test(config.method) ? config.method : undefined, timeoutMs: config.timeout };
 }
 
 /** Wrap only the client passed to this invocation; never mutate Axios or its interceptors. */
@@ -217,11 +177,11 @@ export function traceToolHttp(client: AxiosStatic, trace: ToolExecutionTrace, in
         ? typeof args[0] === 'string' ? { ...args[1], url: args[0] } : args[0] ?? {}
         : ['post', 'put', 'patch', 'postForm', 'putForm', 'patchForm'].includes(method)
           ? { ...args[2], url: args[0], data: args[1], method: method.replace('Form', '') }
-          : { ...args[1], url: args[0], method }), input.operation) }), 'debug');
+          : { ...args[1], url: args[0], method })) }), 'debug');
     const response = (result: any, error?: any) => {
       emit('http_effective_request', () => ({ requestIndex: index, operation: input.operation,
         observationStage: 'response_config',
-        request: (result?.config ?? error?.config) ? requestFields(result?.config ?? error.config, input.operation) : undefined,
+        request: (result?.config ?? error?.config) ? requestFields(result?.config ?? error.config) : undefined,
         // Adapter serialization, redirects and custom transports may not expose wire details.
         wireRequestObserved: false }), 'debug');
       emit('http_response', () => ({ requestIndex: index,

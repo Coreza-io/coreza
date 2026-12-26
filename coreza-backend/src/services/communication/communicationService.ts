@@ -78,7 +78,7 @@ export class CommunicationService implements ICommunicationService {
       if (!op) {
         return {
           success: false,
-          error: `Unsupported operation: ${operation} for ${this.serviceKey}`,
+          error: "Unsupported communication operation",
         };
       }
 
@@ -116,13 +116,7 @@ export class CommunicationService implements ICommunicationService {
         axiosConfig.data = body;
       }
 
-      console.log(
-        `📨 [CommunicationService] ${this.serviceKey}.${operation}:`,
-        {
-          url,
-          method: op.method,
-        },
-      );
+      console.debug(`[Communication] ${this.serviceKey}.${operation}`, { method: op.method });
 
       const response = await axios.request(axiosConfig);
       const data = op.transformResult
@@ -131,10 +125,7 @@ export class CommunicationService implements ICommunicationService {
 
       return { success: true, data };
     } catch (error: any) {
-      console.error(
-        `[CommunicationService] ${this.serviceKey} error:`,
-        error.message || error,
-      );
+      console.error("[Communication] Provider request failed");
 
       // Handle authentication errors
       if (error.response?.status === 401) {
@@ -146,10 +137,7 @@ export class CommunicationService implements ICommunicationService {
 
       return {
         success: false,
-        error:
-          error.response?.data?.error?.message ||
-          error.message ||
-          "Unknown error",
+        error: "Communication operation failed",
       };
     }
   }
@@ -160,10 +148,10 @@ export class CommunicationService implements ICommunicationService {
     if (this.config.validateCredentials) {
       try {
         return await this.config.validateCredentials(credentials);
-      } catch (error: any) {
+      } catch {
         return {
           valid: false,
-          error: error.message || "Credential validation failed",
+          error: "Credential validation failed",
         };
       }
     }

@@ -67,16 +67,20 @@ export const apiClient = {
   ): Promise<Response> {
     const { token, headers = {}, ...rest } = options;
     
-    const requestHeaders: HeadersInit = {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(headers as Record<string, string>),
-    };
-    
-    const url = path.startsWith("http") ? path : `${BACKEND_URL}${path}`;
-    
+    const requestHeaders = new Headers(headers);
+    if (!requestHeaders.has("Content-Type")) requestHeaders.set("Content-Type", "application/json");
+    if (token && !requestHeaders.has("Authorization")) requestHeaders.set("Authorization", `Bearer ${token}`);
+
+    const backendOrigin = new URL(BACKEND_URL, window.location.origin).origin;
+    const url = new URL(path.startsWith("http") ? path : `${BACKEND_URL}${path}`, window.location.origin);
+    const authenticated = Boolean(token) || requestHeaders.has("Authorization");
+    if (authenticated && url.origin !== backendOrigin) {
+      throw new Error("Authenticated requests must target the configured backend");
+    }
+
     const response = await fetch(url, {
       ...rest,
+      ...(authenticated ? { redirect: "error" as const } : {}),
       headers: requestHeaders,
     });
     

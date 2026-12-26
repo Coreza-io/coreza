@@ -35,9 +35,8 @@ async function requestFuturesListenKey(
   });
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
     throw new Error(
-      `Binance futures listenKey ${method} failed (${response.status}): ${body}`,
+      `Binance futures listenKey ${method} failed (${response.status})`,
     );
   }
 
@@ -192,10 +191,9 @@ export async function preConnectBinance(
           console.info(
             "[binance] Refreshed futures listenKey via REST keepalive",
           );
-        } catch (error) {
+        } catch {
           console.error(
             "[binance] Failed to refresh futures listenKey via REST keepalive",
-            error,
           );
         }
       },
@@ -206,10 +204,9 @@ export async function preConnectBinance(
       try {
         await requestFuturesListenKey(creds, "DELETE");
         console.info("[binance] Closed futures listenKey during teardown");
-      } catch (error) {
+      } catch {
         console.error(
           "[binance] Failed to close futures listenKey during teardown",
-          error,
         );
       } finally {
         creds.listenKey = undefined;
@@ -398,7 +395,6 @@ export function handleBinanceControlMessage(
       logger.info(
         {
           source: "binance_trading",
-          subscriptionId: msg.result.subscriptionId,
         },
         "Binance user data stream subscribed",
       );
@@ -407,7 +403,7 @@ export function handleBinanceControlMessage(
 
     if (typeof msg?.status === "number" && msg.status !== 200) {
       logger.warn(
-        { source: "binance_trading", status: msg.status, msg },
+        { source: "binance_trading", status: msg.status },
         "Binance WebSocket API control error",
       );
       return;

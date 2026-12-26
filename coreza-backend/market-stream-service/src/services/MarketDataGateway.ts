@@ -16,7 +16,6 @@ import { CorezaMarketEvent, MarketSource } from "../types/marketEvent";
 import { redisPublishBreaker } from "../utils/redisCircuitBreaker";
 import { RedisBuffer } from "./RedisBuffer";
 import {
-  getBrokerStreamConfig,
   resolveTradingPublishStreamName,
 } from "../config/brokerStreamConfig";
 import { createLogger } from "../utils/logger";
@@ -234,7 +233,6 @@ export class MarketDataGateway {
             this.logger.info(
               {
                 source: this.source,
-                authMessage: this.redactAuthMessage(authMsg),
               },
               "Sending gateway authentication message",
             );
@@ -264,7 +262,7 @@ export class MarketDataGateway {
         this.handleMessage(buffer, complete, isBinary);
       });
 
-      socket.on("close", (code: number, reason: Buffer) => {
+      socket.on("close", (code: number) => {
         if (!isCurrentSocket()) {
           if (LOG) this.logger.debug(
             { source: this.source, code },
@@ -274,7 +272,6 @@ export class MarketDataGateway {
         }
 
         const now = Date.now();
-        const reasonStr = reason.toString() || "No reason provided";
         const uptimeMs = this.connectionOpenedAt
           ? now - this.connectionOpenedAt
           : null;
@@ -285,7 +282,6 @@ export class MarketDataGateway {
           {
             source: this.source,
             code,
-            reason: reasonStr,
             uptimeMs,
             msSinceSubscribe,
             lastPongAt: this.lastPongAt,
@@ -296,7 +292,7 @@ export class MarketDataGateway {
         activeGatewayConnectionsGauge.set({ source: this.source }, 0);
         alertGatewayDisconnected(
           this.source,
-          `Connection closed: ${code} - ${reasonStr}`,
+          `Connection closed: ${code}`,
         );
         this.isAuthenticated = false;
         this.awaitingPostAuth = false;
@@ -379,10 +375,10 @@ export class MarketDataGateway {
       const clockVerified = LIVE_TIMING_ENABLED && liveClocksHealthy();
       const messages = this.config.parseMessage(buffer, this.source, isBinary);
 
-      // Debug log ALL incoming messages
+      // Provider messages can include authentication material.
       if (LOG) this.logger.debug(
-        { source: this.source, rawMessages: messages },
-        "Raw messages received",
+        { source: this.source, messageCount: messages.length },
+        "Provider messages received",
       );
 
       for (const msg of messages) {
@@ -501,7 +497,6 @@ export class MarketDataGateway {
             await this.publishToRedis(channel, JSON.stringify(publishEvent));
             if (LOG) {
               console.log(`🔴 [DEBUG-1] PUBLISHED to Redis channel: ${channel}`);
-              console.log(`🔴 [DEBUG-1] Event data:`, JSON.stringify(event));
             }
 
             marketMessagesCounter.inc({
@@ -533,7 +528,6 @@ export class MarketDataGateway {
         await this.publishToRedis(channel, JSON.stringify(event));
         if (LOG) {
           console.log(`🔴 [DEBUG-1] PUBLISHED to Redis channel: ${channel}`);
-          console.log(`🔴 [DEBUG-1] Event data:`, JSON.stringify(event));
         }
 
         // Metrics
@@ -818,20 +812,6 @@ export class MarketDataGateway {
     return allowed;
   }
 
-  private redactAuthMessage(msg: unknown): unknown {
-    if (!msg || typeof msg !== "object") return msg;
-
-    const streamConfig = getBrokerStreamConfig(this.source);
-    if (streamConfig.redactAuthMessage) {
-      return streamConfig.redactAuthMessage(msg);
-    }
-
-    const clone = JSON.parse(JSON.stringify(msg));
-    if (clone.action === "auth" && clone.key) clone.key = "[REDACTED]";
-    if (clone.action === "auth" && clone.secret) clone.secret = "[REDACTED]";
-    return clone;
-  }
-
   private isBinaryProtocol(source = this.source): boolean {
     return typeof this.config.isBinary === "function"
       ? this.config.isBinary(source)
@@ -866,7 +846,7 @@ export class MarketDataGateway {
 
     if (this.lastFatalControlMessage) {
       this.logger.error(
-        { source: this.source, controlMessage: this.lastFatalControlMessage },
+        { source: this.source },
         "Suppressing reconnect after fatal gateway control message",
       );
       this.lastFatalControlMessage = null;

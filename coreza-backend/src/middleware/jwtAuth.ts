@@ -113,7 +113,7 @@ function jwtVerifyMiddleware(options: JwtVerifyOptions = {}) {
       const status = isExpired ? 401 : 401;
 
       if (process.env.NODE_ENV !== "production") {
-        console.error("[jwtAuth] JWT verification failed:", error);
+        console.error("[jwtAuth] JWT verification failed");
       }
 
       return res.status(status).json({ error: "Unauthorized" });

@@ -30,11 +30,10 @@ router.post('/:screener/:operation', async (req, res) => {
     const { screener, operation } = req.params;
     const { credential_id, ...params } = req.body;
 
-    console.log(`📊 [SCREENER-ROUTE] ${screener}/${operation} request`);
 
     const screenerService = getScreenerService(screener);
     if (!screenerService) {
-      return res.status(400).json(resultFailure(`Unsupported screener: ${screener}`, { data: null }));
+      return res.status(400).json(resultFailure("Unsupported screener", { data: null }));
     }
 
     const result = await screenerService.execute({
@@ -44,11 +43,10 @@ router.post('/:screener/:operation', async (req, res) => {
       ...params
     });
 
-    console.log(`📊 [SCREENER-ROUTE] ${screener}/${operation} completed`);
     res.json(serviceNodeResult(result));
-  } catch (error: any) {
-    console.error('[SCREENER-ROUTE] Error:', error);
-    res.status(500).json(resultFailure(error.message || 'Unknown error', { data: null }));
+  } catch {
+    console.error('[SCREENER-ROUTE] Error');
+    res.status(500).json(resultFailure('Screener operation failed', { data: null }));
   }
 });
 
@@ -69,9 +67,9 @@ router.get('/:screener/credentials', async (req, res) => {
     );
 
     res.json(credentials);
-  } catch (error: any) {
-    console.error('[SCREENER-ROUTE] Credentials error:', error);
-    res.status(500).json({ error: error.message });
+  } catch {
+    console.error('[SCREENER-ROUTE] Credentials error');
+    res.status(500).json({ error: "Credential operation failed" });
   }
 });
 

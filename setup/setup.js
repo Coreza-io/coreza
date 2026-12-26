@@ -270,16 +270,15 @@ class CorezaSetup {
         cwd,
         env,
         shell: true,
-        stdio: ["inherit", "inherit", "pipe"],
+        stdio: ["inherit", "ignore", "pipe"],
       });
 
       let stderrTail = "";
       npm.stderr.setEncoding("utf8");
       npm.stderr.on("data", (chunk) => {
-        process.stderr.write(chunk);
         stderrTail = (stderrTail + chunk).slice(-16384);
       });
-      npm.once("error", reject);
+      npm.once("error", () => reject(new Error("Could not start npm")));
       npm.once("close", (code, signal) => {
         const cacheFileMissing =
           /npm (?:error|ERR!) code ENOENT\b/i.test(stderrTail) &&

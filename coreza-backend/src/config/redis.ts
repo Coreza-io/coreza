@@ -268,7 +268,7 @@ export function createRedisInstance(
       );
     });
     redis.on("error", (err) => {
-      console.error(`[Redis Sentinel] ${logContext} error:`, err.message);
+      console.error(`[Redis Sentinel] ${logContext} error`);
     });
     redis.on("reconnecting", () => {
       console.log(`[Redis Sentinel] ${logContext} reconnecting...`);
@@ -297,7 +297,7 @@ export function createRedisInstance(
     console.log(`[Redis] ${logContext} connected`);
   });
   redis.on("error", (err) => {
-    console.error(`[Redis] ${logContext} error:`, err.message);
+    console.error(`[Redis] ${logContext} error`);
   });
   redis.on("reconnecting", () => {
     console.log(`[Redis] ${logContext} reconnecting...`);

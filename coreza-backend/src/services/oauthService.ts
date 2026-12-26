@@ -8,6 +8,7 @@
  * See the LICENSE file for details.
  */
 
+import { createError } from "../middleware/errorHandler";
 import CredentialManager from "../utils/credentialManager";
 import {
   OAUTH_CONFIGS,
@@ -66,9 +67,7 @@ class OAuthService {
     const code = directCode || codeFromRedirect;
 
     if (!code) {
-      throw new Error(
-        "Authorization code is required. Please provide code or redirect_url containing the code.",
-      );
+      throw createError("Authorization code is required. Provide the code or its redirect URL.", 400);
     }
 
     return { code, callbackSession };
@@ -79,7 +78,7 @@ class OAuthService {
     const config = normalized ? OAUTH_CONFIGS[normalized] : undefined;
 
     if (!config) {
-      throw new Error(`Unsupported OAuth provider: ${provider}`);
+      throw createError("Unsupported OAuth provider", 400);
     }
 
     return config;
@@ -137,20 +136,18 @@ class OAuthService {
     const user_id = userId;
 
     if (!temp_id || !user_id || !credential_name) {
-      throw new Error("temp_id, user_id, and credential_name are required");
+      throw createError("temp_id, user_id, and credential_name are required", 400);
     }
 
     const session = this.tempSessions.get(temp_id);
 
     if (!session) {
-      throw new Error("Invalid or expired session. Please start again.");
+      throw createError("Invalid or expired session. Please start again.", 400);
     }
 
     if (Date.now() > session.expires) {
       this.tempSessions.delete(temp_id);
-      throw new Error(
-        "Session expired. Please start the connection process again.",
-      );
+      throw createError("Session expired. Please start the connection process again.", 400);
     }
 
     const { code, callbackSession } = this.resolveAuthorizationCode(body);

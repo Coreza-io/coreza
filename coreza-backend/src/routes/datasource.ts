@@ -35,15 +35,10 @@ router.post("/:service/:operation", async (req: Request, res: Response) => {
     const { service } = req.params;
     const { credential_id, operation, ...params } = req.body;
 
-    console.log(`📊 [DATASOURCE-ROUTE] ${service}/${operation} request:`, {
-      userId,
-      credential_id,
-      params,
-    });
 
     const dataSourceService = getDataSourceService(service);
     if (!dataSourceService) {
-      return res.status(400).json(resultFailure(`Unsupported data source: ${service}`, { data: null }));
+      return res.status(400).json(resultFailure("Unsupported data source", { data: null }));
     }
 
     const result = await dataSourceService.execute({
@@ -53,14 +48,10 @@ router.post("/:service/:operation", async (req: Request, res: Response) => {
       ...params,
     });
 
-    console.log(
-      `📊 [DATASOURCE-ROUTE] ${service}/${operation} result:`,
-      result.success
-    );
     res.json(serviceNodeResult(result));
-  } catch (error: any) {
-    console.error("[DATASOURCE-ROUTE] Error:", error);
-    res.status(500).json(resultFailure(error.message || "Unknown error", { data: null }));
+  } catch {
+    console.error("[DATASOURCE-ROUTE] Error");
+    res.status(500).json(resultFailure("Data source operation failed", { data: null }));
   }
 });
 
@@ -110,9 +101,9 @@ router.post("/:service/auth", async (req: Request, res: Response) => {
       success: true,
       message: `${service} credentials saved successfully`,
     });
-  } catch (error: any) {
-    console.error("[DATASOURCE-ROUTE] Auth error:", error);
-    res.status(500).json({ success: false, error: error.message });
+  } catch {
+    console.error("[DATASOURCE-ROUTE] Auth error");
+    res.status(500).json({ success: false, error: "Credential operation failed" });
   }
 });
 

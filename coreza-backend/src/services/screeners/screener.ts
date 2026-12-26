@@ -47,7 +47,7 @@ export class ScreenerService implements IScreenerService {
           return async (input: ScreenerInput) => {
             const op = this.config.ops[prop];
             if (!op) {
-              throw new Error(`Operation ${prop} not configured`);
+              throw new Error("Unsupported screener operation");
             }
 
             let creds = null;
@@ -86,14 +86,7 @@ export class ScreenerService implements IScreenerService {
               axiosConfig.data = body;
             }
 
-            console.log(
-              `📊 [ScreenerService] Executing ${this.screenerKey}.${prop}:`,
-              {
-                url,
-                method: op.method,
-                params,
-              }
-            );
+            console.debug(`[Screener] ${this.screenerKey}.${prop}`, { method: op.method });
 
             const res = await axios.request(axiosConfig);
             const rawData = res.data;
@@ -130,7 +123,7 @@ export class ScreenerService implements IScreenerService {
 
       return {
         success: false,
-        error: error instanceof Error ? error.message : "Unknown error",
+        error: "Screener operation failed",
       };
     }
   }

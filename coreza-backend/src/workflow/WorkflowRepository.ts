@@ -1,3 +1,4 @@
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "./httpCredentialPolicy";
 import { supabase } from "../config/supabase";
 import { createError } from "../middleware/errorHandler";
 import { createLogger } from "../utils/logger";
@@ -14,15 +15,7 @@ interface WorkflowRpcError {
 }
 
 function mapWorkflowSaveError(error: WorkflowRpcError) {
-  logger.error(
-    {
-      code: error.code,
-      details: error.details,
-      hint: error.hint,
-      rpcMessage: error.message,
-    },
-    "save_workflow_document failed",
-  );
+  logger.error("save_workflow_document failed");
 
   if (error.message.includes("workflow-revision-conflict") || error.code === "40001") {
     return createError("workflow-revision-conflict", 409);
@@ -81,6 +74,7 @@ export class WorkflowRepository {
   }
 
   async create(userId: string, input: CreateWorkflowInput) {
+    if (input.nodes.some(hasInlineHttpAuth)) throw createError(HTTP_CREDENTIAL_REQUIRED, 400);
     const { data, error } = await supabase
       .from("workflows")
       .insert({
@@ -106,6 +100,7 @@ export class WorkflowRepository {
 
   async update(userId: string, workflowId: string, input: UpdateWorkflowInput) {
     const { expected_revision, ...candidate } = input;
+    if (candidate.nodes?.some(hasInlineHttpAuth)) throw createError(HTTP_CREDENTIAL_REQUIRED, 400);
     const { data, error } = await (supabase.rpc as unknown as (
       name: string,
       args: Record<string, unknown>,

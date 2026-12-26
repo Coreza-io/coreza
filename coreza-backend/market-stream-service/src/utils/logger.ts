@@ -1,5 +1,6 @@
 import { LOG } from './logging';
 import pino from 'pino';
+import { safeLogFields, safeTransportError } from './credentialDiagnostics';
 
 const logger = pino({
   enabled: LOG,
@@ -15,16 +16,17 @@ const logger = pino({
       }
     : undefined,
   serializers: {
-    req: pino.stdSerializers.req,
-    res: pino.stdSerializers.res,
-    err: pino.stdSerializers.err,
-    error: pino.stdSerializers.err
+    req: (req) => ({ method: req?.method }),
+    res: (res) => ({ statusCode: res?.statusCode }),
+    err: safeTransportError,
+    error: safeTransportError
   },
   redact: {
     paths: ['password', 'token', 'authorization', 'apiKey', 'secretKey', 'credentials.apiKey', 'credentials.secretKey'],
     remove: true
   },
   formatters: {
+    log: safeLogFields,
     level: (label) => ({ level: label })
   }
 });

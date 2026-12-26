@@ -261,19 +261,15 @@ export class AgentSystem {
         session.messages.push(new AIMessage(reply));
         this.trimSessionMessages(session);
         return reply;
-      } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "Unknown tool error";
-        const failureMessage = `Tool ${toolDef.name} failed: ${message}`;
+      } catch {
+        const failureMessage = "Tool execution failed";
         session.messages.push(new AIMessage(failureMessage));
         this.trimSessionMessages(session);
         return failureMessage;
       }
-    } catch (error) {
-      console.error(`Agent processing error for session ${sessionId}:`, error);
-      const message =
-        error instanceof Error ? error.message : "Agent processing failed";
-      throw new Error(`Agent processing failed: ${message}`);
+    } catch {
+      console.error("Agent processing failed");
+      throw new Error("Agent processing failed");
     }
   }
 

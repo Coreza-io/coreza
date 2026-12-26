@@ -14,6 +14,7 @@ import { IndicatorsExecutor } from "./executors/IndicatorsExecutor";
 import { BrokerExecutor } from "./executors/BrokerExecutor";
 //import { MarketExecutor } from "./executors/MarketExecutor";
 import { ControlFlowExecutor } from "./executors/ControlFlowExecutor";
+import { HttpRequestExecutor } from "./executors/HttpRequestExecutor";
 import { UtilityExecutor } from "./executors/UtilityExecutor";
 import { CommunicationExecutor } from "./executors/CommunicationExecutor";
 import { DataSourceExecutor } from "./executors/DataSourceExecutor";
@@ -36,6 +37,7 @@ export function initializeNodeExecutors() {
     //new MarketExecutor(),
     new ControlFlowExecutor(),
     new UtilityExecutor(),
+    new HttpRequestExecutor(),
     new CommunicationExecutor(),
     new DataSourceExecutor(),
     new RiskExecutor(),

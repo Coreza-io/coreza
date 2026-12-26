@@ -18,7 +18,9 @@ import { Node, Edge } from '@xyflow/react';
 import type { NodeCluster } from '@/domain/clusters/types';
 import { normalizeClusters } from '@/domain/clusters/validate';
 import { parseNodeClusters } from '@/domain/clusters/parse';
-import { serializeWorkflowContent } from '@/domain/workflowDocument';
+import { assertSafeWorkflowNodes, serializeWorkflowContent } from '@/domain/workflowDocument';
+
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from '../../coreza-backend/src/workflow/httpCredentialPolicy';
 
 interface ExportedWorkflow {
   meta: {
@@ -57,6 +59,7 @@ export function exportWorkflow(
   isActive: boolean,
   clusters: readonly NodeCluster[] = [],
 ) {
+  assertSafeWorkflowNodes(nodes);
   const content = serializeWorkflowContent(name, null, nodes, edges, clusters);
 
   const exported: ExportedWorkflow = {
@@ -121,6 +124,7 @@ export async function importWorkflow(file: File): Promise<{
   if (!Array.isArray(importedNodes)) {
     throw new Error('Workflow file is missing nodes');
   }
+  if (importedNodes.some(hasInlineHttpAuth)) throw new Error(HTTP_CREDENTIAL_REQUIRED);
   if (!Array.isArray(importedEdges)) {
     throw new Error('Workflow file is missing edges');
   }

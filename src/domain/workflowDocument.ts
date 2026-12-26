@@ -1,3 +1,4 @@
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from '../../coreza-backend/src/workflow/httpCredentialPolicy';
 import type { Edge, Node } from '@xyflow/react';
 import type { NodeCluster } from '@/domain/clusters/types';
 import { normalizeClusters } from '@/domain/clusters/validate';
@@ -33,6 +34,14 @@ interface PersistedWorkflowRow {
   edges: Array<Record<string, unknown>>;
   node_clusters: NodeCluster[];
   revision: number;
+}
+
+export function assertSafeWorkflowNodes(nodes: readonly Node[]) {
+  if (nodes.some(node => hasInlineHttpAuth({
+    name: (node.data.definition as { name?: string } | undefined)?.name,
+    type: node.type,
+    values: node.data.values,
+  }))) throw new Error(HTTP_CREDENTIAL_REQUIRED);
 }
 
 const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;

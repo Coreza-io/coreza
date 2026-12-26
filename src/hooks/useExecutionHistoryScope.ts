@@ -11,6 +11,10 @@ export interface ExecutionHistoryScope {
   graphOmitted?: boolean;
   status: string;
   historyCleared?: boolean;
+  liveJournal?: {
+    mode: "journal_storage_v1"; generation: string; published: string; epoch: number;
+    state: "claimed" | "open" | "closing" | "settled"; pending: number | null; oldestMs: number | null;
+  };
   journal?: {
     state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "quota_blocked" | "missing" | "clearing" | "cleared" | "expired";
     captureState: "capturing" | "complete" | "incomplete" | "failed";
@@ -93,7 +97,7 @@ export function useExecutionHistoryScope(
     refreshRef.current = () => { void refresh(true); };
     void refresh();
     const onVisible = () => { if (!document.hidden) void refresh(true); };
-    if (backtestId) {
+    if (backtestId || liveExecutionId) {
       document.addEventListener("visibilitychange", onVisible);
       window.addEventListener("focus", onVisible);
       window.addEventListener("online", onVisible);

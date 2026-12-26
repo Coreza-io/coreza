@@ -83,13 +83,13 @@ function readRecord(file) {
   }
 }
 
-function preflight(backendRoot, history, option) {
+function preflight(backendRoot, history, option, script = "provision-backtest-history.ts") {
   let tsx;
   try { tsx = require.resolve("tsx/cjs", { paths: [backendRoot] }); } catch {
     throw new Error("Install the backend development dependencies to run local journal preflight.");
   }
   // The process with the timeout also owns the journal lock.
-  const child = spawnSync(process.execPath, ["--require", tsx, path.join(backendRoot, "scripts/provision-backtest-history.ts"),
+  const child = spawnSync(process.execPath, ["--require", tsx, path.join(backendRoot, "scripts", script),
     ...(option ? [option] : [])], {
     cwd: backendRoot,
     env: {
@@ -112,6 +112,37 @@ function preflight(backendRoot, history, option) {
       ? `${detail.code}: ${detail.message} Stop any running backend before retrying setup.`
       : "Could not preflight the history journal. Verify the backend's Node runtime, directory and native dependencies.",
   );
+}
+
+// Independent opt-in provisions storage only. It never selects a trading writer.
+function provisionLiveHistory(backendRoot, existing, project) {
+  const keys = ["LIVE_HISTORY_SPOOL_DIR", "LIVE_HISTORY_SPOOL_ID"];
+  const file = path.join(backendRoot, ".live-history-provisioning.json");
+  let record = readRecord(file);
+  if (!record && !keys.some(key => Object.hasOwn(existing, key)) && process.env.COREZA_SETUP_LIVE_HISTORY !== "experimental") return {};
+  if (!record) {
+    if (keys.some(key => Object.hasOwn(existing, key))) throw new Error("Restore the original live history provisioning record.");
+    const parent = process.platform === "win32" ? process.env.LOCALAPPDATA : os.homedir();
+    const spoolId = randomUUID();
+    const directory = process.env.COREZA_SETUP_LIVE_HISTORY_DIR || path.join(parent, `CorezaLiveHistory-${project}-${spoolId}`);
+    if (!/^[a-z]{20}$/.test(project) || !path.isAbsolute(directory) || fs.existsSync(directory)
+        || isWithin(directory, path.dirname(backendRoot)) || isWithin(directory, os.tmpdir())) {
+      throw new Error("Choose a new private persistent live journal directory outside temporary files and the checkout.");
+    }
+    record = { version: 1, project, platform: process.platform, directory, spoolId, state: "pending" };
+    saveRecord(file, record, true);
+  }
+  const values = { LIVE_HISTORY_SPOOL_DIR: record.directory, LIVE_HISTORY_SPOOL_ID: record.spoolId };
+  if (record.project !== project || record.version !== 1 || record.platform !== process.platform ||
+      !["pending", "complete"].includes(record.state) || keys.some(k => Object.hasOwn(existing, k) && existing[k] !== values[k]) ||
+      (process.env.COREZA_SETUP_LIVE_HISTORY_DIR && process.env.COREZA_SETUP_LIVE_HISTORY_DIR !== record.directory)) {
+    throw new Error("Live journal volume identity changed.");
+  }
+  assertHistoryOverrides(values, keys);
+  const create = record.state === "pending" && !fs.existsSync(record.directory);
+  preflight(backendRoot, values, create ? "--create" : "--existing", "provision-live-history.ts");
+  if (record.state === "pending") saveRecord(file, { ...record, state: "complete" }, false);
+  return values;
 }
 
 async function provisionHistory(backendRoot, existing, project, question, startingFromTty, { useDefaults = false } = {}) {
@@ -253,4 +284,4 @@ async function provisionHistory(backendRoot, existing, project, question, starti
   };
 }
 
-module.exports = { provisionHistory, validateConfiguredHistory };
+module.exports = { provisionLiveHistory, provisionHistory, validateConfiguredHistory };

@@ -19,6 +19,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import { supabase } from "./config/supabase";
+import { startLiveJournal, stopLiveJournal, liveJournalStatus } from "./live/history/LiveJournal";
 import { initializeLiveArchive, liveArchiveStatus } from "./live/history/LiveHistoryArchive";
 import { backtestHistoryReadiness, pauseBacktestHistoryArchive, startBacktestHistoryArchive, stopBacktestHistoryArchive } from "./backtest/session/history/HistoryArchiveWorker";
 import { errorHandler } from "./middleware/errorHandler";
@@ -133,6 +134,7 @@ app.get("/health", async (req, res) => {
     workflowCache: WorkflowCache.getStats(),
     backtestHistory: backtestHistoryReadiness(),
     liveHistory: liveArchiveStatus(),
+    liveJournal: liveJournalStatus(),
   });
 });
 
@@ -216,6 +218,7 @@ async function startServer() {
       pauseBacktestHistoryArchive();
       await shutdownWorkflowQueue();
       await stopBacktestHistoryArchive();
+      await stopLiveJournal();
       if (!remainingMs()) forceShutdown();
       logger.info({ remainingMs: Math.round(remainingMs()) }, "Flushing sync workers and closing transports");
       closeActivationConnections();
@@ -290,6 +293,7 @@ async function startServer() {
 
     if (shuttingDown) return;
     stopRecovery = workflowRecoveryService.startDirectBacktestRecovery();
+    await startLiveJournal().catch(() => logger.error("Live journal unavailable. Preserve the volume for reconciliation."));
     await startBacktestHistoryArchive().catch(() => {
       logger.error(backtestHistoryReadiness(), "Backtest history initialization could not finish");
     });

@@ -1,6 +1,6 @@
 const { setTimeout: delay } = require("node:timers/promises");
 const { projectRef } = require("./supabase-management");
-const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion } = require("./bootstrap-manifest");
+const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion } = require("./bootstrap-manifest");
 
 const HISTORY_READINESS = [
   [retirementVersion, "protected_live_retirement_ready", "Protected live retirement"],
@@ -8,6 +8,7 @@ const HISTORY_READINESS = [
   [queuedLiveGraphVersion, "queued_live_graph_references_ready", "Queued live graph references"],
   [streamHistoryVersion, "stream_history_lifecycle_ready", "Stream history lifecycle"],
   [livePacksVersion, "live_history_packs_ready", "Live history packs"],
+  [liveJournalVersion, "live_journal_ready", "Live journal storage"],
 ];
 
 function backendKeyHeaders(key) {

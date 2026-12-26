@@ -850,7 +850,7 @@ VITE_INACTIVITY_TIMEOUT=600000
 `;
 
     const { readEnv, parseEnv, renderEnv, renderServiceEnv, renderBackendEnv, validateHistory } = require("./backendEnv");
-    const { provisionHistory } = require("./historyProvisioning");
+    const { provisionHistory, provisionLiveHistory } = require("./historyProvisioning");
     const backendRoot = path.join(this.projectRoot, "coreza-backend");
     const frontendFile = path.join(this.projectRoot, ".env");
     const frontendSnapshot = this.frontendEnvSnapshot ?? readEnv(frontendFile, false);
@@ -880,7 +880,8 @@ VITE_INACTIVITY_TIMEOUT=600000
     const history = await provisionHistory(backendRoot, snapshot.values, this.config.projectId,
       label => this.ask(label), Boolean(this.ui || process.stdin.isTTY), { useDefaults: Boolean(this.ui) });
     const backendTemplate = fs.readFileSync(path.join(backendRoot, ".env.example"), "utf8");
-    const backendEnv = renderBackendEnv(snapshot, backendTemplate, { ...backendUpdates, ...history?.history }, Boolean(history));
+    const liveHistory = provisionLiveHistory(backendRoot, snapshot.values, this.config.projectId);
+    const backendEnv = renderBackendEnv(snapshot, backendTemplate, { ...backendUpdates, ...history?.history, ...liveHistory }, Boolean(history));
 
     const streamRoot = path.join(backendRoot, "market-stream-service");
     const streamFile = path.join(streamRoot, ".env");

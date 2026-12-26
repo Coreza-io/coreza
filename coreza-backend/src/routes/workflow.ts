@@ -1,3 +1,4 @@
+import { journalPage, journalDetail, recentJournal } from "../live/history/JournalReads";
 import express, { Request } from "express";
 import { z } from "zod";
 import { listJournalHistory, readJournalEvent } from "../backtest/session/history/HistoryReadService";
@@ -68,6 +69,13 @@ router.post("/", async (req, res, next) => {
   }
 });
 
+router.get("/dashboard/history", async (req, res, next) => {
+  try {
+    const result = await queryService.dashboard(requireUserId(req), req.query.recent === "1");
+    res.set("Cache-Control", "private, no-store").json(result);
+  } catch (error) { next(error); }
+});
+
 router.get("/:workflowId", async (req, res, next) => {
   try {
     const userId = requireUserId(req);
@@ -119,7 +127,10 @@ router.get("/:workflowId/runs", async (req, res, next) => {
   try {
     const userId = requireUserId(req);
     const runs = await queryService.getWorkflowRuns(userId, req.params.workflowId);
-    res.json({ runs });
+    if (req.query.includeJournal === "1") {
+      const published = await recentJournal(userId, req.params.workflowId);
+      res.set("Cache-Control", "private, no-store").json({ runs, recentJournalSummaries: published });
+    } else res.json({ runs });
   } catch (error) {
     next(normalizeValidationError(error));
   }
@@ -151,6 +162,27 @@ const historyQuery = z.object({
   continuation: z.string().max(512).optional(),
   snapshot: z.string().min(1).max(96).optional(),
 }).strict().refine(value => Boolean(value.afterTime) === Boolean(value.afterId));
+
+router.get(["/:workflowId/live-history/:runId", "/:workflowId/live-history/:runId/events/:eventId"], async (req, res, next) => {
+  const disconnected = new AbortController();
+  res.once("close", () => disconnected.abort());
+  try {
+    const owner = requireUserId(req);
+    const { workflowId: workflow, runId: activation } = historyIds.parse(req.params);
+    const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(30_000)]);
+    res.set("Cache-Control", "private, no-store");
+    if (req.params.eventId) {
+      const { cutoff } = z.object({ cutoff: z.string().regex(/^(0|[1-9][0-9]{0,18})$/).optional() }).strict().parse(req.query);
+      const event = await journalDetail(owner, z.string().uuid().parse(req.params.eventId), workflow, activation, signal, cutoff);
+      if (!event) throw createError("Live history unavailable", 404);
+      res.json({ event });
+    } else {
+      res.json(await journalPage({ owner, workflow, activation }, historyQuery.parse(req.query), signal));
+    }
+  } catch (error) {
+    if (!disconnected.signal.aborted) next(normalizeValidationError(error));
+  }
+});
 
 router.get("/:workflowId/backtest-history/:runId", async (req, res, next) => {
   const disconnected = new AbortController();

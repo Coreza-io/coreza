@@ -269,6 +269,10 @@ export interface Database {
         Returns: undefined;
       };
       live_history_packs_ready: { Args: Record<PropertyKey, never>; Returns: boolean };
+      live_journal_ready: { Args: Record<PropertyKey, never>; Returns: boolean };
+      claim_live_journal: { Args: { p_registration: object }; Returns: unknown };
+      live_journal_change: { Args: { p_action: string; p_input: object }; Returns: unknown };
+      live_journal_read: { Args: { p_action: string; p_input: object }; Returns: unknown };
       publish_live_history_pack: {
         Args: { p_rows: Record<string, unknown>[]; p_block: Record<string, unknown>; p_payload: string };
         Returns: { id: string; status: string; inserted: boolean }[];

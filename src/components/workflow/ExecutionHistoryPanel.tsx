@@ -284,6 +284,12 @@ export function ExecutionHistoryPanel({
             <div className="text-xs text-muted-foreground">
               {runScope ? `${runScope.kind === "live" ? "Live" : "Backtest"} · ${getStatusLabel(runScope.status)}` : "No active executions"}
             </div>
+            {runScope?.liveJournal && (
+              <p className="mt-1 text-xs text-muted-foreground" role="status">
+                {runScope.liveJournal.published} published · {runScope.liveJournal.pending === null
+                  ? "Pending count unavailable" : `${runScope.liveJournal.pending} pending`}
+              </p>
+            )}
             {journal?.readSource === "local" && journal.readableEvents !== undefined && (
               <p className="mt-1 text-xs text-muted-foreground" role="status">
                 {journal.readableEvents.toLocaleString()} events available from the local journal

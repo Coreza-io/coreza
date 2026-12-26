@@ -1,0 +1,399 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import client from "prom-client";
+import { uploadVerifiedPack, removeVerifiedObject } from "../../infra/history/VerifiedStorage";
+import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepository";
+import { supabase } from "../../config/supabase";
+import { deriveEventIdentity, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
+import { buildLivePack, readDirectory, verifyLivePack, type LiveDirectory } from "./LiveArchivePack";
+import { encodeLiveRecord, MAX_FRAME, MiB, scopeDigest, sequence, sha256, type LiveOutcome, type LiveScope } from "./LiveHistoryCodec";
+import { catalog, membership, objectKey, resolveJournal, type Registration } from "./JournalCatalog";
+import { openVolume, type Changes, type Volume } from "./JournalVolume";
+
+type Receipt = {
+  binding: string; event: string; run: string; sequence: string; hash: string; bytes: number; at: number;
+};
+type Seal = { directory: LiveDirectory; claim: string; runs: string[] };
+type State = {
+  scope: LiveScope; spool: string; fence: string; binding: string;
+  nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
+  closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
+};
+const json = (value: unknown) => Buffer.from(JSON.stringify(value));
+const next = (value: string) => sequence.parse(String(BigInt(value) + 1n));
+const pendingBytes = (s: State) => s.pending.reduce((sum, row) => sum + row.bytes, 0);
+const age = (s: State) => s.pending.length ? Math.max(0, Date.now() - s.pending[0].at) : 0;
+const prefix = (s: State) => ({ generation: s.scope.generation, spool: s.spool, fence: s.fence, epoch: 0, binding: s.binding });
+const activity = new client.Counter({ name: "coreza_live_journal_operations_total", help: "Local journal operations", labelNames: ["operation"] });
+const duration = new client.Histogram({ name: "coreza_live_journal_seconds", help: "Journal operation latency", labelNames: ["operation"] });
+const gauge = new client.Gauge({ name: "coreza_live_journal_bytes", help: "Local journal volume and archive bytes", labelNames: ["kind"] });
+const watermarks = new client.Gauge({ name: "coreza_live_journal_progress", help: "Last contiguous sequence in the bounded replay", labelNames: ["stage"] });
+const oldest = new client.Gauge({ name: "coreza_live_journal_oldest_seconds", help: "Oldest unpublished live frame" });
+
+// One isolated recorded-input activation per volume. No broker callbacks,
+// consumer-group access, execution permit or source ACK authority here.
+class LiveJournal {
+  private current?: State;
+  private busy = false;
+  private tail = Promise.resolve();
+  private paused = false;
+  private stopping = false;
+  private retries = 0;
+  private cleanupDue = 0;
+  private published?: string;
+  private timer?: NodeJS.Timeout;
+  private work?: Promise<void>;
+
+  constructor(private readonly volume: Volume) {}
+
+  pending(generation: string, published: string) {
+    const s = this.current;
+    if (!s || generation !== s.scope.generation) return;
+    const pending = s.pending.filter(r => BigInt(r.sequence) > BigInt(published));
+    return { count: pending.length, oldestMs: pending.length ? Math.max(0, Date.now() - pending[0].at) : 0 };
+  }
+
+  status() {
+    const s = this.current;
+    return { mode: "journal_storage_v1", tradingWriter: false, retries: this.retries, paused: this.paused,
+      settled: s?.settled, published: this.published, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
+      reclaimed: s?.reclaimed, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
+  }
+
+  // Rebase each local commit on the latest manifest. Upload and compression
+  // run outside this queue, so their completion cannot erase newer appends.
+  private mutate(update: (s: State) => Changes) {
+    const result = this.tail.then(async () => {
+      if (!this.current) throw new Error("No live journal");
+      const state = { ...this.current, pending: [...this.current.pending] };
+      const changes = update(state);
+      await this.volume.commit({ ...changes, state: json(state) });
+      this.current = state;
+    });
+    this.tail = result.catch(() => { this.paused = true; });
+    return result;
+  }
+
+  async recover() {
+    const saved = await this.volume.get("state");
+    if (saved) {
+      const s: State = JSON.parse(saved.toString());
+      if (s.scope.sink !== "linked-runtime/v1" || s.spool !== this.volume.spool || s.binding !== scopeDigest(s.scope) ||
+          !isCanonicalUuid(s.fence) || s.pending.length > 1024 || BigInt(s.reclaimed) > BigInt(s.confirmed) ||
+          BigInt(s.captured) !== BigInt(s.reclaimed) + BigInt(s.pending.length)) throw new Error("Invalid journal checkpoint");
+      let last = s.reclaimed;
+      for (const r of s.pending) {
+        if (r.sequence !== next(last) || r.binding !== s.binding || !isDeepStrictEqual(r, await this.receipt(r.event))) {
+          throw new Error("Broken journal prefix");
+        }
+        await this.frame(r);
+        last = r.sequence;
+      }
+      this.current = s;
+      this.paused = true; // Explicit recorded-input resume only, even on an intact volume.
+    }
+    this.schedule(0);
+  }
+
+  async claim(registration: Registration) {
+    if (this.busy || this.current || this.stopping || registration.spool !== this.volume.spool ||
+        registration.source.provenance.consumerGroup !== "synthetic" ||
+        !isCanonicalUuid(registration.fence)) throw new Error("Live journal unavailable");
+    this.busy = true;
+    try {
+      scopeDigest({ source: registration.source, generation: registration.generation, sink: "linked-runtime/v1" });
+      const { tenantId, workflowId, reportingActivationId, graphRevision } = registration.source.provenance.activation;
+      const revision = Number(graphRevision);
+      if (!Number.isSafeInteger(revision)) throw new Error("Unsupported graph revision");
+      if (await this.volume.free() < 384n * 1024n * 1024n) throw new Error("Insufficient live journal capacity");
+      const source = await LiveStrategiesRepository.claimStreaming(tenantId, workflowId, reportingActivationId, revision, true, registration);
+      if (!source) throw new Error("Missing activation pin");
+      const pinned = source.provenance.activation;
+      if (!isDeepStrictEqual(source, { ...registration.source, provenance: { ...registration.source.provenance,
+        activation: { ...registration.source.provenance.activation, workflowVersionId: pinned.workflowVersionId } } })) {
+        throw new Error("Activation provenance changed");
+      }
+      const scope = { source, sink: "linked-runtime/v1", generation: registration.generation } as const;
+      const remote = await resolveJournal(membership(scope));
+      if (remote?.generation !== scope.generation || remote.state !== "claimed" ||
+          remote.version !== source.provenance.activation.workflowVersionId) throw new Error("Unconfirmed graph pin");
+      const state: State = { nodes: remote.nodes, edges: remote.edges, scope, binding: scopeDigest(scope), spool: registration.spool, fence: registration.fence,
+        captured: "0", confirmed: "0", reclaimed: "0", pending: [], closing: false };
+      await this.volume.commit({ state: json(state) });
+      if (!(await this.volume.get("state"))?.equals(json(state))) throw new Error("Journal binding unconfirmed");
+      this.current = state;
+      this.paused = true;
+      await catalog("bind", prefix(state));
+      this.paused = false;
+      return structuredClone(scope);
+    } finally { this.busy = false; }
+  }
+
+  async resume(generation: string) {
+    const s = this.current;
+    if (!s || s.scope.generation !== generation || s.closing || s.blocked) throw new Error("Journal resume denied");
+    const remote = await resolveJournal(membership(s.scope));
+    if (!remote || remote.generation !== generation || (remote.published !== s.confirmed && remote.published !== s.seal?.directory.last)) {
+      throw new Error("Journal requires reconciliation");
+    }
+    await catalog("bind", prefix(s));
+    this.paused = false;
+    return structuredClone(s.scope);
+  }
+
+  verifyRegistration(registration: Registration) {
+    const s = this.current;
+    const a = registration.source.provenance.activation;
+    if (!s || s.spool !== registration.spool || s.fence !== registration.fence || s.scope.generation !== registration.generation ||
+        a.workflowVersionId !== "00000000-0000-0000-0000-000000000000" || !isDeepStrictEqual(registration.source, {
+          ...s.scope.source, provenance: { ...s.scope.source.provenance,
+            activation: { ...s.scope.source.provenance.activation, workflowVersionId: a.workflowVersionId } },
+        })) throw new Error("Replay registration mismatch");
+  }
+
+  private async receipt(event: string): Promise<Receipt | undefined> {
+    const saved = await this.volume.get("event-" + event);
+    return saved && JSON.parse(saved.toString());
+  }
+
+  private async frame(r: Receipt) {
+    const frame = await this.volume.get("frame-" + r.sequence);
+    if (!frame || frame.length !== r.bytes || sha256(frame) !== r.hash) throw new Error("Journal frame corrupt");
+    return frame;
+  }
+
+  async record(generation: string, outcome: LiveOutcome) {
+    const s = this.current;
+    const entry = parseRedisEntryId(outcome.entry);
+    if (!s || s.scope.generation !== generation || !entry || this.stopping || this.busy || s.closing || s.blocked || this.paused) {
+      throw new Error("Live journal admission closed");
+    }
+    this.busy = true;
+    const done = duration.startTimer({ operation: "append" });
+    try {
+      const { eventId: event, runId: run } = deriveEventIdentity(s.scope.source.provenance, entry);
+      const old = await this.receipt(event);
+      const slot = old?.sequence ?? next(s.captured);
+      const free = await this.volume.free();
+      gauge.set({ kind: "free" }, Number(free));
+      // Single-flight reservation includes redo, WAL, one staged object and emergency space.
+      if (!old && (s.pending.length >= 1024 || pendingBytes(s) + MAX_FRAME > 256 * MiB ||
+          free < 384n * 1024n * 1024n || age(s) > 300_000 || BigInt(slot) > 100_000n)) {
+        throw new Error("Live journal capacity exhausted");
+      }
+      let frame: Buffer;
+      try {
+        if (outcome.node_count !== s.nodes || outcome.edge_count !== s.edges) throw new Error("Graph count mismatch");
+        frame = encodeLiveRecord(s.scope, slot, outcome);
+      } catch (error) {
+        const { result, ...fields } = outcome;
+        await this.mutate(state => {
+          state.blocked = true;
+          return { rejected: json({ fields, result: result?.toString("base64") ?? result }) };
+        });
+        throw error;
+      }
+      const receipt = { binding: s.binding, sequence: slot, event, run, hash: sha256(frame), bytes: frame.length, at: old?.at ?? Date.now() };
+      if (old) {
+        if (isDeepStrictEqual(old, receipt)) return old;
+        await this.mutate(state => { state.blocked = true; return {}; });
+        throw new Error("Conflicting recorded outcome");
+      }
+      await this.mutate(state => {
+        if (state.captured !== s.captured || state.closing) throw new Error("Journal moved");
+        state.captured = slot;
+        state.pending.push({ ...receipt });
+        return { ["frame-" + slot]: frame, ["event-" + event]: json(receipt) };
+      });
+      activity.inc({ operation: "append" });
+      return receipt;
+    } finally { done(); this.busy = false; }
+  }
+
+  async finish(generation: string) {
+    if (this.stopping || this.busy || !this.current || this.current.scope.generation !== generation || this.current.blocked) {
+      throw new Error("Unsettled live journal");
+    }
+    this.paused = true;
+    await this.mutate(s => { s.closing = true; return {}; });
+    while (!this.current.settled && !this.stopping) {
+      await this.flush();
+      if (this.retries) throw new Error("Journal close pending recovery");
+      await delay(25);
+    }
+  }
+
+  private async publish(s: State) {
+    let seal = s.seal;
+    let bytes: Buffer;
+    if (!seal) {
+      let size = 0;
+      const frames: Buffer[] = [];
+      for (const row of s.pending) {
+        if (frames.length >= 512 || (frames.length && size + row.bytes > 4 * MiB)) break;
+        frames.push(await this.frame(row));
+        size += row.bytes;
+      }
+      const built = await buildLivePack(s.scope, next(s.confirmed), frames, 1);
+      bytes = built.bytes;
+      seal = { directory: built.metadata, claim: randomUUID(), runs: s.pending.slice(0, frames.length).map(row => row.run) };
+      await this.mutate(state => { state.seal = seal; return { staged: bytes }; });
+    } else {
+      const saved = await this.volume.get("staged");
+      if (!saved) throw new Error("Lost sealed object");
+      bytes = saved;
+    }
+    const d = readDirectory(s.scope, JSON.stringify(seal.directory));
+    const runs = seal.runs;
+    if (d.first !== next(s.confirmed) || sha256(bytes) !== d.hash) throw new Error("Invalid seal");
+    const args = { ...prefix(s), ...seal };
+    const key = objectKey(s.scope.generation, d);
+    type Reply = { key: string; published: boolean };
+    const claim = await catalog<Reply>("reserve", args);
+    if (claim.key !== key) throw new Error("Invalid journal key");
+    if (!claim.published) {
+      const stored = Buffer.alloc(bytes.length);
+      await uploadVerifiedPack("live-history/" + key, bytes, d.hash, AbortSignal.timeout(45_000), undefined, stored);
+      const verified = await verifyLivePack(s.scope, d, stored).catch(error => {
+        activity.inc({ operation: "verification_failure" });
+        throw error;
+      });
+      if (verified.some((v, i) => {
+        const r = s.pending[i];
+        return !r || r.event !== v.event || r.run !== v.run || r.hash !== v.hash || r.bytes !== v.bytes || runs[i] !== v.run;
+      })) throw new Error("Journal coverage mismatch");
+      const reply = await catalog<Reply>("publish", args);
+      if (reply.key !== key || !reply.published) throw new Error("Unconfirmed journal publication");
+    }
+    this.published = d.last;
+    await this.mutate(state => {
+      state.confirmed = d.last;
+      state.proof = { key, last: d.last };
+      return {};
+    });
+    gauge.set({ kind: "last_object" }, bytes.length);
+    activity.inc({ operation: "published" });
+  }
+
+  private async sweep() {
+    const s = this.current;
+    if (!s || s.blocked || s.settled || (!s.closing && !s.pending.length)) return;
+    if (!s.closing && !s.seal && s.pending.length < 512 && pendingBytes(s) < 4 * MiB && age(s) < 5000) return;
+    const remote = await resolveJournal(membership(s.scope));
+    if (!remote || remote.generation !== s.scope.generation || remote.epoch !== 0 ||
+        remote.binding !== s.binding || BigInt(remote.published) < BigInt(s.confirmed) ||
+        (remote.published !== s.confirmed && remote.published !== s.seal?.directory.last)) {
+      this.paused = true;
+      throw new Error("Live journal requires reconciliation");
+    }
+    this.published = remote.published;
+    const input = { ...prefix(s), cutoff: s.captured };
+    if (s.closing && remote.state === "open") await catalog("close", input);
+    if (s.reclaimed !== s.confirmed) {
+      const d = s.seal?.directory;
+      if (!d || d.first !== next(s.reclaimed) || d.last !== s.confirmed || !s.proof || s.proof.last !== d.last || s.proof.key !== objectKey(s.scope.generation, d)) {
+        throw new Error("Invalid reclamation proof");
+      }
+      await catalog("confirm", { ...input, cutoff: s.confirmed, key: s.proof.key });
+      await this.mutate(state => {
+        const changes: Changes = { staged: null };
+        for (const row of state.pending.splice(0, d.count)) changes["frame-" + row.sequence] = null;
+        state.reclaimed = d.last;
+        delete state.seal;
+        return changes;
+      });
+    } else if (s.pending.length) {
+      const done = duration.startTimer({ operation: "publish" });
+      try { await this.publish(s); } finally { done(); }
+    } else if (s.closing) {
+      if (!remote.drained) {
+        await catalog("settle", input);
+        const { owner, workflow, activation } = membership(s.scope);
+        await LiveStrategiesRepository.finishStreamingStop(owner, workflow, activation,
+          remote.version + ":" + s.scope.source.provenance.activation.graphRevision);
+      }
+      await this.mutate(state => { state.settled = true; return {}; });
+    }
+  }
+
+  private async cleanup() {
+    const task = await catalog<{ key: string; generation: string } | null>("cleanup", { spool: this.volume.spool });
+    if (!task) return;
+    if (!isCanonicalUuid(task.generation) || !task.key.startsWith(task.generation + "/") ||
+        !/^[a-f0-9-]{36}\/[1-9]\d{0,18}-[1-9]\d{0,18}-[a-f0-9]{64}\.pack$/.test(task.key)) throw new Error("Invalid removal");
+    try {
+      await removeVerifiedObject("live-history", task.key, AbortSignal.timeout(30_000));
+      await catalog("removed", task);
+    } catch (error) {
+      await catalog("defer", task);
+      throw error;
+    }
+    activity.inc({ operation: "removed" });
+  }
+
+  private flush() {
+    return this.work ??= (async () => {
+      try {
+        await this.sweep();
+        this.retries = 0;
+      } catch {
+        activity.inc({ operation: "retry" });
+        if (++this.retries >= 5) this.paused = true;
+      }
+      const s = this.current;
+      gauge.set({ kind: "pending" }, s ? pendingBytes(s) : 0);
+      oldest.set(s ? age(s) / 1000 : 0);
+      if (s) {
+        // Gauge values are samples only. All comparisons and persistence use decimal strings.
+        for (const [stage, value] of Object.entries({ captured: s.captured, sealed: s.seal?.directory.last ?? s.confirmed,
+          published: this.published ?? s.confirmed, confirmed: s.confirmed, reclaimed: s.reclaimed })) {
+          watermarks.set({ stage }, parseInt(value, 10));
+        }
+      }
+      if ((!s || s.closing) && this.cleanupDue <= Date.now()) {
+        this.cleanupDue = Date.now() + 10_000;
+        await this.cleanup().catch(() => activity.inc({ operation: "cleanup_retry" }));
+      }
+    })().finally(() => { this.work = undefined; });
+  }
+
+  private schedule(ms: number) {
+    if (this.stopping) return;
+    this.timer = setTimeout(async () => {
+      await this.flush();
+      const delay = this.retries ? Math.min(60_000, 1000 * 2 ** Math.min(this.retries, 6)) :
+        this.current?.pending.length ? 250 : 10_000;
+      this.schedule(delay + Math.random() * delay / 5);
+    }, ms);
+    this.timer.unref();
+  }
+
+  async stop() {
+    this.stopping = true;
+    clearTimeout(this.timer);
+    while (this.busy) await delay(25);
+    await this.work;
+    await this.tail;
+    await this.volume.close();
+  }
+}
+
+let worker: LiveJournal | undefined;
+export const journalPending = (generation: string, published: string) => worker?.pending(generation, published);
+export const liveJournalStatus = () => worker?.status() ?? { mode: "disabled", tradingWriter: false };
+export const stopLiveJournal = () => worker?.stop();
+export async function startLiveJournal() {
+  const { LIVE_HISTORY_SPOOL_DIR: dir, LIVE_HISTORY_SPOOL_ID: id } = process.env;
+  if (!dir && !id) return;
+  if (!dir || !id || worker) throw new Error("Invalid journal configuration");
+  const { data, error } = await supabase.rpc("live_journal_ready", {}).abortSignal(AbortSignal.timeout(5000));
+  if (error || data !== true) throw new Error("Journal schema unavailable");
+  const volume = await openVolume(dir, id);
+  try {
+    const journal = new LiveJournal(volume);
+    await journal.recover();
+    worker = journal;
+    return journal;
+  } catch (error) { await volume.close(); throw error; }
+}

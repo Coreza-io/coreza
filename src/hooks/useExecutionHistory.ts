@@ -291,9 +291,10 @@ export function useExecutionHistory(
   const scopeGraph = runScope?.graph;
   const versionId = runScope?.versionId;
   const graphAvailable = Boolean(scopeGraph);
-  const journalMode = runKind === "backtest" && Boolean(runScope?.journal);
+  const live = runKind === "live" ? runScope?.liveJournal : undefined;
+  const journalMode = Boolean(live || (runKind === "backtest" && runScope?.journal));
   const journalPath = journalMode && workflowId && scopeId
-    ? `/workflows/${encodeURIComponent(workflowId)}/backtest-history/${encodeURIComponent(scopeId)}`
+    ? `/workflows/${encodeURIComponent(workflowId)}/${live ? "live" : "backtest"}-history/${encodeURIComponent(scopeId)}`
     : null;
   const historyCleared = Boolean(runScope?.historyCleared);
   const canRead = enabled && !runScope?.historyCleared && (!runKind || Boolean(scopeId));
@@ -316,10 +317,10 @@ export function useExecutionHistory(
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, graphAvailable, journalMode, historyCleared]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, graphAvailable, journalMode, live?.generation, live?.epoch, historyCleared]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
-  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, graphAvailable, historyCleared }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, graphAvailable, historyCleared]);
+  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, graphAvailable, historyCleared, dataScope }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, graphAvailable, historyCleared, dataScope]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
   const selectedArchiveSequence = useRef<number>();
@@ -372,7 +373,7 @@ export function useExecutionHistory(
       const body = await response.json();
       if (body.unavailable) return { rows: [], unavailable: true };
       if (response.status === 409 && body.code === "HISTORY_SNAPSHOT_RESTART") return { rows: [], restart: true };
-      if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
+      if (!response.ok) throw new Error(body.message || "Failed to load archived history");
       const rows = mergeSummaries(pending?.rows ?? [], body.rows, compare).slice(0, PAGE_SIZE);
       const page = { rows, snapshot: body.snapshot as string | undefined,
         readSource: body.readSource as "local" | "remote" | undefined };
@@ -410,7 +411,8 @@ export function useExecutionHistory(
           const controller = new AbortController();
           journalDetailRequest.current = controller;
           const sequence = selectedArchiveSequence.current;
-          const locator = sequence === undefined ? "" : `?sequence=${sequence}`;
+          const locator = scope.runKind === "live" && archiveSnapshot.current
+            ? `?cutoff=${archiveSnapshot.current.split(".")[0]}` : sequence === undefined ? "" : `?sequence=${sequence}`;
           const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}${locator}`, {
             token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
           });
@@ -422,7 +424,7 @@ export function useExecutionHistory(
                 publishSelectedExecution(null);
               }
             }
-            throw new Error(body.message || "Failed to load archived backtest history");
+            throw new Error(body.message || "Failed to load archived history");
           }
           next = body.event;
         } else {
@@ -745,6 +747,13 @@ export function useExecutionHistory(
     };
   }, [scope, dataScope, ascending, fetchExecutions, enabled, loadDetail, updateJournalSearch]);
 
+  const liveCutoff = useRef<string>();
+  useEffect(() => {
+    const previous = liveCutoff.current;
+    liveCutoff.current = live?.published;
+    if (live?.published !== undefined && previous !== undefined && previous !== live.published && canRead) void fetchExecutions(true);
+  }, [live?.published, canRead, fetchExecutions]);
+
   const archivedEvents = runScope?.journal?.archivedEvents ?? 0;
   const readSource = runScope?.journal?.readSource;
   const cloudComplete = runScope?.journal?.captureState === "complete" && archivedEvents === runScope?.journal?.expectedEvents;
@@ -776,7 +785,7 @@ export function useExecutionHistory(
   }, [journalPath, canRead, archivedEvents, readSource, cloudComplete, continuingSearch, loading, loadingMore, fetchExecutions]);
 
   useEffect(() => {
-    if (!canRead || !workflowId || !scope.owner) return;
+    if (live?.generation || !canRead || !workflowId || !scope.owner) return;
     let disposed = false;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     let summaryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -838,7 +847,7 @@ export function useExecutionHistory(
       if (summaryTimer) clearTimeout(summaryTimer);
       void supabase.removeChannel(channel);
     };
-  }, [canRead, workflowId, scope.owner, isCurrent, runKind, scopeId, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions, channelId]);
+  }, [canRead, workflowId, scope.owner, isCurrent, runKind, scopeId, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions, channelId, live?.generation]);
 
   useEffect(() => {
     if (!enabled || !autoRefresh || !workflowId) return;

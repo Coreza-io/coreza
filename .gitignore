@@ -26,6 +26,7 @@ __pycache__/
 coreza-backend/.env
 .env.setup.tmp
 coreza-backend/.backtest-history-provisioning.json
+coreza-backend/.live-history-provisioning.json*
 coreza-backend/.backtest-history-provisioning.json.*.tmp
 *.egg-info
 *.egg

@@ -11,6 +11,7 @@ const retiredHistoryKeys = [
   "BACKTEST_HISTORY_BATCH_PROFILE", "BACKTEST_HISTORY_ADMISSION",
 ];
 const historyKeys = [
+  "LIVE_HISTORY_SPOOL_DIR", "LIVE_HISTORY_SPOOL_ID",
   ...retiredHistoryKeys,
   "BACKTEST_HISTORY_WINDOWS_JOURNAL",
   "BACKTEST_HISTORY_SPOOL_DIR",
@@ -92,7 +93,7 @@ function validateHistory(contents, previous, rendered) {
     }
   }
 
-  if (rendered.BACKTEST_HISTORY_SPOOL_DIR || rendered.BACKTEST_HISTORY_SPOOL_ID) {
+  if (rendered.LIVE_HISTORY_SPOOL_DIR || rendered.LIVE_HISTORY_SPOOL_ID || rendered.BACKTEST_HISTORY_SPOOL_DIR || rendered.BACKTEST_HISTORY_SPOOL_ID) {
     for (const key of ["SUPABASE_URL", "SUPABASE_PROJECT_ID"]) {
       const oldValue = previous[key]?.replace(/\/$/, "");
       const override = process.env[key]?.replace(/\/$/, "");

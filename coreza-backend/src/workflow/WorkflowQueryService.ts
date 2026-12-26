@@ -132,6 +132,10 @@ export class WorkflowQueryService {
     });
   }
 
+  dashboard(userId: string, recent: boolean) {
+    return this.runRepo.dashboard(userId, recent);
+  }
+
   async getWorkflowRuns(userId: string, workflowId: string) {
     await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id");
     return this.runRepo.listByWorkflow(workflowId);
@@ -155,7 +159,7 @@ export class WorkflowQueryService {
 
   async getRunStatus(userId: string, workflowId: string, runId: string) {
     await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id");
-    const run = await this.runRepo.getRunStatus(workflowId, runId);
+    const run = await this.runRepo.getRunStatus(workflowId, runId, userId);
     const count = await this.runRepo.getNodeExecutionCount(runId);
 
     return {
@@ -166,7 +170,7 @@ export class WorkflowQueryService {
 
   async getNodeExecutions(userId: string, workflowId: string, runId: string) {
     await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id");
-    return this.runRepo.getNodeExecutions(workflowId, runId);
+    return this.runRepo.getNodeExecutions(workflowId, runId, userId);
   }
 
   async getSchedulerStatus() {

@@ -1,0 +1,31 @@
+import { supabase } from "../../config/supabase";
+import { createError } from "../../middleware/errorHandler";
+import type { LiveScope } from "./LiveHistoryCodec";
+import type { LiveDirectory } from "./LiveArchivePack";
+
+export type Owner = { owner: string; workflow: string; activation: string };
+export type Registration = Pick<LiveScope, "source" | "generation"> & { spool: string; fence: string };
+export type Progress = {
+  generation: string; version: string; mode: "journal_storage_v1"; published: string; cutoff: string | null;
+  nodes: number; edges: number; epoch: number; state: "claimed" | "open" | "closing" | "settled"; binding: string | null; drained: boolean;
+};
+
+export function membership(scope: LiveScope): Owner {
+  const { tenantId, workflowId, reportingActivationId } = scope.source.provenance.activation;
+  return { owner: tenantId, workflow: workflowId, activation: reportingActivationId };
+}
+
+export function objectKey(generation: string, d: LiveDirectory) {
+  return generation + "/" + d.first + "-" + d.last + "-" + d.hash + ".pack";
+}
+
+export async function catalog<T>(action: string, input: object, signal?: AbortSignal): Promise<T> {
+  const timeout = AbortSignal.timeout(8000);
+  const read = ["resolve", "packs", "dashboard", "recent", "cleanup"].includes(action);
+  const { data, error } = await supabase.rpc(read ? "live_journal_read" : "live_journal_change",
+    { p_action: action, p_input: input }).abortSignal(signal ? AbortSignal.any([timeout, signal]) : timeout);
+  if (error) throw createError(error.code === "P0004" ? "Live journal quota exceeded" : "Live journal unavailable", 503);
+  return data as T;
+}
+
+export const resolveJournal = (owner: Owner) => catalog<Progress | null>("resolve", owner);

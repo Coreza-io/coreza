@@ -1,3 +1,6 @@
+import { journalDetail, recentJournal } from "../live/history/JournalReads";
+import { catalog, resolveJournal } from "../live/history/JournalCatalog";
+import { journalPending } from "../live/history/LiveJournal";
 import { journalHistoryStatus, invalidateJournalReadCache } from "../backtest/session/history/HistoryReadService";
 import type { ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
@@ -275,6 +278,17 @@ export class WorkflowRunRepository {
     }
   }
 
+  async dashboard(owner: string, recent: boolean) {
+    if (!recent) return catalog<{ total: number; success: number }>("dashboard", { owner });
+    const [data, journal] = await Promise.all([
+      catalog<{ id: string; started_at: string }[]>("recent", { owner }), recentJournal(owner),
+    ]);
+    if (!journal.length) return { runs: data };
+    const rows = [...data, ...journal].sort((a, b) =>
+      Date.parse(b.started_at ?? "") - Date.parse(a.started_at ?? "") || b.id.localeCompare(a.id));
+    return { runs: rows.slice(0, 50) };
+  }
+
   async listByWorkflow(workflowId: string) {
     const { data, error } = await supabase
       .from("workflow_runs")
@@ -300,7 +314,7 @@ export class WorkflowRunRepository {
       .select("id,workflow_run_id,status,started_at,completed_at")
       .eq("workflow_id", workflowId).eq("user_id", userId);
     const ownedLive = () => db.from("live_strategies")
-      .select("id,status,started_at,completed_at,history_cleared_at,workflow_version_id")
+      .select("id,status,started_at,completed_at,history_cleared_at,workflow_version_id,journal:metrics_context->>journalGeneration")
       .eq("workflow_id", workflowId).eq("user_id", userId).eq("mode", "live");
     const backtestParents = () => db.from("workflow_runs")
       .select("id,status,started_at,completed_at,workflow_version_id,journal_enabled:scope_snapshot->historyJournal")
@@ -332,7 +346,15 @@ export class WorkflowRunRepository {
         historyCleared: journal?.state === "cleared" || journal?.state === "clearing" || journal?.state === "expired",
       };
     };
+    const liveJournal = async (activation: string, generation: string) => {
+      const g = await resolveJournal({ owner: userId, workflow: workflowId, activation });
+      if (g?.generation !== generation) throw createError("Live history changed. Refresh and retry.", 409);
+      const pending = journalPending(g.generation, g.published);
+      return { mode: g.mode, generation: g.generation, published: g.published, epoch: g.epoch, state: g.state,
+        pending: pending?.count ?? (g.drained ? 0 : null), oldestMs: pending?.oldestMs ?? null };
+    };
     const liveScope = async (run: any) => ({
+      liveJournal: !run.history_cleared_at && run.journal ? await liveJournal(run.id, run.journal) : undefined,
       kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
       historyCleared: Boolean(run.history_cleared_at), versionId: run.workflow_version_id ?? null,
       startedAt: run.started_at, completedAt: run.completed_at,
@@ -452,14 +474,18 @@ export class WorkflowRunRepository {
     return data;
   }
 
-  async getRunStatus(workflowId: string, runId: string) {
+  async getRunStatus(workflowId: string, runId: string, userId?: string) {
     const { data, error } = await supabase
       .from("workflow_runs")
       .select("id,workflow_id,initiated_by,execution_id,workflow_version_id,status,error_message,result,source_workflow_revision,scope_kind,scope_cluster_id,scope_snapshot,started_at,completed_at")
       .eq("id", runId)
       .eq("workflow_id", workflowId)
-      .single();
+      .maybeSingle();
 
+    if (!error && !data && userId) {
+      const event = await journalDetail(userId, runId, workflowId);
+      if (event) return event;
+    }
     if (error || !data) {
       throw createError("Workflow run not found", 404);
     }
@@ -470,8 +496,8 @@ export class WorkflowRunRepository {
 
   // Per-node SQL history is retired. Keep the existing response shape for
   // callers while preserving the workflow/run access checks above this layer.
-  async getNodeExecutions(workflowId: string, runId: string) {
-    await this.getRunStatus(workflowId, runId);
+  async getNodeExecutions(workflowId: string, runId: string, userId?: string) {
+    await this.getRunStatus(workflowId, runId, userId);
     return [];
   }
 

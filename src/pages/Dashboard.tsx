@@ -8,7 +8,8 @@
  * See the LICENSE file for details.
  */
 
-import { useState, useEffect } from "react";
+import { apiClient } from "@/lib/apiClient";
+import { useState, useEffect, useRef } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -39,7 +40,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 const DAY_COUNT = 30;
 
 const Dashboard = () => {
-  const { user } = useAuth();
+  const { user, session } = useAuth();
+  const owner = useRef(user?.id);
+  owner.current = user?.id;
+  const token = session?.access_token;
   const performance = useDashboardPerformance();
   const [loading, setLoading] = useState(true);
   const [templateDialogOpen, setTemplateDialogOpen] = useState(false);
@@ -62,6 +66,7 @@ const Dashboard = () => {
   // Fetch dashboard data
   useEffect(() => {
     let disposed = false;
+    setExecutionHistory([]);
     setDashboardData({ activeWorkflows: 0, totalWorkflows: 0, recentWorkflows: [], successRate: 0, totalRuns: 0 });
     if (!user) { setLoading(false); return; }
     const fetchDashboardData = async () => {
@@ -78,20 +83,12 @@ const Dashboard = () => {
           .eq('user_id', user.id)
           .order('created_at', { ascending: false });
 
-        const workflowRunsQuery = supabase
-          .from('workflow_runs')
-          .select(`
-            status,
-            workflow_id,
-            workflows!inner(user_id)
-          `)
-          .eq('workflows.user_id', user.id)
-          .is('scope_snapshot->>backtestParentRunId', null);
-
-        const [{ data: workflows, error: workflowsError }, { data: workflowRunsStats, error: runsError }] = await Promise.all([
+        const [{ data: workflows, error: workflowsError }, history] = await Promise.all([
           workflowsQuery,
-          workflowRunsQuery,
+          apiClient.request("/workflows/dashboard/history", { token }).catch(() => null),
         ]);
+        const { total: totalRuns, success } = history?.ok ? await history.json() : { total: 0, success: 0 };
+        const successRate = totalRuns > 0 ? Math.round((success / totalRuns) * 100) : 0;
 
         if (disposed) return;
         if (workflowsError) {
@@ -104,22 +101,8 @@ const Dashboard = () => {
           return;
         }
 
+        if (!history?.ok) toast({ title: "Failed to load history counts", variant: "destructive" });
         const activeWorkflows = workflows?.filter(w => w.is_active) || [];
-        if (runsError) {
-          console.error('Error fetching workflow runs:', runsError);
-        }
-
-        // Calculate success rate
-        let successRate = 0;
-        let totalRuns = 0;
-        
-        if (workflowRunsStats && workflowRunsStats.length > 0) {
-          totalRuns = workflowRunsStats.length;
-          const successfulRuns = workflowRunsStats.filter(run => run.status === 'success').length;
-          successRate = totalRuns > 0 ? Math.round((successfulRuns / totalRuns) * 100) : 0;
-        }
-        
-
         setDashboardData({
           activeWorkflows: activeWorkflows.length,
           totalWorkflows: workflows?.length || 0,
@@ -143,40 +126,19 @@ const Dashboard = () => {
 
     void fetchDashboardData();
     return () => { disposed = true; };
-  }, [user?.id, toast]);
+  }, [user?.id, toast, token]);
 
   // Fetch detailed execution history
   const fetchExecutionHistory = async () => {
     if (!user) return;
     
+    setExecutionHistory([]);
     setHistoryLoading(true);
     try {
-      const { data: workflowRuns, error } = await supabase
-        .from('workflow_runs')
-        .select(`
-          id,
-          status,
-          started_at,
-          completed_at,
-          error_message,
-          workflows!inner(name, user_id)
-        `)
-        .eq('workflows.user_id', user.id)
-        .is('scope_snapshot->>backtestParentRunId', null)
-        .order('started_at', { ascending: false })
-        .limit(50);
-
-      if (error) {
-        console.error('Error fetching execution history:', error);
-        toast({
-          title: "Error",
-          description: "Failed to load execution history",
-          variant: "destructive",
-        });
-        return;
-      }
-
-      setExecutionHistory(workflowRuns || []);
+      const response = await apiClient.request("/workflows/dashboard/history?recent=1", { token });
+      if (!response.ok) throw new Error("Failed to load execution history");
+      const { runs } = await response.json();
+      if (owner.current === user.id) setExecutionHistory(runs);
     } catch (error) {
       console.error('Error fetching execution history:', error);
       toast({

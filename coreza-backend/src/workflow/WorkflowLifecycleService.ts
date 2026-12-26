@@ -1,5 +1,5 @@
 import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "./httpCredentialPolicy";
-import { reserveBacktestJournal, type ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
+import { reserveBacktestJournal, wakeBacktestHistoryArchive, type ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { HistoryAdmissionError } from "../backtest/session/history/HistoryAdmissionError";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { PortfolioManager } from "../simulation/PortfolioManager";
@@ -354,6 +354,7 @@ export class WorkflowLifecycleService {
             executionError instanceof Error ? executionError.message : result?.error?.message ?? null,
             result, journal,
           );
+          if (journal?.seal) wakeBacktestHistoryArchive();
           logger.info({ runId, outcome, parentCommitMs: performance.now() - parentCommitStarted }, "Committed direct backtest outcome");
           if (outcome === "failed") {
             throw executionError ?? createError("Backtest stopped before completion", 409);

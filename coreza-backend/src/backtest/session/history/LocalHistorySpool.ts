@@ -15,6 +15,7 @@ export interface JournalActivation {
 
 export type LocalRunInspection =
   | { state: "absent" }
+  | { state: "reclaiming"; binding: JournalBinding }
   | { state: "incomplete"; binding?: JournalBinding }
   | { state: "sealed"; binding: JournalBinding; seal: JournalSeal };
 
@@ -37,6 +38,7 @@ export interface LocalHistorySpool {
   checkAdmissionSpace(): Promise<void>;
   reserveJournal(binding: RunBinding): JournalActivation;
   inactiveRuns(onCleanupFailure: (runId: string) => void): AsyncGenerator<string>;
+  canServeLocalRead?(): boolean;
   inspectRun(runId: string): Promise<LocalRunInspection>;
   recoverInactiveRun(runId: string, signal?: AbortSignal): Promise<RecoveredJournal>;
   sealedBlockBytes(runId: string, index: number): Promise<number>;

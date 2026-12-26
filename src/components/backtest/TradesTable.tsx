@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -174,11 +175,24 @@ const TradeRow = ({
   );
 };
 
+const TRADES_PER_PAGE = 10;
+
 export const TradesTable = ({ trades, currency, quoteCurrency, isBacktest, showBreakEven }: TradesTableProps) => {
+  const [page, setPage] = useState(0);
+  const lastPage = Math.max(0, Math.ceil(trades.length / TRADES_PER_PAGE) - 1);
+  const visiblePage = Math.min(page, lastPage);
+  const start = visiblePage * TRADES_PER_PAGE;
+  const end = Math.min(start + TRADES_PER_PAGE, trades.length);
+  const visibleTrades = isBacktest ? trades.slice(start, end) : trades;
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const liveMoney = (value?: number | null) => formatCurrency(value, currency);
   const money = isBacktest ? createBacktestMoneyFormatter(currency, 8) : liveMoney;
   const price = isBacktest ? createBacktestMoneyFormatter(quoteCurrency, 8) : liveMoney;
+
+  const changePage = (next: number) => {
+    setPage(next);
+    setExpandedIds(new Set());
+  };
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -226,7 +240,7 @@ export const TradesTable = ({ trades, currency, quoteCurrency, isBacktest, showB
                   </TableCell>
                 </TableRow>
               ) : (
-                trades.map((trade) => (
+                visibleTrades.map((trade) => (
                   <TradeRow
                     key={trade.id}
                     trade={trade}
@@ -241,6 +255,14 @@ export const TradesTable = ({ trades, currency, quoteCurrency, isBacktest, showB
             </TableBody>
           </Table>
         </div>
+        {isBacktest && trades.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-3 text-sm text-muted-foreground" aria-label="Trade Log pages">
+            <Button size="sm" variant="outline" disabled={visiblePage === 0} onClick={() => changePage(visiblePage - 1)}>Previous</Button>
+            <span>{(start + 1).toLocaleString()}–{end.toLocaleString()} of {trades.length.toLocaleString()}</span>
+            <Button size="sm" variant="outline" disabled={visiblePage === lastPage} onClick={() => changePage(visiblePage + 1)}>Next</Button>
+            <Button size="sm" variant="outline" disabled={visiblePage === lastPage} onClick={() => changePage(lastPage)}>Latest</Button>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

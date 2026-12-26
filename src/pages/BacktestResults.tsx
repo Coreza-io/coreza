@@ -15,6 +15,7 @@ import { EquityCurveChart } from "@/components/backtest/EquityCurveChart";
 import { PerformanceMetricsCard } from "@/components/backtest/PerformanceMetricsCard";
 import { TradesTable } from "@/components/backtest/TradesTable";
 import { OrdersTable } from "@/components/backtest/OrdersTable";
+import { useAuth } from "@/contexts/AuthContext";
 import { useBacktestResults } from "@/hooks/useBacktestResults";
 import { useLiveStrategyDetail } from "@/hooks/useLiveStrategyDetail";
 import { aggregateFillsToOrders } from "@/hooks/useLiveOrders";
@@ -80,6 +81,7 @@ interface BacktestResultsProps {
 
 const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
   const { id } = useParams();
+  const { user } = useAuth();
   const isLive = mode === "live";
   const [searchParams] = useSearchParams();
 
@@ -395,7 +397,7 @@ const BacktestResults = ({ mode = "backtest" }: BacktestResultsProps) => {
         </TabsContent>
 
         <TabsContent value="trades">
-          <TradesTable trades={trades} currency={currency} quoteCurrency={executionConfig?.quote_currency} isBacktest={!isLive} showBreakEven={!isLive && !!statistics} />
+          <TradesTable key={isLive ? undefined : `${user?.id ?? ""}:${backtest.id}`} trades={trades} currency={currency} quoteCurrency={executionConfig?.quote_currency} isBacktest={!isLive} showBreakEven={!isLive && !!statistics} />
         </TabsContent>
         {isLive && (
           <TabsContent value="orders">

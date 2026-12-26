@@ -51,6 +51,8 @@ class SqliteHistoryConnection {
     }));
   }
 
+  get canServeLocalRead() { return !this.fault && !this.closing && this.pending.size < 4; }
+
   get failure() { return this.fault; }
 
   private fail() {
@@ -180,10 +182,13 @@ export class SqliteHistorySpool implements LocalHistorySpool {
     }
   }
 
+  canServeLocalRead() { return this.store.canServeLocalRead; }
+
   async inspectRun(runId: string): Promise<LocalRunInspection> {
     this.ensureInactive(runId);
     const run = await this.request("run", [runId]);
     if (!run) return { state: "absent" };
+    if (run.reclaiming) return { state: "reclaiming", binding: run.binding };
     if (!run.sealed) return { state: "incomplete", binding: run.binding };
     return { state: "sealed", binding: run.binding,
       seal: journalManifest(run.binding, run.segments, run.events, run.sealed === "complete", run.sourceEvents) };

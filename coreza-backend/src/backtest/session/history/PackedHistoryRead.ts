@@ -88,7 +88,7 @@ function scopeArgs(owner: RunBinding) {
   return { p_run_id: owner.runId, p_workflow_id: owner.workflowId, p_user_id: owner.userId };
 }
 
-async function archiveReadable(owner: RunBinding, generation: string, signal: AbortSignal) {
+export async function archiveReadable(owner: RunBinding, generation: string, signal: AbortSignal) {
   const readable = await journalRpc<boolean>("backtest_journal_is_readable", {
     ...scopeArgs(owner), p_generation: generation,
   }, signal);
@@ -96,7 +96,7 @@ async function archiveReadable(owner: RunBinding, generation: string, signal: Ab
   return readable;
 }
 
-function summary(row: ArchiveSummary, sequence: number, owner: RunBinding) {
+export function packedHistorySummary(row: ArchiveSummary, sequence: number, owner: RunBinding) {
   const [id, status, started_at, completed_at, bar_time, bar_index, bar_symbol, elapsed_ms] = row;
   return { id, status, started_at: canonicalTime(started_at), completed_at: canonicalTime(completed_at),
     bar_time: canonicalTime(bar_time), bar_index, bar_symbol, archive_sequence: sequence, elapsed_ms,
@@ -104,7 +104,7 @@ function summary(row: ArchiveSummary, sequence: number, owner: RunBinding) {
     execution_id: null, error_message: null, node_count: null, edge_count: null, execution_mode: null, bar_history: null };
 }
 
-function canonicalTime(time: string): string {
+export function canonicalTime(time: string): string {
   // Preserve microseconds in PostgreSQL timestamps and put all keys in UTC before comparing.
   const fraction = /\.(\d+)/.exec(time)?.[1] ?? "";
   return new Date(time).toISOString().slice(0, 23) + fraction.padEnd(6, "0").slice(3, 6) + "Z";
@@ -172,7 +172,7 @@ export async function listPackedHistory(
           return options.ascending ? order < 0 : order > 0;
         });
         if (position === -1 && ordered.length === 20) continue;
-        const candidate = { row: summary(row, pack.first_sequence + offset, owner), time };
+        const candidate = { row: packedHistorySummary(row, pack.first_sequence + offset, owner), time };
         if (position === -1) ordered.push(candidate);
         else ordered.splice(position, 0, candidate);
         if (ordered.length > 20) ordered.pop();
@@ -219,7 +219,7 @@ export async function readPackedEvent(owner: RunBinding, generation: string, id:
   const fields = row.scope_snapshot;
   if (!await archiveReadable(owner, generation, signal)) throw createError("Backtest history was not found", 404);
   return {
-    ...summary([id, row.status, row.started_at, row.completed_at, fields.backtestBarTime,
+    ...packedHistorySummary([id, row.status, row.started_at, row.completed_at, fields.backtestBarTime,
       fields.backtestBarIndex, fields.backtestBarSymbol] as ArchiveSummary, sequence, owner),
     elapsed_ms: readBacktestElapsedMs(fields),
     result: row.result, error_message: row.error_message, nodes: null, edges: null, node_clusters: null,

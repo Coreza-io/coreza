@@ -178,7 +178,7 @@ export function ExecutionHistoryPanel({
     try {
       const deleted = await onClearHistory(backtestRunId);
       setClearTarget(null);
-      toast({ description: deleted ? `Cleared ${deleted} execution history ${deleted === 1 ? "entry" : "entries"}.` : "No completed execution history to clear." });
+      toast({ description: journal && backtestRunId ? "History cleared." : deleted ? `Cleared ${deleted} execution history ${deleted === 1 ? "entry" : "entries"}.` : "No completed execution history to clear." });
     } catch (error) {
       toast({ title: "Could not clear execution history", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
     } finally {
@@ -284,11 +284,16 @@ export function ExecutionHistoryPanel({
             <div className="text-xs text-muted-foreground">
               {runScope ? `${runScope.kind === "live" ? "Live" : "Backtest"} · ${getStatusLabel(runScope.status)}` : "No active executions"}
             </div>
+            {journal?.readSource === "local" && journal.readableEvents !== undefined && (
+              <p className="mt-1 text-xs text-muted-foreground" role="status">
+                {journal.readableEvents.toLocaleString()} events available from the local journal
+              </p>
+            )}
             {journal && (
               <p className={cn("mt-1 text-xs", ["incomplete", "failed", "retrying", "quota_blocked", "missing"].includes(journal.state) || journal.captureState === "incomplete" ? "text-destructive" : "text-muted-foreground")} role="status">
                 {journalLabel}
                 {["uploading", "retrying", "quota_blocked"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
-                {journal.expectedEvents !== null && ` · ${journal.archivedEvents.toLocaleString()} of ${journal.expectedEvents.toLocaleString()} events`}
+                {journal.expectedEvents !== null && ` · ${journal.archivedEvents.toLocaleString()} of ${journal.expectedEvents.toLocaleString()} events${journal.readSource === "local" ? " archived remotely" : ""}`}
               </p>
             )}
             {journal?.expiresAt && (

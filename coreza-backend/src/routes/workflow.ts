@@ -159,7 +159,9 @@ router.get("/:workflowId/backtest-history/:runId", async (req, res, next) => {
     const owner = { ...historyIds.parse(req.params), userId: requireUserId(req) };
     const query = historyQuery.parse(req.query);
     const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(30_000)]);
-    const page = await listJournalHistory(owner, { ...query, ascending: query.ascending === "1", hideWarmup: query.hideWarmup === "1" }, signal);
+    const page = await listJournalHistory(owner,
+      { ...query, ascending: query.ascending === "1", hideWarmup: query.hideWarmup === "1" },
+      signal, req.get("X-Coreza-History-Source") === "local");
     res.set("Cache-Control", "private, no-store").json(page);
   } catch (error) {
     if (!disconnected.signal.aborted) next(normalizeValidationError(error));
@@ -173,7 +175,8 @@ router.get("/:workflowId/backtest-history/:runId/events/:eventId", async (req, r
     const { eventId, ...scope } = historyIds.extend({ eventId: z.string().uuid() }).parse(req.params);
     const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(30_000)]);
     const { sequence } = z.object({ sequence: z.coerce.number().int().min(0).max(2147483647).optional() }).strict().parse(req.query);
-    const event = await readJournalEvent({ ...scope, userId: requireUserId(req) }, eventId, signal, sequence);
+    const event = await readJournalEvent({ ...scope, userId: requireUserId(req) },
+      eventId, signal, sequence, req.get("X-Coreza-History-Source") === "local");
     res.set("Cache-Control", "private, no-store").json({ event });
   } catch (error) {
     if (!disconnected.signal.aborted) next(normalizeValidationError(error));

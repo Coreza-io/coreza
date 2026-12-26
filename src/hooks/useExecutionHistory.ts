@@ -305,6 +305,7 @@ export function useExecutionHistory(
   const [continuingSearch, setContinuingSearch] = useState(false);
   const journalSearch = useRef<JournalSearch>();
   const archiveSnapshot = useRef<string>();
+  const journalPageSource = useRef<"local" | "remote">();
   const hasMoreRef = useRef(hasMore);
   hasMoreRef.current = hasMore;
   const [selectedExecution, publishSelectedExecution] = useState<ExecutionRun | null>(null);
@@ -343,7 +344,7 @@ export function useExecutionHistory(
 
   const fetchJournalPage = useCallback(async (
     after?: ExecutionSummary, pending?: JournalSearch, snapshot?: string,
-  ): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean; snapshot?: string; next?: JournalSearch }> => {
+  ): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean; snapshot?: string; next?: JournalSearch; readSource?: "local" | "remote"; restart?: boolean }> => {
     if (!journalPath) return { rows: [] };
     const query = new URLSearchParams();
     if (status && status !== "all") query.set("status", status);
@@ -364,13 +365,17 @@ export function useExecutionHistory(
     const controller = new AbortController();
     journalPageRequests.current.add(controller);
     try {
-      const response = await apiClient.request(`${journalPath}?${query}`, { token: session?.access_token, signal: controller.signal });
+      const response = await apiClient.request(`${journalPath}?${query}`, {
+        token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
+      });
       if (response.status === 404) return { rows: [], unavailable: true };
       const body = await response.json();
       if (body.unavailable) return { rows: [], unavailable: true };
+      if (response.status === 409 && body.code === "HISTORY_SNAPSHOT_RESTART") return { rows: [], restart: true };
       if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
       const rows = mergeSummaries(pending?.rows ?? [], body.rows, compare).slice(0, PAGE_SIZE);
-      const page = { rows, snapshot: body.snapshot as string | undefined };
+      const page = { rows, snapshot: body.snapshot as string | undefined,
+        readSource: body.readSource as "local" | "remote" | undefined };
       if (!body.more) return page;
       const boundary = rows[PAGE_SIZE - 1]?.[timeColumn];
       if (boundary) {
@@ -407,7 +412,7 @@ export function useExecutionHistory(
           const sequence = selectedArchiveSequence.current;
           const locator = sequence === undefined ? "" : `?sequence=${sequence}`;
           const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}${locator}`, {
-            token: session?.access_token, signal: controller.signal,
+            token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
           });
           const body = await response.json();
           if (!response.ok) {
@@ -544,22 +549,36 @@ export function useExecutionHistory(
     return loadDetail(run.id, true);
   }, [loadDetail, isCurrent, runKind, scopeId, journalPath]);
 
-  const resetHistoryRows = useCallback(() => {
+  const resetJournalSnapshot = useCallback(() => {
     firstFlight.current = pageFlight.current = null;
     for (const request of journalPageRequests.current) request.abort();
     cursor.current = firstRow.current = null;
     archiveSnapshot.current = undefined;
+    journalPageSource.current = undefined;
     updateJournalSearch();
+    detailRequest.current++;
+    detailFlight.current = null;
+    journalDetailRequest.current?.abort();
+    setLoading(false);
+    setLoadingMore(false);
+    setDetailLoading(false);
+  }, [updateJournalSearch]);
+
+  const resetHistoryRows = useCallback(() => {
+    resetJournalSnapshot();
     void setSelectedExecution(null);
     details.current.clear();
     setExecutions([]);
     setHasMore(false);
     setLoading(false);
     setLoadingMore(false);
-  }, [setSelectedExecution, updateJournalSearch]);
+  }, [resetJournalSnapshot, setSelectedExecution]);
 
-  const fetchExecutions = useCallback(async (manual = false) => {
-    if (!isCurrent() || !canRead || !workflowId || !scope.owner || firstFlight.current) return;
+  const fetchExecutions = useCallback(async function fetchPage(manual = false): Promise<void> {
+    if (!isCurrent() || !canRead || !workflowId || !scope.owner) return;
+    if (journalPath && manual) resetJournalSnapshot();
+    if (firstFlight.current) return;
+    if (journalPath && !manual && journalPageSource.current === "local") return;
     if (!manual && journalPath && (journalSearch.current || pageFlight.current)) return;
     if (manual) {
       pageFlight.current = null;
@@ -574,7 +593,13 @@ export function useExecutionHistory(
         const page = await fetchJournalPage(undefined, undefined, manual ? undefined : archiveSnapshot.current);
         if (!isCurrent() || firstFlight.current !== flight) return;
         if (page.unavailable) { resetHistoryRows(); return; }
+        if (page.restart) {
+          if (!manual) await fetchPage(true);
+          else setError("Backtest history changed. Refresh and retry.");
+          return;
+        }
         archiveSnapshot.current = page.snapshot;
+        journalPageSource.current = page.readSource ?? "remote";
         updateJournalSearch(page.next);
         if (page.next) { setHasMore(true); return; }
         rows = page.rows;
@@ -613,7 +638,7 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && firstFlight.current === flight) { firstFlight.current = null; setLoading(false); }
     }
-  }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail, journalPath, fetchJournalPage, resetHistoryRows, updateJournalSearch]);
+  }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail, journalPath, fetchJournalPage, resetHistoryRows, resetJournalSnapshot, updateJournalSearch]);
 
   const refreshClearedHistory = useRef<(owner: string, workflowId: string) => Promise<void>>();
   refreshClearedHistory.current = async (owner, clearedWorkflowId) => {
@@ -664,7 +689,9 @@ export function useExecutionHistory(
         const page = await fetchJournalPage(after, pending, archiveSnapshot.current);
         if (!isCurrent() || pageFlight.current !== flight) return;
         if (page.unavailable) { resetHistoryRows(); return; }
+        if (page.restart) { await fetchExecutions(true); return; }
         archiveSnapshot.current = page.snapshot;
+        journalPageSource.current = page.readSource ?? "remote";
         updateJournalSearch(page.next);
         if (page.next) return;
         rows = page.rows;
@@ -689,7 +716,7 @@ export function useExecutionHistory(
     } finally {
       if (isCurrent() && pageFlight.current === flight) { pageFlight.current = null; setLoadingMore(false); }
     }
-  }, [canRead, workflowId, scope.owner, hasMore, normalizedFilters, runKind, scopeId, ascending, compare, timeColumn, timeQueryColumn, isCurrent, journalPath, fetchJournalPage, resetHistoryRows, updateJournalSearch]);
+  }, [canRead, workflowId, scope.owner, hasMore, normalizedFilters, runKind, scopeId, ascending, compare, timeColumn, timeQueryColumn, isCurrent, journalPath, fetchJournalPage, fetchExecutions, resetHistoryRows, updateJournalSearch]);
 
   useEffect(() => {
     currentScope.current = scope;
@@ -704,6 +731,7 @@ export function useExecutionHistory(
       previousAscending.current = ascending;
       cursor.current = firstRow.current = null;
       archiveSnapshot.current = undefined;
+      journalPageSource.current = undefined;
       updateJournalSearch();
       setExecutions([]); setHasMore(false); setError(null);
     }
@@ -718,23 +746,34 @@ export function useExecutionHistory(
   }, [scope, dataScope, ascending, fetchExecutions, enabled, loadDetail, updateJournalSearch]);
 
   const archivedEvents = runScope?.journal?.archivedEvents ?? 0;
-  const previousArchive = useRef<{ path: string; events: number; refreshQueued: boolean }>();
+  const readSource = runScope?.journal?.readSource;
+  const cloudComplete = runScope?.journal?.captureState === "complete" && archivedEvents === runScope?.journal?.expectedEvents;
+  const previousArchive = useRef<{ path: string; events: number; source?: "remote" | "local"; refreshQueued: boolean }>();
   useEffect(() => {
     if (!journalPath || !canRead) {
       previousArchive.current = undefined;
       return;
     }
     const previous = previousArchive.current;
-    // The scope effect already loads the first page on initial open.
-    const refreshQueued = previous?.path === journalPath && (previous.refreshQueued || archivedEvents > previous.events);
-    const next = { path: journalPath, events: archivedEvents, refreshQueued };
+    const sameRun = previous?.path === journalPath;
+    const sourceChanged = sameRun && previous?.source !== readSource &&
+      ((readSource === "local" && journalPageSource.current !== "local") ||
+        (cloudComplete && journalPageSource.current === "local"));
+    const refreshQueued = sameRun && journalPageSource.current !== "local" &&
+      (previous?.refreshQueued === true || archivedEvents > (previous?.events ?? archivedEvents));
+    const next = { path: journalPath, events: archivedEvents, source: readSource, refreshQueued };
     previousArchive.current = next;
+    if (sourceChanged) {
+      next.refreshQueued = false;
+      void fetchExecutions(true);
+      return;
+    }
     if (refreshQueued && !journalSearch.current && !firstFlight.current && !pageFlight.current) {
       next.refreshQueued = false;
       // New ranges can sort into already loaded pages. Start a fresh snapshot.
       void fetchExecutions(true);
     }
-  }, [journalPath, canRead, archivedEvents, continuingSearch, loading, loadingMore, fetchExecutions]);
+  }, [journalPath, canRead, archivedEvents, readSource, cloudComplete, continuingSearch, loading, loadingMore, fetchExecutions]);
 
   useEffect(() => {
     if (!canRead || !workflowId || !scope.owner) return;

@@ -16,6 +16,8 @@ export interface ExecutionHistoryScope {
     captureState: "capturing" | "complete" | "incomplete" | "failed";
     archivedEvents: number;
     expectedEvents: number | null;
+    readSource?: "local" | "remote";
+    readableEvents?: number;
     storageVerifiedAt: string | null;
     archivedAt: string | null;
     expiresAt: string | null;
@@ -44,6 +46,7 @@ export function useExecutionHistoryScope(
     let active = true;
     let loading = false;
     let refreshQueued = false;
+    let lastCheck = 0;
     let previous: ExecutionHistoryScope | null | undefined;
     const controller = new AbortController();
     const refresh = async (manual = false) => {
@@ -53,6 +56,7 @@ export function useExecutionHistoryScope(
         return;
       }
       loading = true;
+      lastCheck = Date.now();
       try {
         const query = new URLSearchParams();
         if (backtestId) query.set("backtestId", backtestId);
@@ -88,12 +92,23 @@ export function useExecutionHistoryScope(
     };
     refreshRef.current = () => { void refresh(true); };
     void refresh();
-    const interval = window.setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
+    const onVisible = () => { if (!document.hidden) void refresh(true); };
+    if (backtestId) {
+      document.addEventListener("visibilitychange", onVisible);
+      window.addEventListener("focus", onVisible);
+      window.addEventListener("online", onVisible);
+    }
+    const interval = window.setInterval(() => {
+      if (!document.hidden && (previous?.journal?.state !== "available" || Date.now() - lastCheck >= 15_000)) void refresh();
+    }, 5000);
     return () => {
       active = false;
       controller.abort();
       refreshRef.current = undefined;
       window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+      window.removeEventListener("online", onVisible);
     };
   }, [enabled, workflowId, user?.id, token, backtestId, liveExecutionId, key]);
 

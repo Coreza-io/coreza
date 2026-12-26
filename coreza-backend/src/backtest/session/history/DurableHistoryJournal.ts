@@ -103,6 +103,7 @@ export interface SpoolOptions {
 export class HistoryJournalSpool implements LocalHistorySpool {
   readonly backend = "linux_file";
   private readonly active = new Set<string>();
+  private nextRemovalSweepAt = 0;
   private readonly pendingRemovals = new Map<string, number>();
   private usedBytes = 0;
   private writingBytes = 0;
@@ -325,11 +326,15 @@ export class HistoryJournalSpool implements LocalHistorySpool {
 
   async *inactiveRuns(onCleanupFailure: (runId: string) => void): AsyncGenerator<string> {
     const retryRemoval = (name: string) => this.removeAcknowledged(name).catch(() => onCleanupFailure(name.slice(0, -6)));
-    for (const name of this.pendingRemovals.keys()) await retryRemoval(name);
+    const cleanupDue = Date.now() >= this.nextRemovalSweepAt;
+    if (cleanupDue) {
+      this.nextRemovalSweepAt = Date.now() + 5000;
+      for (const name of this.pendingRemovals.keys()) await retryRemoval(name);
+    }
     for await (const entry of await opendir(this.directory)) {
       if (!entry.isDirectory()) continue;
       if (entry.name.endsWith(".acked") && journalUuid(entry.name.slice(0, -6))) {
-        if (!this.pendingRemovals.has(entry.name)) await retryRemoval(entry.name);
+        if (cleanupDue && !this.pendingRemovals.has(entry.name)) await retryRemoval(entry.name);
       } else if (journalUuid(entry.name) && !this.active.has(entry.name)) {
         yield entry.name;
       }

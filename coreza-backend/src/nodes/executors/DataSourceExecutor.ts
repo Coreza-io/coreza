@@ -148,11 +148,7 @@ export class DataSourceExecutor implements INodeExecutor {
       return finalizeNodeResult(serviceNodeResult(result), { nodeId: node.id, nodeName, category: this.category }, "observed");
     } catch (error) {
       const errOutput = createErrorOutput(
-        error instanceof Error
-          ? error
-          : typeof error === "object" && error !== null
-            ? ((error as any).message ?? JSON.stringify(error))
-            : String(error),
+        "Data source execution failed",
         {
           nodeId: node.id,
           nodeName: node.name,

@@ -1,3 +1,5 @@
+import { hasHttpCredentialOutput } from "../../coreza-backend/src/workflow/httpCredentialPolicy";
+import { toast } from "@/hooks/use-toast";
 import { readPublicNodeResult, resultState } from "@/utils/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
@@ -46,10 +48,14 @@ export function useNodeOutput({ data, definition, enabled = true }: UseNodeOutpu
   const syncPinnedOutput = useCallback((raw: unknown | null) => {
     const value = raw === null ? null : readPublicNodeResult(raw);
     if (!nodeId || data.readOnly) return;
+    if (hasHttpCredentialOutput(definition?.name, value)) {
+      toast({ description: "Remove credential fields from the HTTP output before pinning.", variant: "destructive" });
+      return;
+    }
     if (!updateNodeData(nodeId, { pinnedOutput: value ?? undefined, ...(value !== null ? { output: value } : {}) })) return;
     store.setPinned(nodeId, value);
     notify();
-  }, [nodeId, data.readOnly, store, notify, updateNodeData]);
+  }, [nodeId, data.readOnly, definition?.name, store, notify, updateNodeData]);
 
   useEffect(() => {
     if (!nodeId || data.readOnly) return;

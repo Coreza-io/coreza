@@ -154,7 +154,7 @@ function buildSchwabRequest(
     ([service, symbols], index) => {
       const keys = Array.from(symbols).join(",");
       console.log(
-        `[Schwab Streaming] ${command} resolved ${assetType}/${SCHWAB_SERVICE_REVERSE[service]} to ${service}: ${keys}`,
+        `[Schwab Streaming] ${command} resolved ${assetType}/${SCHWAB_SERVICE_REVERSE[service]} to ${service} (${symbols.size} symbols)`,
       );
 
       return {

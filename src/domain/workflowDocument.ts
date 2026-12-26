@@ -37,11 +37,13 @@ interface PersistedWorkflowRow {
 }
 
 export function assertSafeWorkflowNodes(nodes: readonly Node[]) {
-  if (nodes.some(node => hasInlineHttpAuth({
+  const affected = nodes.filter(node => hasInlineHttpAuth({
     name: (node.data.definition as { name?: string } | undefined)?.name,
     type: node.type,
     values: node.data.values,
-  }))) throw new Error(HTTP_CREDENTIAL_REQUIRED);
+    pinnedOutput: node.data.pinnedOutput,
+  })).length;
+  if (affected) throw new Error(`${HTTP_CREDENTIAL_REQUIRED} Affected HTTP nodes: ${affected}.`);
 }
 
 const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;

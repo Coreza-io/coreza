@@ -158,9 +158,11 @@ export class HttpService {
       const validatedUrl = await this.validateOutboundUrl(url);
       const { credential_id } = input;
       let { bearer_token, basic_username, basic_password, api_key_value } = input;
-      if (auth_type === 'bearer' && !bearer_token && !credential_id ||
-          auth_type === 'basic' && (!basic_username || !basic_password) && !credential_id ||
-          auth_type === 'api_key' && !api_key_value && !credential_id) {
+      if (!credential_id && (
+        (auth_type === 'bearer' && !bearer_token) ||
+        (auth_type === 'basic' && (!basic_username || !basic_password)) ||
+        (auth_type === 'api_key' && !api_key_value)
+      )) {
         throw new HttpInputError('Select an HTTP credential for this authentication method');
       }
       if (credential_id && auth_type !== 'none') {
@@ -173,7 +175,7 @@ export class HttpService {
         }
         if (typeof credentials.secret !== 'string' || !credentials.secret ||
             (auth_type === 'basic' && !credentials.username) ||
-            (auth_type === 'api_key' && (!api_key_name || !['header', 'query'].includes(api_key_location ?? '')))) {
+            (auth_type === 'api_key' && (!api_key_name || !['header', 'query', 'body'].includes(api_key_location ?? '')))) {
           throw new HttpInputError('HTTP credential or authentication settings are incomplete');
         }
         bearer_token = basic_password = api_key_value = credentials.secret;
@@ -287,6 +289,19 @@ export class HttpService {
             if (isHttpCredentialField(key)) rememberSecret(value);
             if (value && typeof value === 'object') pending.push(value);
           }
+        }
+      }
+
+      if (auth_type === 'api_key' && api_key_location === 'body') {
+        if (!credential_id || !api_key_name || !api_key_value || !['post', 'put', 'patch'].includes(method.toLowerCase())) {
+          throw new HttpInputError('Body authentication requires a saved credential and a request body');
+        }
+        if (body_type === 'form' && config.data instanceof URLSearchParams) {
+          config.data.set(api_key_name, api_key_value);
+        } else if (body_type === 'json' && config.data && Object.getPrototypeOf(config.data) === Object.prototype) {
+          config.data = { ...config.data, [api_key_name]: api_key_value };
+        } else {
+          throw new HttpInputError('Body authentication requires a JSON object or form body');
         }
       }
 

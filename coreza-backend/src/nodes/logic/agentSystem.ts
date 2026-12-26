@@ -425,7 +425,7 @@ export class AgentSystem {
       if (error || !workflow) {
         return {
           success: false,
-          error: error?.message || "Workflow not found",
+          error: "Workflow not found",
         };
       }
 
@@ -448,7 +448,7 @@ export class AgentSystem {
       if (!result.success) {
         return {
           success: false,
-          error: result.error?.message || "Workflow execution failed",
+          error: "Workflow execution failed",
         };
       }
 
@@ -459,7 +459,7 @@ export class AgentSystem {
         message: "Workflow execution started successfully",
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
+      const message = "Tool operation failed";
       return {
         success: false,
         error: message,
@@ -486,7 +486,7 @@ export class AgentSystem {
         .single();
 
       if (error) {
-        return { success: false, error: error.message };
+        return { success: false, error: "Workflow lookup failed" };
       }
 
       if (data) await hydrateLiveResults([data]);
@@ -501,10 +501,10 @@ export class AgentSystem {
         startedAt: run.started_at,
         completedAt: run.completed_at,
         result: run.result,
-        error: run.error_message,
+        error: run.error_message ? "Workflow execution failed" : undefined,
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
+      const message = "Tool operation failed";
       return { success: false, error: message };
     }
   }
@@ -519,7 +519,7 @@ export class AgentSystem {
         .limit(params.limit || 10);
 
       if (error) {
-        return { success: false, error: error.message };
+        return { success: false, error: "Workflow lookup failed" };
       }
 
       return {
@@ -527,7 +527,7 @@ export class AgentSystem {
         workflows: data,
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
+      const message = "Tool operation failed";
       return { success: false, error: message };
     }
   }
@@ -556,7 +556,7 @@ export class AgentSystem {
         data: result.data,
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
+      const message = "Tool operation failed";
       return {
         success: false,
         error: message,
@@ -581,8 +581,7 @@ export class AgentSystem {
       };
     } catch (error) {
       const message =
-        (error as any)?.response?.data?.error ||
-        (error instanceof Error ? error.message : "Unknown error");
+        "Indicator calculation failed";
       return {
         success: false,
         error: message,
@@ -593,17 +592,14 @@ export class AgentSystem {
   private async sendNotificationTool(params: any, context: any): Promise<any> {
     try {
       // TODO: Implement notification sending through queue
-      console.log(
-        `📧 Sending ${params.type} notification to user ${context.userId}:`,
-        params.message,
-      );
+      console.log("Sending workflow notification");
 
       return {
         success: true,
         message: "Notification sent successfully",
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown error";
+      const message = "Tool operation failed";
       return {
         success: false,
         error: message,

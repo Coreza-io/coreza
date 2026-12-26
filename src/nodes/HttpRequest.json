@@ -170,6 +170,10 @@
         {
           "id": "query",
           "name": "Query Parameter"
+        },
+        {
+          "id": "body",
+          "name": "JSON or Form Field"
         }
       ],
       "default": "header",
@@ -180,7 +184,7 @@
           ]
         }
       },
-      "description": "Where to send the API key: in request headers or as URL query parameter."
+      "description": "Send the saved API key as a header, query parameter, or named JSON/form field."
     },
     {
       "key": "api_key_name",
@@ -194,7 +198,7 @@
           ]
         }
       },
-      "description": "Header name or query parameter name for the API key."
+      "description": "Header, query parameter or body field name for the API key."
     },
     {
       "key": "api_key_value",

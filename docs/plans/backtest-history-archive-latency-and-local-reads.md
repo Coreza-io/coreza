@@ -15,6 +15,8 @@ These are separate clocks:
 
 Optimize the latter two independently. Do not make successful backtest execution wait for the network archive. Do not change simulated orders, fees, fills, statistics, bar processing, strategy results, history selection semantics or capture fidelity. No changes to live/paper execution, Redis, broker integrations or credentials. FULL history remains lossless; OFF stays unchanged. Existing historical formats remain readable.
 
+A second independent UI issue is the Trade Log rendering all 2,111 closed trades at once. Add ten-trade paging in P1T while retaining the complete dataset and existing trade calculations.
+
 ## 2. Verified current implementation
 
 | Component | Behavior at baseline |
@@ -77,6 +79,24 @@ Tests: fake clock idle delay, immediate eligible continuation, partial scan/17+ 
 
 Exit: no 5–6 s artificial waits between productive turns; post-terminal eligible work starts promptly via wake; no extra capture/network overhead in OFF. Proposed objective: eligible inter-turn delay p95 ≤ 250 ms in controlled environment excluding other run service/backpressure, and no material regression in strategy/capture timing. For one 16,704-event fixture compare total archive wall time; report actual improvement, not a guaranteed percentage. Rollback restores scheduling only, without data migration or loss.
 
+### P1T – Trade Log pagination (independent quick win, frontend only)
+
+Problem: the example completed backtest has 2,111 trades. `src/components/backtest/TradesTable.tsx` currently renders `trades.map(...)` across the entire array, mounting every trade row and making the table unnecessarily long. `src/components/backtest/EquityHistoryChart.tsx` already implements the requested pattern using tablePage, a clamped tableStart, sliced tableRows, and small outline Previous / range / Next / Latest controls (25 equity buckets per page). Reuse that interaction, not its page size. This task is independent of history archive scheduling and can ship alongside P1 without waiting for P2/P3.
+
+**Required behavior**
+- Backtest Trade Log shows exactly 10 top-level trades per page (or the remaining count on the final page); default to the first page, preserving the current chronological order (exitTime then id from the existing loader). No sorting reversal, truncation, or change to the equity bucket table.
+- Place Previous, range text, Next and Latest controls below the table, matching the existing equity-bucket control styling/layout and wrapping on narrow screens. Keep the full trade count badge. Example: 1–10 of 2,111 → 11–20 of 2,111; Latest → 2,111–2,111 of 2,111 (212 pages). Previous/Next disabled at their respective boundaries; Latest goes to last page and may be disabled there.
+- Preserve trade columns, currency/price formatting, quantities, P&L, fees, result and existing expandable order/fill rows. Expanded child rows do not count toward the ten trades; only mounted page trades can render their children. Use stable trade IDs, keep expansion state page-local or clear on navigation, and reset when run identity changes. Keep empty state intact (no misleading range or clickable paging).
+- Set a single constant page size of 10. Derive clamped effective page/start/end from array length during render; use sliced visibleTrades before mapping. Reset page/expansion for a different backtest/user scope (e.g. keyed table by the run identity in BacktestResults.tsx), clamp on count changes/refetch, never show a blank out-of-range page. No mutation of the input array. Preserve keyboard access and native disabled semantics.
+
+**Files and scope**
+- `src/components/backtest/TradesTable.tsx`: page state, bounded slice, existing UI Button controls, count/range and expansion handling.
+- `src/pages/BacktestResults.tsx`: ensure run-scoped paging state, only enable new pagination for backtest results; this component also serves live results, whose behavior must not change inadvertently. Use existing isBacktest prop or a narrowly scoped opt-in.
+- `src/components/backtest/EquityHistoryChart.tsx`: reference only, no modifications to its 25-bucket paging.
+- `src/hooks/useBacktestResults.ts`: currently fetches all trade rows via reportingPages ordered by exitTime/id, alongside portfolio snapshots. The minimal client-side implementation limits DOM rows, not network transfer or array memory. Keep this loader and reporting/statistics/export behavior unchanged in P1T. If measured initial result loading is still slow, separately assess authenticated server-side 10-row pages with exact total count, stable exitTime/id ordering, stale-request cancellation and lazy Trades-tab fetch; first verify all consumers and preserve full dataset semantics for export/statistics. Do not introduce a DB migration or API changes just for the requested table UI.
+
+**Validation:** 0, 1, 10, 11, 20, 21 and 2,111 trades; initial/next/previous/latest navigation and final one-row page; correct boundary disabling and range, all trade IDs reachable exactly once in order across pages, state reset/clamping during run switch/refetch, order expansion on visible page, currency/P&L/badge parity, keyboard/small screen layout, unchanged live results and unchanged equity table. On 2,111-trade fixture verify at most ten main trade rows mounted instead of 2,111 (about 99.5% fewer main rows), no loss of records or calculations, and measure render time separately from network load. Rollback is frontend-only.
+
 ### P2 – local-first read path (primary UX improvement)
 
 Files: LocalHistorySpool.ts, SqliteHistorySpool.ts, SqliteHistoryStore.ts, SqliteHistoryWorker.ts, DurableHistoryJournal.ts, JournalFormat.ts, HistoryReadService.ts, PackedHistoryRead.ts, WorkflowRunRepository.ts, workflow routes, frontend scope/list hooks and panel.
@@ -122,6 +142,7 @@ Exit: show measurable additional throughput above P1 without increasing failure/
 | SNPS/CDNS fixture, 16,704 events | sourceEvents = sealedEvents = archivedEvents after sync; UI can inspect all sealed events earlier after P2 |
 | FULL vs OFF | Same strategy/portfolio/trades/orders/statistics, no unexpected captures in OFF |
 | Windows SQLite and Linux file journal | Same visible history semantics, recovery, bounded usage |
+| Trade Log, 2,111 trades | 10 main trades per page, accurate range/count, 212 pages, one trade on final page; all trades reachable in original order |
 | Larger history and multiple backtests | Fair progress, no timer spin or unbounded retries, bounded memory/IO |
 | Network interruption and restart | Resume exact contiguous coverage; no duplicate events or lost journal |
 | Upload succeeds but response lost | Verify immutable key, idempotent publication |
@@ -135,6 +156,7 @@ Compare before/after: strategy/capture elapsed time, local terminal to first usa
 ## 6. Deployment and rollback
 
 - P0/P1 ship first in a small PR to dev; no SQL change. Measure on the user’s Windows setup and Linux CI/fixture. Preserve idle scanner and existing recovery as fallback.
+- P1T ship as a separate small frontend PR in parallel with P1; no schema/API change; verify equity and live results unaffected.
 - P2 ship backend read capability before frontend uses optional metadata. Gate local-first reads until parity/security/reclaim tests pass for each platform. Remote-only fallback is baseline-compatible. Disable local reads to rollback without discarding the journal or changing retention. If a local index is introduced, keep it disposable/rebuildable and compatible with spool recovery.
 - P3 separately reviewed, only after latency measurements identify bottlenecks. Any future SQL changes require readers/guards first, explicit migration and compatibility tests.
 - Do not promote to main until the acceptance matrix and performance comparison pass. Do not bundle unrelated live history changes.
@@ -144,6 +166,7 @@ Compare before/after: strategy/capture elapsed time, local terminal to first usa
 - [ ] P0: capture baseline and per-stage timing
 - [ ] P1: work-aware scheduler, fair continuation and terminal wake
 - [ ] P1: scheduler tests, recovery and comparative archive benchmark
+- [ ] P1T: 10-trade paging with equity-style controls, scope reset and regression tests
 - [ ] P2A: secure spool-local sealed access and reclamation coordination
 - [ ] P2B: bounded list/detail read, stable pagination, remote transition
 - [ ] P2C: independent availability and upload progress; polling optimization

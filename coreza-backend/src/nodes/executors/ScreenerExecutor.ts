@@ -27,6 +27,7 @@ export class ScreenerExecutor implements INodeExecutor {
       const operation = node.values?.operation;
       const screener = node.subCategory ?? node.name ?? "";
       const credential_id = node.values?.credential_id;
+      const userId = context?.userId ?? context?.user_id;
 
       // Credential is optional for manual screeners
       if (!credential_id && screener !== "YahooFinance") {
@@ -52,24 +53,23 @@ export class ScreenerExecutor implements INodeExecutor {
       console.log(
         `📊 [SCREENER] Executing ${screener} screener with operation: ${operation}`,
       );
+      if ((resolvedParams.credential_id ?? credential_id) && !userId) {
+        return resultFailure("Authenticated workflow owner is required");
+      }
       const result = await screenerService.execute({
-        user_id: context?.userId,
         credential_id,
         operation,
         ...resolvedParams,
+        user_id: userId,
         input,
       });
 
       return finalizeNodeResult(serviceNodeResult(result), { nodeId: node.id, nodeName: screener, category: this.category }, "observed");
-    } catch (error) {
-      console.error("[SCREENER] Execution error:", error);
+    } catch {
+      console.error("[SCREENER] Execution failed");
 
       const errOutput = createErrorOutput(
-        error instanceof Error
-          ? error
-          : typeof error === "object" && error !== null
-            ? ((error as any).message ?? JSON.stringify(error))
-            : String(error),
+        "Screener execution failed",
         {
           nodeId: node.id,
           nodeName: node.name,

@@ -1,10 +1,11 @@
-import { resultFailure, resultSuccess } from "../../contracts/nodeResult";
+import { resultFailure, resultState, resultSuccess } from "../../contracts/nodeResult";
 import { HTTP_CREDENTIAL_REQUIRED, hasInlineHttpAuth } from "../../workflow/httpCredentialPolicy";
 import { HttpService, type HttpInput } from "../logic/http";
 import type { INodeExecutor, NodeInput, WorkflowNode } from "../types";
 
 export async function executeHttpRequest(input: HttpInput, owner?: string, signal?: AbortSignal) {
   const result = await HttpService.makeRequest(input, owner, signal);
+  if (signal?.aborted) return resultState("cancelled", null);
   const meta = { http: { status: result.status, statusText: result.statusText, headers: result.headers } };
   return result.success ? resultSuccess(result.data, { meta })
     : resultFailure(result.error ?? "HTTP request failed", { meta, details: { status: result.status } });

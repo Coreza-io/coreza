@@ -19,6 +19,7 @@ import { HTTP_CREDENTIAL_SERVICE, isHttpCredentialField } from '../../workflow/h
 class HttpInputError extends Error {}
 
 const responseHeaders = ['content-type', 'content-length', 'content-language', 'cache-control', 'retry-after'];
+const commonMediaTypes = new Set(['application/json', 'application/xml', 'application/x-www-form-urlencoded', 'text/plain', 'text/html', '*/*']);
 
 function projectHttpData(value: unknown, secrets: ReadonlySet<string>, depth = 0): unknown {
   if (depth > 64) return null;
@@ -156,6 +157,12 @@ export class HttpService {
       }
 
       const validatedUrl = await this.validateOutboundUrl(url);
+      if (!['none', 'bearer', 'basic', 'api_key'].includes(auth_type)) {
+        throw new HttpInputError('Unsupported HTTP authentication method');
+      }
+      if (auth_type === 'api_key' && (!api_key_name || !['header', 'query', 'body'].includes(api_key_location ?? ''))) {
+        throw new HttpInputError('Set the name and location of the HTTP API key');
+      }
       const { credential_id } = input;
       let { bearer_token, basic_username, basic_password, api_key_value } = input;
       if (!credential_id && (
@@ -174,8 +181,7 @@ export class HttpService {
           throw new HttpInputError('HTTP credential is unavailable for this origin');
         }
         if (typeof credentials.secret !== 'string' || !credentials.secret ||
-            (auth_type === 'basic' && !credentials.username) ||
-            (auth_type === 'api_key' && (!api_key_name || !['header', 'query', 'body'].includes(api_key_location ?? '')))) {
+            (auth_type === 'basic' && !credentials.username)) {
           throw new HttpInputError('HTTP credential or authentication settings are incomplete');
         }
         bearer_token = basic_password = api_key_value = credentials.secret;
@@ -211,8 +217,11 @@ export class HttpService {
           const name = header.key ?? header.name;
           if (name && header.value) {
             config.headers![name] = header.value;
-            rememberSecret(header.value);
-            if (/^(?:Bearer|Basic) /i.test(header.value)) rememberSecret(header.value.slice(header.value.indexOf(' ') + 1));
+            const mediaTypeHeader = ['accept', 'content-type'].includes(String(name).toLowerCase());
+            if (!mediaTypeHeader || !commonMediaTypes.has(header.value)) rememberSecret(header.value);
+            if (typeof header.value === 'string' && /^(?:Bearer|Basic) /i.test(header.value)) {
+              rememberSecret(header.value.slice(header.value.indexOf(' ') + 1));
+            }
           }
         });
       }
@@ -283,13 +292,17 @@ export class HttpService {
       }
 
       if (body_type === 'json' && config.data && typeof config.data === 'object') {
-        const pending: object[] = [config.data];
-        while (pending.length) {
-          for (const [key, value] of Object.entries(pending.pop()!)) {
-            if (isHttpCredentialField(key)) rememberSecret(value);
-            if (value && typeof value === 'object') pending.push(value);
+        const rememberBodySecrets = (value: unknown, sensitive = false, depth = 0): void => {
+          if (depth > 64) throw new HttpInputError('JSON body nesting is too deep');
+          if (value && typeof value === 'object') {
+            for (const [key, entry] of Object.entries(value)) {
+              rememberBodySecrets(entry, sensitive || isHttpCredentialField(key), depth + 1);
+            }
+          } else if (sensitive) {
+            rememberSecret(typeof value === 'number' ? String(value) : value);
           }
-        }
+        };
+        rememberBodySecrets(config.data);
       }
 
       if (auth_type === 'api_key' && api_key_location === 'body') {

@@ -53,7 +53,9 @@ router.post('/request', async (req, res) => {
   try {
     const result = await executeHttpRequest(req.body, req.user?.id);
 
-    res.status(result.status === "success" ? 200 : result.details?.status || 500).json(result);
+    const providerStatus = result.details?.status;
+    const errorStatus = providerStatus && providerStatus >= 400 ? providerStatus : providerStatus ? 502 : 500;
+    res.status(result.status === "success" ? 200 : errorStatus).json(result);
   } catch {
     res.status(500).json(resultFailure("Failed to make HTTP request"));
   }

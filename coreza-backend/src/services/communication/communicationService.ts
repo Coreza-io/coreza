@@ -15,6 +15,8 @@ import {
   CommunicationResult,
   ICommunicationService,
 } from "./types";
+import { isBrokerAuthError } from "../../utils/brokerAuthError";
+import { getErrorStatus } from "../../utils/credentialDiagnostics";
 import CredentialManager from "../../utils/credentialManager";
 import { refreshOAuthTokenIfNeeded } from "../../utils/oauthTokenManager";
 
@@ -124,11 +126,12 @@ export class CommunicationService implements ICommunicationService {
         : response.data;
 
       return { success: true, data };
-    } catch (error: any) {
+    } catch (error) {
       console.error("[Communication] Provider request failed");
 
       // Handle authentication errors
-      if (error.response?.status === 401) {
+      if (isBrokerAuthError(error)) return { success: false, error: error.message };
+      if (getErrorStatus(error) === 401) {
         return {
           success: false,
           error: `${this.serviceKey} authentication expired. Please re-authorize.`,

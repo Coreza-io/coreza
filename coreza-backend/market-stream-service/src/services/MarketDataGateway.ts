@@ -845,8 +845,13 @@ export class MarketDataGateway {
     }
 
     if (this.lastFatalControlMessage) {
+      const reasonCode = (this.lastFatalControlMessage as { reasonCode?: unknown }).reasonCode;
       this.logger.error(
-        { source: this.source },
+        {
+          source: this.source,
+          ...(typeof reasonCode === "number" && Number.isInteger(reasonCode) && reasonCode >= 100 && reasonCode <= 999
+            ? { controlMessage: { reasonCode } } : {}),
+        },
         "Suppressing reconnect after fatal gateway control message",
       );
       this.lastFatalControlMessage = null;

@@ -9,7 +9,7 @@ import { resultSuccess, resultFailure } from "../contracts/nodeResult";
  * See the LICENSE file for details.
  */
 
-import express, { Request, Response } from "express";
+import express, { NextFunction, Request, Response } from "express";
 import {
   getCommunicationService,
   getCommunicationServiceConfig,
@@ -37,7 +37,8 @@ router.use(requireAuth);
  */
 router.post(
   "/:service/:operation",
-  async (req: Request, res: Response) => {
+  async (req: Request, res: Response, next: NextFunction) => {
+    if (req.params.operation.toLowerCase() === "auth") return next("route");
     try {
       const userId = req.user?.id;
       if (!userId) {
@@ -53,10 +54,10 @@ router.post(
       }
 
       const result = await commService.execute({
+        ...params,
         operation,
         user_id: userId,
         credential_id,
-        ...params,
       });
 
       if (!result.success) {

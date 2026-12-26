@@ -10,7 +10,7 @@ import { resultFailure } from "../contracts/nodeResult";
  * See the LICENSE file for details.
  */
 
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { requireAuth } from "../middleware/jwtAuth";
 import {
   getDataSourceService,
@@ -25,7 +25,8 @@ router.use(requireAuth);
 
 // Generic data source operation - handles ALL data services
 // POST /datasource/:service/:operation
-router.post("/:service/:operation", async (req: Request, res: Response) => {
+router.post("/:service/:operation", async (req: Request, res: Response, next: NextFunction) => {
+  if (req.params.operation.toLowerCase() === "auth") return next("route");
   try {
     const userId = req.user?.id;
     if (!userId) {
@@ -35,17 +36,16 @@ router.post("/:service/:operation", async (req: Request, res: Response) => {
     const { service } = req.params;
     const { credential_id, operation, ...params } = req.body;
 
-
     const dataSourceService = getDataSourceService(service);
     if (!dataSourceService) {
       return res.status(400).json(resultFailure("Unsupported data source", { data: null }));
     }
 
     const result = await dataSourceService.execute({
+      ...params,
       user_id: userId,
       credential_id,
       operation,
-      ...params,
     });
 
     res.json(serviceNodeResult(result));
@@ -78,18 +78,16 @@ router.post("/:service/auth", async (req: Request, res: Response) => {
     const dataSourceService = getDataSourceService(service) as
       | DataSourceService
       | undefined;
-    if (
-      dataSourceService &&
-      typeof dataSourceService.validateCredentials === "function"
-    ) {
-      const validation = await dataSourceService.validateCredentials(api_key);
+    if (!dataSourceService) {
+      return res.status(400).json({ success: false, error: "Unsupported data source" });
+    }
 
-      if (!validation.valid) {
-        return res.status(400).json({
-          success: false,
-          error: validation.error || "Invalid credentials",
-        });
-      }
+    const validation = await dataSourceService.validateCredentials(api_key);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error || "Invalid credentials",
+      });
     }
 
     // Save credentials

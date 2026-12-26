@@ -27,6 +27,12 @@ export const requestLogger = pinoHttp({
     if (res.statusCode >= 400) return 'warn';
     return 'info';
   },
+  customSuccessObject: (_req, res, { responseTime }) => ({ statusCode: res.statusCode, responseTime }),
+  customErrorObject: (_req, res, err, { responseTime }) => ({
+    statusCode: res.statusCode,
+    responseTime,
+    err: safeTransportError(err),
+  }),
   customSuccessMessage: () => "Request completed",
   customErrorMessage: () => "Request failed"
 });

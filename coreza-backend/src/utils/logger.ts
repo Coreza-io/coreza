@@ -47,8 +47,16 @@ const logger = pino({
     ],
     remove: true
   },
+  hooks: {
+    logMethod(args, method) {
+      const [first, message] = args;
+      if (typeof first === "string") return method.call(this, first);
+      const fields = first instanceof Error ? { err: safeTransportError(first) }
+        : first && typeof first === "object" ? safeLogFields(first as Record<string, unknown>) : {};
+      return method.call(this, fields, typeof message === "string" ? message : undefined);
+    },
+  },
   formatters: {
-    log: safeLogFields,
     level: (label) => ({ level: label })
   }
 });

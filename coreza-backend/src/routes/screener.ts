@@ -30,17 +30,16 @@ router.post('/:screener/:operation', async (req, res) => {
     const { screener, operation } = req.params;
     const { credential_id, ...params } = req.body;
 
-
     const screenerService = getScreenerService(screener);
     if (!screenerService) {
       return res.status(400).json(resultFailure("Unsupported screener", { data: null }));
     }
 
     const result = await screenerService.execute({
+      ...params,
       user_id: userId,
       credential_id,
-      operation,
-      ...params
+      operation
     });
 
     res.json(serviceNodeResult(result));

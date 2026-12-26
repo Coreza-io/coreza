@@ -34,10 +34,15 @@ export function hasInlineHttpAuth(node: unknown): boolean {
   if (!parameters) return false;
   if (literalAuthFields.some(key => parameters[key] !== "" && parameters[key] != null)) return true;
 
-  for (const rows of [parameters.headers, parameters.form_data]) {
-    if (Array.isArray(rows) && rows.some(row => typeof (row?.key ?? row?.name) === "string" &&
-      (isHttpCredentialField(row.key ?? row.name) || (row.key ?? row.name) === parameters.api_key_name) && row.value !== "" && row.value != null)) return true;
+  const keyName = typeof parameters.api_key_name === "string" ? parameters.api_key_name : undefined;
+  function containsAuthRow(rows: unknown, header: boolean): boolean {
+    return Array.isArray(rows) && rows.some(row => {
+      const name = row?.key ?? row?.name;
+      if (typeof name !== "string" || row.value === "" || row.value == null) return false;
+      return isHttpCredentialField(name) || (header ? name.toLowerCase() === keyName?.toLowerCase() : name === keyName);
+    });
   }
+  if (containsAuthRow(parameters.headers, true) || containsAuthRow(parameters.form_data, false)) return true;
   if (typeof parameters.url === "string") {
     try {
       const url = new URL(parameters.url);

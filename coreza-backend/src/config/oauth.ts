@@ -8,6 +8,7 @@
  * See the LICENSE file for details.
  */
 
+import { createError } from "../middleware/errorHandler";
 import axios from "axios";
 import { google } from "googleapis";
 import {
@@ -209,10 +210,11 @@ export const OAUTH_CONFIGS: Record<string, OAuthProviderConfig> = {
         };
       } catch (error: any) {
         if (error.message?.includes("invalid_grant")) {
-          throw new Error(
+          throw createError(
             "Invalid authorization code. The code may have expired (valid for 5-10 minutes), " +
               "already been used, or the redirect URI may not match what is configured in Google Cloud Console. " +
               "Please restart the authorization process.",
+            400,
           );
         }
         throw error;

@@ -104,7 +104,7 @@ export class CredentialCache {
 
     const l1Entry = this.l1Cache.get(key);
     if (l1Entry && l1Entry.expiresAt > Date.now()) {
-      logger.debug({ key }, "L1 cache HIT");
+      logger.debug("L1 cache HIT");
       return l1Entry.credentials;
     }
     if (l1Entry) this.l1Cache.delete(key);
@@ -116,14 +116,14 @@ export class CredentialCache {
       if (encrypted) {
         const credentials = this.decryptFromRedis(encrypted);
         this.setL1(key, credentials);
-        logger.debug({ key }, "L2 cache HIT → L1 populated");
+        logger.debug("L2 cache HIT → L1 populated");
         return credentials;
       }
     } catch (error) {
-      logger.warn({ key, error }, "L2 cache read failed, falling through to L3");
+      logger.warn("L2 cache read failed, falling through to L3");
     }
 
-    logger.debug({ key }, "Cache MISS (L1 + L2)");
+    logger.debug("Cache MISS (L1 + L2)");
     return null;
   }
 
@@ -135,9 +135,9 @@ export class CredentialCache {
       const redis = this.ensureRedis();
       const encrypted = this.encryptForRedis(credentials);
       await redis.setex(`${this.L2_PREFIX}${key}`, this.L2_TTL_SECONDS, encrypted);
-      logger.debug({ key }, "Cached in L1 + L2");
+      logger.debug("Cached in L1 + L2");
     } catch (error) {
-      logger.warn({ key, error }, "L2 cache write failed (L1 still populated)");
+      logger.warn("L2 cache write failed (L1 still populated)");
     }
   }
 
@@ -169,13 +169,13 @@ export class CredentialCache {
         }
       }
 
-      logger.info({ userId, keysRemoved: keys.length }, "Invalidated all user credentials");
+      logger.info({ keysRemoved: keys.length }, "Invalidated all user credentials");
     } else {
       const key = CredentialCache.buildKey(userId, serviceType, name);
       this.l1Cache.delete(key);
       await redis.del(`${this.L2_PREFIX}${key}`);
 
-      logger.info({ key }, "Invalidated credential");
+      logger.info("Invalidated credential");
     }
   }
 

@@ -701,26 +701,12 @@ export class BrokerExecutor implements INodeExecutor {
         durationMs: performance.now() - fetchStart, operation, success: false,
       });
       console.error(`❌ [BROKER] Execution failed:`, safeToolError(error));
-      let enrichedError =
-        typeof error === "object" &&
-        error !== null &&
-        "response" in error &&
-        typeof (error as any).response === "object" &&
-        (error as any).response !== null &&
-        "data" in (error as any).response
-          ? (error as any).response.data
-          : error instanceof Error
-            ? error.message
-            : String(error);
-
-      if (axios.isAxiosError(error)) {
-        const code = error.response?.data?.code;
-        if (code === -4120) {
-          const message = error.response?.data?.msg || error.message;
-          enrichedError = new Error(
-            `${message} (hint: Conditional order types must use algoOrder endpoint)`,
-          );
-        }
+      const diagnostics = safeToolError(error);
+      const providerCode = axios.isAxiosError(error) ? error.response?.data?.code : undefined;
+      let enrichedError = isBrokerAuthError(error) ? error.message : "Broker operation failed";
+      if (diagnostics.code === "RESOURCE_LIMIT") enrichedError = "Historical data exceeds the run memory budget";
+      if (providerCode === -4120) {
+        enrichedError = "Conditional order types must use the algoOrder endpoint";
       }
 
       if (apiKeyRequest && axios.isAxiosError(error) && error.response?.status === 401 && !isBrokerAuthError(error)) {
@@ -749,10 +735,7 @@ export class BrokerExecutor implements INodeExecutor {
       if (shouldPersistRedisState && isOrderOperation && idempotencyKey) {
         if (LOG) timing.source("orderCache", "redis_cache");
         await updateOrderCache(userId, workflowId, idempotencyKey, "failed", {
-          error:
-            enrichedError instanceof Error
-              ? enrichedError.message
-              : String(enrichedError),
+          error: enrichedError,
         });
       }
 
@@ -774,11 +757,7 @@ export class BrokerExecutor implements INodeExecutor {
       }
 
       const normalized = createErrorOutput(
-        enrichedError instanceof Error
-          ? enrichedError
-          : typeof enrichedError === "object" && enrichedError !== null
-            ? ((enrichedError as any).message ?? JSON.stringify(enrichedError))
-            : String(enrichedError),
+        enrichedError,
         {
           nodeId: node.id,
           nodeName: node.name,
@@ -786,13 +765,11 @@ export class BrokerExecutor implements INodeExecutor {
           startTime,
         },
       );
-      const transportError = error as any;
-      const httpStatus = transportError?.response?.status;
-      const providerCode = transportError?.response?.data?.code;
-      normalized.details = { ...normalized.details,
-        status: typeof httpStatus === 'number' ? httpStatus : undefined,
-        code: typeof transportError?.code === 'string' && /^[A-Z_0-9]{1,64}$/.test(transportError.code) ? transportError.code : normalized.details?.code,
-        response: { ...normalized.details?.response, ...(typeof providerCode === 'number' ? { providerCode } : {}) },
+      normalized.details = {
+        status: diagnostics.httpStatus,
+        code: diagnostics.code,
+        ...(typeof providerCode === 'number' && Number.isFinite(providerCode)
+          ? { response: { providerCode } } : {}),
       };
       return normalized;
     } finally {

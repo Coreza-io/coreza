@@ -69,7 +69,6 @@ router.post("/:provider/refresh-token", async (req, res, next) => {
 
     res.json({
       success: true,
-      new_access_token: tokens?.access_token,
       expires_at: tokens?.token_expires_at,
     });
   } catch (error) {

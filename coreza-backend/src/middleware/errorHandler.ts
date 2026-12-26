@@ -24,26 +24,14 @@ export const errorHandler = (
   res: Response,
   next: NextFunction
 ) => {
-  err.statusCode = err.statusCode || 500;
-  err.status = err.status || 'error';
-
-  console.error('Error:', {
-    message: err.message,
-    stack: err.stack,
-    url: req.url,
-    method: req.method,
-    timestamp: new Date().toISOString()
-  });
-
-  // Don't leak error details in production
-  const isDevelopment = process.env.NODE_ENV === 'development';
-
-  res.status(err.statusCode).json({
-    status: err.status,
-    message: err.message,
+  const statusCode = Number.isInteger(err.statusCode) && err.statusCode! >= 400 && err.statusCode! <= 599
+    ? err.statusCode! : 500;
+  console.error('Request error', { statusCode, method: req.method });
+  res.status(statusCode).json({
+    status: 'error',
+    message: err.isOperational ? err.message : 'Request failed',
     ...(err.isOperational && err.code ? { code: err.code } : {}),
-    ...(err.isOperational && err.details ? { details: err.details } : {}),
-    ...(isDevelopment && { stack: err.stack })
+    ...(err.isOperational && err.details ? { details: err.details } : {})
   });
 };
 

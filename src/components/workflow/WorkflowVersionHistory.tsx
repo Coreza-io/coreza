@@ -1,3 +1,4 @@
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "../../../coreza-backend/src/workflow/httpCredentialPolicy";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -44,6 +45,7 @@ export async function readRestorableWorkflowVersion(workflowId: string, versionI
   if (!data || !Array.isArray(data.nodes) || !Array.isArray(data.edges)) {
     throw new Error("Workflow version unavailable");
   }
+  if (data.nodes.some(hasInlineHttpAuth)) throw new Error(HTTP_CREDENTIAL_REQUIRED);
   const parsed = parseNodeClusters(data.node_clusters);
   if (parsed.invalidEntries.length) throw new Error("This version contains invalid cluster metadata.");
   return { nodes: data.nodes as unknown as Node[], edges: data.edges as unknown as Edge[], clusters: parsed.clusters };
@@ -119,11 +121,11 @@ export const WorkflowVersionHistory: React.FC<WorkflowVersionHistoryProps> = ({
         title: "Version Restored",
         description: `Restored to version ${version.version_number} (${version.node_count} nodes). Remember to save your workflow.`,
       });
-    } catch (error: any) {
-      console.error("Failed to restore version:", error);
+    } catch (error) {
       toast({
         title: "Error",
-        description: "Failed to restore version",
+        description: error instanceof Error && error.message === HTTP_CREDENTIAL_REQUIRED
+          ? HTTP_CREDENTIAL_REQUIRED : "Failed to restore version",
         variant: "destructive",
       });
     } finally {

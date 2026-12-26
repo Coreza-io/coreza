@@ -96,20 +96,13 @@ export function resultFailure(message: string, options: ResultOptions & { data?:
 }
 /** Only explicitly permitted scalar response diagnostics cross a public boundary. */
 export function safeErrorDetails(value: unknown): ResultErrorDetails | undefined {
-  if (typeof value === "string") return { reason: value };
   if (!record(value)) return undefined;
   const details: ResultErrorDetails = {};
-  for (const key of ["code", "field", "provider", "reason"] as const) if (typeof value[key] === "string") details[key] = value[key];
+  for (const key of ["code", "field", "provider"] as const) if (typeof value[key] === "string") details[key] = value[key];
   if (typeof value.status === "number" && Number.isFinite(value.status)) details.status = value.status;
   if (typeof value.recoverable === "boolean") details.recoverable = value.recoverable;
-  if (record(value.response)) {
-    const response: NonNullable<ResultErrorDetails["response"]> = {};
-    for (const key of ["message", "error", "code", "status", "reason", "requestId"]) {
-      const field = value.response[key];
-      if (field === null || typeof field === "string" || typeof field === "boolean" || (typeof field === "number" && Number.isFinite(field))) response[key] = field;
-    }
-    if (Object.keys(response).length) details.response = Object.keys(response).length === Object.keys(value.response).length
-      && Object.keys(response).every(key => Object.is(response[key], value.response[key])) ? value.response : response;
+  if (record(value.response) && typeof value.response.providerCode === "number" && Number.isFinite(value.response.providerCode)) {
+    details.response = Object.keys(value.response).length === 1 ? value.response : { providerCode: value.response.providerCode };
   }
   if (!Object.keys(details).length) return undefined;
   return Object.keys(details).length === Object.keys(value).length

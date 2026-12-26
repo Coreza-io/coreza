@@ -1,11 +1,16 @@
+import { getErrorStatus, safeTransportError } from "../../utils/credentialDiagnostics";
 import type { NodeResult } from '../types';
+
+const localCodes = new Set([
+  'INVALID_OUTPUT', 'ORDER_STATUS_UNKNOWN', 'OAUTH_RECONNECT_REQUIRED', 'OAUTH_REFRESH_FAILED',
+]);
 
 /** Only explicit, safe evidence crosses the model boundary; never flatten provider bodies. */
 export function toolFailure(result: NodeResult, providerRequestSent: boolean) {
   const details = result.details;
-  const httpStatus = details?.status;
+  const httpStatus = getErrorStatus({ statusCode: details?.status });
   const code = details?.code;
-  const safeCode = typeof code === 'string' && /^[A-Z_0-9]{1,64}$/.test(code) ? code : undefined;
+  const safeCode = typeof code === 'string' && localCodes.has(code) ? code : safeTransportError({ code }).code;
   const status = code === 'RESOURCE_LIMIT' ? 'resource_limit'
     : code === 'INVALID_OUTPUT' ? 'invalid_output'
     : code === 'ORDER_STATUS_UNKNOWN' ? 'reconciliation_required'

@@ -1,3 +1,4 @@
+import { assertSafeWorkflowNodes } from "@/domain/workflowDocument";
 import { generateUUID } from "@/utils/generateUUID";
 import { useUserPreferences } from "@/contexts/UserPreferencesContext";
 import { selectEditorBatchExecution } from "@/services/editorNodeExecution";
@@ -2455,6 +2456,12 @@ const WorkflowEditorContent = () => {
             selectedNodeIds.has(edge.target),
         );
 
+        try {
+          assertSafeWorkflowNodes(selectedNodes);
+        } catch (error) {
+          toast({ description: error instanceof Error ? error.message : "Selection cannot be copied", variant: "destructive" });
+          return;
+        }
         const nodesCopy = cloneNodes(selectedNodes);
 
         const edgesCopy = selectedEdges.map((edge) => ({
@@ -2489,6 +2496,12 @@ const WorkflowEditorContent = () => {
             selectedNodeIds.has(edge.target),
         );
 
+        try {
+          assertSafeWorkflowNodes(selectedNodes);
+        } catch (error) {
+          toast({ description: error instanceof Error ? error.message : "Selection cannot be copied", variant: "destructive" });
+          return;
+        }
         const nodesCopy = cloneNodes(selectedNodes);
 
         const edgesCopy = selectedEdges.map((edge) => ({
@@ -2755,7 +2768,13 @@ const WorkflowEditorContent = () => {
             disabled={loading || persistLoading || persistSaving || isAutoExecuting || hasLoadedWorkflowId !== workflowLoadKey}
             onSave={saveExecutionSettings}
             onUpload={() => workflowFileInputRef.current?.click()}
-            onDownload={() => exportWorkflow(workflowName, nodes, edges, isActive, clusters)}
+            onDownload={() => {
+              try {
+                exportWorkflow(workflowName, nodes, edges, isActive, clusters);
+              } catch (error) {
+                toast({ description: error instanceof Error ? error.message : "Workflow export failed", variant: "destructive" });
+              }
+            }}
           />
           <input
             type="file"

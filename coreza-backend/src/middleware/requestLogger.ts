@@ -11,19 +11,28 @@
 import pinoHttp from 'pino-http';
 import logger from '../utils/logger';
 import { LOG } from '../utils/logging';
+import { safeTransportError } from '../utils/credentialDiagnostics';
 
 export const requestLogger = pinoHttp({
   logger,
   autoLogging: LOG,
+  wrapSerializers: false,
+  serializers: {
+    req: (req) => ({ method: req.method }),
+    res: (res) => ({ statusCode: res.statusCode }),
+    err: safeTransportError,
+  },
   customLogLevel: (req, res, err) => {
     if (res.statusCode >= 500 || err) return 'error';
     if (res.statusCode >= 400) return 'warn';
     return 'info';
   },
-  customSuccessMessage: (req, res) => {
-    return `${req.method} ${req.url} completed`;
-  },
-  customErrorMessage: (req, res, err) => {
-    return `${req.method} ${req.url} failed`;
-  }
+  customSuccessObject: (_req, res, { responseTime }) => ({ statusCode: res.statusCode, responseTime }),
+  customErrorObject: (_req, res, err, { responseTime }) => ({
+    statusCode: res.statusCode,
+    responseTime,
+    err: safeTransportError(err),
+  }),
+  customSuccessMessage: () => "Request completed",
+  customErrorMessage: () => "Request failed"
 });

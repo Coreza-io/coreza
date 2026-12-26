@@ -59,17 +59,12 @@ export async function fetchSchwabStreamingConfig(
       schwabClientFunctionId: streamerInfo.schwabClientFunctionId || 'stream',
     };
     
-    console.log('[Schwab Setup] Streaming config fetched:', {
-      url: config.streamerSocketUrl,
-      customerId: config.schwabClientCustomerId,
-    });
+    console.log('[Schwab Setup] Streaming config fetched');
     
     return config;
-  } catch (error: any) {
-    console.error('[Schwab Setup] Failed to fetch streaming config:', error.message);
-    throw new Error(
-      `Failed to fetch Schwab streaming configuration: ${error.message}`
-    );
+  } catch {
+    console.error('[Schwab Setup] Failed to fetch streaming configuration');
+    throw new Error('Failed to fetch Schwab streaming configuration');
   }
 }
 
@@ -118,7 +113,7 @@ export function parseSchwabStreamingMessage(data: any): any[] {
     // Single message
     return [data];
   } catch (error) {
-    console.error('[Schwab Parser] Parse error:', error);
+    console.error('[Schwab Parser] Parse failed');
     return [data];
   }
 }

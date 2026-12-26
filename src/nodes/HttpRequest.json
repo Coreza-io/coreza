@@ -26,6 +26,14 @@
     "url": "/http/request",
     "method": "POST"
   },
+  "auth": "GenericAuthModal",
+  "authFields": [
+    { "key": "credential_name", "label": "Credential Label", "type": "text", "required": true },
+    { "key": "origin", "label": "Provider HTTPS Origin", "type": "text", "placeholder": "https://api.example.com", "required": true },
+    { "key": "username", "label": "Username (Basic Auth only)", "type": "password" },
+    { "key": "secret", "label": "Token, API Key or Password", "type": "password", "required": true }
+  ],
+  "authAction": { "url": "/http/auth", "method": "POST" },
   "fields": [
     {
       "key": "method",
@@ -100,9 +108,18 @@
       "description": "Authentication method: None for public APIs, Bearer for OAuth tokens, Basic for username/password, API Key for header/query auth."
     },
     {
+      "key": "credential_id",
+      "label": "HTTP Credential",
+      "type": "select",
+      "optionsSource": "credentialsApi",
+      "placeholder": "Select saved credential",
+      "displayOptions": { "show": { "auth_type": ["bearer", "basic", "api_key"] } },
+      "description": "Create or choose a saved credential for this provider. When replacing legacy authentication, clear the corresponding inline fields before saving."
+    },
+    {
       "key": "bearer_token",
-      "label": "Bearer Token",
-      "type": "text",
+      "label": "Legacy Bearer Token (clear before saving)",
+      "type": "password",
       "placeholder": "your-bearer-token",
       "displayOptions": {
         "show": {
@@ -115,8 +132,8 @@
     },
     {
       "key": "basic_username",
-      "label": "Username",
-      "type": "text",
+      "label": "Legacy Username (clear before saving)",
+      "type": "password",
       "placeholder": "username",
       "displayOptions": {
         "show": {
@@ -129,8 +146,8 @@
     },
     {
       "key": "basic_password",
-      "label": "Password",
-      "type": "text",
+      "label": "Legacy Password (clear before saving)",
+      "type": "password",
       "placeholder": "password",
       "displayOptions": {
         "show": {
@@ -153,6 +170,10 @@
         {
           "id": "query",
           "name": "Query Parameter"
+        },
+        {
+          "id": "body",
+          "name": "JSON or Form Field"
         }
       ],
       "default": "header",
@@ -163,7 +184,7 @@
           ]
         }
       },
-      "description": "Where to send the API key: in request headers or as URL query parameter."
+      "description": "Send the saved API key as a header, query parameter, or named JSON/form field."
     },
     {
       "key": "api_key_name",
@@ -177,12 +198,12 @@
           ]
         }
       },
-      "description": "Header name or query parameter name for the API key."
+      "description": "Header, query parameter or body field name for the API key."
     },
     {
       "key": "api_key_value",
-      "label": "API Key Value",
-      "type": "text",
+      "label": "Legacy API Key Value (clear before saving)",
+      "type": "password",
       "placeholder": "your-api-key",
       "displayOptions": {
         "show": {

@@ -51,7 +51,7 @@ const GenericAuthModal: React.FC<GenericAuthModalProps> = ({ definition, onClose
   const handleConnect = async () => {
     setStatus(null);
 
-    if (!user?.id) {
+    if (!user?.id || !session?.access_token) {
       const errorMessage = "User not authenticated";
       setStatus({ type: "error", message: errorMessage });
       toast({
@@ -135,7 +135,6 @@ const GenericAuthModal: React.FC<GenericAuthModalProps> = ({ definition, onClose
       }, 1500);
 
     } catch (e: any) {
-      console.error('Connection error:', e);
       const errorMessage = e.message || "Failed to store credentials";
       setStatus({ type: "error", message: errorMessage });
       toast({

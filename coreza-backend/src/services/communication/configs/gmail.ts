@@ -98,8 +98,8 @@ async function getMessages(gmail: gmail_v1.Gmail, input: CommunicationInput) {
           date: getHeader("Date"),
           labels: messageDetail.data.labelIds,
         });
-      } catch (error) {
-        console.error(`Error fetching message ${msg.id}:`, error);
+      } catch {
+        console.error("Gmail message retrieval failed");
       }
     }
   }

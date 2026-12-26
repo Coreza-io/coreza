@@ -10,6 +10,7 @@
 
 import { LOG } from './logging';
 import pino from 'pino';
+import { safeLogFields, safeTransportError } from './credentialDiagnostics';
 
 const logger = pino({
   enabled: LOG,
@@ -25,10 +26,10 @@ const logger = pino({
       }
     : undefined,
   serializers: {
-    req: pino.stdSerializers.req,
-    res: pino.stdSerializers.res,
-    err: pino.stdSerializers.err,
-    error: pino.stdSerializers.err
+    req: (req) => ({ method: req?.method }),
+    res: (res) => ({ statusCode: res?.statusCode }),
+    err: safeTransportError,
+    error: safeTransportError
   },
   redact: {
     paths: [
@@ -45,6 +46,15 @@ const logger = pino({
       'request.headers.cookie'
     ],
     remove: true
+  },
+  hooks: {
+    logMethod(args, method) {
+      const [first, message] = args;
+      if (typeof first === "string") return method.call(this, first);
+      const fields = first instanceof Error ? { err: safeTransportError(first) }
+        : first && typeof first === "object" ? safeLogFields(first as Record<string, unknown>) : {};
+      return method.call(this, fields, typeof message === "string" ? message : undefined);
+    },
   },
   formatters: {
     level: (label) => ({ level: label })

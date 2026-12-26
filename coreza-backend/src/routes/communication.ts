@@ -9,7 +9,7 @@ import { resultSuccess, resultFailure } from "../contracts/nodeResult";
  * See the LICENSE file for details.
  */
 
-import express, { Request, Response, NextFunction } from "express";
+import express, { NextFunction, Request, Response } from "express";
 import {
   getCommunicationService,
   getCommunicationServiceConfig,
@@ -38,6 +38,7 @@ router.use(requireAuth);
 router.post(
   "/:service/:operation",
   async (req: Request, res: Response, next: NextFunction) => {
+    if (req.params.operation.toLowerCase() === "auth") return next("route");
     try {
       const userId = req.user?.id;
       if (!userId) {
@@ -47,21 +48,16 @@ router.post(
       const { service, operation } = req.params;
       const { credential_id, ...params } = req.body;
 
-      logger.debug(
-        { userId, service, operation },
-        "Processing communication request"
-      );
-
       const commService = getCommunicationService(service);
       if (!commService) {
-        return res.status(400).json(resultFailure(`Unknown service: ${service}`, { data: null }));
+        return res.status(400).json(resultFailure("Unknown communication service", { data: null }));
       }
 
       const result = await commService.execute({
+        ...params,
         operation,
         user_id: userId,
         credential_id,
-        ...params,
       });
 
       if (!result.success) {
@@ -70,8 +66,9 @@ router.post(
       }
 
       res.json(resultSuccess({ ...result.data }));
-    } catch (error) {
-      next(error);
+    } catch {
+      logger.error("Communication operation failed");
+      res.status(500).json(resultFailure("Communication operation failed", { data: null }));
     }
   }
 );
@@ -82,7 +79,7 @@ router.post(
  */
 router.get(
   "/:service/credentials",
-  async (req: Request, res: Response, next: NextFunction) => {
+  async (req: Request, res: Response) => {
     try {
       const userId = req.user?.id;
       if (!userId) {
@@ -96,8 +93,9 @@ router.get(
         service
       );
       res.json({ success: true, credentials });
-    } catch (error) {
-      next(error);
+    } catch {
+      logger.error("Credential lookup failed");
+      res.status(500).json({ error: "Credential lookup failed" });
     }
   }
 );
@@ -113,7 +111,7 @@ router.get(
  */
 router.post(
   "/:service/auth",
-  async (req: Request, res: Response, next: NextFunction) => {
+  async (req: Request, res: Response) => {
     try {
       const userId = req.user?.id;
       if (!userId) {
@@ -130,7 +128,7 @@ router.post(
       // Get service config from registry
       const config = getCommunicationServiceConfig(service);
       if (!config) {
-        return res.status(400).json({ error: `Unknown service: ${service}` });
+        return res.status(400).json({ error: "Unknown communication service" });
       }
 
       // Gmail uses OAuth flow
@@ -143,7 +141,7 @@ router.post(
       // Get service instance for validation
       const commService = getCommunicationService(service);
       if (!commService) {
-        return res.status(400).json({ error: `Unknown service: ${service}` });
+        return res.status(400).json({ error: "Unknown communication service" });
       }
 
       // Extract credential fields from request body
@@ -174,7 +172,7 @@ router.post(
       );
 
       logger.info(
-        { userId, service, credentialId },
+        { service },
         "Communication credentials stored"
       );
 
@@ -183,8 +181,9 @@ router.post(
         credential_id: credentialId,
         message: `${service} credentials saved successfully`,
       });
-    } catch (error) {
-      next(error);
+    } catch {
+      logger.error("Credential save failed");
+      res.status(500).json({ error: "Credential save failed" });
     }
   }
 );

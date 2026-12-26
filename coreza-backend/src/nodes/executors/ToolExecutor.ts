@@ -134,16 +134,9 @@ export class ToolExecutor implements INodeExecutor {
           results,
           searchInformation: response.data.searchInformation,
         });
-    } catch (error: any) {
-      console.error(
-        "❌ [GoogleWebSearch] Error:",
-        error.response?.data || error.message,
-      );
-      return createErrorOutput(
-          error.response?.data?.error?.message ||
-            error.message ||
-            "Google Search execution failed",
-        );
+    } catch {
+      console.error("Google Search execution failed");
+      return createErrorOutput("Google Search execution failed");
     }
   }
 
@@ -179,7 +172,7 @@ export class ToolExecutor implements INodeExecutor {
       SupportResistance: "Indicators",
 
       // Utilities
-      HttpRequest: "Utility",
+      HttpRequest: node.values?.credential_id ? "HttpRequest" : "Utility",
       Math: "ControlFlow",
       Transform: "ControlFlow",
       Date: "ControlFlow",

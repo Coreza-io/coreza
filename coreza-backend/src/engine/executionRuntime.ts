@@ -1,3 +1,4 @@
+import axios from "axios";
 import { readNodeResult, isFailedResult, NodeResultError, resultFailure, type ResultMeta } from "../contracts/nodeResult";
 import { createHash } from "crypto";
 import { isPersistentVariableEdit, type VariableValue } from "../variables/contract";
@@ -315,7 +316,10 @@ export abstract class BaseExecutionRuntime {
   }
 
   protected handleError(nodeId: string, error: unknown, meta?: IterMeta, startedAt?: number, variableInputs?: ResultMeta["variableInputs"]): void {
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    const transportError = axios.isAxiosError(error);
+    const errorMessage = transportError
+      ? (this.options.abortSignal?.aborted || axios.isCancel(error) ? "Workflow cancelled by user" : "Provider request failed")
+      : error instanceof Error ? error.message : "Node execution failed";
     const node = this.graph.nodeById.get(nodeId);
     const name = node?.name ?? node?.type;
     const values = node?.values ?? {};
@@ -327,7 +331,7 @@ export abstract class BaseExecutionRuntime {
     this.executionOrder.push(nodeId);
     if (!continued) this.failed.add(nodeId);
     this.failedNodeErrors.set(nodeId, errorMessage);
-    this.store.setNodeError(nodeId, error instanceof Error ? error : new Error(errorMessage));
+    this.store.setNodeError(nodeId, new Error(errorMessage));
     const result = continuation ? readNodeResult(continuation)
       : error instanceof NodeResultError ? error.result : resultFailure(errorMessage);
     const recorded = withVariableInputs(result, variableInputs);

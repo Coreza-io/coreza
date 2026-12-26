@@ -241,19 +241,19 @@ export function handleAlpacaControlMessage(
   for (const m of messages) {
     if (m.T === "subscription") {
       logger.info(
-        { source: logSource, subscriptions: m },
+        { source: logSource },
         "Subscription confirmation received",
       );
     } else if (m.T === "error") {
-      logger.error({ source: logSource, error: m }, "Error message received");
+      logger.error({ source: logSource }, "Error message received");
     } else if (m.T === "success") {
       logger.info(
-        { source: logSource, msg: m.msg },
+        { source: logSource },
         "Success message received",
       );
     } else if (m.stream === "listening") {
       logger.info(
-        { source: logSource, streams: m.data?.streams },
+        { source: logSource },
         "Trading stream listening confirmation",
       );
     }

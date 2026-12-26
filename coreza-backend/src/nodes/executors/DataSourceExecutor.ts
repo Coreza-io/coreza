@@ -67,8 +67,9 @@ export class DataSourceExecutor implements INodeExecutor {
       //   combinedInput
       // );
 
-      const userId = context?.userId || resolvedParams.user_id || input.user_id;
+      const userId = context?.userId ?? context?.user_id;
       const credentialId = resolvedParams.credential_id || input.credential_id;
+      if (credentialId && !userId) return createErrorOutput("Authenticated workflow owner is required");
 
       if (nodeName === "RedisStore") {
         const redisUserId = userId;
@@ -139,20 +140,16 @@ export class DataSourceExecutor implements INodeExecutor {
       // );
 
       const result = await dataSourceService.execute({
+        ...combinedInput,
         user_id: userId || "system",
         credential_id: credentialId,
         operation: resolvedOperation,
-        ...combinedInput,
       });
 
       return finalizeNodeResult(serviceNodeResult(result), { nodeId: node.id, nodeName, category: this.category }, "observed");
     } catch (error) {
       const errOutput = createErrorOutput(
-        error instanceof Error
-          ? error
-          : typeof error === "object" && error !== null
-            ? ((error as any).message ?? JSON.stringify(error))
-            : String(error),
+        "Data source execution failed",
         {
           nodeId: node.id,
           nodeName: node.name,

@@ -53,7 +53,7 @@ export class DataSourceService implements IDataSourceService {
             const op = this.config.ops[prop];
             if (!op) {
               throw new Error(
-                `Operation ${prop} not configured for ${this.serviceKey}`
+                "Unsupported data source operation"
               );
             }
 
@@ -93,14 +93,7 @@ export class DataSourceService implements IDataSourceService {
               axiosConfig.data = body;
             }
 
-            console.log(
-              `📊 [DataSourceService] Executing ${this.serviceKey}.${prop}:`,
-              {
-                url,
-                method: op.method,
-                params,
-              }
-            );
+            console.debug(`[Data source] ${this.serviceKey}.${prop}`, { method: op.method });
 
             const res = await axios.request(axiosConfig);
             const rawData = res.data;
@@ -124,14 +117,10 @@ export class DataSourceService implements IDataSourceService {
     try {
       const data = await handler.call(this, input);
       return { success: true, data };
-    } catch (error) {
-      console.error(
-        `[DataSourceService] ${this.serviceKey}.${input.operation} error:`,
-        error
-      );
+    } catch {
       return {
         success: false,
-        error: error instanceof Error ? error.message : "Unknown error",
+        error: "Data source operation failed",
       };
     }
   }

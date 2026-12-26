@@ -1,3 +1,4 @@
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "./httpCredentialPolicy";
 import { reserveBacktestJournal, type ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { HistoryAdmissionError } from "../backtest/session/history/HistoryAdmissionError";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
@@ -62,6 +63,9 @@ export class WorkflowLifecycleService {
       : undefined;
     const activation = active?.workflow ?? workflow;
     let streamGraph = active?.binding ? `${active.binding.versionId}:${active.binding.revision}` : "";
+    if (input.isActive && !workflow.is_active && (workflow.nodes ?? []).some(hasInlineHttpAuth)) {
+      throw createError(HTTP_CREDENTIAL_REQUIRED, 400);
+    }
     const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
 
     const existingReportingStatus = workflow.active_execution_id ? await LiveStrategiesRepository.status(workflow.active_execution_id) : null;

@@ -21,7 +21,7 @@ import type { NodeCluster } from '@/domain/clusters/types';
 import { normalizeClusters, validateClusters } from '@/domain/clusters/validate';
 import { apiClient } from '@/lib/apiClient';
 import { DEFAULT_EXECUTE_ALL_NODE_DELAY_SECONDS, type WorkflowExecutionSettings } from '@/domain/workflowExecutionSettings';
-import { hashEditableWorkflowContent, savedWorkflowFromRow, serializeWorkflowContent } from '@/domain/workflowDocument';
+import { assertSafeWorkflowNodes, hashEditableWorkflowContent, savedWorkflowFromRow, serializeWorkflowContent } from '@/domain/workflowDocument';
 
 export interface WorkflowPersistenceOptions {
   projectId: string | null;
@@ -186,6 +186,7 @@ export const useWorkflowPersistence = ({ projectId, workflowId: documentId }: Wo
 
         }
 
+        assertSafeWorkflowNodes(nodes);
         const snapshot = serializeWorkflowContent(workflowName, projectId, nodes, edges, clusters);
         const payload = {
           name: snapshot.name,

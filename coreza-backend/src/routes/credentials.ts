@@ -65,11 +65,10 @@ router.get("/list", async (req, res) => {
       credentials,
       count: credentials.length,
     });
-  } catch (error) {
-    console.error("List credentials error:", error);
+  } catch {
+    console.error("List credentials error:");
     res.status(500).json({
       error: "Failed to list credentials",
-      details: error instanceof Error ? error.message : "Unknown error",
     });
   }
 });
@@ -91,11 +90,10 @@ router.delete("/", async (req, res) => {
       success: true,
       message: "Credential deleted successfully",
     });
-  } catch (error) {
-    console.error("Delete credential error:", error);
+  } catch {
+    console.error("Delete credential error:");
     res.status(500).json({
       error: "Failed to delete credential",
-      details: error instanceof Error ? error.message : "Unknown error",
     });
   }
 });

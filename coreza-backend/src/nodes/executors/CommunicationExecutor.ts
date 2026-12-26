@@ -27,7 +27,8 @@ export class CommunicationExecutor implements INodeExecutor {
     try {
       const operation = node.values?.operation || "send";
       const credential_id = node.values?.credential_id;
-      const user_id = context.user_id;
+      const userId = context?.user_id ?? context?.userId;
+      if (!userId) return createErrorOutput("Authenticated workflow owner is required");
 
       // Get service from registry (node.name is Gmail, WhatsApp, Telegram)
       const serviceKey = node.name!.toLowerCase();
@@ -48,22 +49,16 @@ export class CommunicationExecutor implements INodeExecutor {
       // Execute via registry service
       const result = await service.execute({
         operation,
-        user_id,
         credential_id,
         ...input,
         ...resolvedParams,
+        user_id: userId,
       });
 
       const normalized = finalizeNodeResult(serviceNodeResult(result), {}, "observed");
       return normalized;
-    } catch (error) {
-      const errOutput = createErrorOutput(
-        error instanceof Error
-          ? error
-          : typeof error === "object" && error !== null
-            ? ((error as any).message ?? JSON.stringify(error))
-            : String(error),
-      );
+    } catch {
+      const errOutput = createErrorOutput("Communication execution failed");
 
       return errOutput;
     }

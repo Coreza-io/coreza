@@ -11,6 +11,8 @@
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
 import { createSuccessOutput, createErrorOutput } from "../../utils/nodeResultHelpers";
 
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "../workflow/httpCredentialPolicy";
+
 export class UtilityExecutor implements INodeExecutor {
   readonly category = "Utility";
   readonly syncCapable = true;
@@ -132,6 +134,10 @@ export class UtilityExecutor implements INodeExecutor {
     const resolvedParams = context?.resolveNodeParameters
       ? context.resolveNodeParameters(node, input)
       : { ...node.values, ...input };
+
+    if (hasInlineHttpAuth({ name: node.name, values: resolvedParams })) {
+      return createErrorOutput(HTTP_CREDENTIAL_REQUIRED);
+    }
 
     console.log("🌐 HTTP request node execution:", node.id);
 

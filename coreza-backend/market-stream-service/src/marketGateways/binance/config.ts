@@ -38,7 +38,7 @@ export const binanceGatewayConfig: GatewayConfig = {
     const msg = buildBinancePostAuthMessage(creds, source);
     if (msg) {
       if (source !== "binance_trading") {
-        _logger.error({ source, method: msg.method }, "Dropped trading payload on Binance market socket");
+        _logger.error({ source }, "Dropped trading payload on Binance market socket");
         return false;
       }
       ws.send(JSON.stringify(msg));

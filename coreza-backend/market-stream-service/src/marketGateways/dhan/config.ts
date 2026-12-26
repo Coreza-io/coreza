@@ -10,7 +10,6 @@ import {
   parseDhanMessage,
   shouldPublishDhanMessage,
   isDhanFeedDisconnectMessage,
-  describeDhanFeedDisconnect,
   isFatalDhanControlMessage,
 } from './helpers';
 
@@ -36,8 +35,8 @@ export const dhanGatewayConfig: GatewayConfig = {
   handleControlMessage: (msg, logger, source) => {
     if (!isDhanFeedDisconnectMessage(msg)) return;
     logger.error(
-      { source, msg },
-      `Dhan feed disconnect: ${describeDhanFeedDisconnect(msg, source)}`,
+      { source },
+      "Dhan feed disconnected",
     );
   },
   isFatalControlMessage: (msg) => isFatalDhanControlMessage(msg),

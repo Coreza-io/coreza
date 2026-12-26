@@ -1,3 +1,4 @@
+import { hasInlineHttpAuth, HTTP_CREDENTIAL_REQUIRED } from "./httpCredentialPolicy";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
 import { ClusterWorkflowSnapshot, compileClusterExecutionPlan } from "./clusterExecution";
@@ -127,6 +128,8 @@ export class WorkflowExecutionService {
       const existing = await this.runRepo.findIdempotentRun(workflowId, userId, request.idempotency_key);
       if (existing) return reuse(existing);
     }
+
+    if (nodes.some(hasInlineHttpAuth)) throw createError(HTTP_CREDENTIAL_REQUIRED, 400);
 
     const runRecord = await this.runRepo.createRun(workflowId, userId, nodes, edges, workflow.node_clusters, workflow.revision, {
       scopeKind: request.scope.kind,

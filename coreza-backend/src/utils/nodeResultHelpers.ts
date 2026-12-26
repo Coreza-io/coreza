@@ -10,13 +10,13 @@
 
 /** Server error extraction stays outside the portable result contract. */
 import axios from "axios";
+import { safeTransportError } from "./credentialDiagnostics";
 import { createErrorOutput as baseErrorOutput } from "../contracts/resultHelpers";
-import { safeErrorDetails, type NormalizeContext, type NodeResult } from "../contracts/nodeResult";
+import { type NormalizeContext, type NodeResult } from "../contracts/nodeResult";
 export * from "../contracts/resultHelpers";
 export function createErrorOutput(error: unknown, context: NormalizeContext = {}): NodeResult {
-  const output = baseErrorOutput(error, context);
-  if (!axios.isAxiosError(error)) return output;
-  const message = error.response?.data?.message;
-  return { ...output, error: typeof message === "string" ? message : error.message,
-    details: safeErrorDetails({ code: error.code, status: error.response?.status, response: error.response?.data }) };
+  if (!axios.isAxiosError(error)) return baseErrorOutput(error, context);
+  const { code, httpStatus } = safeTransportError(error);
+  const output = baseErrorOutput("Provider request failed", context);
+  return { ...output, details: { code, status: httpStatus } };
 }

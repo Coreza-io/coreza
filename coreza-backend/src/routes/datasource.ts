@@ -10,7 +10,7 @@ import { resultFailure } from "../contracts/nodeResult";
  * See the LICENSE file for details.
  */
 
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { requireAuth } from "../middleware/jwtAuth";
 import {
   getDataSourceService,
@@ -25,7 +25,8 @@ router.use(requireAuth);
 
 // Generic data source operation - handles ALL data services
 // POST /datasource/:service/:operation
-router.post("/:service/:operation", async (req: Request, res: Response) => {
+router.post("/:service/:operation", async (req: Request, res: Response, next: NextFunction) => {
+  if (req.params.operation.toLowerCase() === "auth") return next("route");
   try {
     const userId = req.user?.id;
     if (!userId) {
@@ -35,32 +36,22 @@ router.post("/:service/:operation", async (req: Request, res: Response) => {
     const { service } = req.params;
     const { credential_id, operation, ...params } = req.body;
 
-    console.log(`📊 [DATASOURCE-ROUTE] ${service}/${operation} request:`, {
-      userId,
-      credential_id,
-      params,
-    });
-
     const dataSourceService = getDataSourceService(service);
     if (!dataSourceService) {
-      return res.status(400).json(resultFailure(`Unsupported data source: ${service}`, { data: null }));
+      return res.status(400).json(resultFailure("Unsupported data source", { data: null }));
     }
 
     const result = await dataSourceService.execute({
+      ...params,
       user_id: userId,
       credential_id,
       operation,
-      ...params,
     });
 
-    console.log(
-      `📊 [DATASOURCE-ROUTE] ${service}/${operation} result:`,
-      result.success
-    );
     res.json(serviceNodeResult(result));
-  } catch (error: any) {
-    console.error("[DATASOURCE-ROUTE] Error:", error);
-    res.status(500).json(resultFailure(error.message || "Unknown error", { data: null }));
+  } catch {
+    console.error("[DATASOURCE-ROUTE] Error");
+    res.status(500).json(resultFailure("Data source operation failed", { data: null }));
   }
 });
 
@@ -87,18 +78,16 @@ router.post("/:service/auth", async (req: Request, res: Response) => {
     const dataSourceService = getDataSourceService(service) as
       | DataSourceService
       | undefined;
-    if (
-      dataSourceService &&
-      typeof dataSourceService.validateCredentials === "function"
-    ) {
-      const validation = await dataSourceService.validateCredentials(api_key);
+    if (!dataSourceService) {
+      return res.status(400).json({ success: false, error: "Unsupported data source" });
+    }
 
-      if (!validation.valid) {
-        return res.status(400).json({
-          success: false,
-          error: validation.error || "Invalid credentials",
-        });
-      }
+    const validation = await dataSourceService.validateCredentials(api_key);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error || "Invalid credentials",
+      });
     }
 
     // Save credentials
@@ -110,9 +99,9 @@ router.post("/:service/auth", async (req: Request, res: Response) => {
       success: true,
       message: `${service} credentials saved successfully`,
     });
-  } catch (error: any) {
-    console.error("[DATASOURCE-ROUTE] Auth error:", error);
-    res.status(500).json({ success: false, error: error.message });
+  } catch {
+    console.error("[DATASOURCE-ROUTE] Auth error");
+    res.status(500).json({ success: false, error: "Credential operation failed" });
   }
 });
 

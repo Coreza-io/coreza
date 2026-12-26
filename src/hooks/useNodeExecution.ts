@@ -1,3 +1,4 @@
+import { assertSafeWorkflowNodes } from "@/domain/workflowDocument";
 import { generateUUID } from "@/utils/generateUUID";
 import { selectedEditorExecutionScope } from "@/services/editorExecutionScopes";
 import { selectedEditorVariableScope, openEditorVariables, renewEditorVariables, variableQueryKey, bindEditorVariableOwner } from "@/services/editorVariableScopes";
@@ -311,9 +312,9 @@ export function useNodeExecution({
       );
 
       // Serialize only nodes and edges attached to this AIAgent
-      payload.support_nodes = nodes
-        .filter((n) => supportNodeIds.has(n.id))
-        .map((n) => {
+      const supportNodes = nodes.filter((n) => supportNodeIds.has(n.id));
+      assertSafeWorkflowNodes(supportNodes);
+      payload.support_nodes = supportNodes.map((n) => {
           const def = n.data?.definition as any;
           const nodeValues = n.data?.values || {};
           const allFields = def?.fields || [];
@@ -360,6 +361,7 @@ export function useNodeExecution({
         definition?.name === "InitializeIndicators" ||
         definition?.name === "BacktestInit"
       ) {
+        if (definition?.name === "BacktestInit") assertSafeWorkflowNodes(nodes);
         payload.nodes = nodes.map((n) => {
           const nodeDefinition = n.data?.definition as any;
           const serializedNode: Record<string, any> = {
@@ -781,7 +783,6 @@ export function useNodeExecution({
           }
 
           if (import.meta.env.DEV) {
-            console.log("🚀 [BACKEND REQUEST] Sending to:", fullUrl);
             console.log("🚀 [BACKEND REQUEST] Method:", method);
             if (definition?.name === "Consolidator") {
               console.log("🚀 [CONSOLIDATOR REQUEST]", {
@@ -792,9 +793,6 @@ export function useNodeExecution({
                 operationId: payload.operationId,
                 seriesAction: payload.seriesAction,
               });
-            }
-            if (method === "GET" && params && !variables) {
-              console.log("🚀 [BACKEND REQUEST] GET params:", params.toString());
             }
           }
 

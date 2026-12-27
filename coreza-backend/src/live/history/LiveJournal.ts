@@ -6,6 +6,7 @@ import { uploadVerifiedPack, removeVerifiedObject } from "../../infra/history/Ve
 import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepository";
 import { supabase } from "../../config/supabase";
 import { deriveEventIdentity, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
+import type { RedisEntryId } from "../eventLedger";
 import { buildLivePack, readDirectory, verifyLivePack, type LiveDirectory } from "./LiveArchivePack";
 import { encodeLiveRecord, MAX_FRAME, MiB, scopeDigest, sequence, sha256, type LiveOutcome, type LiveScope } from "./LiveHistoryCodec";
 import { catalog, membership, objectKey, resolveJournal, type Registration } from "./JournalCatalog";
@@ -14,11 +15,18 @@ import { openVolume, type Changes, type Volume } from "./JournalVolume";
 type Receipt = {
   binding: string; event: string; run: string; sequence: string; hash: string; bytes: number; at: number;
 };
+type Reservation = Readonly<{
+  generation: string; binding: string; fence: string; entry: RedisEntryId;
+  event: string; run: string; sequence: string;
+}>;
+type JournalAdmission =
+  | Readonly<{ kind: "reserved"; reservation: Reservation }>
+  | Readonly<{ kind: "recorded"; generation: string; receipt: Receipt }>;
 type Seal = { directory: LiveDirectory; latestRun: string; claim: string; runs: string[] };
 type State = {
   scope: LiveScope; spool: string; fence: string; binding: string;
   nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
-  closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
+  reservation?: Reservation; closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
 };
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
 const next = (value: string) => sequence.parse(String(BigInt(value) + 1n));
@@ -58,7 +66,7 @@ class LiveJournal {
     const s = this.current;
     return { mode: "journal_storage_v1", tradingWriter: false, retries: this.retries, paused: this.paused,
       settled: s?.settled, published: this.published, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
-      reclaimed: s?.reclaimed, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
+      reclaimed: s?.reclaimed, reserved: s?.reservation ? 1 : 0, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
   }
 
   // Rebase each local commit on the latest manifest. Upload and compression
@@ -89,6 +97,12 @@ class LiveJournal {
         }
         await this.frame(r);
         last = r.sequence;
+      }
+      if (s.reservation) {
+        const entry = parseRedisEntryId(s.reservation.entry);
+        if (!entry || s.closing || s.settled ||
+            !isDeepStrictEqual(s.reservation, this.reservationFor(s, entry, next(s.captured))) ||
+            await this.receipt(s.reservation.event)) throw new Error("Invalid journal reservation");
       }
       this.current = s;
       this.paused = true; // Explicit recorded-input resume only, even on an intact volume.
@@ -163,25 +177,81 @@ class LiveJournal {
     return frame;
   }
 
-  async record(generation: string, outcome: LiveOutcome) {
+  private reservationFor(s: State, entry: RedisEntryId, slot: string): Reservation {
+    const { eventId, runId } = deriveEventIdentity(s.scope.source.provenance, entry);
+    return { generation: s.scope.generation, binding: s.binding, fence: s.fence, entry,
+      event: eventId, run: runId, sequence: slot };
+  }
+
+  private admissionState(generation: string, accepting: boolean) {
     const s = this.current;
-    const entry = parseRedisEntryId(outcome.entry);
-    if (!s || s.scope.generation !== generation || !entry || this.stopping || this.busy || s.closing || s.blocked || this.paused) {
+    if (!s || s.scope.generation !== generation || this.stopping || this.busy || s.closing || s.blocked || (accepting && this.paused)) {
       throw new Error("Live journal admission closed");
     }
+    return s;
+  }
+
+  // This reserves journal capacity only. The execution authority must issue
+  // its own durable permit before any effectful work can begin.
+  async reserve(generation: string, sourceEntry: string): Promise<JournalAdmission> {
+    const s = this.admissionState(generation, true);
+    const entry = parseRedisEntryId(sourceEntry);
+    if (!entry) throw new Error("Invalid journal source entry");
+    this.busy = true;
+    try {
+      const reservation = this.reservationFor(s, entry, next(s.captured));
+      const old = await this.receipt(reservation.event);
+      if (old) {
+        if (old.binding !== s.binding || old.event !== reservation.event || old.run !== reservation.run ||
+            BigInt(sequence.parse(old.sequence)) > BigInt(s.captured)) throw new Error("Invalid journal receipt");
+        return { kind: "recorded", generation, receipt: old };
+      }
+      if (s.reservation) {
+        if (!isDeepStrictEqual(s.reservation, reservation)) throw new Error("Another source entry owns the journal reservation");
+        return { kind: "reserved", reservation };
+      }
+      const free = await this.volume.free();
+      gauge.set({ kind: "free" }, Number(free));
+      if (s.pending.length >= 1024 || pendingBytes(s) + MAX_FRAME > 256 * MiB ||
+          free < 384n * 1024n * 1024n || age(s) > 300_000 || BigInt(reservation.sequence) > 100_000n) {
+        throw new Error("Live journal capacity exhausted");
+      }
+      if (this.paused || this.stopping) throw new Error("Live journal admission closed");
+      await this.mutate(state => {
+        if (state.captured !== s.captured || state.closing || state.blocked || state.reservation) throw new Error("Journal moved");
+        state.reservation = reservation;
+        return {};
+      });
+      const saved = await this.volume.get("state");
+      const readback: State | undefined = saved && JSON.parse(saved.toString());
+      if (!isDeepStrictEqual(readback?.reservation, reservation) || this.paused || this.stopping) {
+        this.paused = true;
+        throw new Error("Journal reservation unconfirmed");
+      }
+      return { kind: "reserved", reservation: { ...reservation } };
+    } finally { this.busy = false; }
+  }
+
+  async record(admission: JournalAdmission, outcome: LiveOutcome): Promise<Receipt> {
+    const generation = admission.kind === "reserved" ? admission.reservation.generation : admission.generation;
+    // Publishing backpressure stops new reservations. A previously reserved
+    // result still needs its reserved slot.
+    const s = this.admissionState(generation, false);
+    const entry = parseRedisEntryId(outcome.entry);
+    if (!entry) throw new Error("Invalid journal source entry");
     this.busy = true;
     const done = duration.startTimer({ operation: "append" });
     try {
-      const { eventId: event, runId: run } = deriveEventIdentity(s.scope.source.provenance, entry);
+      const reservation = this.reservationFor(s, entry, next(s.captured));
+      const { event, run } = reservation;
       const old = await this.receipt(event);
-      const slot = old?.sequence ?? next(s.captured);
-      const free = await this.volume.free();
-      gauge.set({ kind: "free" }, Number(free));
-      // Single-flight reservation includes redo, WAL, one staged object and emergency space.
-      if (!old && (s.pending.length >= 1024 || pendingBytes(s) + MAX_FRAME > 256 * MiB ||
-          free < 384n * 1024n * 1024n || age(s) > 300_000 || BigInt(slot) > 100_000n)) {
-        throw new Error("Live journal capacity exhausted");
+      if (admission.kind === "recorded" && !isDeepStrictEqual(old, admission.receipt)) throw new Error("Journal receipt moved");
+      if (admission.kind === "reserved" &&
+          (!isDeepStrictEqual(this.reservationFor(s, entry, admission.reservation.sequence), admission.reservation) ||
+            (old ? old.sequence !== admission.reservation.sequence : !isDeepStrictEqual(s.reservation, admission.reservation)))) {
+        throw new Error("Journal reservation mismatch");
       }
+      const slot = old?.sequence ?? reservation.sequence;
       let frame: Buffer;
       try {
         if (outcome.node_count !== s.nodes || outcome.edge_count !== s.edges) throw new Error("Graph count mismatch");
@@ -201,15 +271,22 @@ class LiveJournal {
         throw new Error("Conflicting recorded outcome");
       }
       await this.mutate(state => {
-        if (state.captured !== s.captured || state.closing) throw new Error("Journal moved");
+        if (state.captured !== s.captured || state.closing || !isDeepStrictEqual(state.reservation, reservation)) {
+          throw new Error("Journal moved");
+        }
+        delete state.reservation;
         state.captured = slot;
         state.pending.push({ ...receipt });
         return { ["frame-" + slot]: frame, ["event-" + event]: json(receipt) };
       });
       // Wake the idle worker before the sparse-pack age limit.
-      if (!s.pending.length && !this.work) {
+      if (!this.work && !this.retries && !s.pending.length) {
         clearTimeout(this.timer);
         this.schedule(250);
+      }
+      if (!isDeepStrictEqual(await this.receipt(event), receipt)) {
+        this.paused = true;
+        throw new Error("Journal receipt unconfirmed");
       }
       activity.inc({ operation: "append" });
       return receipt;
@@ -217,7 +294,8 @@ class LiveJournal {
   }
 
   async finish(generation: string) {
-    if (this.stopping || this.busy || !this.current || this.current.scope.generation !== generation || this.current.blocked) {
+    if (this.stopping || this.busy || !this.current || this.current.scope.generation !== generation ||
+        this.current.blocked || this.current.reservation) {
       throw new Error("Unsettled live journal");
     }
     this.paused = true;

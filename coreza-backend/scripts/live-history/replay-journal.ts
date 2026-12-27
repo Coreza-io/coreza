@@ -38,7 +38,8 @@ async function main() {
           throw new Error("Invalid FULL bytes");
         }
         const outcome: LiveOutcome = { ...row, result: result == null ? result : Buffer.from(result, "base64") };
-        await journal.record(generation, outcome);
+        const admission = await journal.reserve(generation, outcome.entry);
+        await journal.record(admission, outcome);
       }
     } finally { lines.close(); stream.destroy(); }
     if (!generation) throw new Error("Missing registration");

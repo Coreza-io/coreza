@@ -43,19 +43,14 @@ there is no direct TypeScript caller. Signup, timestamp updates, workflow writer
 protection, run validation, reporting scope checks, backtest lifecycle mirroring
 and reporting metrics triggers are database callers. Keep all reporting RPCs.
 
-Keep historical migration files and their historical migration tests. Removing
-old files would not remove deployed objects and would break schema replay or
-existing-project migration history. The fresh setup schema already excludes the
-old billing, SQL-variable and reporting tables; position snapshots were its only
-additional obsolete table definition.
-
 ## Installation
 
-Fresh installs use only the current `setup/database-schema.sql` bootstrap staged
-in a temporary directory. Setup does not replay historical migrations, recreate
-retired objects, deploy Edge Functions or load an unused seed file. Existing
-projects receive a read-only contract check; upgrades and retirement remain
-explicit. See the [installation guide](SETUP.md).
+Fresh installs use the [consolidated baseline](../supabase/migrations/20261231000000_coreza_baseline.sql).
+Setup keeps deployed migration history intact and stages only missing supported
+upgrades from the [legacy archive](../supabase/legacy/) and later baseline
+sections. Historical SQL variable tests use isolated fixtures. Removing old
+migration files from the active directory does not remove deployed objects.
+See the [installation guide](SETUP.md).
 
 ## Catalog findings and rollout
 

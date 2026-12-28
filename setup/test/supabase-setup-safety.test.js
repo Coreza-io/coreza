@@ -91,19 +91,12 @@ test("encryption policy verifies before accepting a replacement and blocks publi
 
 test("an interrupted bootstrap with a confirmed remote ledger does not push again", async t => {
   const CorezaSetup = require("../setup");
-  const { bootstrapManifest, versions } = require("../bootstrap-manifest");
+  const { bootstrapManifest, baselinePath } = require("../bootstrap-manifest");
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-resume-test-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   fs.mkdirSync(path.join(scratch, "setup"));
   fs.mkdirSync(path.join(scratch, "supabase", "migrations"), { recursive: true });
-  fs.writeFileSync(path.join(scratch, "setup", "database-schema.sql"), "-- fixture");
-  const repo = path.resolve(__dirname, "../..");
-  const migrationFiles = fs.readdirSync(path.join(repo, "supabase", "migrations"));
-  for (const version of versions.slice(1)) {
-    const name = migrationFiles.find(file => file.startsWith(version + "_"));
-    assert.ok(name, `Missing fixture migration ${version}`);
-    fs.writeFileSync(path.join(scratch, "supabase", "migrations", name), "-- fixture");
-  }
+  fs.writeFileSync(path.join(scratch, baselinePath), "BEGIN;\nSELECT 1;\nCOMMIT;\n");
   fs.writeFileSync(path.join(scratch, "supabase", "config.template.toml"), 'project_id = "{{PROJECT_ID}}"');
   const manifest = bootstrapManifest(scratch).identity;
   const setup = new CorezaSetup();

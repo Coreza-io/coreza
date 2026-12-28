@@ -1,4 +1,4 @@
-const { versions: installerVersions } = require("./bootstrap-manifest");
+const { baselineVersion, legacyVersions } = require("./bootstrap-manifest");
 
 // Never expose raw CLI text. Only return static diagnostics, known installer
 // versions, and fixed-format PostgreSQL error codes.
@@ -27,7 +27,7 @@ const RULES = [
   ["api-response", /unexpected error retrieving remote project status|failed to retrieve remote project status|unexpected.*(?:api|response)|schemaerror|schema error|failed to decode|invalid response|(?:http|status(?: code)?)\s*[:=( ]*\s*(?:429|5\d\d)\b/i,
     "The Supabase Management API returned an unexpected response or was unavailable. Check project status and retry later if appropriate."],
 ];
-function createCliDiagnostics() {
+function createCliDiagnostics(installerVersions = [baselineVersion, ...legacyVersions]) {
   let stdout = Buffer.alloc(0);
   let stderr = Buffer.alloc(0);
   const append = (prior, chunk) => {

@@ -16,7 +16,7 @@ This proposal updates the storage choice in the [original L5 plan](live-market-l
 | Redis staging with Storage | Existing Redis plus qualified persistence, recovery and byte limits | Private objects and SQL catalog, no local volume ownership, pending bytes occupy Redis | Retain as comparison if local storage misses latency or portability targets |
 | Local journal with Storage | Durable local append plus a small L1 receipt, exclusive volume ownership | Object upload, verification, recovery and cleanup across stores, shared backtest primitives | Proposed for volume-backed installations, conditional on measured bounds |
 
-**Migration correction** — Keep [20261222090000_live_history_packs.sql](../../supabase/migrations/20261222090000_live_history_packs.sql) unchanged in the migration chain and bootstrap manifest. It may already have been applied. Keep its RPCs, triggers, grants and readers. Add a later, metadata-only migration for the new writer and a private bucket. Do not reuse a deployed version number, silently reinterpret old receipts, rewrite the initial schema or drop old data. No historical conversion is required for launch.
+**Migration correction** — Keep [20261222090000_live_history_packs.sql](../../supabase/legacy/20261222090000_live_history_packs.sql) unchanged in the migration chain and bootstrap manifest. It may already have been applied. Keep its RPCs, triggers, grants and readers. Add a later, metadata-only migration for the new writer and a private bucket. Do not reuse a deployed version number, silently reinterpret old receipts, rewrite the initial schema or drop old data. No historical conversion is required for launch.
 
 ### Evidence and remaining work
 

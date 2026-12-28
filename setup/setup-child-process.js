@@ -42,7 +42,7 @@ function safeNpxCommand(args) {
   return windows ? [path.join(system32(), "cmd.exe"), ["/d", "/s", "/c", `"npx.cmd ${args.join(" ")}"`]] : ["npx", args];
 }
 
-async function runSetupCli(args, { home, label, cwd, env, signal, timeout, interactive = false, onDiagnostic }) {
+async function runSetupCli(args, { home, label, cwd, env, signal, timeout, interactive = false, onDiagnostic, stagedVersions }) {
   signal?.throwIfAborted();
   const [executable, argv] = safeNpxCommand(args);
   const terminal = interactive && !windows ? spawnSync("stty", ["-g"], {
@@ -54,7 +54,7 @@ async function runSetupCli(args, { home, label, cwd, env, signal, timeout, inter
 
   home.starting();
   let child;
-  const diagnostics = interactive ? undefined : createCliDiagnostics();
+  const diagnostics = interactive ? undefined : createCliDiagnostics(stagedVersions);
   try {
     signal?.throwIfAborted();
     child = spawn(executable, argv, {

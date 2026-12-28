@@ -55,11 +55,11 @@ async function runSupabaseCommand(root, operation, args, { signal, accessToken, 
     if (cwd === home.directory) {
       fs.writeFileSync(path.join(cwd, "package.json"), "{}\n", { flag: "wx", mode: 0o600 });
     }
-    stage?.(cwd);
+    const stagedVersions = stage?.(cwd);
     const npxArgs = cliArguments(operation, args);
     if (accessToken !== undefined) env.SUPABASE_ACCESS_TOKEN = accessToken;
     if ((operation === "list" || operation === "push") && password !== undefined) env.SUPABASE_DB_PASSWORD = password;
-    return runSetupCli(npxArgs, { ...COMMANDS[operation], home, cwd, env, signal, onDiagnostic });
+    return runSetupCli(npxArgs, { ...COMMANDS[operation], home, cwd, env, signal, onDiagnostic, stagedVersions });
   });
 }
 

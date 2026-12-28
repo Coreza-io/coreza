@@ -64,7 +64,7 @@ class LiveJournal {
 
   status() {
     const s = this.current;
-    return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource), retries: this.retries, paused: this.paused,
+    return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource), retries: this.retries, paused: this.paused || this.retries >= 5,
       settled: s?.settled, published: this.published, authorityConfirmed: s?.authorityConfirmed, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
       reclaimed: s?.reclaimed, reserved: s?.reservation ? 1 : 0, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
   }
@@ -320,7 +320,7 @@ class LiveJournal {
 
   private admissionState(generation: string, accepting: boolean) {
     const s = this.current;
-    if (!s || s.scope.generation !== generation || this.stopping || this.busy || s.closing || s.blocked || (accepting && this.paused)) {
+    if (!s || s.scope.generation !== generation || this.stopping || this.busy || s.closing || s.blocked || (accepting && (this.paused || this.retries >= 5))) {
       throw new JournalAdmissionUnavailable("Live journal admission closed");
     }
     return s;
@@ -366,7 +366,7 @@ class LiveJournal {
         activity.inc({ operation: "capacity_rejected" });
         throw new JournalAdmissionUnavailable("Live journal capacity exhausted");
       }
-      if (this.paused || this.stopping) throw new JournalAdmissionUnavailable("Live journal admission closed");
+      if (this.paused || this.retries >= 5 || this.stopping) throw new JournalAdmissionUnavailable("Live journal admission closed");
       if (s.reservation) return { kind: "reserved", reservation };
       await this.mutate(state => {
         if (state.captured !== s.captured || state.closing || state.blocked || state.reservation) throw new Error("Journal moved");
@@ -586,7 +586,9 @@ class LiveJournal {
         this.retries = 0;
       } catch {
         activity.inc({ operation: "retry" });
-        if (++this.retries >= 5) this.paused = true;
+        // Retry backpressure clears after a successful sweep. Ownership and
+        // local durability faults still require an explicit recovery boundary.
+        this.retries++;
       }
       const s = this.current;
       gauge.set({ kind: "pending" }, s ? pendingBytes(s) : 0);

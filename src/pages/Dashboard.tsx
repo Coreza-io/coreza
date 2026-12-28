@@ -37,8 +37,6 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useDashboardPerformance, formatPerformance, UNKNOWN_CURRENCY } from '@/hooks/useDashboardPerformance';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 
-const DAY_COUNT = 30;
-
 const Dashboard = () => {
   const { user, session } = useAuth();
   const owner = useRef(user?.id);
@@ -74,10 +72,6 @@ const Dashboard = () => {
     const fetchDashboardData = async () => {
       setLoading(true);
       try {
-        const thirtyDaysAgo = new Date();
-        thirtyDaysAgo.setUTCHours(0, 0, 0, 0);
-        thirtyDaysAgo.setUTCDate(thirtyDaysAgo.getUTCDate() - (DAY_COUNT - 1));
-
         // Fetch workflows
         const workflowsQuery = supabase
           .from('workflows')
@@ -141,8 +135,12 @@ const Dashboard = () => {
     try {
       const response = await apiClient.request("/workflows/dashboard/history?recent=1", { token });
       if (!response.ok) throw new Error("Failed to load execution history");
-      const { runs } = await response.json();
-      if (isCurrent()) setExecutionHistory(runs);
+      const { runs, total, success } = await response.json();
+      if (isCurrent()) {
+        setExecutionHistory(runs);
+        setDashboardData(current => ({ ...current, totalRuns: total,
+          successRate: total > 0 ? Math.round((success / total) * 100) : 0 }));
+      }
     } catch (error) {
       if (!isCurrent()) return;
       setExecutionHistory(null);

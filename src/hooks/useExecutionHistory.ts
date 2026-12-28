@@ -81,6 +81,7 @@ export interface ExecutionResultPayload {
 
 export interface ExecutionRun {
   archive_sequence?: number;
+  live_cursor?: string;
   elapsed_ms?: number | null;
   id: string;
   workflow_id: string;
@@ -241,7 +242,7 @@ const toSummary = (run: ExecutionSummary): ExecutionSummary => ({
   completed_at: run.completed_at, error_message: run.error_message, initiated_by: run.initiated_by,
   node_count: run.node_count, edge_count: run.edge_count,
   parent_run_id: run.parent_run_id, bar_symbol: run.bar_symbol, bar_time: run.bar_time, bar_index: run.bar_index,
-  execution_mode: run.execution_mode, bar_history: run.bar_history, archive_sequence: run.archive_sequence,
+  execution_mode: run.execution_mode, bar_history: run.bar_history, archive_sequence: run.archive_sequence, live_cursor: run.live_cursor,
   elapsed_ms: run.elapsed_ms,
 });
 
@@ -307,6 +308,7 @@ export function useExecutionHistory(
   const journalSearch = useRef<JournalSearch>();
   const browsingLiveSnapshot = useRef(false);
   const archiveSnapshot = useRef<string>();
+  const liveDetailSnapshot = useRef<string>();
   const journalPageSource = useRef<"local" | "remote">();
   const hasMoreRef = useRef(hasMore);
   hasMoreRef.current = hasMore;
@@ -346,7 +348,7 @@ export function useExecutionHistory(
 
   const fetchJournalPage = useCallback(async (
     after?: ExecutionSummary, pending?: JournalSearch, snapshot?: string,
-  ): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean; snapshot?: string; next?: JournalSearch; readSource?: "local" | "remote"; restart?: boolean }> => {
+  ): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean; snapshot?: string; detailSnapshot?: string; next?: JournalSearch; readSource?: "local" | "remote"; restart?: boolean }> => {
     if (!journalPath) return { rows: [] };
     const query = new URLSearchParams();
     if (status && status !== "all") query.set("status", status);
@@ -361,6 +363,7 @@ export function useExecutionHistory(
     if (after && afterTime) {
       query.set("afterTime", afterTime);
       query.set("afterId", after.id);
+      if (after.live_cursor) query.set("afterToken", after.live_cursor);
     }
     if (pending) query.set("continuation", pending.token);
     if (snapshot) query.set("snapshot", snapshot);
@@ -376,7 +379,7 @@ export function useExecutionHistory(
       if (response.status === 409 && body.code === "HISTORY_SNAPSHOT_RESTART") return { rows: [], restart: true };
       if (!response.ok) throw new Error(body.message || "Failed to load archived history");
       const rows = mergeSummaries(pending?.rows ?? [], body.rows, compare).slice(0, PAGE_SIZE);
-      const page = { rows, snapshot: body.snapshot as string | undefined,
+      const page = { rows, snapshot: body.snapshot as string | undefined, detailSnapshot: body.detailSnapshot as string | undefined,
         readSource: body.readSource as "local" | "remote" | undefined };
       if (!body.more) return page;
       const boundary = rows[PAGE_SIZE - 1]?.[timeColumn];
@@ -412,8 +415,8 @@ export function useExecutionHistory(
           const controller = new AbortController();
           journalDetailRequest.current = controller;
           const sequence = selectedArchiveSequence.current;
-          const locator = scope.runKind === "live" && archiveSnapshot.current
-            ? `?cutoff=${archiveSnapshot.current.split(".")[0]}` : sequence === undefined ? "" : `?sequence=${sequence}`;
+          const locator = scope.runKind === "live" && liveDetailSnapshot.current
+            ? `?snapshot=${encodeURIComponent(liveDetailSnapshot.current)}` : sequence === undefined ? "" : `?sequence=${sequence}`;
           const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}${locator}`, {
             token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
           });
@@ -557,6 +560,7 @@ export function useExecutionHistory(
     for (const request of journalPageRequests.current) request.abort();
     cursor.current = firstRow.current = null;
     archiveSnapshot.current = undefined;
+    liveDetailSnapshot.current = undefined;
     browsingLiveSnapshot.current = false;
     journalPageSource.current = undefined;
     updateJournalSearch();
@@ -599,10 +603,11 @@ export function useExecutionHistory(
         if (page.unavailable) { resetHistoryRows(); return; }
         if (page.restart) {
           if (!manual) await fetchPage(true);
-          else setError("Backtest history changed. Refresh and retry.");
+          else setError("Execution history changed. Refresh and retry.");
           return;
         }
         archiveSnapshot.current = page.snapshot;
+        liveDetailSnapshot.current = page.detailSnapshot;
         journalPageSource.current = page.readSource ?? "remote";
         updateJournalSearch(page.next);
         if (page.next) { setHasMore(true); return; }
@@ -696,6 +701,7 @@ export function useExecutionHistory(
         if (page.unavailable) { resetHistoryRows(); return; }
         if (page.restart) { await fetchExecutions(true); return; }
         archiveSnapshot.current = page.snapshot;
+        liveDetailSnapshot.current = page.detailSnapshot;
         journalPageSource.current = page.readSource ?? "remote";
         updateJournalSearch(page.next);
         if (page.next) return;
@@ -736,6 +742,7 @@ export function useExecutionHistory(
       previousAscending.current = ascending;
       cursor.current = firstRow.current = null;
       archiveSnapshot.current = undefined;
+      liveDetailSnapshot.current = undefined;
       browsingLiveSnapshot.current = false;
       journalPageSource.current = undefined;
       updateJournalSearch();

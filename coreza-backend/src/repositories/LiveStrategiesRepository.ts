@@ -39,7 +39,7 @@ export class LiveStrategiesRepository {
       if (!reporting || a.tenantId !== userId || a.workflowId !== workflowId || a.reportingActivationId !== executionId ||
           a.graphRevision !== String(revision)) throw createError("Invalid journal activation", 409);
       for (let attempt = 0; attempt < 2; attempt++) {
-        const reply = await Promise.resolve(supabase.rpc("claim_live_journal", { p_registration: journal })
+        const reply = await Promise.resolve(db.rpc("claim_live_journal", { p_registration: journal })
           .abortSignal(AbortSignal.timeout(8000))).catch(() => null);
         if (reply && !reply.error && isSourceBinding(reply.data)) return reply.data;
       }

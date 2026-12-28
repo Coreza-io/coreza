@@ -1,4 +1,4 @@
-import { journalDetail, recentJournal } from "../live/history/JournalReads";
+import { archiveExportPage, exportState, journalDetail, recentDashboard } from "../live/history/JournalReads";
 import { catalog, resolveJournal } from "../live/history/JournalCatalog";
 import { journalPending } from "../live/history/LiveJournal";
 import { journalHistoryStatus, invalidateJournalReadCache } from "../backtest/session/history/HistoryReadService";
@@ -278,15 +278,39 @@ export class WorkflowRunRepository {
     }
   }
 
-  async dashboard(owner: string, recent: boolean) {
-    if (!recent) return catalog<{ total: number; success: number }>("dashboard", { owner });
-    const [data, journal] = await Promise.all([
-      catalog<{ id: string; started_at: string }[]>("recent", { owner }), recentJournal(owner),
-    ]);
-    if (!journal.length) return { runs: data };
-    const rows = [...data, ...journal].sort((a, b) =>
-      Date.parse(b.started_at ?? "") - Date.parse(a.started_at ?? "") || b.id.localeCompare(a.id));
-    return { runs: rows.slice(0, 50) };
+  dashboard(owner: string, recent: boolean, signal: AbortSignal) {
+    if (!recent) return catalog<{ total: number; success: number }>("dashboard", { owner }, signal);
+    return recentDashboard(owner, signal);
+  }
+
+  async exportWorkflowRuns(owner: string, workflow: string, request: {
+    from?: string; to?: string; cursor?: string;
+  }, signal: AbortSignal) {
+    const { state, encode } = await exportState(owner, workflow, { from: request.from, to: request.to }, request.cursor, signal);
+    if (state.journal) {
+      const { runs, next } = await archiveExportPage(owner, workflow, state, signal);
+      return { version: 1, runs, source: "journal", cursor: next ? encode({ ...state, journal: next }) : null };
+    }
+    // Preserve the existing export's exclusions and hydrate any older pack markers.
+    // Keep the page small since legacy result rows can be large.
+    let query = supabase.from("workflow_runs").select("*").eq("workflow_id", workflow)
+      .is(BACKTEST_PARENT, null).lte("started_at", state.asOf);
+    if (state.from) query = query.gte("started_at", state.from);
+    if (state.to) query = query.lt("started_at", state.to);
+    if (state.sql) {
+      const { time, id } = state.sql;
+      query = query.or(`started_at.lt.${time},and(started_at.eq.${time},id.lt.${id})`);
+    }
+    const { data, error } = await query.order("started_at", { ascending: false })
+      .order("id", { ascending: false }).limit(9).abortSignal(signal);
+    if (error) throw createError("Could not export workflow history", 503);
+    const runs = (data ?? []).slice(0, 8);
+    await hydrateLiveResults(runs);
+    const last = runs[runs.length - 1];
+    const next = data && data.length > runs.length && last
+      ? { ...state, sql: { time: last.started_at, id: last.id } }
+      : state.heads.length ? { ...state, journal: { index: 0, after: "0" } } : null;
+    return { version: 1, runs, source: "sql", cursor: next ? encode(next) : null };
   }
 
   async listByWorkflow(workflowId: string) {
@@ -353,15 +377,19 @@ export class WorkflowRunRepository {
       return { mode: g.mode, generation: g.generation, published: g.published, epoch: g.epoch, state: g.state,
         pending: pending?.count ?? (g.drained ? 0 : null), oldestMs: pending?.oldestMs ?? null };
     };
-    const liveScope = async (run: any) => ({
-      liveJournal: !run.history_cleared_at && run.journal ? await liveJournal(run.id, run.journal) : undefined,
-      kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
-      historyCleared: Boolean(run.history_cleared_at), versionId: run.workflow_version_id ?? null,
-      startedAt: run.started_at, completedAt: run.completed_at,
-      graphOmitted: Boolean(run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId),
-      graph: run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId
-        ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
-    });
+    const liveScope = async (run: any) => {
+      const journal = !run.history_cleared_at && run.journal ? await liveJournal(run.id, run.journal) : undefined;
+      const historyCleared = Boolean(run.history_cleared_at) || journal?.state === "cleared";
+      const graphOmitted = !historyCleared &&
+        Boolean(run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId);
+      return {
+        liveJournal: historyCleared ? undefined : journal,
+        kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
+        historyCleared, versionId: run.workflow_version_id ?? null,
+        startedAt: run.started_at, completedAt: run.completed_at, graphOmitted,
+        graph: historyCleared || graphOmitted ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
+      };
+    };
 
     if (target.backtestId) {
       const report = await read(ownedBacktests().eq("id", target.backtestId).maybeSingle());
@@ -497,7 +525,8 @@ export class WorkflowRunRepository {
   // Per-node SQL history is retired. Keep the existing response shape for
   // callers while preserving the workflow/run access checks above this layer.
   async getNodeExecutions(workflowId: string, runId: string, userId?: string) {
-    await this.getRunStatus(workflowId, runId, userId);
+    if (userId) await this.getRunStatus(workflowId, runId, userId);
+    else await this.getRunStatus(workflowId, runId);
     return [];
   }
 

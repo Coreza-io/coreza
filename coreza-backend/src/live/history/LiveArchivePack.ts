@@ -168,7 +168,7 @@ function* records(scope: LiveScope, d: LiveDirectory, block: number, raw: Buffer
   if (offset !== raw.length) throw new Error("Trailing live block bytes");
 }
 
-type LiveDetail = ReturnType<typeof readLiveRecord> & { summary: LiveSummary };
+export type LiveDetail = ReturnType<typeof readLiveRecord> & { summary: LiveSummary };
 
 /** The caller supplies locators from the verified index of this authorized pack. */
 export async function readLiveDetails<T>(

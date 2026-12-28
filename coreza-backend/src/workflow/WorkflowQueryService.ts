@@ -132,13 +132,20 @@ export class WorkflowQueryService {
     });
   }
 
-  dashboard(userId: string, recent: boolean) {
-    return this.runRepo.dashboard(userId, recent);
+  dashboard(userId: string, recent: boolean, signal: AbortSignal) {
+    return this.runRepo.dashboard(userId, recent, signal);
   }
 
   async getWorkflowRuns(userId: string, workflowId: string) {
     await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id");
     return this.runRepo.listByWorkflow(workflowId);
+  }
+
+  async exportWorkflowRuns(userId: string, workflowId: string, request: { from?: string; to?: string; cursor?: string }, signal: AbortSignal) {
+    await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id");
+    const page = await this.runRepo.exportWorkflowRuns(userId, workflowId, request, signal);
+    await this.workflowRepo.getOwnedWorkflow(userId, workflowId, "id");
+    return page;
   }
 
   async getExecutionHistoryScope(userId: string, workflowId: string, target: { backtestId?: string; liveExecutionId?: string; knownRunId?: string; knownVersionId?: string }) {

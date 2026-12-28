@@ -2,23 +2,22 @@ import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import client from "prom-client";
-import { uploadVerifiedPack, removeVerifiedObject } from "../../infra/history/VerifiedStorage";
+import { uploadVerifiedPack } from "../../infra/history/VerifiedStorage";
 import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepository";
 import { supabase } from "../../config/supabase";
 import { deriveEventIdentity, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
-import type { RedisEntryId } from "../eventLedger";
+import { sameSourceBinding, protectedHistorySourceDigest } from "../protectedDelivery";
+import type { JournalReservation, JournalReceipt } from "./JournalHandoff";
+import type { SourceBinding, Checkpoint, RedisEntryId } from "../eventLedger";
 import { buildLivePack, readDirectory, verifyLivePack, type LiveDirectory } from "./LiveArchivePack";
-import { encodeLiveRecord, MAX_FRAME, MiB, scopeDigest, sequence, sha256, type LiveOutcome, type LiveScope } from "./LiveHistoryCodec";
+import { encodeLiveRecord, MAX_FRAME, MiB, readLiveRecord, scopeDigest, sequence, sha256, type LiveOutcome, type LiveScope } from "./LiveHistoryCodec";
 import { catalog, membership, objectKey, resolveJournal, type Registration } from "./JournalCatalog";
 import { openVolume, type Changes, type Volume } from "./JournalVolume";
 
-type Receipt = {
-  binding: string; event: string; run: string; sequence: string; hash: string; bytes: number; at: number;
-};
-type Reservation = Readonly<{
-  generation: string; binding: string; fence: string; entry: RedisEntryId;
-  event: string; run: string; sequence: string;
-}>;
+export class JournalAdmissionUnavailable extends Error {}
+
+type Receipt = JournalReceipt;
+type Reservation = JournalReservation;
 type JournalAdmission =
   | Readonly<{ kind: "reserved"; reservation: Reservation }>
   | Readonly<{ kind: "recorded"; generation: string; receipt: Receipt }>;
@@ -26,7 +25,7 @@ type Seal = { directory: LiveDirectory; latestRun: string; claim: string; runs: 
 type State = {
   scope: LiveScope; spool: string; fence: string; binding: string;
   nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
-  reservation?: Reservation; closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
+  authorityConfirmed?: string; protectedSource?: string; reservation?: Reservation; closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
 };
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
 const next = (value: string) => sequence.parse(String(BigInt(value) + 1n));
@@ -38,6 +37,7 @@ const duration = new client.Histogram({ name: "coreza_live_journal_seconds", hel
 const gauge = new client.Gauge({ name: "coreza_live_journal_bytes", help: "Local journal volume and archive bytes", labelNames: ["kind"] });
 const watermarks = new client.Gauge({ name: "coreza_live_journal_progress", help: "Last contiguous sequence in the bounded replay", labelNames: ["stage"] });
 const oldest = new client.Gauge({ name: "coreza_live_journal_oldest_seconds", help: "Oldest unpublished live frame" });
+export const observeJournalAck = () => duration.startTimer({ operation: "ack" });
 
 // One isolated recorded-input activation per volume. No broker callbacks,
 // consumer-group access, execution permit or source ACK authority here.
@@ -48,7 +48,6 @@ class LiveJournal {
   private paused = false;
   private stopping = false;
   private retries = 0;
-  private cleanupDue = 0;
   private published?: string;
   private timer?: NodeJS.Timeout;
   private work?: Promise<void>;
@@ -64,8 +63,8 @@ class LiveJournal {
 
   status() {
     const s = this.current;
-    return { mode: "journal_storage_v1", tradingWriter: false, retries: this.retries, paused: this.paused,
-      settled: s?.settled, published: this.published, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
+    return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource), retries: this.retries, paused: this.paused,
+      settled: s?.settled, published: this.published, authorityConfirmed: s?.authorityConfirmed, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
       reclaimed: s?.reclaimed, reserved: s?.reservation ? 1 : 0, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
   }
 
@@ -90,6 +89,17 @@ class LiveJournal {
       if (s.scope.sink !== "linked-runtime/v1" || s.spool !== this.volume.spool || s.binding !== scopeDigest(s.scope) ||
           !isCanonicalUuid(s.fence) || s.pending.length > 1024 || BigInt(s.reclaimed) > BigInt(s.confirmed) ||
           BigInt(s.captured) !== BigInt(s.reclaimed) + BigInt(s.pending.length)) throw new Error("Invalid journal checkpoint");
+      for (const value of [s.reclaimed, s.confirmed, s.captured]) {
+        if (value !== "0") sequence.parse(value);
+      }
+      if (BigInt(s.confirmed) > BigInt(s.captured)) throw new Error("Invalid journal publication prefix");
+      if (s.protectedSource) {
+        if (s.protectedSource !== protectedHistorySourceDigest(s.scope.source) || s.authorityConfirmed === undefined ||
+            (s.authorityConfirmed !== "0" && !sequence.safeParse(s.authorityConfirmed).success) ||
+            BigInt(s.confirmed) > BigInt(s.authorityConfirmed) || BigInt(s.authorityConfirmed) > BigInt(s.captured)) {
+          throw new Error("Invalid protected journal checkpoint");
+        }
+      } else if (s.authorityConfirmed !== undefined) throw new Error("Unexpected journal authority prefix");
       let last = s.reclaimed;
       for (const r of s.pending) {
         if (r.sequence !== next(last) || r.binding !== s.binding || !isDeepStrictEqual(r, await this.receipt(r.event))) {
@@ -110,9 +120,10 @@ class LiveJournal {
     this.schedule(0);
   }
 
-  async claim(registration: Registration) {
+  async claim(registration: Registration, protectedMode = false) {
     if (this.busy || this.current || this.stopping || registration.spool !== this.volume.spool ||
-        registration.source.provenance.consumerGroup !== "synthetic" ||
+        registration.protectedSource !== undefined ||
+        (!protectedMode && registration.source.provenance.consumerGroup !== "synthetic") ||
         !isCanonicalUuid(registration.fence)) throw new Error("Live journal unavailable");
     this.busy = true;
     try {
@@ -121,7 +132,9 @@ class LiveJournal {
       const revision = Number(graphRevision);
       if (!Number.isSafeInteger(revision)) throw new Error("Unsupported graph revision");
       if (await this.volume.free() < 384n * 1024n * 1024n) throw new Error("Insufficient live journal capacity");
-      const source = await LiveStrategiesRepository.claimStreaming(tenantId, workflowId, reportingActivationId, revision, true, registration);
+      const protectedSource = protectedMode ? protectedHistorySourceDigest(registration.source) : undefined;
+      const source = await LiveStrategiesRepository.claimStreaming(tenantId, workflowId, reportingActivationId, revision, true,
+        { ...registration, ...(protectedSource && { protectedSource }) });
       if (!source) throw new Error("Missing activation pin");
       const pinned = source.provenance.activation;
       if (!isDeepStrictEqual(source, { ...registration.source, provenance: { ...registration.source.provenance,
@@ -131,9 +144,11 @@ class LiveJournal {
       const scope = { source, sink: "linked-runtime/v1", generation: registration.generation } as const;
       const remote = await resolveJournal(membership(scope));
       if (remote?.generation !== scope.generation || remote.state !== "claimed" ||
-          remote.version !== source.provenance.activation.workflowVersionId) throw new Error("Unconfirmed graph pin");
+          remote.version !== source.provenance.activation.workflowVersionId ||
+          (remote.protectedSource ?? null) !== (protectedSource ?? null) ||
+          (protectedSource && !sameSourceBinding(source, registration.source))) throw new Error("Unconfirmed graph pin");
       const state: State = { nodes: remote.nodes, edges: remote.edges, scope, binding: scopeDigest(scope), spool: registration.spool, fence: registration.fence,
-        captured: "0", confirmed: "0", reclaimed: "0", pending: [], closing: false };
+        captured: "0", confirmed: "0", reclaimed: "0", pending: [], closing: false, ...(protectedSource && { protectedSource, authorityConfirmed: "0" }) };
       await this.volume.commit({ state: json(state) });
       if (!(await this.volume.get("state"))?.equals(json(state))) throw new Error("Journal binding unconfirmed");
       this.current = state;
@@ -144,11 +159,114 @@ class LiveJournal {
     } finally { this.busy = false; }
   }
 
+  async bindProtected(registration: Registration) {
+    if (!this.current) return this.claim(registration, true);
+    const s = this.current;
+    this.validateProtectedBinding(registration.source, registration);
+    if (!s.closing && !s.settled) await this.resume(registration.generation);
+  }
+
+  generationFor(source: SourceBinding) {
+    const s = this.current;
+    if (!s || !s.protectedSource || !sameSourceBinding(s.scope.source, source)) throw new Error("Protected journal volume unavailable");
+    return s.scope.generation;
+  }
+
+  validateProtectedBinding(source: SourceBinding, enrollment: Pick<Registration, "generation" | "spool" | "fence">) {
+    const s = this.current;
+    if (!s || this.generationFor(source) !== enrollment.generation || s.spool !== enrollment.spool ||
+        s.fence !== enrollment.fence || s.protectedSource !== protectedHistorySourceDigest(source)) {
+      throw new Error("Protected journal enrollment changed");
+    }
+  }
+
+  async verifyProtectedOpening(source: SourceBinding) {
+    const generation = this.generationFor(source);
+    const s = this.current!;
+    const remote = await resolveJournal(membership(s.scope));
+    if (this.paused || s.closing || s.blocked || remote?.generation !== generation ||
+        remote.binding !== s.binding || remote.protectedSource !== s.protectedSource ||
+        remote.epoch !== 0 || remote.state !== "open" || remote.cutoff !== null) {
+      throw new Error("Protected journal admission closed");
+    }
+  }
+
+  async commitProtected(source: SourceBinding, reservation: Reservation, full: Extract<Checkpoint["state"], { kind: "inline" }>) {
+    const generation = this.generationFor(source);
+    const bytes = Buffer.from(full.base64, "base64");
+    if (generation !== reservation.generation || full.kind !== "inline" || full.version !== "live-full/v1" ||
+        bytes.length !== full.byteLength || bytes.toString("base64") !== full.base64 || sha256(bytes) !== full.digest) throw new Error("Protected outcome binding changed");
+    const value = JSON.parse(bytes.toString());
+    const activation = source.provenance.activation;
+    if (value.version !== "live-full/v1" || value.tenantId !== activation.tenantId || value.workflowId !== activation.workflowId ||
+        value.activationId !== activation.reportingActivationId || value.workflowVersionId !== activation.workflowVersionId ||
+        value.runId !== reservation.run || value.eventId !== reservation.event || value.entryId !== reservation.entry ||
+        value.sourceDigest !== protectedHistorySourceDigest(source) || !Array.isArray(value.nodes) || !Array.isArray(value.edges) ||
+        (value.errorMessage !== null && typeof value.errorMessage !== "string")) {
+      throw new Error("Protected outcome identity changed");
+    }
+    return this.record({ kind: "reserved", reservation }, {
+      entry: value.entryId, status: value.status, started_at: value.startedAt, completed_at: value.completedAt,
+      node_count: value.nodes.length, edge_count: value.edges.length, variable_revision: value.variableRevision,
+      // Keep a bounded error preview in the frame header. FULL retains the
+      // original message for detail and evidence, including escaped bytes.
+      error_message: value.errorMessage?.slice(0, 4096) ?? null, result: bytes,
+    });
+  }
+
+  async releaseUnadmitted(source: SourceBinding, admittedEntries: readonly string[]) {
+    this.generationFor(source);
+    await this.mutate(state => {
+      if (!state.reservation) return {};
+      if (admittedEntries.includes(state.reservation.entry)) throw new Error("Admitted event needs reconciliation");
+      delete state.reservation;
+      return {};
+    });
+  }
+
+  async confirmProtected(source: SourceBinding, receipt: Receipt) {
+    this.generationFor(source);
+    if (!isDeepStrictEqual(await this.receipt(receipt.event), receipt)) throw new Error("Protected receipt unconfirmed");
+    if (BigInt(receipt.sequence) <= BigInt(this.current!.authorityConfirmed ?? "0")) return;
+    await this.mutate(state => {
+      const previous = state.authorityConfirmed ?? "0";
+      if (BigInt(receipt.sequence) <= BigInt(previous)) return {};
+      if (receipt.sequence !== next(previous) || BigInt(receipt.sequence) > BigInt(state.captured)) {
+        throw new Error("Protected outcome prefix moved");
+      }
+      state.authorityConfirmed = receipt.sequence;
+      return {};
+    });
+  }
+
+  async verifyProtected(source: SourceBinding, receipt: Receipt, published = false, fullDigest?: string) {
+    const generation = this.generationFor(source);
+    const s = this.current!;
+    if (!isDeepStrictEqual(await this.receipt(receipt.event), receipt)) throw new Error("Protected receipt unconfirmed");
+    if (!published && BigInt(s.reclaimed) < BigInt(receipt.sequence)) {
+      const frame = await this.volume.get("frame-" + receipt.sequence);
+      if (frame) {
+        if (frame.length !== receipt.bytes || sha256(frame) !== receipt.hash ||
+            (fullDigest && readLiveRecord(s.scope, receipt.sequence, frame).data.hash !== fullDigest)) {
+          throw new Error("Protected frame corrupt");
+        }
+        return true;
+      }
+      if (BigInt(this.current!.reclaimed) < BigInt(receipt.sequence)) throw new Error("Protected frame missing");
+    }
+    const remote = await resolveJournal(membership(s.scope));
+    if (!remote || remote.generation !== generation || remote.binding !== s.binding || remote.epoch !== 0 ||
+        remote.protectedSource !== s.protectedSource) throw new Error("Protected journal ownership changed");
+    return BigInt(remote.published) >= BigInt(receipt.sequence);
+  }
+
   async resume(generation: string) {
     const s = this.current;
     if (!s || s.scope.generation !== generation || s.closing || s.blocked) throw new Error("Journal resume denied");
     const remote = await resolveJournal(membership(s.scope));
-    if (!remote || remote.generation !== generation || (remote.published !== s.confirmed && remote.published !== s.seal?.directory.last)) {
+    if (!remote || remote.generation !== generation || remote.epoch !== 0 || remote.cutoff !== null ||
+        (remote.protectedSource ?? null) !== (s.protectedSource ?? null) ||
+        (remote.published !== s.confirmed && remote.published !== s.seal?.directory.last)) {
       throw new Error("Journal requires reconciliation");
     }
     await catalog("bind", prefix(s));
@@ -186,7 +304,7 @@ class LiveJournal {
   private admissionState(generation: string, accepting: boolean) {
     const s = this.current;
     if (!s || s.scope.generation !== generation || this.stopping || this.busy || s.closing || s.blocked || (accepting && this.paused)) {
-      throw new Error("Live journal admission closed");
+      throw new JournalAdmissionUnavailable("Live journal admission closed");
     }
     return s;
   }
@@ -198,6 +316,7 @@ class LiveJournal {
     const entry = parseRedisEntryId(sourceEntry);
     if (!entry) throw new Error("Invalid journal source entry");
     this.busy = true;
+    const done = duration.startTimer({ operation: "reserve" });
     try {
       const reservation = this.reservationFor(s, entry, next(s.captured));
       const old = await this.receipt(reservation.event);
@@ -214,9 +333,10 @@ class LiveJournal {
       gauge.set({ kind: "free" }, Number(free));
       if (s.pending.length >= 1024 || pendingBytes(s) + MAX_FRAME > 256 * MiB ||
           free < 384n * 1024n * 1024n || age(s) > 300_000 || BigInt(reservation.sequence) > 100_000n) {
-        throw new Error("Live journal capacity exhausted");
+        activity.inc({ operation: "capacity_rejected" });
+        throw new JournalAdmissionUnavailable("Live journal capacity exhausted");
       }
-      if (this.paused || this.stopping) throw new Error("Live journal admission closed");
+      if (this.paused || this.stopping) throw new JournalAdmissionUnavailable("Live journal admission closed");
       await this.mutate(state => {
         if (state.captured !== s.captured || state.closing || state.blocked || state.reservation) throw new Error("Journal moved");
         state.reservation = reservation;
@@ -228,8 +348,9 @@ class LiveJournal {
         this.paused = true;
         throw new Error("Journal reservation unconfirmed");
       }
+      activity.inc({ operation: "reserved" });
       return { kind: "reserved", reservation: { ...reservation } };
-    } finally { this.busy = false; }
+    } finally { done(); this.busy = false; }
   }
 
   async record(admission: JournalAdmission, outcome: LiveOutcome): Promise<Receipt> {
@@ -293,9 +414,25 @@ class LiveJournal {
     } finally { done(); this.busy = false; }
   }
 
+  // Called after the same-connection source seal has proved clean coverage.
+  async closeProtected(source: SourceBinding, admittedEntries: readonly string[]) {
+    this.generationFor(source);
+    this.paused = true;
+    await this.mutate(state => {
+      if (state.blocked || state.authorityConfirmed !== state.captured ||
+          (state.reservation && admittedEntries.includes(state.reservation.entry))) {
+        throw new Error("Protected journal needs reconciliation");
+      }
+      delete state.reservation;
+      state.closing = true;
+      return {};
+    });
+  }
+
   async finish(generation: string) {
     if (this.stopping || this.busy || !this.current || this.current.scope.generation !== generation ||
-        this.current.blocked || this.current.reservation) {
+        this.current.blocked || this.current.reservation ||
+        (this.current.protectedSource && this.current.authorityConfirmed !== this.current.captured)) {
       throw new Error("Unsettled live journal");
     }
     this.paused = true;
@@ -319,10 +456,12 @@ class LiveJournal {
       let size = 0;
       const frames: Buffer[] = [];
       for (const row of s.pending) {
+        if (s.protectedSource && BigInt(row.sequence) > BigInt(s.authorityConfirmed ?? "0")) break;
         if (frames.length >= 512 || (frames.length && size + row.bytes > 4 * MiB)) break;
         frames.push(await this.frame(row));
         size += row.bytes;
       }
+      if (!frames.length) return;
       const built = await buildLivePack(s.scope, next(s.confirmed), frames, 1);
       bytes = built.bytes;
       seal = { directory: built.metadata, latestRun: built.latestRun, claim: randomUUID(), runs: s.pending.slice(0, frames.length).map(row => row.run) };
@@ -400,26 +539,11 @@ class LiveJournal {
       if (!remote.drained) {
         await catalog("settle", input);
         const { owner, workflow, activation } = membership(s.scope);
-        await LiveStrategiesRepository.finishStreamingStop(owner, workflow, activation,
+        if (!s.protectedSource) await LiveStrategiesRepository.finishStreamingStop(owner, workflow, activation,
           remote.version + ":" + s.scope.source.provenance.activation.graphRevision);
       }
       await this.mutate(state => { state.settled = true; return {}; });
     }
-  }
-
-  private async cleanup() {
-    const task = await catalog<{ key: string; generation: string } | null>("cleanup", { spool: this.volume.spool });
-    if (!task) return;
-    if (!isCanonicalUuid(task.generation) || !task.key.startsWith(task.generation + "/") ||
-        !/^[a-f0-9-]{36}\/[1-9]\d{0,18}-[1-9]\d{0,18}-[a-f0-9]{64}\.pack$/.test(task.key)) throw new Error("Invalid removal");
-    try {
-      await removeVerifiedObject("live-history", task.key, AbortSignal.timeout(30_000));
-      await catalog("removed", task);
-    } catch (error) {
-      await catalog("defer", task);
-      throw error;
-    }
-    activity.inc({ operation: "removed" });
   }
 
   private flush() {
@@ -441,10 +565,7 @@ class LiveJournal {
           watermarks.set({ stage }, parseInt(value, 10));
         }
       }
-      if ((!s || s.closing) && this.cleanupDue <= Date.now()) {
-        this.cleanupDue = Date.now() + 10_000;
-        await this.cleanup().catch(() => activity.inc({ operation: "cleanup_retry" }));
-      }
+
     })().finally(() => { this.work = undefined; });
   }
 
@@ -470,6 +591,10 @@ class LiveJournal {
 }
 
 let worker: LiveJournal | undefined;
+export const protectedLiveJournal = () => {
+  if (!worker) throw new Error("Protected live journal unavailable");
+  return worker;
+};
 export const journalPending = (generation: string, published: string) => worker?.pending(generation, published);
 export const liveJournalStatus = () => worker?.status() ?? { mode: "disabled", tradingWriter: false };
 export const stopLiveJournal = () => worker?.stop();
@@ -477,7 +602,7 @@ export async function startLiveJournal() {
   const { LIVE_HISTORY_SPOOL_DIR: dir, LIVE_HISTORY_SPOOL_ID: id } = process.env;
   if (!dir && !id) return;
   if (!dir || !id || worker) throw new Error("Invalid journal configuration");
-  const { data, error } = await supabase.rpc("live_journal_ready", {}).abortSignal(AbortSignal.timeout(5000));
+  const { data, error } = await supabase.rpc("live_journal_ready").abortSignal(AbortSignal.timeout(5000));
   if (error || data !== true) throw new Error("Journal schema unavailable");
   const volume = await openVolume(dir, id);
   try {

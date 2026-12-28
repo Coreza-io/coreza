@@ -55,16 +55,28 @@ async function linuxStore(dir: string, spool: string, create: boolean): Promise<
     } finally { await file.close(); }
   }
   async function apply(redo: Buffer) {
+    if (redo.length < 4 || redo.length > 19 * MiB) throw new Error("Invalid journal transaction size");
     const length = redo.readUInt32BE();
-    const entries: [string, number][] = JSON.parse(redo.subarray(4, length + 4).toString());
+    if (!length || length > 256 * 1024 || length + 4 > redo.length) throw new Error("Invalid journal transaction header");
+    const entries: unknown = JSON.parse(redo.subarray(4, length + 4).toString());
+    if (!Array.isArray(entries) || entries.length > 1538) throw new Error("Invalid journal transaction entries");
     let start = length + 4;
-    for (const [key, bytes] of entries) {
-      validate(key);
-      if (bytes === -1) await rm(join(dir, key), { force: true });
-      else {
-        await put(key, redo.subarray(start, start + bytes));
-        start += bytes;
+    const changes = new Map<string, Buffer | null>();
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" ||
+          !Number.isSafeInteger(entry[1]) || entry[1] < -1 || start + entry[1] > redo.length) {
+        throw new Error("Invalid journal transaction entry");
       }
+      const [key, bytes] = entry;
+      validate(key);
+      if (changes.has(key)) throw new Error("Duplicate journal transaction key");
+      changes.set(key, bytes === -1 ? null : redo.subarray(start, start + bytes));
+      if (bytes !== -1) start += bytes;
+    }
+    if (start !== redo.length) throw new Error("Invalid journal transaction payload");
+    for (const [key, bytes] of changes) {
+      if (bytes === null) await rm(join(dir, key), { force: true });
+      else await put(key, bytes);
     }
     await directory.sync();
     await rm(join(dir, ".commit"));

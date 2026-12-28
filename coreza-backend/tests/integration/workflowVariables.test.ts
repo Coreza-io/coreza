@@ -21,7 +21,7 @@ suite("PostgreSQL variable revisions and RLS", () => {
       CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql AS $$ SELECT current_setting('test.role',true) $$;
       GRANT USAGE ON SCHEMA auth, public TO authenticated, service_role;
       INSERT INTO auth.users VALUES ('${owner}'), ('${other}');`);
-    const migration = readFileSync(resolve(__dirname, "../../../supabase/migrations/20261012080000_workflow_variables.sql"), "utf8");
+    const migration = readFileSync(resolve(__dirname, "fixtures/20261012080000_workflow_variables.sql"), "utf8");
     await database.query(migration); await database.query(migration);
     await database.query("select set_config('test.role','service_role',true)");
   });
@@ -75,7 +75,7 @@ suite("Workflow-scoped persistent Edit transactions", () => {
       GRANT USAGE ON SCHEMA auth,public TO authenticated,service_role; GRANT SELECT ON workflows TO authenticated;
       INSERT INTO auth.users VALUES('${owner}'),('${other}'); INSERT INTO workflows VALUES('${workflow}','${owner}'),('${second}','${owner}'),('${foreign}','${other}');`);
     for (const name of ["20261012080000_workflow_variables.sql", "20261012100000_edit_field_workflow_variables.sql"]) {
-      const migration = readFileSync(resolve(__dirname, "../../../supabase/migrations", name), "utf8");
+      const migration = readFileSync(resolve(__dirname, "fixtures", name), "utf8");
       await database.query(migration); await database.query(migration);
     }
   });

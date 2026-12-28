@@ -1,6 +1,6 @@
 const { setTimeout: delay } = require("node:timers/promises");
 const { projectRef } = require("./supabase-management");
-const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion, sharedHistorySegmentsVersion, ordinaryLiveJournalVersion } = require("./bootstrap-manifest");
+const { baselineVersion, retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion, sharedHistorySegmentsVersion, ordinaryLiveJournalVersion } = require("./bootstrap-manifest");
 
 const HISTORY_READINESS = [
   [backtestHistoryRetirementVersion, "backtest_history_retirement_ready", "Backtest history retirement"],
@@ -80,8 +80,10 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
     },
     async verifyContractAccess(versions = []) {
       await request("/rest/v1/users?select=id&limit=0", "Backend read-only Data API check", backend, "HEAD");
+      const consolidated = versions.includes(baselineVersion);
       for (const [version, rpc, label] of HISTORY_READINESS) {
-        if (!versions.includes(version) || (version === livePacksVersion && versions.includes(ordinaryLiveJournalVersion))) continue;
+        if (!consolidated && !versions.includes(version)) continue;
+        if (version === livePacksVersion && (consolidated || versions.includes(ordinaryLiveJournalVersion))) continue;
         // These stable RPCs are granted to service_role. PostgREST may still
         // be reloading its schema cache immediately after the migrations.
         const response = await request(`/rest/v1/rpc/${rpc}`, `${label} verification`, backend, "GET", 200, true);
@@ -89,11 +91,11 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
           throw new Error(`${label} readiness check failed. Review the database schema before rerunning setup.`);
         }
       }
-      if (versions.includes(sharedHistorySegmentsVersion)) {
+      if (consolidated || versions.includes(sharedHistorySegmentsVersion)) {
         await request("/rest/v1/history_backtest_segments?select=segment_index&limit=0",
           "Shared history segment reader", backend, "HEAD", 200, true);
       }
-      if (versions.includes(backtestArchiveParentVersion)) {
+      if (consolidated || versions.includes(backtestArchiveParentVersion)) {
         const nil = "00000000-0000-0000-0000-000000000000";
         const params = new URLSearchParams({ p_run_id: nil, p_workflow_id: nil, p_user_id: nil });
         const response = await request("/rest/v1/rpc/list_backtest_archive_parent_v2?" + params,

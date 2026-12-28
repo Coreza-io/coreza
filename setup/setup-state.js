@@ -3,7 +3,7 @@ const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { openPrivateTemp, assertPrivateSetupFile } = require("./private-files");
 const { projectRef } = require("./supabase-management");
-const { versions: bootstrapVersions } = require("./bootstrap-manifest");
+const { validBootstrapVersions } = require("./bootstrap-manifest");
 
 const stateName = ".coreza-setup-state.json";
 const lockName = ".coreza-setup.lock";
@@ -24,9 +24,7 @@ function validState(state) {
       !["fresh-bootstrap", "existing-project"].includes(state.lineage)) return false;
   if (state.lineage === "fresh-bootstrap") {
     const manifest = state.manifest;
-    if (!manifest || !isDigest(manifest.digest) || !Array.isArray(manifest.versions) ||
-        ![2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, bootstrapVersions.length].includes(manifest.versions.length) ||
-        !manifest.versions.every((version, i) => version === bootstrapVersions[i])) return false;
+    if (!manifest || !isDigest(manifest.digest) || !validBootstrapVersions(manifest.versions)) return false;
   } else if (state.manifest !== undefined || ["migration-intent", "recovery-required"].includes(state.phase)) {
     return false;
   }

@@ -95,6 +95,7 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 These rules apply across the repository. Apply the financial and trading checks when changes affect those behaviors.
 
 - Preserve existing functionality.
+- Keep `supabase/migrations/20261231000000_coreza_baseline.sql` as the only active migration. Append forward SQL in a new `-- coreza:upgrade YYYYMMDDHHMMSS` section before its final `COMMIT;` as described in `docs/SETUP.md`. Preserve released sections and `supabase/legacy/` unchanged.
 - Avoid unnecessary refactoring.
 - Never introduce speculative abstractions.
 - Verify financial calculation accuracy.

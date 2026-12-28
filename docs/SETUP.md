@@ -347,7 +347,7 @@ runs and financial reports remain available independently of journal readiness.
   unset retention remains unset; setup does not introduce an expiry policy
   during an upgrade. To change retention, configure it explicitly.
 - For an existing Supabase project that lacks the archive schema, inspect its
-  schema and migration ledger before applying the [archive migration](../supabase/migrations/20261209090000_backtest_history_archive.sql)
+  schema and migration ledger before applying the [archive migration](../supabase/legacy/20261209090000_backtest_history_archive.sql)
   through the existing-project procedure. After startup, check `backtestHistory` in `/health` for
   journal readiness, local recovery and remote cleanup. Local preflight verifies
   the spool and leaves remote publication to the running backend.
@@ -399,8 +399,8 @@ persistent live history spool first. See the [journal runbook](plans/live-market
 for restart and stop behavior. New activations outside that route retain inline
 history.
 
-Setup applies [the PostgreSQL live pack retirement migration](../supabase/migrations/20261230100000_remove_live_postgres_packs.sql)
-on fresh installs and existing-project upgrades. It permanently deletes archived
+Setup applies [the PostgreSQL live pack retirement migration](../supabase/legacy/20261230100000_remove_live_postgres_packs.sql)
+only when upgrading older projects that still need it. It permanently deletes archived
 run history backed by `live_history_members` and `live_history_packs`, including
 dangling legacy result locators, then drops both tables and their RPCs.
 Take a coordinated backup before upgrading if you need to retain that history.
@@ -424,23 +424,11 @@ When connecting a project created outside the installer, the preflight also
 checks for Auth users, Storage buckets and custom schemas before treating the
 database as unused.
 
-For an empty project, setup records its migration intent and stages
-`00000000000000_coreza_initial_schema.sql`,
-`20261209090000_backtest_history_archive.sql`,
-`20261214152000_protected_live_history.sql`,
-`20261215045024_protected_live_retirement.sql`,
-`20261217080000_live_graph_references.sql`,
-`20261217080100_protected_live_graph_projection.sql`,
-`20261217080200_queued_live_graph_references.sql`,
-`20261217080300_full_workflow_graph_references.sql`,
-`20261217080400_stream_history_lifecycle.sql`,
-`20261222090000_live_history_packs.sql`,
-`20261223090000_live_journal_storage.sql`,
-`20261227090000_backtest_archive_parent_v2.sql`,
-`20261228090000_retire_backtest_history_v1.sql`,
-`20261229090000_share_history_segments.sql`,
-`20261230090000_enroll_ordinary_live_journal.sql`, and
-`20261230100000_remove_live_postgres_packs.sql` in that order in a temporary workspace.
+For an empty Supabase project on PostgreSQL 17, Setup records its intent and
+stages the [Coreza baseline](../supabase/migrations/20261231000000_coreza_baseline.sql)
+in a temporary workspace. The baseline includes the current schema through
+`20261230100000`, private history buckets and Storage policies. Fresh installs
+skip the historical sequence that created and dropped retired objects.
 It rechecks that the project is empty immediately before pushing, then verifies
 the migration ledger and the base, archive, protected history, retirement, and
 workflow graph contracts.
@@ -461,14 +449,20 @@ seed-file loading are disabled. Credential encryption stays in the backend using
 
 ## Existing project or repeat installation
 
-Setup verifies the existing Coreza schema, previews pending migrations in the
-installer manifest, applies them in order and verifies the resulting schema.
-On reinstall, it skips versions already recorded by Supabase. The original
-files for older applied versions can be absent from the checkout. Setup keeps
-their existing ledger entries and applies only the pending SQL in the manifest.
-Add future installer-supported migrations to `setup/bootstrap-manifest.js`.
-Use a single outer `BEGIN`/`COMMIT` block and statements that can run in a
-transaction. Setup lets the CLI commit each migration and its ledger entry together.
+Use `node setup/setup.js` or the wizard for installs and upgrades. Setup checks
+the schema and Supabase ledger, previews pending SQL, applies each missing
+version once and verifies the result. It never replaces existing ledger entries
+with the baseline version. Avoid running `supabase db push` directly from this
+checkout. It cannot select the correct upgrade path or track individual updates
+inside the baseline.
+
+- Projects with `20261231000000` skip the initial schema on reinstall.
+- Older installations keep their original history. Setup uses the frozen
+  [legacy files](../supabase/legacy/) to verify previous installer manifests,
+  resume interrupted installs and apply missing supported upgrades. It skips
+  the baseline's initial schema. Older SQL for manual recovery is available in
+  the [pre-consolidation repository](https://github.com/Coreza-io/coreza/tree/ff584210e71507bff3030f2ff4d601cc3a44ac48/supabase/migrations).
+- Both paths receive subsequent updates from the same baseline file.
 
 Before an upgrade, stop old writers, stop active workflows and drain queued
 runs and buffered history. Setup checks for active workflows and unfinished
@@ -516,14 +510,14 @@ these manual upgrade steps before rerunning setup:
    prove that all current objects are present.
 2. Select only the forward changes needed for that lineage. For an older installer
    bootstrap, account for workflow revision/save and hierarchy protection, OHLC,
-   and selected-market updates. Apply the [workflow execution settings migration](../supabase/migrations/20261129112529_workflow_execution_settings.sql)
+   and selected-market updates. Apply the [workflow execution settings migration](https://github.com/Coreza-io/coreza/blob/ff584210e71507bff3030f2ff4d601cc3a44ac48/supabase/migrations/20261129112529_workflow_execution_settings.sql)
    if the project is missing those settings columns. Never apply the full fresh
    bootstrap over an existing project or replay the repository's entire historical directory.
-   For protected live history, review and stage the [additive history migration](../supabase/migrations/20261214152000_protected_live_history.sql)
+   For protected live history, review and stage the [additive history migration](../supabase/legacy/20261214152000_protected_live_history.sql)
    after the existing reporting and pinned-version schema. It supplies nullable
    `workflow_runs.variable_revision` metadata on installer projects and checks that
    historical-lineage projects use the compatible text column. Stage the
-   [retirement migration](../supabase/migrations/20261215045024_protected_live_retirement.sql)
+   [retirement migration](../supabase/legacy/20261215045024_protected_live_retirement.sql)
    after protected history and before using the isolated retirement path.
    The five workflow graph history migrations follow retirement in ledger order. Before
    upgrading the application, stop live activations and drain existing producer,
@@ -542,6 +536,21 @@ these manual upgrade steps before rerunning setup:
 
 Already-deployed legacy Edge Functions are not deleted by this installer. Their
 source and deployment steps have been removed from the repository.
+
+### Making future database changes
+
+Keep the baseline as the only SQL file in `supabase/migrations/`. Leave
+released SQL and the files in `supabase/legacy/` unchanged. Append each
+forward change immediately before the baseline's final `COMMIT;`, starting
+with a line of the form `-- coreza:upgrade YYYYMMDDHHMMSS`. Use a unique
+14-digit UTC timestamp greater than `20261231000000` and every previous
+section. Follow it with transaction-safe SQL using schema-qualified names.
+Omit transaction wrappers inside sections. Update contract and readiness
+checks as needed so the previous schema can pass the upgrade preflight.
+
+Setup stages each section as a temporary CLI migration and records its version
+in the Supabase ledger together with the SQL. Editing an applied section cannot
+upgrade an existing database and can invalidate a saved installation digest.
 
 ### Windows npm dependency cleanup
 

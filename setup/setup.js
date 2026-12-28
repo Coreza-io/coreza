@@ -8,7 +8,11 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion, backtestHistoryRetirementVersion, livePostgresPackRetirementVersion } = require("./bootstrap-manifest");
+const {
+  bootstrapManifest, baselinePath, baselineVersion, legacyVersions, hasBootstrap,
+  protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion,
+  backtestHistoryRetirementVersion, livePostgresPackRetirementVersion,
+} = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -70,7 +74,7 @@ class CorezaSetup {
       const initialState = await this.inspectDatabase();
       if (this.provisioning.state?.project && !this.provisioning.state.adopted && !this.installation.state &&
           (initialState.public_objects > 0 || initialState.history_present) &&
-          !initialState.versions.includes(bootstrapVersions[0])) {
+          !hasBootstrap(initialState.versions)) {
         throw new Error("The newly provisioned project is no longer empty and has no Coreza bootstrap record. Review the database before continuing.");
       }
       const verifier = createRuntimeVerifier(this.config.projectId, this.config.supabasePublishableKey, this.config.supabaseSecretKey);
@@ -1009,11 +1013,11 @@ VITE_INACTIVITY_TIMEOUT=600000
     });
   }
 
-  verifyDatabaseContract(state, requiresArchiveContract, requiresProtectedHistory = state.versions?.includes(protectedHistoryVersion), publish = true) {
+  verifyDatabaseContract(state, requiresArchiveContract, requiresProtectedHistory = state.versions?.includes(baselineVersion) || state.versions?.includes(protectedHistoryVersion), publish = true) {
     if (state.missing.length) {
       throw new Error(`Database schema is not current: ${state.missing.join(", ")}. Follow docs/SETUP.md for an existing-project upgrade. Migration history was not repaired or rewritten.`);
     }
-    const archiveRetired = state.versions?.includes(backtestHistoryRetirementVersion);
+    const archiveRetired = state.versions?.includes(baselineVersion) || state.versions?.includes(backtestHistoryRetirementVersion);
     if (Boolean(archiveRetired) !== state.archive_retirement_present) {
       throw new Error("Backtest history retirement does not match the migration ledger.");
     }
@@ -1021,7 +1025,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       throw new Error(`Database history archive contract is missing: ${state.archive_missing.join(", ")}. See docs/SETUP.md for the explicit archive upgrade.`);
     }
     if (state.protected_history_missing.length && (requiresProtectedHistory || publish)) {
-      const message = `Protected live history schema is incomplete: ${state.protected_history_missing.join(", ")}. See docs/SETUP.md for migration ${protectedHistoryVersion}_protected_live_history.sql.`;
+      const message = `Protected live history schema is incomplete: ${state.protected_history_missing.join(", ")}. Review the database contract in docs/SETUP.md.`;
       if (requiresProtectedHistory) throw new Error(message);
       console.warn(message);
     }
@@ -1088,9 +1092,13 @@ VITE_INACTIVITY_TIMEOUT=600000
     console.log("\n🏗️  Configuring Supabase...");
     const previous = this.installation.state;
     const empty = state => state.public_objects === 0 && !state.history_present;
-    const fresh = previous?.lineage === "fresh-bootstrap" || initialState.versions.includes(bootstrapVersions[0]) ||
+    const fresh = previous?.lineage === "fresh-bootstrap" || hasBootstrap(initialState.versions) ||
       (!previous && empty(initialState));
-    const manifest = bootstrapManifest(this.projectRoot);
+    const legacy = previous?.manifest
+      ? previous.manifest.versions[0] === legacyVersions[0]
+      : !empty(initialState) && !initialState.versions.includes(baselineVersion);
+    const manifest = bootstrapManifest(this.projectRoot, legacy);
+    const bootstrapVersions = manifest.identity.versions;
     this.lineage = fresh ? { lineage: "fresh-bootstrap", manifest: previous?.manifest ?? manifest.identity }
       : { lineage: "existing-project" };
 
@@ -1153,23 +1161,15 @@ VITE_INACTIVITY_TIMEOUT=600000
         fs.writeFileSync(path.join(migrationsDir, `${version}_already_applied.sql`),
           "DO $$ BEGIN RAISE EXCEPTION 'An applied migration disappeared from the project ledger'; END $$;");
       }
+      return files.map(([name]) => name.split("_", 1)[0]);
     };
 
     const verifyFresh = (state, exact) => {
-      const requiresProtectedHistory = exact || previous?.manifest?.versions.includes(protectedHistoryVersion) ||
-        state.versions.includes(protectedHistoryVersion);
-      const requiresRetirement = exact || previous?.manifest?.versions.includes(retirementVersion) ||
-        state.versions.includes(retirementVersion);
-      const recordedGraphMigrations = bootstrapVersions.slice(4).filter(version =>
-        previous?.manifest?.versions.includes(version) || state.versions.includes(version));
-      const required = exact || recordedGraphMigrations.length
-        ? bootstrapVersions
-        : bootstrapVersions.slice(0, requiresRetirement ? 4 : requiresProtectedHistory ? 3 : 2);
-      const missing = required.filter(version => !state.versions.includes(version));
+      const missing = bootstrapVersions.filter(version => !state.versions.includes(version));
       try {
         if (missing.length) throw new Error(`Missing bootstrap migrations: ${missing.join(", ")}.`);
         if (exact && state.versions.length !== bootstrapVersions.length) throw new Error("Unexpected entries in the bootstrap migration ledger.");
-        this.verifyDatabaseContract(state, true, requiresProtectedHistory);
+        this.verifyDatabaseContract(state, true, true);
       } catch (error) {
         if (!pendingPublication && previous?.phase !== "complete") this.recordPhase("recovery-required");
         throw new Error(`${error.message} Review forward recovery in docs/SETUP.md before rerunning setup.`);
@@ -1178,7 +1178,9 @@ VITE_INACTIVITY_TIMEOUT=600000
 
     if (!empty(initialState)) {
       let current = await this.inspectDatabase();
-      if (fresh !== current.versions.includes(bootstrapVersions[0])) {
+      if (current.versions.join(",") !== initialState.versions.join(",") ||
+          fresh !== current.versions.includes(bootstrapVersions[0]) ||
+          (current.versions.includes(baselineVersion) && current.versions.some(version => legacyVersions.includes(version)))) {
         throw new Error("The migration lineage changed during setup. Review the bootstrap ledger in docs/SETUP.md.");
       }
       const missing = bootstrapVersions.slice(1).filter(version => !current.versions.includes(version));
@@ -1186,11 +1188,11 @@ VITE_INACTIVITY_TIMEOUT=600000
         if (!current.versions.length || (pendingFresh && current.versions.some(version => !bootstrapVersions.includes(version)))) {
           throw new Error("Review the existing migration ledger and recovery instructions in docs/SETUP.md before upgrading.");
         }
-        this.verifyDatabaseContract(current, current.versions.includes(bootstrapVersions[1]), undefined, false);
+        const legacyArchiveInstalled = current.versions.includes(legacyVersions[1]);
+        this.verifyDatabaseContract(current, !legacy || legacyArchiveInstalled, undefined, false);
         const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
-        const hasActivationPins = current.versions.includes(queuedLiveGraphVersion);
+        const hasActivationPins = !legacy || current.versions.includes(queuedLiveGraphVersion);
         const retiringArchive = missing.includes(backtestHistoryRetirementVersion);
-        const legacyArchiveInstalled = current.versions.includes(bootstrapVersions[1]);
         if (retiringArchive) {
           const label = "Confirm all Coreza writers are stopped, local and remote V1 history is drained, and backups are ready for backtest history retirement.";
           const approved = process.env.COREZA_SETUP_APPROVE_BACKTEST_RETIREMENT === linkedRef ||
@@ -1226,11 +1228,9 @@ VITE_INACTIVITY_TIMEOUT=600000
       }
       if (fresh) {
         verifyFresh(current, pendingFresh);
-        if (bootstrapVersions.every(version => current.versions.includes(version))) {
-          this.lineage = { lineage: "fresh-bootstrap", manifest: manifest.identity };
-        }
+        this.lineage = { lineage: "fresh-bootstrap", manifest: manifest.identity };
       } else {
-        this.verifyDatabaseContract(current, requiresArchiveContract || current.versions.includes(bootstrapVersions[1]));
+        this.verifyDatabaseContract(current, requiresArchiveContract || current.versions.includes(legacyVersions[1]));
       }
       this.retainSupabaseCredentials();
       console.log("Existing project: database schema verified.");
@@ -1276,7 +1276,7 @@ VITE_INACTIVITY_TIMEOUT=600000
       { path: ".env", description: "Frontend environment file" },
       { path: "coreza-backend/.env", description: "Backend environment file" },
       { path: "supabase/config.toml", description: "Supabase configuration" },
-      { path: "setup/database-schema.sql", description: "Database schema" },
+      { path: baselinePath, description: "Database schema" },
       { path: "setup/database-contract.sql", description: "Database contract" },
     ];
 

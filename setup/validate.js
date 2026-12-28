@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { baselinePath } = require("./bootstrap-manifest");
 
 class SetupValidator {
   constructor() {
@@ -108,12 +109,16 @@ class SetupValidator {
   checkDatabaseSchema() {
     console.log("🗄️ Checking database schema...");
 
-    if (!fs.existsSync("setup/database-schema.sql")) {
+    if (!fs.existsSync(baselinePath)) {
       this.errors.push(
-        "Database schema file missing (setup/database-schema.sql)",
+        `Database schema file missing (${baselinePath})`,
       );
     } else {
-      const schema = fs.readFileSync("setup/database-schema.sql", "utf8");
+      const migrations = fs.readdirSync(path.dirname(baselinePath)).filter(name => name.endsWith(".sql"));
+      if (migrations.length !== 1) {
+        this.errors.push(`Keep only ${baselinePath} in supabase/migrations. See docs/SETUP.md for upgrades.`);
+      }
+      const schema = fs.readFileSync(baselinePath, "utf8");
       const requiredTables = [
         "users",
         "projects",
@@ -127,11 +132,14 @@ class SetupValidator {
         "portfolio",
         "live_fills",
         "coreza_chat_history",
+        "backtest_history_archives",
+        "live_journal_generations",
+        "history_segments",
       ];
 
       for (const table of requiredTables) {
         const createTableRegex = new RegExp(
-          String.raw`CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?public\.${table}\s*\(`,
+          String.raw`CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?public"?\."?${table}"?\s*\(`,
           "i",
         );
         if (!createTableRegex.test(schema)) {

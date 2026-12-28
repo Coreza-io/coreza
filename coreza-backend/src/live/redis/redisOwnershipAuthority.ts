@@ -889,8 +889,7 @@ class RedisOwnershipAuthority {
       throw new OwnershipUncertain("journal");
     }
     const full = record.completion?.full;
-    if (!full || !await history.verifyProtected(scope.evidence.source, record.journalReceipt, false,
-      typeof full === "string" ? full : full.digest)) throw new OwnershipUncertain("journal");
+    if (!full || !await history.verifyProtected(scope.evidence.source, record.journalReceipt, false, full)) throw new OwnershipUncertain("journal");
     await history.confirmProtected(scope.evidence.source, record.journalReceipt);
   }
 
@@ -3952,7 +3951,9 @@ class RedisOwnershipAuthority {
       const history = await this.history(scope);
       const ledger = await this.writer.run(async () => (await this.snapshot(scope))?.outcome, null, null, OUTCOME_FOLLOWUP_MS);
       const record = ledger?.records.find(row => row.entry === entry);
-      if (!history || !record?.journalReceipt || !await history.verifyProtected(delivery.source, record.journalReceipt, true)) return "deferred";
+      const full = record?.completion?.full;
+      if (!history || !record?.journalReceipt || !full || typeof full === "string" || full.digest !== digest ||
+          !await history.verifyProtected(delivery.source, record.journalReceipt, true, full)) return "deferred";
       const receipt = await this.updateOutcomeHistory(scope, entry, digest, "publish");
       return receipt === "confirmed" ? "published" : receipt;
     }

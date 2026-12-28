@@ -73,7 +73,9 @@ export function useExecutionHistoryScope(
           `/workflows/${encodeURIComponent(workflowId)}/execution-history-scope?${query}`,
           { token, signal: controller.signal },
         );
-        if ([401, 403, 404].includes(response.status)) previous = undefined;
+        if ([401, 403, 404].includes(response.status) || (response.status === 409 && previous?.liveJournal)) {
+          previous = undefined;
+        }
         const data = await response.json();
         if (!response.ok) throw new Error(data.message || "Could not load execution history");
         if (!active) return;

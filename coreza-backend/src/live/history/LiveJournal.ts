@@ -7,7 +7,7 @@ import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepos
 import { supabase } from "../../config/supabase";
 import { deriveEventIdentity, isCanonicalUuid, parseRedisEntryId } from "../eventIdentity";
 import { sameSourceBinding, protectedHistorySourceDigest } from "../protectedDelivery";
-import type { JournalReservation, JournalReceipt } from "./JournalHandoff";
+import { journalReceipt, type JournalReservation, type JournalReceipt } from "./JournalHandoff";
 import type { SourceBinding, Checkpoint, RedisEntryId } from "../eventLedger";
 import { buildLivePack, readDirectory, verifyLivePack, type LiveDirectory } from "./LiveArchivePack";
 import { encodeLiveRecord, MAX_FRAME, MiB, readLiveRecord, scopeDigest, sequence, sha256, type LiveOutcome, type LiveScope } from "./LiveHistoryCodec";
@@ -17,6 +17,7 @@ import { openVolume, type Changes, type Volume } from "./JournalVolume";
 export class JournalAdmissionUnavailable extends Error {}
 
 type Receipt = JournalReceipt;
+type InlineFull = Extract<Checkpoint["state"], { kind: "inline" }>;
 type Reservation = JournalReservation;
 type JournalAdmission =
   | Readonly<{ kind: "reserved"; reservation: Reservation }>
@@ -193,27 +194,34 @@ class LiveJournal {
     }
   }
 
-  async commitProtected(source: SourceBinding, reservation: Reservation, full: Extract<Checkpoint["state"], { kind: "inline" }>) {
-    const generation = this.generationFor(source);
+  async commitProtected(source: SourceBinding, reservation: Reservation, full: InlineFull) {
+    if (this.generationFor(source) !== reservation.generation) throw new Error("Protected outcome binding changed");
+    const outcome = this.protectedOutcome(source, reservation, full);
+    if (outcome.entry !== reservation.entry) throw new Error("Protected outcome identity changed");
+    // The ledger verifies byte-for-byte re-encoding. Use the decoder's field order even on replay.
+    return journalReceipt.parse(await this.record({ kind: "reserved", reservation }, outcome));
+  }
+
+  private protectedOutcome(source: SourceBinding, identity: Pick<Receipt, "run" | "event">, full: InlineFull): LiveOutcome {
     const bytes = Buffer.from(full.base64, "base64");
-    if (generation !== reservation.generation || full.kind !== "inline" || full.version !== "live-full/v1" ||
+    if (full.kind !== "inline" || full.version !== "live-full/v1" ||
         bytes.length !== full.byteLength || bytes.toString("base64") !== full.base64 || sha256(bytes) !== full.digest) throw new Error("Protected outcome binding changed");
     const value = JSON.parse(bytes.toString());
     const activation = source.provenance.activation;
     if (value.version !== "live-full/v1" || value.tenantId !== activation.tenantId || value.workflowId !== activation.workflowId ||
         value.activationId !== activation.reportingActivationId || value.workflowVersionId !== activation.workflowVersionId ||
-        value.runId !== reservation.run || value.eventId !== reservation.event || value.entryId !== reservation.entry ||
+        value.runId !== identity.run || value.eventId !== identity.event ||
         value.sourceDigest !== protectedHistorySourceDigest(source) || !Array.isArray(value.nodes) || !Array.isArray(value.edges) ||
         (value.errorMessage !== null && typeof value.errorMessage !== "string")) {
       throw new Error("Protected outcome identity changed");
     }
-    return this.record({ kind: "reserved", reservation }, {
+    return {
       entry: value.entryId, status: value.status, started_at: value.startedAt, completed_at: value.completedAt,
       node_count: value.nodes.length, edge_count: value.edges.length, variable_revision: value.variableRevision,
       // Keep a bounded error preview in the frame header. FULL retains the
       // original message for detail and evidence, including escaped bytes.
       error_message: value.errorMessage?.slice(0, 4096) ?? null, result: bytes,
-    });
+    };
   }
 
   async releaseUnadmitted(source: SourceBinding, admittedEntries: readonly string[]) {
@@ -241,10 +249,11 @@ class LiveJournal {
     });
   }
 
-  async verifyProtected(source: SourceBinding, receipt: Receipt, published = false, fullDigest?: string) {
+  async verifyProtected(source: SourceBinding, receipt: Receipt, published = false, full?: InlineFull | string) {
     const generation = this.generationFor(source);
     const s = this.current!;
     if (!isDeepStrictEqual(await this.receipt(receipt.event), receipt)) throw new Error("Protected receipt unconfirmed");
+    const fullDigest = typeof full === "string" ? full : full?.digest;
     if (!published && BigInt(s.reclaimed) < BigInt(receipt.sequence)) {
       const frame = await this.volume.get("frame-" + receipt.sequence);
       if (frame) {
@@ -255,6 +264,12 @@ class LiveJournal {
         return true;
       }
       if (BigInt(this.current!.reclaimed) < BigInt(receipt.sequence)) throw new Error("Protected frame missing");
+    }
+    // Reclaim can win the race with ACK or reporting. Bind the retained FULL
+    // bytes to the exact frame receipt before accepting a published prefix.
+    if (full && typeof full !== "string") {
+      const frame = encodeLiveRecord(s.scope, receipt.sequence, this.protectedOutcome(source, receipt, full));
+      if (frame.length !== receipt.bytes || sha256(frame) !== receipt.hash) throw new Error("Protected outcome mismatch");
     }
     const remote = await resolveJournal(membership(s.scope));
     if (!remote || remote.generation !== generation || remote.binding !== s.binding || remote.epoch !== 0 ||

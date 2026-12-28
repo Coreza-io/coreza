@@ -373,7 +373,9 @@ export function useExecutionHistory(
       const response = await apiClient.request(`${journalPath}?${query}`, {
         token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
       });
-      if (response.status === 404) return { rows: [], unavailable: true };
+      if (response.status === 404 || (runKind === "live" && [401, 403].includes(response.status))) {
+        return { rows: [], unavailable: true };
+      }
       const body = await response.json();
       if (body.unavailable) return { rows: [], unavailable: true };
       if (response.status === 409 && body.code === "HISTORY_SNAPSHOT_RESTART") return { rows: [], restart: true };
@@ -393,7 +395,7 @@ export function useExecutionHistory(
     } finally {
       journalPageRequests.current.delete(controller);
     }
-  }, [journalPath, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token, compare]);
+  }, [journalPath, runKind, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token, compare]);
 
   const updateJournalSearch = useCallback((next?: JournalSearch) => {
     journalSearch.current = next;
@@ -420,16 +422,16 @@ export function useExecutionHistory(
           const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}${locator}`, {
             token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
           });
-          const body = await response.json();
           if (!response.ok) {
             if ((response.status === 404 || (scope.runKind === "live" && [401, 403, 409].includes(response.status))) &&
                 isCurrent() && request === detailRequest.current && selection.current === runId) {
               details.current.delete(runId);
               publishSelectedExecution(null);
             }
-            throw new Error(body.message || "Failed to load archived history");
+            const body = await response.json().catch(() => null);
+            throw new Error(body?.message || "Failed to load archived history");
           }
-          next = body.event;
+          next = (await response.json()).event;
         } else {
           let query = supabase.from("workflow_runs").select("*")
             .eq("workflow_id", scope.workflowId!).eq("id", runId);
@@ -571,7 +573,7 @@ export function useExecutionHistory(
     setDetailLoading(false);
   }, [updateJournalSearch]);
 
-  const resetHistoryRows = useCallback(() => {
+  const resetHistoryRows = useCallback((unavailable = false) => {
     resetJournalSnapshot();
     void setSelectedExecution(null);
     details.current.clear();
@@ -579,7 +581,8 @@ export function useExecutionHistory(
     setHasMore(false);
     setLoading(false);
     setLoadingMore(false);
-  }, [resetJournalSnapshot, setSelectedExecution]);
+    if (unavailable && runKind === "live") setError("Live history is unavailable or has been cleared.");
+  }, [resetJournalSnapshot, setSelectedExecution, runKind]);
 
   const fetchExecutions = useCallback(async function fetchPage(manual = false): Promise<void> {
     if (!isCurrent() || !canRead || !workflowId || !scope.owner) return;
@@ -599,7 +602,7 @@ export function useExecutionHistory(
       if (journalPath) {
         const page = await fetchJournalPage(undefined, undefined, manual ? undefined : archiveSnapshot.current);
         if (!isCurrent() || firstFlight.current !== flight) return;
-        if (page.unavailable) { resetHistoryRows(); return; }
+        if (page.unavailable) { resetHistoryRows(true); return; }
         if (page.restart) {
           if (!manual) await fetchPage(true);
           else setError("Execution history changed. Refresh and retry.");
@@ -648,12 +651,14 @@ export function useExecutionHistory(
     }
   }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail, journalPath, fetchJournalPage, resetHistoryRows, resetJournalSnapshot, updateJournalSearch]);
 
-  const refreshClearedHistory = useRef<(owner: string, workflowId: string) => Promise<void>>();
-  refreshClearedHistory.current = async (owner, clearedWorkflowId) => {
+  const refreshClearedHistory = useRef<(owner: string, workflowId: string, clearedLiveId?: string) => Promise<void>>();
+  refreshClearedHistory.current = async (owner, clearedWorkflowId, clearedLiveId) => {
     if (!isCurrent() || scope.owner !== owner || workflowId !== clearedWorkflowId) return;
 
     // Invalidate requests and cached pages that may contain deleted runs.
     resetHistoryRows();
+    // The caller refreshes the scope. A cleared journal no longer serves pages.
+    if (live && clearedLiveId && clearedLiveId === scopeId) return;
     await fetchExecutions(true);
   };
 
@@ -666,6 +671,7 @@ export function useExecutionHistory(
     const key = runKind === "live" ? "liveExecutionId" : "backtestRunId";
     const query = id ? `?${key}=${encodeURIComponent(id)}&batch=1` : "";
     let deleted = 0;
+    let clearedLiveId: string | undefined;
     try {
       for (;;) {
         const response = await apiClient.delete(`/workflows/${encodeURIComponent(workflowId)}/runs${query}`, token);
@@ -674,13 +680,16 @@ export function useExecutionHistory(
           throw new Error(result?.message || "Failed to clear execution history");
         }
         deleted += result.deleted;
-        if (!result.hasMore) return deleted;
+        if (!result.hasMore) {
+          if (runKind === "live" && scopeId) clearedLiveId = scopeId;
+          return deleted;
+        }
         // Leave room for history refreshes under the API rate limit.
         await new Promise<void>(resolve => setTimeout(resolve, 150));
       }
     } finally {
       // Earlier batches may have succeeded even if the request failed.
-      await refreshClearedHistory.current?.(scope.owner, workflowId);
+      await refreshClearedHistory.current?.(scope.owner, workflowId, clearedLiveId);
     }
   }, [canRead, workflowId, scope.owner, session?.access_token, isCurrent, runKind, scopeId]);
 
@@ -697,7 +706,7 @@ export function useExecutionHistory(
       if (journalPath) {
         const page = await fetchJournalPage(after, pending, archiveSnapshot.current);
         if (!isCurrent() || pageFlight.current !== flight) return;
-        if (page.unavailable) { resetHistoryRows(); return; }
+        if (page.unavailable) { resetHistoryRows(true); return; }
         if (page.restart) { await fetchExecutions(true); return; }
         archiveSnapshot.current = page.snapshot;
         liveDetailSnapshot.current = page.detailSnapshot;

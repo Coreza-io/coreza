@@ -14,7 +14,7 @@ DECLARE
     'count',1,'first','1','last','1','bytes',1000,'startedMin','2026-12-20T00:00:00.000Z',
     'startedMax','2026-12-20T00:00:00.000Z','totals',jsonb_build_object('success',1,'failed',0,'cancelled',0));
 BEGIN
-  ASSERT public.live_history_packs_ready() AND public.live_journal_ready(), 'installer readiness';
+  ASSERT public.live_journal_ready(), 'installer readiness';
   ASSERT NOT has_table_privilege('authenticated','public.live_journal_generations','SELECT'), 'catalog privacy';
   ASSERT NOT has_function_privilege('authenticated','public.live_journal_read(text,jsonb)','EXECUTE'), 'RPC privacy';
   ASSERT NOT has_function_privilege('service_role','public.clear_legacy_live_execution_history_batch(uuid,uuid,uuid)','EXECUTE'),

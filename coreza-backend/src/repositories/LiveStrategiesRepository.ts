@@ -331,6 +331,16 @@ export class LiveStrategiesRepository {
     return { nodes: graph.nodes, edges: graph.edges, nodeClusters: graph.node_clusters };
   }
 
+  static async ordinaryJournalGeneration(userId: string, workflowId: string, activation: string): Promise<string | undefined> {
+    const { data, error } = await db.from("live_strategies")
+      .select("generation:metrics_context->>journalGeneration")
+      .eq("id", activation).eq("execution_id", activation).eq("user_id", userId).eq("workflow_id", workflowId)
+      .eq("mode", "live").is("protected_live_source", null)
+      .eq("metrics_context->>ordinaryJournal", "true").maybeSingle();
+    if (error) throw error;
+    return typeof data?.generation === "string" ? data.generation : undefined;
+  }
+
   static async getSnapshot(userId: string, workflowId: string, executionId: string): Promise<LiveWorkflowSnapshot | null> {
     return (await this.readSnapshot(userId, workflowId, executionId, false)).snapshot;
   }
@@ -352,7 +362,7 @@ export class LiveStrategiesRepository {
   private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
     Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string; reference?: LiveGraphReference }> {
     const lookup = db.from("live_strategies")
-      .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,journal:metrics_context->>journalGeneration,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,journal:metrics_context->>journalGeneration,ordinary_journal:metrics_context->>ordinaryJournal,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
       .eq("id", executionId).eq("mode", "live").eq("workflow_versions.workflow_id", workflowId);
     // Execution routing needs to distinguish an unlinked legacy activation from a row owned by another scope.
     const query = legacy ? lookup : lookup.eq("user_id", userId).eq("workflow_id", workflowId);
@@ -363,7 +373,7 @@ export class LiveStrategiesRepository {
       if (data.user_id !== userId || data.workflow_id !== workflowId || (data.workflow_version_id && !data.workflow_versions)) {
         throw createError("Live activation binding could not be verified", 409);
       }
-      if (data.journal) {
+      if (data.journal && data.ordinary_journal !== "true") {
         throw createError("Journal activation requires its isolated owner", 409);
       }
       if (data.execution_mode === "protected" || data.protected_live_source != null) throw createError("Protected activation requires isolated execution", 409);

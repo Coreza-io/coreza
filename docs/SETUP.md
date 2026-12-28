@@ -390,6 +390,31 @@ reported condition. If it commits, keep writers stopped during forward repair.
 App-only rollback cannot restore the retired RPCs or lease tokens. Use a tested
 coherent backup for rollback. Keep lease tokens in access-controlled backups.
 
+### Ordinary live journal and PostgreSQL pack retirement
+
+Set `LIVE_ORDINARY_JOURNAL=true` in the backend environment for new
+reporting-linked streaming activations on a qualified dedicated market Redis
+route with local AOF. Install the enrollment migration and provision a
+persistent live history spool first. See the [journal runbook](plans/live-market-l5-journal-replay.md)
+for restart and stop behavior. New activations outside that route retain inline
+history. The sync worker can still drain previously tagged PostgreSQL pack
+writes.
+
+Retire the PostgreSQL pack tables in a separate maintenance window. Stop all
+live producers, runners and sync workers after draining old pending records.
+Verify there are no entries with `live_pack_entry` in any
+`runqueue:userId:<owner>:pending:streaming` queue on the original Redis
+deployment. Resolve retained live pack history through its existing verified
+read and clear paths before retirement. The SQL refuses to run while there
+are retained table rows or packed result references. Take a coordinated backup
+before removing the tables.
+
+Stage only [the retirement migration](../supabase/migrations/20261230090100_retire_live_postgres_packs.sql)
+using the authorized migration process after the drain. Setup leaves this
+migration out of its automatic bootstrap manifest. The shared journal catalog
+does not depend on the retired tables. The old history RPCs are unavailable
+after the retirement commits.
+
 ## Fresh Supabase project
 
 Setup inspects the selected project through the Supabase Management API's
@@ -418,7 +443,8 @@ For an empty project, setup records its migration intent and stages
 `20261223090000_live_journal_storage.sql`,
 `20261227090000_backtest_archive_parent_v2.sql`,
 `20261228090000_retire_backtest_history_v1.sql`, and
-`20261229090000_share_history_segments.sql` in that order in a temporary workspace.
+`20261229090000_share_history_segments.sql`, and
+`20261230090000_enroll_ordinary_live_journal.sql` in that order in a temporary workspace.
 It rechecks that the project is empty immediately before pushing, then verifies
 the migration ledger and the base, archive, protected history, retirement, and
 workflow graph contracts.

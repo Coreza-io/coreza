@@ -12,6 +12,8 @@ import type { SourceBinding, Checkpoint, RedisEntryId } from "../eventLedger";
 import { buildLivePack, readDirectory, verifyLivePack, type LiveDirectory } from "./LiveArchivePack";
 import { encodeLiveRecord, MAX_FRAME, MiB, readLiveRecord, scopeDigest, sequence, sha256, type LiveOutcome, type LiveScope } from "./LiveHistoryCodec";
 import { catalog, membership, objectKey, resolveJournal, type Registration } from "./JournalCatalog";
+import { getMarketStreamRedis, hasMarketStream } from "../../config/redis";
+import { RedisKeys } from "../../infra/redisKeys";
 import { openVolume, type Changes, type Volume } from "./JournalVolume";
 
 export class JournalAdmissionUnavailable extends Error {}
@@ -40,10 +42,15 @@ const watermarks = new client.Gauge({ name: "coreza_live_journal_progress", help
 const oldest = new client.Gauge({ name: "coreza_live_journal_oldest_seconds", help: "Oldest unpublished live frame" });
 export const observeJournalAck = () => duration.startTimer({ operation: "ack" });
 
-// One isolated recorded-input activation per volume. No broker callbacks,
+const ordinaryGroup = (activation: string) => "strategy-group:" + activation;
+const ordinaryScope = ({ source }: LiveScope) =>
+  source.provenance.consumerGroup === ordinaryGroup(source.provenance.activation.reportingActivationId);
+
+// One activation per volume. No broker callbacks,
 // consumer-group access, execution permit or source ACK authority here.
 class LiveJournal {
   private current?: State;
+  private ordinaryReader = false;
   private busy = false;
   private tail = Promise.resolve();
   private paused = false;
@@ -122,13 +129,26 @@ class LiveJournal {
   }
 
   async claim(registration: Registration, protectedMode = false) {
-    if (this.busy || this.current || this.stopping || registration.spool !== this.volume.spool ||
+    const previous = this.current;
+    const ordinary = !protectedMode && registration.source.provenance.consumerGroup ===
+      ordinaryGroup(registration.source.provenance.activation.reportingActivationId);
+    if (this.busy || (previous && (!ordinary || !ordinaryScope(previous.scope) || !previous.settled)) ||
+        this.stopping || registration.spool !== this.volume.spool ||
         registration.protectedSource !== undefined ||
-        (!protectedMode && registration.source.provenance.consumerGroup !== "synthetic") ||
+        (!protectedMode && registration.source.provenance.consumerGroup !== "synthetic" &&
+          registration.source.provenance.consumerGroup !== ordinaryGroup(registration.source.provenance.activation.reportingActivationId)) ||
         !isCanonicalUuid(registration.fence)) throw new Error("Live journal unavailable");
     this.busy = true;
     try {
       scopeDigest({ source: registration.source, generation: registration.generation, sink: "linked-runtime/v1" });
+      if (previous) {
+        const prior = await resolveJournal(membership(previous.scope));
+        if (prior?.generation !== previous.scope.generation || !prior.drained ||
+            (prior.state !== "settled" && prior.state !== "cleared") ||
+            previous.captured !== previous.reclaimed || previous.pending.length || previous.reservation) {
+          throw new Error("Previous live journal cutoff is unconfirmed");
+        }
+      }
       const { tenantId, workflowId, reportingActivationId, graphRevision } = registration.source.provenance.activation;
       const revision = Number(graphRevision);
       if (!Number.isSafeInteger(revision)) throw new Error("Unsupported graph revision");
@@ -153,11 +173,50 @@ class LiveJournal {
       await this.volume.commit({ state: json(state) });
       if (!(await this.volume.get("state"))?.equals(json(state))) throw new Error("Journal binding unconfirmed");
       this.current = state;
+      this.published = undefined;
+      this.ordinaryReader = false;
       this.paused = true;
       await catalog("bind", prefix(state));
       this.paused = false;
       return structuredClone(scope);
     } finally { this.busy = false; }
+  }
+
+  async claimOrdinary(owner: string, workflow: string, activation: string, revision: number) {
+    if (!hasMarketStream) throw new Error("Live journal requires a dedicated market Redis route");
+    const redis = getMarketStreamRedis();
+    const epoch = (await redis.info("server")).match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1];
+    if (!epoch) throw new Error("Live journal source identity is unavailable");
+    const durable = await redis.call("WAITAOF", 1, 0, 1000);
+    if (!Array.isArray(durable) || durable[0] !== 1) throw new Error("Live journal requires market Redis local AOF");
+    await this.claim({ generation: randomUUID(), spool: this.volume.spool, fence: randomUUID(), source: {
+      provenance: {
+        activation: { tenantId: owner, workflowId: workflow, reportingActivationId: activation,
+          workflowVersionId: "00000000-0000-0000-0000-000000000000", graphRevision: String(revision) },
+        streamKey: RedisKeys.strategyStream(owner, workflow),
+        generation: randomUUID(), consumerGroup: ordinaryGroup(activation),
+      },
+      authority: { epoch, database: redis.options.db ?? 0 },
+    } });
+  }
+
+  bindOrdinaryReader(owner: string, workflow: string, activation: string, generation: string) {
+    const s = this.admissionState(generation, true);
+    if (!ordinaryScope(s.scope) || s.protectedSource || this.ordinaryReader || s.captured !== "0" || s.reservation ||
+        !isDeepStrictEqual(membership(s.scope), { owner, workflow, activation })) {
+      throw new Error("Live journal reader requires reconciliation");
+    }
+    this.ordinaryReader = true;
+    return { ...s.scope.source.authority };
+  }
+
+  async finishOrdinary(owner: string, workflow: string, activation: string, generation: string) {
+    const s = this.current;
+    if (!s || !ordinaryScope(s.scope) || s.protectedSource || s.scope.generation !== generation ||
+        !isDeepStrictEqual(membership(s.scope), { owner, workflow, activation })) {
+      throw new Error("Live journal cutoff is unavailable");
+    }
+    await this.finish(generation);
   }
 
   async bindProtected(registration: Registration, initialize = false) {
@@ -294,7 +353,7 @@ class LiveJournal {
   verifyRegistration(registration: Registration) {
     const s = this.current;
     const a = registration.source.provenance.activation;
-    if (!s || s.protectedSource || s.spool !== registration.spool || s.fence !== registration.fence || s.scope.generation !== registration.generation ||
+    if (!s || s.protectedSource || ordinaryScope(s.scope) || s.spool !== registration.spool || s.fence !== registration.fence || s.scope.generation !== registration.generation ||
         a.workflowVersionId !== "00000000-0000-0000-0000-000000000000" || !isDeepStrictEqual(registration.source, {
           ...s.scope.source, provenance: { ...s.scope.source.provenance,
             activation: { ...s.scope.source.provenance.activation, workflowVersionId: a.workflowVersionId } },
@@ -572,7 +631,7 @@ class LiveJournal {
       if (!remote.drained) {
         await catalog("settle", input);
         const { owner, workflow, activation } = membership(s.scope);
-        if (!s.protectedSource) await LiveStrategiesRepository.finishStreamingStop(owner, workflow, activation,
+        if (!s.protectedSource && !ordinaryScope(s.scope)) await LiveStrategiesRepository.finishStreamingStop(owner, workflow, activation,
           remote.version + ":" + s.scope.source.provenance.activation.graphRevision);
       }
       await this.mutate(state => { state.settled = true; return {}; });
@@ -628,6 +687,11 @@ class LiveJournal {
 let worker: LiveJournal | undefined;
 export const protectedLiveJournal = () => {
   if (!worker) throw new Error("Protected live journal unavailable");
+  return worker;
+};
+export const ordinaryJournalEnabled = () => process.env.LIVE_ORDINARY_JOURNAL === "true";
+export const ordinaryLiveJournal = () => {
+  if (!worker) throw new Error("Live journal volume unavailable");
   return worker;
 };
 export const journalPending = (generation: string, published: string) => worker?.pending(generation, published);

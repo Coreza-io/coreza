@@ -29,6 +29,31 @@ The backend and `scripts/live-history/replay-journal.ts` take the same exclusive
 
 Before appending a new result, replay reserves capacity for one maximum-size frame and persists the exact source entry, event ID, run ID, next sequence and fence. The same transaction replaces that reservation with the terminal frame and receipt. A receipt contains the scope digest, deterministic event and run IDs, decimal sequence, frame SHA-256, byte length and capture time. The 8 MiB frame includes a four-byte prefix and at most 64 KiB of header. Initial replay limits are 100,000 events per dedicated volume, 1,024 pending frames, 256 MiB pending, 384 MiB minimum free, and five minutes maximum pending age. Supabase Storage provider limits still apply. A pack targets 4 MiB or 512 frames or five seconds, with a larger frame isolated. These are experimental bounds. Each pack stores one bounded UUID array with a GIN index for direct lookup. SQL row count follows pack count, while locator bytes still scale with event count. The Dashboard ranks packs by their newest start time and highest run UUID at that time, so at most 50 pack indexes are needed even on ties. Paging through live history keeps the selected snapshot until refresh or a filter or sort change.
 
+## Opt-in ordinary paper and live streaming
+
+Provision the live journal and set `LIVE_ORDINARY_JOURNAL=true` before starting
+the backend. This enrolls new reporting-linked streaming activations on a
+dedicated market Redis route that supports local AOF confirmation. Start with
+a paper account. One activation owns the volume at a time, and a completed
+ordinary activation can release the volume after the archive and SQL stop
+checks pass. Startup verifies the persisted graph and the Redis connection
+before the gate opens.
+
+The ordinary runner reserves local disk before executing a valid delivery and
+uses the journal's deterministic run ID. It stores the serialized terminal
+outcome before XACK and confirms Redis durability on the reader connection.
+A failed or ambiguous execution or ACK stops the activation and preserves
+available evidence for reconciliation. The ordinary runner does not reopen a
+recovered execution session or repeat an unconfirmed broker action. It lacks
+the isolated broker authority's independent order reconciliation. The archive
+can resume from locally committed frames after restart.
+
+The Dashboard, paged live history, run detail and export use the journal
+catalog for enrolled activations. Older live SQL results still use the
+existing reads. The `legacy_drain` health mode reports the PostgreSQL pack
+worker while it drains already tagged results. Retire the PostgreSQL pack tables only after the coordination
+and drain procedure in [Setup](../SETUP.md).
+
 ## Protected execution with journal history
 
 Enroll a fresh isolated ownership manifest with one `ordered_synthetic_v2` source. Add a `history` entry to that source's manifest scope with UUIDs for `generation`, `spool` and `fence`. The spool UUID must match `LIVE_HISTORY_SPOOL_ID`. Use the actual pinned workflow version in the protected source. The enrolled manifest digest binds this choice across initialization, producer control, execution, ACK, recovery and reporting.

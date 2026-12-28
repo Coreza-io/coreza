@@ -1,4 +1,5 @@
-import { archiveReady, recordLiveAdmission } from "../live/history/LiveHistoryArchive";
+import { ordinaryLiveJournal, JournalAdmissionUnavailable } from "../live/history/LiveJournal";
+import { stringifyWorkflowRunResult } from "../utils/workflowRunResultContract";
 import { canObserveShadow, rememberShadowRun, shadowSession } from "../live/history/LiveHistoryShadow";
 import { isPersistentVariableEdit, referencesVariables } from "../variables/contract";
 import { withActivationRedis } from "../variables/ActivationRegistry";
@@ -73,7 +74,7 @@ export class WorkflowRunner {
   private readonly engine: WorkflowEngine;
   private readonly streamRedisClient: Redis;
   private readonly streamKey: string;
-  private readonly archive: boolean;
+  private journalAuthority?: { epoch: string; database: number; clientId: string };
   private readonly shadow?: ReturnType<typeof shadowSession>;
   private readonly group: string;
   private readonly generation = marketGeneration();
@@ -121,6 +122,7 @@ export class WorkflowRunner {
     executionId?: string,
     private readonly graphReference?: LiveGraphReference,
     private readonly reporting = true,
+    private readonly journalGeneration?: string,
   ) {
     if (graphReference && !executionId) throw new Error("Reference history requires a bound streaming activation");
     this.executionId = executionId ?? "";
@@ -130,9 +132,8 @@ export class WorkflowRunner {
       `Strategy-${workflowId}`, true,
     );
     this.streamKey = RedisKeys.strategyStream(userId, workflowId);
-    const eligible = canObserveShadow(graphReference, reporting);
-    this.archive = eligible && archiveReady();
-    if (eligible && !this.archive && graphReference) {
+    const eligible = !journalGeneration && canObserveShadow(graphReference, reporting);
+    if (eligible && graphReference) {
       this.shadow = shadowSession(userId, workflowId, this.executionId, graphReference, this.streamKey,
         this.group, this.streamRedisClient.options.db ?? 0);
     }
@@ -201,6 +202,7 @@ export class WorkflowRunner {
   private async prepare(): Promise<void> {
     await this.engine.initialize();
     if (!hasMarketStream) {
+      if (this.journalGeneration) throw new Error("Live journal requires a dedicated market stream");
       await this.ensureConsumerGroup();
       return;
     }
@@ -212,6 +214,29 @@ export class WorkflowRunner {
     // Neither replay nor reading past an unresolved delivery is safe.
     const [pending] = await this.streamRedisClient.xpending(this.streamKey, this.group);
     if (pending !== 0) throw new Error("Pending live events require reconciliation before starting.");
+    if (this.journalGeneration) {
+      const authority = ordinaryLiveJournal().bindOrdinaryReader(this.userId, this.workflowId,
+        this.executionId, this.journalGeneration);
+      this.journalAuthority = { ...authority, clientId: String(await this.streamRedisClient.call("CLIENT", "ID")) };
+      await this.waitForJournalSource();
+    }
+  }
+
+  private async confirmJournalSource() {
+    const expected = this.journalAuthority;
+    this.verifyRoute();
+    if (!expected || (this.streamRedisClient.options.db ?? 0) !== expected.database ||
+        String(await this.streamRedisClient.call("CLIENT", "ID")) !== expected.clientId ||
+        (await this.streamRedisClient.info("server")).match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1] !== expected.epoch) {
+      this.recoveryRequired("Live journal source changed");
+    }
+    this.verifyRoute();
+  }
+
+  private async waitForJournalSource() {
+    const reply = await this.streamRedisClient.call("WAITAOF", 1, 0, 1000);
+    if (!Array.isArray(reply) || reply[0] !== 1) this.recoveryRequired("Live journal source durability is unconfirmed");
+    await this.confirmJournalSource();
   }
 
   // Local route continuity only. Full producer gap/admission fencing is L1A-3.
@@ -433,51 +458,76 @@ export class WorkflowRunner {
     }
     const envelope = payload.envelope;
 
-    // Phase 3: Create run record — transient failure, do NOT ack
-    const runId = randomUUID();
+    // The exclusive local reservation is the execution permit for this mode.
+    // No ordinary Redis FULL row or sync queue entry is created.
+    const journal = this.journalGeneration ? ordinaryLiveJournal() : undefined;
+    let admission: Awaited<ReturnType<ReturnType<typeof ordinaryLiveJournal>["reserve"]>> | undefined;
+    if (journal && this.journalGeneration) {
+      for (;;) {
+        if (this.stopRequested || this.abortController.signal.aborted) return;
+        const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+        if (phase !== "open") return;
+        try {
+          admission = await journal.reserve(this.journalGeneration, messageId);
+          break;
+        } catch (error) {
+          if (!(error instanceof JournalAdmissionUnavailable)) throw error;
+          await wait(250);
+        }
+      }
+      if (admission?.kind !== "reserved") this.recoveryRequired("Live journal event already executed", messageId);
+      await this.waitForJournalSource();
+      if (this.stopRequested || await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase") !== "open") {
+        this.recoveryRequired("Live journal cutoff raced admission", messageId);
+      }
+      this.deliveries.set(messageId, "admitted");
+    }
+
+    const runId = admission?.kind === "reserved" ? admission.reservation.run : randomUUID();
+    const started = journal ? new Date().toISOString() : undefined;
     if (timing?.trace) timing.trace.runId = runId;
     const admissionStartedAt = timingNow();
-    let admissionOutcome = "error";
-    try {
-      const previous = this.deliveries.get(messageId);
-      if (previous) this.deliveries.set(messageId, "unknown");
-      const created = await createRunInRedis(
-        this.userId,
-        this.workflowId,
-        runId,
-        {
-          ...this.serializedSnapshot,
-          ...(this.archive ? { live_pack_entry: messageId } : {}),
-          variable_revision: this.engine.variableRevision,
-        },
-        this.executionId,
-        Boolean(this.graphReference),
-        this.reporting,
-        this.abortController.signal,
-      );
-      if (created && this.archive) recordLiveAdmission();
-      if (created && this.shadow) rememberShadowRun(this.shadow, runId, messageId);
-      if (previous) this.deliveries.set(messageId, created ? "admitted" : previous);
-      if (!created && this.graphReference) {
-        if (this.abortController.signal.aborted) return;
-        const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
-        if (phase === "closed" || phase === "drained") return;
-        throw new Error("Streaming history admission could not be confirmed");
+    let admissionOutcome = journal ? "success" : "error";
+    if (!journal) {
+      try {
+        const previous = this.deliveries.get(messageId);
+        if (previous) this.deliveries.set(messageId, "unknown");
+        const created = await createRunInRedis(
+          this.userId,
+          this.workflowId,
+          runId,
+          {
+            ...this.serializedSnapshot,
+            variable_revision: this.engine.variableRevision,
+          },
+          this.executionId,
+          Boolean(this.graphReference),
+          this.reporting,
+          this.abortController.signal,
+        );
+        if (created && this.shadow) rememberShadowRun(this.shadow, runId, messageId);
+        if (previous) this.deliveries.set(messageId, created ? "admitted" : previous);
+        if (!created && this.graphReference) {
+          if (this.abortController.signal.aborted) return;
+          const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+          if (phase === "closed" || phase === "drained") return;
+          throw new Error("Streaming history admission could not be confirmed");
+        }
+        admissionOutcome = created ? "success" : "command_error";
+        if (hasMarketStream && !created) throw new Error("Incomplete live run creation.");
+      } catch (err) {
+        if (timing) timing.outcome = "pending";
+        if (hasMarketStream || this.graphReference) this.recoveryRequired("Live event admission failed", messageId, runId);
+        console.warn(
+          "[WorkflowRunner] createRunInRedis failed (will retry):",
+          (err as Error).message,
+        );
+        return; // No ack — message stays pending for reclaim
+      } finally {
+        markLiveTrace(timing, "admissionWriteSettled");
+        observeStage("run_create", admissionStartedAt, admissionOutcome);
+        countLive("run_create", admissionOutcome);
       }
-      admissionOutcome = created ? "success" : "command_error";
-      if (hasMarketStream && !created) throw new Error("Incomplete live run creation.");
-    } catch (err) {
-      if (timing) timing.outcome = "pending";
-      if (hasMarketStream || this.graphReference) this.recoveryRequired("Live event admission failed", messageId, runId);
-      console.warn(
-        "[WorkflowRunner] createRunInRedis failed (will retry):",
-        (err as Error).message,
-      );
-      return; // No ack — message stays pending for reclaim
-    } finally {
-      markLiveTrace(timing, "admissionWriteSettled");
-      observeStage("run_create", admissionStartedAt, admissionOutcome);
-      countLive("run_create", admissionOutcome);
     }
 
     // Phase 4: Execute workflow — skip trigger, start from downstream
@@ -527,14 +577,31 @@ export class WorkflowRunner {
       }
 
       recording = true;
-      recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
-        runId,
-        new Error(executionResult.error?.message ?? "Workflow execution failed"),
-        executionResult,
-      );
+      if (journal && admission && started) {
+        const status = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
+        await journal.record(admission, {
+          entry: messageId, status, started_at: started, completed_at: new Date().toISOString(),
+          node_count: this.serializedSnapshot.node_count!, edge_count: this.serializedSnapshot.edge_count!,
+          variable_revision: this.engine.variableRevision ?? "0",
+          error_message: executionResult.error?.message?.slice(0, 4096) ?? null,
+          result: Buffer.from(stringifyWorkflowRunResult(executionResult)),
+        });
+        // Ordinary broker workflows do not prove that a failed execution had
+        // no effect. Preserve the outcome and leave the source delivery pending.
+        if (!executionResult.success || Object.values(executionResult.nodeResults).some(node => node.status === "error" || node.status === "cancelled")) {
+          this.recoveryRequired("Live execution outcome needs reconciliation", messageId, runId);
+        }
+        recorded = true;
+      } else {
+        recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
+          runId,
+          new Error(executionResult.error?.message ?? "Workflow execution failed"),
+          executionResult,
+        );
+      }
     } catch (error) {
       // A thrown outcome write must never turn an executed success into a failure.
-      if (!recording || !hasMarketStream) {
+      if (!journal && (!recording || !hasMarketStream)) {
         try { recorded = await this.recordFailure(runId, error); }
         catch (writeError) { if (!hasMarketStream) throw writeError; }
       }
@@ -709,11 +776,16 @@ export class WorkflowRunner {
     const startedAt = timingNow();
     let outcome: "success" | "missing" | "error" = "error";
     try {
-      const acknowledged = await this.streamRedisClient.xack(
-        this.streamKey,
-        this.group,
-        messageId,
-      );
+      if (this.journalAuthority) await this.confirmJournalSource();
+      const acknowledged = this.journalAuthority
+        ? await this.streamRedisClient.eval(`
+            local server = string.match(redis.call('INFO','server'), 'run_id:(%w+)')
+            if server ~= ARGV[3] then return 0 end
+            return redis.call('XACK',KEYS[1],ARGV[1],ARGV[2])
+          `, 1, this.streamKey, this.group, messageId, this.journalAuthority.epoch)
+        : await this.streamRedisClient.xack(this.streamKey, this.group, messageId);
+      if (typeof acknowledged !== "number") throw new Error("Malformed acknowledgement");
+      if (acknowledged > 0 && this.journalAuthority) await this.waitForJournalSource();
       outcome = acknowledged > 0 ? "success" : "missing";
       if (acknowledged > 0) this.deliveries.delete(messageId);
     } catch (err) {

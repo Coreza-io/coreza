@@ -409,7 +409,7 @@ read and clear paths before retirement. The SQL refuses to run while there
 are retained table rows or packed result references. Take a coordinated backup
 before removing the tables.
 
-Stage only [the retirement migration](../supabase/migrations/20261230090100_retire_live_postgres_packs.sql)
+Stage only [the retirement migration](../supabase/maintenance/20261230090100_retire_live_postgres_packs.sql)
 using the authorized migration process after the drain. Setup leaves this
 migration out of its automatic bootstrap manifest. The shared journal catalog
 does not depend on the retired tables. The old history RPCs are unavailable

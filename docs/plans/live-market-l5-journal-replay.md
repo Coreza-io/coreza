@@ -41,8 +41,12 @@ checks pass. Startup verifies the persisted graph and the Redis connection
 before the gate opens.
 
 The ordinary runner reserves local disk before executing a valid delivery and
-uses the journal's deterministic run ID. It stores the serialized terminal
-outcome before XACK and confirms Redis durability on the reader connection.
+uses the journal's deterministic run ID. The Redis activation gate admits
+one reservation while open and holds its receipt through XACK. The runner
+checks pending delivery ownership before execution and again inside the ACK
+script. It clears the gate obligation after local AOF confirmation on the
+reader connection. The gate runs on the cache connection, so the reader's
+AOF confirmation covers the market stream only.
 A failed or ambiguous execution or ACK stops the activation and preserves
 available evidence for reconciliation. The ordinary runner does not reopen a
 recovered execution session or repeat an unconfirmed broker action. It lacks

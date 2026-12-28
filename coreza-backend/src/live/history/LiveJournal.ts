@@ -71,7 +71,7 @@ class LiveJournal {
 
   status() {
     const s = this.current;
-    return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource), retries: this.retries, paused: this.paused || this.retries >= 5,
+    return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource || (s && ordinaryScope(s.scope))), retries: this.retries, paused: this.paused || this.retries >= 5,
       settled: s?.settled, published: this.published, authorityConfirmed: s?.authorityConfirmed, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
       reclaimed: s?.reclaimed, reserved: s?.reservation ? 1 : 0, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
   }
@@ -415,6 +415,7 @@ class LiveJournal {
       }
       if (s.reservation) {
         if (!isDeepStrictEqual(s.reservation, reservation)) throw new Error("Another source entry owns the journal reservation");
+        if (!s.protectedSource && ordinaryScope(s.scope)) throw new Error("Unresolved ordinary journal admission");
         // Replay already holds the result. A protected retry still needs a new permit.
         if (!s.protectedSource) return { kind: "reserved", reservation };
       }

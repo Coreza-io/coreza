@@ -458,10 +458,17 @@ export class WorkflowRunner {
     }
     const envelope = payload.envelope;
 
-    // The exclusive local reservation is the execution permit for this mode.
-    // No ordinary Redis FULL row or sync queue entry is created.
+    // Reserve disk before atomically admitting the event on the activation gate.
     const journal = this.journalGeneration ? ordinaryLiveJournal() : undefined;
     let admission: Awaited<ReturnType<ReturnType<typeof ordinaryLiveJournal>["reserve"]>> | undefined;
+    let reservation = "";
+    let receipt = "";
+    const graph = this.graphReference;
+    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck") => {
+      if (!graph) throw new Error("Journal activation requires a pinned graph");
+      return streamHistoryGate(this.userId, this.workflowId, this.executionId, action, reservation,
+        `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt);
+    };
     if (journal && this.journalGeneration) {
       for (;;) {
         if (this.stopRequested || this.abortController.signal.aborted) return;
@@ -477,7 +484,13 @@ export class WorkflowRunner {
       }
       if (admission?.kind !== "reserved") this.recoveryRequired("Live journal event already executed", messageId);
       await this.waitForJournalSource();
-      if (this.stopRequested || await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase") !== "open") {
+      const pending = await this.streamRedisClient.xpending(this.streamKey, this.group, messageId, messageId, 1);
+      if (pending.length !== 1 || !Array.isArray(pending[0]) || pending[0][0] !== messageId || pending[0][1] !== this.consumerName ||
+          pending[0][3] !== 1) {
+        this.recoveryRequired("Live journal delivery ownership changed", messageId);
+      }
+      reservation = JSON.stringify(admission.reservation);
+      if (this.stopRequested || await journalGate("journalAdmit") !== "open") {
         this.recoveryRequired("Live journal cutoff raced admission", messageId);
       }
       this.deliveries.set(messageId, "admitted");
@@ -580,13 +593,15 @@ export class WorkflowRunner {
       recording = true;
       if (journal && admission && started) {
         const status = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
-        await journal.record(admission, {
+        const committed = await journal.record(admission, {
           entry: messageId, status, started_at: started, completed_at: new Date().toISOString(),
           node_count: this.serializedSnapshot.node_count!, edge_count: this.serializedSnapshot.edge_count!,
           variable_revision: this.engine.variableRevision ?? "0",
           error_message: executionResult.error?.message?.slice(0, 4096) ?? null,
           result: Buffer.from(stringifyWorkflowRunResult(executionResult)),
         });
+        receipt = JSON.stringify(committed);
+        await journalGate("journalRecord");
         // Ordinary broker workflows do not prove that a failed execution had
         // no effect. Preserve the outcome and leave the source delivery pending.
         needsReconciliation = !executionResult.success ||
@@ -613,7 +628,9 @@ export class WorkflowRunner {
     if (needsReconciliation) this.recoveryRequired("Live execution outcome needs reconciliation", messageId, runId);
     if ((hasMarketStream || this.graphReference) && !recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
     // Phase 6: Ack
-    if (!(await this.ack(messageId, timing, runId)) && timing) {
+    const acknowledged = await this.ack(messageId, timing, runId);
+    if (journal && acknowledged) await journalGate("journalAck");
+    if (!acknowledged && timing) {
       timing.outcome = timing.outcome === "outcome_error" ? "outcome_and_ack_error" : "ack_error";
     }
     if (timing?.outcome === "success" && admissionOutcome !== "success") timing.outcome = "admission_error";
@@ -782,8 +799,10 @@ export class WorkflowRunner {
         ? await this.streamRedisClient.eval(`
             local server = string.match(redis.call('INFO','server'), 'run_id:(%w+)')
             if server ~= ARGV[3] then return 0 end
+            local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+            if #pending ~= 1 or pending[1][2] ~= ARGV[4] or pending[1][4] ~= 1 then return 0 end
             return redis.call('XACK',KEYS[1],ARGV[1],ARGV[2])
-          `, 1, this.streamKey, this.group, messageId, this.journalAuthority.epoch)
+          `, 1, this.streamKey, this.group, messageId, this.journalAuthority.epoch, this.consumerName)
         : await this.streamRedisClient.xack(this.streamKey, this.group, messageId);
       if (typeof acknowledged !== "number") throw new Error("Malformed acknowledgement");
       if (acknowledged > 0 && this.journalAuthority) await this.waitForJournalSource();

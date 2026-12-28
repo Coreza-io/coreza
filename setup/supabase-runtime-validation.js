@@ -1,6 +1,6 @@
 const { setTimeout: delay } = require("node:timers/promises");
 const { projectRef } = require("./supabase-management");
-const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion } = require("./bootstrap-manifest");
+const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion, sharedHistorySegmentsVersion } = require("./bootstrap-manifest");
 
 const HISTORY_READINESS = [
   [backtestHistoryRetirementVersion, "backtest_history_retirement_ready", "Backtest history retirement"],
@@ -88,6 +88,10 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
         if (await response.json().catch(() => null) !== true) {
           throw new Error(`${label} readiness check failed. Review the database schema before rerunning setup.`);
         }
+      }
+      if (versions.includes(sharedHistorySegmentsVersion)) {
+        await request("/rest/v1/history_backtest_segments?select=segment_index&limit=0",
+          "Shared history segment reader", backend, "HEAD", 200, true);
       }
       if (versions.includes(backtestArchiveParentVersion)) {
         const nil = "00000000-0000-0000-0000-000000000000";

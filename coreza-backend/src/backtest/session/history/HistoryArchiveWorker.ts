@@ -122,9 +122,13 @@ export async function startBacktestHistoryArchive(): Promise<void> {
   if (spoolConfig || process.env.BACKTEST_HISTORY_ARCHIVE_CLEANUP === "true") {
     try {
       const ready = await journalRpc<boolean>("backtest_history_retirement_ready", {}).catch(() => false);
-      if (ready !== true) {
+      const segments = ready === true
+        ? await journalDb.from("history_backtest_segments").select("segment_index", { head: true }).limit(0)
+          .abortSignal(AbortSignal.timeout(5000))
+        : null;
+      if (!segments || segments.error) {
         throw new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE",
-          "Confirm that the V2 archive retirement migration is applied and the database is reachable.");
+          "Confirm that the shared history segments migration is applied and the database is reachable.");
       }
       let spool: LocalHistorySpool | undefined;
       if (spoolConfig && !stopping) {
@@ -551,7 +555,7 @@ class HistoryArchiveWorker {
   private async cleanup(signal: AbortSignal): Promise<boolean> {
     await journalRpc<void>("recover_abandoned_direct_history", {}, signal);
     await journalRpc<void>("expire_backtest_history_archives", {}, signal);
-    const { data: segments, error } = await journalDb.from("backtest_history_archive_segments")
+    const { data: segments, error } = await journalDb.from("history_backtest_segments")
       .select("run_id,generation,segment_index,object_key,cleanup_after").lte("cleanup_after", new Date().toISOString())
       .order("cleanup_after").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (error) throw new Error("Backtest archive cleanup queue is unavailable");

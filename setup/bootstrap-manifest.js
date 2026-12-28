@@ -16,6 +16,7 @@ const migrations = [
   ["20261223090000_live_journal_storage.sql", "supabase/migrations/20261223090000_live_journal_storage.sql"],
   ["20261227090000_backtest_archive_parent_v2.sql", "supabase/migrations/20261227090000_backtest_archive_parent_v2.sql"],
   ["20261228090000_retire_backtest_history_v1.sql", "supabase/migrations/20261228090000_retire_backtest_history_v1.sql"],
+  ["20261229090000_share_history_segments.sql", "supabase/migrations/20261229090000_share_history_segments.sql"],
 ];
 const versions = migrations.map(([file]) => file.split("_", 1)[0]);
 
@@ -27,7 +28,7 @@ function manifestIdentity(files) {
 
 function bootstrapManifest(root) {
   const files = migrations.map(([name, source]) => [name, fs.readFileSync(path.join(root, source), "utf8")]);
-  return { files, identity: manifestIdentity(files), legacyIdentities: [2, 3, 4, 7, 8, 9, 10, 11, 12].map(count => manifestIdentity(files.slice(0, count))) };
+  return { files, identity: manifestIdentity(files), legacyIdentities: [2, 3, 4, 7, 8, 9, 10, 11, 12, 13].map(count => manifestIdentity(files.slice(0, count))) };
 }
 
-module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2], retirementVersion: versions[3], liveGraphVersion: versions[4], queuedLiveGraphVersion: versions[6], fullWorkflowGraphVersion: versions[7], streamHistoryVersion: versions[8], livePacksVersion: versions[9], liveJournalVersion: versions[10], backtestArchiveParentVersion: versions[11], backtestHistoryRetirementVersion: versions[12] };
+module.exports = { bootstrapManifest, versions, protectedHistoryVersion: versions[2], retirementVersion: versions[3], liveGraphVersion: versions[4], queuedLiveGraphVersion: versions[6], fullWorkflowGraphVersion: versions[7], streamHistoryVersion: versions[8], livePacksVersion: versions[9], liveJournalVersion: versions[10], backtestArchiveParentVersion: versions[11], backtestHistoryRetirementVersion: versions[12], sharedHistorySegmentsVersion: versions[13] };

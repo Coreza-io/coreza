@@ -65,9 +65,8 @@ type Schema = {
     workflow_runs: ReadTable<Pick<WorkflowRun, "id" | "workflow_id" | "initiated_by" | "status" | "execution_id"
       | "started_at" | "completed_at" | "error_message" | "node_count" | "edge_count" | "scope_snapshot">>;
     backtest_history_archives: ReadTable<ArchiveRun>;
-    backtest_history_archive_segments: ReadTable<ArchiveSegment>;
   };
-  Views: {};
+  Views: { history_backtest_segments: ReadTable<ArchiveSegment> };
   Functions: Record<JournalFunction, { Args: Record<string, unknown>; Returns: unknown }>
     & Pick<SourceSchema["Functions"], "open_direct_backtest" | "finish_direct_backtest" | "renew_direct_backtest">;
 };

@@ -372,7 +372,11 @@ balances and terminal lease rows can be populated.
 Migration `20261228090000_retire_backtest_history_v1.sql` removes the V1 event
 index and remote backtest quota accounting, and transfers direct execution
 leases to their existing parent runs. It preserves V2 packs, local capacity
-limits, retention, and cleanup. Published live history has a separate catalog.
+limits, retention, and cleanup. The next migration shares one private `history_segments` table between
+backtests and the live journal. It preserves their pack keys and cleanup
+state, removes the live journal's per-owner remote usage ledger, and leaves
+local disk and Storage provider limits in effect. Stop old archive workers
+before upgrading and restart with the matching backend after setup completes.
 
 For upgrades, stop all Coreza writers and archive workers, verify the drain and
 lease inventory, and take a coordinated database, Storage, and spool backup.
@@ -412,8 +416,9 @@ For an empty project, setup records its migration intent and stages
 `20261217080400_stream_history_lifecycle.sql`,
 `20261222090000_live_history_packs.sql`,
 `20261223090000_live_journal_storage.sql`,
-`20261227090000_backtest_archive_parent_v2.sql`, and
-`20261228090000_retire_backtest_history_v1.sql` in that order in a temporary workspace.
+`20261227090000_backtest_archive_parent_v2.sql`,
+`20261228090000_retire_backtest_history_v1.sql`, and
+`20261229090000_share_history_segments.sql` in that order in a temporary workspace.
 It rechecks that the project is empty immediately before pushing, then verifies
 the migration ledger and the base, archive, protected history, retirement, and
 workflow graph contracts.

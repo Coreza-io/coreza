@@ -12,6 +12,9 @@ SELECT to_regclass('public.backtest_history_archive_events') AS legacy_events,
        to_regclass('public.direct_backtest_leases') AS direct_leases,
        to_regclass('supabase_migrations.schema_migrations') AS migration_ledger;
 
+-- A missing ledger stops the inventory. Compare with the installer lineage.
+SELECT version FROM supabase_migrations.schema_migrations ORDER BY version;
+
 SELECT format_version, transport, capture_state,
        (discarded_at IS NOT NULL) AS discarded,
        local_removed, count(*) AS runs,
@@ -93,8 +96,24 @@ SELECT status, count(*) FROM public.workflow_runs
 WHERE status IN ('pending','queued','running','cancelling')
 GROUP BY status;
 
-SELECT count(*) AS active_workflows
-FROM public.workflows WHERE is_active;
+SELECT count(*) FILTER (WHERE w.is_active) AS active_workflows,
+       count(*) FILTER (WHERE w.active_workflow_version_id IS NOT NULL) AS active_version_pins,
+       count(*) FILTER (WHERE EXISTS (
+         SELECT FROM public.live_strategies a WHERE a.workflow_id=w.id AND a.user_id=w.user_id
+           AND (a.id=w.active_execution_id OR a.execution_id=w.active_execution_id)
+       )) AS current_live_activations
+FROM public.workflows w;
+
+SELECT count(*) FILTER (WHERE claim_until > statement_timestamp()) AS unexpired_upload_claims,
+       count(*) AS unpublished_segments
+FROM public.backtest_history_archive_segments WHERE NOT published AND cleanup_after IS NULL;
+
+SELECT to_regprocedure('pg_catalog.sha256(bytea)') AS hash_function,
+       to_regprocedure('pg_catalog.uuid_send(uuid)') AS uuid_encoder;
+
+SELECT conname, convalidated, pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid='public.direct_backtest_leases'::regclass;
 
 -- Check all existing function bodies: pg_depend alone misses dynamic SQL.
 SELECT n.nspname AS schema_name, p.proname,

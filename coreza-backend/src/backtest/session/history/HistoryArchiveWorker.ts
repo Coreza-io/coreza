@@ -139,7 +139,17 @@ export async function startBacktestHistoryArchive(): Promise<void> {
           if (admission) admissionError = fault;
         }
       }
-      if (!stopping && admission && spool) await checkAdmissionSpace(spool).catch(() => {});
+      if (!stopping && admission && spool) {
+        // An older schema can drain existing archives but cannot list new V2 parents.
+        const nil = "00000000-0000-0000-0000-000000000000";
+        const parent = await journalRpc("list_backtest_archive_parent_v2", {
+          p_run_id: nil, p_workflow_id: nil, p_user_id: nil,
+        }).catch(() => undefined);
+        if (parent !== null) {
+          admissionError = new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE",
+            "Confirm that the V2 archive parent reader migration is applied and the database is reachable.");
+        } else await checkAdmissionSpace(spool).catch(() => {});
+      }
       if (stopping) {
         await spool?.close();
         return;

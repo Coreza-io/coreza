@@ -128,15 +128,15 @@ class LiveJournal {
     this.schedule(0);
   }
 
-  async claim(registration: Registration, protectedMode = false) {
+  async claim(registration: Registration, mode: "synthetic" | "ordinary" | "protected" = "synthetic") {
     const previous = this.current;
-    const ordinary = !protectedMode && registration.source.provenance.consumerGroup ===
-      ordinaryGroup(registration.source.provenance.activation.reportingActivationId);
-    if (this.busy || (previous && (!ordinary || !ordinaryScope(previous.scope) || !previous.settled)) ||
+    const { consumerGroup, activation } = registration.source.provenance;
+    if (this.busy || (previous && (mode !== "ordinary" || previous.protectedSource ||
+          !ordinaryScope(previous.scope) || !previous.settled)) ||
         this.stopping || registration.spool !== this.volume.spool ||
         registration.protectedSource !== undefined ||
-        (!protectedMode && registration.source.provenance.consumerGroup !== "synthetic" &&
-          registration.source.provenance.consumerGroup !== ordinaryGroup(registration.source.provenance.activation.reportingActivationId)) ||
+        (mode === "synthetic" && consumerGroup !== "synthetic") ||
+        (mode === "ordinary" && consumerGroup !== ordinaryGroup(activation.reportingActivationId)) ||
         !isCanonicalUuid(registration.fence)) throw new Error("Live journal unavailable");
     this.busy = true;
     try {
@@ -153,7 +153,7 @@ class LiveJournal {
       const revision = Number(graphRevision);
       if (!Number.isSafeInteger(revision)) throw new Error("Unsupported graph revision");
       if (await this.volume.free() < 384n * 1024n * 1024n) throw new Error("Insufficient live journal capacity");
-      const protectedSource = protectedMode ? protectedHistorySourceDigest(registration.source) : undefined;
+      const protectedSource = mode === "protected" ? protectedHistorySourceDigest(registration.source) : undefined;
       const source = await LiveStrategiesRepository.claimStreaming(tenantId, workflowId, reportingActivationId, revision, true,
         { ...registration, ...(protectedSource && { protectedSource }) });
       if (!source) throw new Error("Missing activation pin");
@@ -197,7 +197,7 @@ class LiveJournal {
         generation: randomUUID(), consumerGroup: ordinaryGroup(activation),
       },
       authority: { epoch, database: redis.options.db ?? 0 },
-    } });
+    } }, "ordinary");
   }
 
   bindOrdinaryReader(owner: string, workflow: string, activation: string, generation: string) {
@@ -222,7 +222,7 @@ class LiveJournal {
   async bindProtected(registration: Registration, initialize = false) {
     if (!this.current) {
       if (!initialize) throw new Error("Missing protected journal checkpoint");
-      return this.claim(registration, true);
+      return this.claim(registration, "protected");
     }
     this.validateProtectedBinding(registration.source, registration);
     await this.resume(registration.generation);

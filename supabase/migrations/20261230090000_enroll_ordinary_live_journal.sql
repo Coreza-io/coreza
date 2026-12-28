@@ -54,7 +54,9 @@ BEGIN
       UPDATE public.history_live_segments SET remove_after=greatest(now(),expires_at) WHERE generation=g.id;
     ELSIF (NEW.protected_live_terminal IS DISTINCT FROM OLD.protected_live_terminal AND g.state<>'settled')
       OR NEW.metrics_context->>'journalGeneration' IS DISTINCT FROM g.id::text
-      OR NEW.metrics_context->>'ordinaryJournal' IS DISTINCT FROM OLD.metrics_context->>'ordinaryJournal'
+      OR NEW.metrics_context->>'ordinaryJournal' IS DISTINCT FROM CASE
+        WHEN g.protected_source IS NULL AND g.source#>>'{provenance,consumerGroup}' = 'strategy-group:'||g.activation::text
+        THEN 'true' END
       OR NEW.stream_history_drained AND g.state<>'settled' OR
       (NEW.id,NEW.mode,NEW.execution_id,NEW.workflow_id,NEW.user_id,NEW.workflow_version_id,NEW.source_workflow_revision,NEW.protected_live_source)
        IS DISTINCT FROM (OLD.id,OLD.mode,OLD.execution_id,OLD.workflow_id,OLD.user_id,OLD.workflow_version_id,OLD.source_workflow_revision,OLD.protected_live_source)

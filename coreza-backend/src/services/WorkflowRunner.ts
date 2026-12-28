@@ -560,6 +560,7 @@ export class WorkflowRunner {
 
     let recorded = false;
     let recording = false;
+    let needsReconciliation = false;
     try {
       // Execute from downstream nodes only — trigger executors are skipped
       let executionResult: WorkflowExecutionResult;
@@ -588,9 +589,8 @@ export class WorkflowRunner {
         });
         // Ordinary broker workflows do not prove that a failed execution had
         // no effect. Preserve the outcome and leave the source delivery pending.
-        if (!executionResult.success || Object.values(executionResult.nodeResults).some(node => node.status === "error" || node.status === "cancelled")) {
-          this.recoveryRequired("Live execution outcome needs reconciliation", messageId, runId);
-        }
+        needsReconciliation = !executionResult.success ||
+          Object.values(executionResult.nodeResults).some(node => node.status === "error" || node.status === "cancelled");
         recorded = true;
       } else {
         recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
@@ -610,6 +610,7 @@ export class WorkflowRunner {
     if (!recorded && timing) timing.outcome = "outcome_error";
     if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
+    if (needsReconciliation) this.recoveryRequired("Live execution outcome needs reconciliation", messageId, runId);
     if ((hasMarketStream || this.graphReference) && !recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
     // Phase 6: Ack
     if (!(await this.ack(messageId, timing, runId)) && timing) {

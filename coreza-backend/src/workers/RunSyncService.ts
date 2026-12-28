@@ -9,7 +9,6 @@
  */
 
 import { parseRedisEntryId } from "../live/eventIdentity";
-import { isPackedRun, publishLivePack, recordLiveCleanup } from "../live/history/LiveHistoryArchive";
 import { offerShadow } from "../live/history/LiveHistoryShadow";
 import { isDeepStrictEqual } from "node:util";
 import { getRedisCache } from "../config/redis";
@@ -618,7 +617,7 @@ export class RunSyncService {
     const registry = RedisKeys.registryRunsPending(streaming);
     const emptyRegistry = "if redis.call('LLEN', KEYS[1]) == 0 then return redis.call('SREM', KEYS[2], ARGV[1]) end return 0";
     type Pending = { userId: string; runId: string; data: Record<string, string>;
-      row: Record<string, any> & { workflow_id: string; status: string }; reference: boolean; packed: boolean; bytes: number };
+      row: Record<string, any> & { workflow_id: string; status: string }; reference: boolean; bytes: number };
     try {
       if (!page.users.length) {
         const [cursor, users] = await redis.sscan(registry, page.cursor, "COUNT", 20);
@@ -746,10 +745,8 @@ export class RunSyncService {
               ...(data.variable_revision ? { variable_revision: data.variable_revision } : {}),
             }),
           };
-          const packed = isPackedRun(data);
-          pending.push({ userId, runId, data, row, reference, packed,
-            bytes: packed ? Buffer.byteLength(data.result ?? "null") + Buffer.byteLength(JSON.stringify({ ...row, result: null })) + 192
-              : Buffer.byteLength(JSON.stringify(row)) + 1 });
+          // Old queue entries still carry the full result alongside the pack tag.
+          pending.push({ userId, runId, data, row, reference, bytes: Buffer.byteLength(JSON.stringify(row)) + 1 });
         } catch { unresolved++; }
       }
       observeStage(`${stage}_parse`, parseStart);
@@ -769,16 +766,13 @@ export class RunSyncService {
           batch = []; bytes = 2;
           if (Date.now() >= deadline) { unresolved += current.length; return; }
           countHistory(streaming, "submitted", current.length);
-          if (!current[0].packed) observeHistoryBytes(streaming, "sql_request", bodyBytes);
+          observeHistoryBytes(streaming, "sql_request", bodyBytes);
           const timeout = AbortSignal.timeout(Math.max(1, Math.min(5_000, deadline - Date.now())));
           const liveRuns = LIVE_TIMING_ENABLED ? current.filter(run => run.data.source === "stream") : [];
           const startedAt = liveRuns.length ? timingNow() : 0;
           const confirmed: Pending[] = [];
           try {
-            if (current[0].packed) {
-              await publishLivePack(current, timeout, size => observeHistoryBytes(true, "sql_request", size));
-              confirmed.push(...current);
-            } else if (reference) {
+            if (reference) {
               const { data, error } = await supabase.rpc("publish_reference_live_runs", { p_rows: current.map(run => run.row) })
                 .abortSignal(timeout);
               if (!error && Array.isArray(data) && data.length === current.length) {
@@ -810,10 +804,7 @@ export class RunSyncService {
         };
         for (const run of pending) {
           if (run.reference !== reference) continue;
-          const first = batch[0];
-          if (first && (first.packed !== run.packed || (run.packed
-            ? first.data.execution_id !== run.data.execution_id || batch.length >= 64 || bytes + run.bytes > 1024 * 1024
-            : batch.length >= 100 || bytes + run.bytes > MAX_BATCH_BYTES))) await publish();
+          if (batch.length && (batch.length >= 100 || bytes + run.bytes > MAX_BATCH_BYTES)) await publish();
           batch.push(run); bytes += run.bytes;
         }
         await publish();
@@ -885,7 +876,6 @@ export class RunSyncService {
           const [error, value] = replies?.[i] ?? [];
           if (!error && typeof value === "number" && value >= 1) {
             cleaned++;
-            if (verified[i].data.live_pack_entry !== undefined) recordLiveCleanup(verified[i].packed);
             const userId = verified[i].userId;
             removedByUser.set(userId, (removedByUser.get(userId) ?? 0) + value - 1);
           } else unresolved++;

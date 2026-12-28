@@ -7,7 +7,7 @@ The isolated recorded-outcome and protected execution paths implement parts of t
 | Path | Write and recovery owner | Read and retirement |
 | --- | --- | --- |
 | WorkflowExecutionService, queued jobs, scheduler, webhook, direct backtest | Existing job, lease and graph contracts | SQL roots and the existing backtest reader, retention and clear |
-| WorkflowLifecycleService, StreamingLifecycleAdapter, workflowRunnerManager, WorkflowRunner | The ordinary Redis gate owns producer and consumer startup. Enrolled activations reserve the journal before execution and use deterministic run IDs. Other activations use redisRunStorage and RunSyncService. | Enrolled activations publish verified Storage packs. Existing SQL results and #1119 markers remain readable during the drain. Unlinked streams keep the existing 24-hour pruning. |
+| WorkflowLifecycleService, StreamingLifecycleAdapter, workflowRunnerManager, WorkflowRunner | The ordinary Redis gate owns producer and consumer startup. Enrolled activations reserve the journal before execution and use deterministic run IDs. Other activations use redisRunStorage and RunSyncService. | Enrolled activations publish verified Storage packs. Existing inline SQL results remain readable. Unlinked streams keep the existing 24-hour pruning. |
 | Protected sync pass | Isolated Redis authority retains FULL, order, financial and source evidence. An enrolled journal reserves the event before admission and retains the exact terminal frame. | Existing SQL publication, or verified journal publication for a new enrolled activation. The protected authority controls retirement. |
 | Recorded synthetic activation | One exclusive volume, one generation, one append at a time. SQL pins the owner, graph and revision. No ordinary runner or Redis pending record. | Private verified packs, signed summary snapshots, UUID lookup, transactional clear and retained removal manifest |
 | Stale job recovery and loop cleanup | WorkflowRecoveryService and BullMQ own SQL roots that can remain queued or running. Protected execution owns its active delivery in Redis and excludes Loop from the supported graph profile. | Archive summaries represent terminal outcomes only. They do not drive job recovery or loop state cleanup. |
@@ -54,10 +54,9 @@ the isolated broker authority's independent order reconciliation. The archive
 can resume from locally committed frames after restart.
 
 The Dashboard, paged live history, run detail and export use the journal
-catalog for enrolled activations. Older live SQL results still use the
-existing reads. The `legacy_drain` health mode reports the PostgreSQL pack
-worker while it drains already tagged results. Retire the PostgreSQL pack
-tables after the coordination and drain procedure in [Setup](../SETUP.md).
+catalog for enrolled activations. Older inline SQL results still use the existing reads. Setup retires the
+PostgreSQL pack tables and their archived run history. See [Setup](../SETUP.md)
+for the upgrade and data retention details.
 
 ## Protected execution with journal history
 

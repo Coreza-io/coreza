@@ -17,7 +17,6 @@ import {
 } from "@langchain/core/messages";
 import { randomBytes } from "crypto";
 import { journalDetail } from "../../live/history/JournalReads";
-import { hydrateLiveResults } from "../../live/history/LiveHistoryArchive";
 import { supabase } from "../../config/supabase";
 
 interface AgentSession {
@@ -490,7 +489,6 @@ export class AgentSystem {
         return { success: false, error: "Workflow lookup failed" };
       }
 
-      if (data) await hydrateLiveResults([data]);
       const run: WorkflowRunStatusRow | null = data ?? await journalDetail(context.userId, params.runId);
 
       if (!run) {

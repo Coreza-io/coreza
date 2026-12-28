@@ -397,23 +397,18 @@ reporting-linked streaming activations on a qualified dedicated market Redis
 route with local AOF. Install the enrollment migration and provision a
 persistent live history spool first. See the [journal runbook](plans/live-market-l5-journal-replay.md)
 for restart and stop behavior. New activations outside that route retain inline
-history. The sync worker can still drain previously tagged PostgreSQL pack
-writes.
+history.
 
-Retire the PostgreSQL pack tables in a separate maintenance window. Stop all
-live producers, runners and sync workers after draining old pending records.
-Verify there are no entries with `live_pack_entry` in any
-`runqueue:userId:<owner>:pending:streaming` queue on the original Redis
-deployment. Resolve retained live pack history through its existing verified
-read and clear paths before retirement. The SQL refuses to run while there
-are retained table rows or packed result references. Take a coordinated backup
-before removing the tables.
+Setup applies [the PostgreSQL live pack retirement migration](../supabase/migrations/20261230100000_remove_live_postgres_packs.sql)
+on fresh installs and existing-project upgrades. It permanently deletes archived
+run history backed by `live_history_members` and `live_history_packs`, including
+dangling legacy result locators, then drops both tables and their RPCs.
+Take a coordinated backup before upgrading if you need to retain that history.
 
-Stage only [the retirement migration](../supabase/maintenance/20261230090100_retire_live_postgres_packs.sql)
-using the authorized migration process after the drain. Setup leaves this
-migration out of its automatic bootstrap manifest. The shared journal catalog
-does not depend on the retired tables. The old history RPCs are unavailable
-after the retirement commits.
+Stop Coreza writers and finish active workflows before upgrading. The migration
+also checks for active workflows and unfinished runs under database locks.
+Old tagged Redis entries with complete results can drain through the upgraded
+worker's inline history path when their normal activation checks still pass.
 
 ## Fresh Supabase project
 
@@ -442,9 +437,10 @@ For an empty project, setup records its migration intent and stages
 `20261222090000_live_history_packs.sql`,
 `20261223090000_live_journal_storage.sql`,
 `20261227090000_backtest_archive_parent_v2.sql`,
-`20261228090000_retire_backtest_history_v1.sql`, and
-`20261229090000_share_history_segments.sql`, and
-`20261230090000_enroll_ordinary_live_journal.sql` in that order in a temporary workspace.
+`20261228090000_retire_backtest_history_v1.sql`,
+`20261229090000_share_history_segments.sql`,
+`20261230090000_enroll_ordinary_live_journal.sql`, and
+`20261230100000_remove_live_postgres_packs.sql` in that order in a temporary workspace.
 It rechecks that the project is empty immediately before pushing, then verifies
 the migration ledger and the base, archive, protected history, retirement, and
 workflow graph contracts.

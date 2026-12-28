@@ -118,9 +118,11 @@ function provisionLiveHistory(backendRoot, existing, project) {
   const keys = ["LIVE_HISTORY_SPOOL_DIR", "LIVE_HISTORY_SPOOL_ID"];
   const file = path.join(backendRoot, ".live-history-provisioning.json");
   let record = readRecord(file);
-  if (!record && !keys.some(key => Object.hasOwn(existing, key)) && process.env.COREZA_SETUP_LIVE_HISTORY !== "experimental") return {};
+  const ordinaryEnabled = (process.env.LIVE_ORDINARY_JOURNAL ?? existing.LIVE_ORDINARY_JOURNAL) === "true";
+  const hasSpoolSettings = keys.some(key => Object.hasOwn(existing, key) || process.env[key] !== undefined);
+  if (!record && !hasSpoolSettings && !ordinaryEnabled && process.env.COREZA_SETUP_LIVE_HISTORY !== "experimental") return {};
   if (!record) {
-    if (keys.some(key => Object.hasOwn(existing, key))) throw new Error("Restore the original live history provisioning record.");
+    if (hasSpoolSettings) throw new Error("Restore the original live history provisioning record.");
     const parent = process.platform === "win32" ? process.env.LOCALAPPDATA : os.homedir();
     const spoolId = randomUUID();
     const directory = process.env.COREZA_SETUP_LIVE_HISTORY_DIR || path.join(parent, `CorezaLiveHistory-${project}-${spoolId}`);

@@ -394,8 +394,10 @@ coherent backup for rollback. Keep lease tokens in access-controlled backups.
 
 Set `LIVE_ORDINARY_JOURNAL=true` in the backend environment for new
 reporting-linked streaming activations on a qualified dedicated market Redis
-route with local AOF. Install the enrollment migration and provision a
-persistent live history spool first. See the [journal runbook](plans/live-market-l5-journal-replay.md)
+route with local AOF. Set the flag in `coreza-backend/.env`, stop the backend
+and run Coreza Setup to provision or validate the persistent spool. Restart
+the backend and check `liveJournal` in `/health` before activating. Setup also
+applies any required schema updates. See the [journal runbook](plans/live-market-l5-journal-replay.md)
 for restart and stop behavior. New activations outside that route retain inline
 history.
 

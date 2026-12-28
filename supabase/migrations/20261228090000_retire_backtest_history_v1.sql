@@ -683,7 +683,7 @@ LANGUAGE sql STABLE SET search_path='' AS $$
         ('public.clear_backtest_journal(uuid,uuid,uuid)'),
         ('public.confirm_backtest_journal_cleanup(uuid,uuid,integer,timestamptz,boolean)'),
         ('public.backtest_journal_is_readable(uuid,uuid,uuid,uuid)'),
-        ('public.page_backtest_history_packs(uuid,uuid,uuid,uuid,boolean,boolean,timestamptz,timestamptz,timestamptz,timestamptz,integer,integer)'),
+        ('public.page_backtest_history_packs(uuid,uuid,uuid,boolean,boolean,timestamptz,timestamptz,timestamptz,timestamptz,integer,integer)'),
         ('public.locate_backtest_history_pack(uuid,uuid,uuid,integer)'),
         ('public.list_backtest_archive_parent_v2(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,timestamptz,uuid)')
       ) AS rpc(signature)

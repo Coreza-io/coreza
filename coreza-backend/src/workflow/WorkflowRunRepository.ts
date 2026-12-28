@@ -6,7 +6,6 @@ import type { ArchiveActivation } from "../backtest/session/history/HistoryArchi
 import { journalDb } from "../backtest/session/history/JournalDatabase";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { serializeWorkflowRunResult } from "../utils/workflowRunResultContract";
-import { hydrateLiveResults } from "../live/history/LiveHistoryArchive";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { createError } from "../middleware/errorHandler";
@@ -306,7 +305,6 @@ export class WorkflowRunRepository {
       .order("id", { ascending: false }).limit(9).abortSignal(signal);
     if (error) throw createError("Could not export workflow history", 503);
     const runs: WorkflowRunRow[] = (data ?? []).slice(0, 8);
-    await hydrateLiveResults(runs);
     const last = runs[runs.length - 1];
     const next = data && data.length > runs.length && last
       ? { ...state, sql: { time: last.started_at, id: last.id } }
@@ -326,7 +324,6 @@ export class WorkflowRunRepository {
       throw createError("Failed to fetch workflow runs", 500);
     }
 
-    await hydrateLiveResults(data);
     return data;
   }
 
@@ -521,7 +518,6 @@ export class WorkflowRunRepository {
       throw createError("Workflow run not found", 404);
     }
 
-    await hydrateLiveResults([data]);
     return data;
   }
 

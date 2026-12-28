@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion, backtestHistoryRetirementVersion } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion, backtestHistoryRetirementVersion, livePostgresPackRetirementVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -1200,6 +1200,10 @@ VITE_INACTIVITY_TIMEOUT=600000
           if (legacyArchiveInstalled) await management.verifyBacktestHistoryDrain(linkedRef);
         }
         await management.verifyMigrationUpgradeIdle(linkedRef, hasActivationPins);
+
+        if (missing.includes(livePostgresPackRetirementVersion)) {
+          console.log("This upgrade removes the PostgreSQL live pack tables and permanently deletes their archived runs.");
+        }
 
         const files = manifest.files.filter(([name]) => missing.includes(name.split("_", 1)[0]));
         const stageUpgrade = stage(files, current.versions);

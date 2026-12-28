@@ -680,12 +680,19 @@ CREATE OR REPLACE FUNCTION public.live_journal_ready() RETURNS boolean LANGUAGE 
     AND to_regclass('public.backtest_history_archive_segments') IS NULL
     AND to_regclass('public.live_journal_segments') IS NULL
     AND to_regclass('public.live_journal_usage') IS NULL
-    AND has_table_privilege('service_role','public.history_backtest_segments','SELECT')
-    AND NOT has_table_privilege('authenticated','public.history_backtest_segments','SELECT')
-    AND NOT has_table_privilege('anon','public.history_backtest_segments','SELECT')
-    AND NOT has_table_privilege('service_role','public.history_live_segments','SELECT,INSERT,UPDATE,DELETE')
-    AND NOT has_table_privilege('authenticated','public.history_live_segments','SELECT,INSERT,UPDATE,DELETE')
-    AND NOT has_table_privilege('anon','public.history_live_segments','SELECT,INSERT,UPDATE,DELETE')
+    AND coalesce(has_table_privilege('service_role',to_regclass('public.history_backtest_segments'),'SELECT'),false)
+    AND NOT EXISTS (
+      SELECT FROM (VALUES ('anon'),('authenticated'),('service_role')) AS roles(role_name)
+      CROSS JOIN (VALUES ('public.history_segments'),('public.history_backtest_segments'),
+        ('public.history_live_segments')) AS relations(relation_name)
+      WHERE (role_name,relation_name)<>('service_role','public.history_backtest_segments')
+        AND (coalesce(has_any_column_privilege(role_name,to_regclass(relation_name),'SELECT,INSERT,UPDATE,REFERENCES'),true)
+          OR coalesce(has_table_privilege(role_name,to_regclass(relation_name),'DELETE,TRUNCATE'),true))
+    )
+    AND NOT coalesce(has_any_column_privilege('service_role',to_regclass('public.history_backtest_segments'),
+      'INSERT,UPDATE,REFERENCES'),true)
+    AND NOT coalesce(has_table_privilege('service_role',to_regclass('public.history_backtest_segments'),'DELETE,TRUNCATE'),true)
+    AND NOT EXISTS (SELECT FROM pg_publication_tables WHERE schemaname='public' AND tablename='history_segments')
     AND EXISTS (SELECT FROM storage.buckets WHERE id='live-history' AND NOT public AND file_size_limit=16777216
       AND allowed_mime_types=ARRAY['application/octet-stream'])
     AND EXISTS (SELECT FROM pg_policy WHERE polrelid='storage.objects'::regclass AND polname='live_history_backend_only' AND NOT polpermissive)

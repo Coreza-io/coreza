@@ -1,9 +1,13 @@
 BEGIN;
 
+-- Setup strips the outer transaction wrapper before handing SQL to the CLI.
+-- Keep the locks, guards and DDL in one statement so they share a transaction
+-- even when the CLI runs statements without an explicit transaction block.
+DO $backtest_retirement$
+BEGIN
 -- The installer first verifies maintenance and the drain. Recheck under locks
 -- so another transaction cannot create a run, reservation, lease or object.
 SET LOCAL lock_timeout = '3s';
-SET LOCAL statement_timeout = '120s';
 LOCK TABLE public.workflows, public.workflow_runs, public.direct_backtest_leases,
   public.backtest_history_archives, public.backtest_history_archive_segments,
   public.backtest_history_archive_events, public.backtest_history_archive_usage IN ACCESS EXCLUSIVE MODE;
@@ -692,4 +696,7 @@ BEGIN
 END $$;
 
 NOTIFY pgrst, 'reload schema';
+END
+$backtest_retirement$;
+
 COMMIT;

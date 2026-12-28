@@ -551,7 +551,7 @@ class HistoryArchiveWorker {
   private async cleanup(signal: AbortSignal): Promise<boolean> {
     await journalRpc<void>("recover_abandoned_direct_history", {}, signal);
     await journalRpc<void>("expire_backtest_history_archives", {}, signal);
-    const { data: segments, error } = await journalDb.from("backtest_history_archive_segments")
+    const { data: segments, error } = await journalDb.from("history_backtest_segments")
       .select("run_id,generation,segment_index,object_key,cleanup_after").lte("cleanup_after", new Date().toISOString())
       .order("cleanup_after").limit(16).abortSignal(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (error) throw new Error("Backtest archive cleanup queue is unavailable");

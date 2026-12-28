@@ -92,7 +92,7 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
     : run.capture_state === "failed" ? "failed"
     : "incomplete";
   if (state === "cleared") {
-    const { data, error } = await journalDb.from("backtest_history_archive_segments").select("segment_index")
+    const { data, error } = await journalDb.from("history_backtest_segments").select("segment_index")
       .eq("run_id", run.run_id).eq("generation", run.generation).not("cleanup_after", "is", null)
       .is("cleaned_at", null).limit(1).abortSignal(AbortSignal.timeout(5000));
     if (error) throw createError("Backtest history cleanup status is unavailable", 503);

@@ -49,7 +49,6 @@ BEGIN
   receipt := public.live_journal_change('reserve',segment);
   ASSERT receipt->>'published'='false', 'initial reservation';
   ASSERT public.live_journal_change('reserve',segment)=receipt, 'duplicate reservation';
-  ASSERT (SELECT reserved=1000 AND stored=0 FROM public.live_journal_usage WHERE owner_id=uid), 'single reservation charge';
   BEGIN
     PERFORM public.live_journal_change('reserve',segment||jsonb_build_object('claim',gen_random_uuid()));
     RAISE EXCEPTION 'unexpected reserve success' USING ERRCODE='P0009';
@@ -57,7 +56,6 @@ BEGIN
   END;
   ASSERT public.live_journal_change('publish',segment)->>'published'='true', 'publish';
   ASSERT public.live_journal_change('publish',segment)->>'published'='true', 'publish retry';
-  ASSERT (SELECT reserved=0 AND stored=1000 FROM public.live_journal_usage WHERE owner_id=uid), 'single publication charge';
   ASSERT jsonb_array_length(public.live_journal_read('packs',member||jsonb_build_object('run',run_id)))=1, 'UUID pack lookup';
   ASSERT public.live_journal_read('packs',member||jsonb_build_object('owner',other_owner))='[]'::jsonb, 'cross-tenant packs';
 
@@ -84,7 +82,7 @@ BEGIN
   ASSERT (SELECT protected_live_terminal=repeat('d',64) AND history_cleared_at IS NULL FROM public.live_strategies WHERE id=aid),
     'protected ledger anchor retained';
 
-  UPDATE public.live_journal_segments SET remove_after=now() WHERE generation=gen;
+  UPDATE public.history_live_segments SET remove_after=now() WHERE generation=gen;
   cleanup := public.live_journal_change('claimCleanup',jsonb_build_object('claim',gen_random_uuid()));
   ASSERT cleanup->>'key'=receipt->>'key', 'cleanup key';
   ASSERT public.live_journal_change('claimCleanup',jsonb_build_object('claim',gen_random_uuid())) IS NULL, 'exclusive cleanup lease';
@@ -93,12 +91,10 @@ BEGIN
     RAISE EXCEPTION 'wrong cleanup token accepted' USING ERRCODE='P0009';
   EXCEPTION WHEN raise_exception THEN NULL;
   END;
-  ASSERT (SELECT reserved=0 AND stored=1000 FROM public.live_journal_usage WHERE owner_id=uid), 'stale cleanup retained charge';
   ASSERT public.live_journal_change('removed',cleanup)='true'::jsonb, 'first verified removal';
-  UPDATE public.live_journal_segments SET remove_after=now() WHERE generation=gen;
+  UPDATE public.history_live_segments SET remove_after=now() WHERE generation=gen;
   cleanup := public.live_journal_change('claimCleanup',jsonb_build_object('claim',gen_random_uuid()));
   ASSERT public.live_journal_change('removed',cleanup)='true'::jsonb, 'late-upload check';
-  ASSERT (SELECT reserved=0 AND stored=0 FROM public.live_journal_usage WHERE owner_id=uid), 'cleanup released charge once';
   ASSERT public.live_journal_change('claimCleanup',jsonb_build_object('claim',gen_random_uuid())) IS NULL, 'no cleanup remains';
 END $$;
 

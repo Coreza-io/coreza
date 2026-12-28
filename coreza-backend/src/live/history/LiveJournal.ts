@@ -15,6 +15,7 @@ import { catalog, membership, objectKey, resolveJournal, type Registration } fro
 import { getMarketStreamRedis, hasMarketStream } from "../../config/redis";
 import { RedisKeys } from "../../infra/redisKeys";
 import { openVolume, type Changes, type Volume } from "./JournalVolume";
+import { createError } from "../../middleware/errorHandler";
 
 export class JournalAdmissionUnavailable extends Error {}
 
@@ -686,26 +687,36 @@ class LiveJournal {
 }
 
 let worker: LiveJournal | undefined;
+let startupIssue = "Live journal is starting.";
 export const protectedLiveJournal = () => {
   if (!worker) throw new Error("Protected live journal unavailable");
   return worker;
 };
 export const ordinaryJournalEnabled = () => process.env.LIVE_ORDINARY_JOURNAL === "true";
 export const ordinaryLiveJournal = () => {
-  if (!worker) throw new Error("Live journal volume unavailable");
+  if (!worker) throw createError(startupIssue, 503);
   return worker;
 };
 export const journalPending = (generation: string, published: string) => worker?.pending(generation, published);
-export const liveJournalStatus = () => worker?.status() ?? { mode: "disabled", tradingWriter: false };
+export const liveJournalStatus = () => worker?.status() ?? {
+  mode: "disabled",
+  tradingWriter: false,
+  ...(ordinaryJournalEnabled() ? { startupIssue } : {}),
+};
 export const stopLiveJournal = () => worker?.stop();
 export async function startLiveJournal() {
   const { LIVE_HISTORY_SPOOL_DIR: dir, LIVE_HISTORY_SPOOL_ID: id } = process.env;
-  if (!dir && !id) return;
-  if (!dir || !id || worker) throw new Error("Invalid journal configuration");
+  if (worker) throw new Error("Live journal is already running");
+  startupIssue = "Live journal requires LIVE_HISTORY_SPOOL_DIR and LIVE_HISTORY_SPOOL_ID. Run Coreza Setup, then restart the backend.";
+  if (!dir && !id && !ordinaryJournalEnabled()) return;
+  if (!dir || !id) throw new Error(startupIssue);
+  startupIssue = "Live journal schema is unavailable. Verify the selected Supabase project in Coreza Setup.";
   const { data, error } = await supabase.rpc("live_journal_ready").abortSignal(AbortSignal.timeout(5000));
   if (error || data !== true) throw new Error("Journal schema unavailable");
+  startupIssue = "Live journal could not open the configured volume. Verify the spool directory and ID in Coreza Setup.";
   const volume = await openVolume(dir, id);
   try {
+    startupIssue = "Live journal could not recover the configured volume. Preserve the volume for reconciliation.";
     const journal = new LiveJournal(volume);
     await journal.recover();
     worker = journal;

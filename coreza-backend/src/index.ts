@@ -293,7 +293,7 @@ async function startServer() {
     if (shuttingDown) return;
     stopRecovery = workflowRecoveryService.startDirectBacktestRecovery();
     await startLiveJournalCleanup().catch(() => logger.error("Live journal cleanup unavailable."));
-    await startLiveJournal().catch(() => logger.error("Live journal unavailable. Preserve the volume for reconciliation."));
+    await startLiveJournal().catch(() => logger.error({ liveJournal: liveJournalStatus() }, "Live journal unavailable."));
     await startBacktestHistoryArchive().catch(() => {
       logger.error(backtestHistoryReadiness(), "Backtest history initialization could not finish");
     });

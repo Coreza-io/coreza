@@ -159,11 +159,13 @@ class LiveJournal {
     } finally { this.busy = false; }
   }
 
-  async bindProtected(registration: Registration) {
-    if (!this.current) return this.claim(registration, true);
-    const s = this.current;
+  async bindProtected(registration: Registration, initialize = false) {
+    if (!this.current) {
+      if (!initialize) throw new Error("Missing protected journal checkpoint");
+      return this.claim(registration, true);
+    }
     this.validateProtectedBinding(registration.source, registration);
-    if (!s.closing && !s.settled) await this.resume(registration.generation);
+    await this.resume(registration.generation);
   }
 
   generationFor(source: SourceBinding) {
@@ -262,7 +264,7 @@ class LiveJournal {
 
   async resume(generation: string) {
     const s = this.current;
-    if (!s || s.scope.generation !== generation || s.closing || s.blocked) throw new Error("Journal resume denied");
+    if (!s || s.scope.generation !== generation || s.closing || s.settled || s.blocked) throw new Error("Journal resume denied");
     const remote = await resolveJournal(membership(s.scope));
     if (!remote || remote.generation !== generation || remote.epoch !== 0 || remote.cutoff !== null ||
         (remote.protectedSource ?? null) !== (s.protectedSource ?? null) ||
@@ -277,7 +279,7 @@ class LiveJournal {
   verifyRegistration(registration: Registration) {
     const s = this.current;
     const a = registration.source.provenance.activation;
-    if (!s || s.spool !== registration.spool || s.fence !== registration.fence || s.scope.generation !== registration.generation ||
+    if (!s || s.protectedSource || s.spool !== registration.spool || s.fence !== registration.fence || s.scope.generation !== registration.generation ||
         a.workflowVersionId !== "00000000-0000-0000-0000-000000000000" || !isDeepStrictEqual(registration.source, {
           ...s.scope.source, provenance: { ...s.scope.source.provenance,
             activation: { ...s.scope.source.provenance.activation, workflowVersionId: a.workflowVersionId } },
@@ -309,15 +311,27 @@ class LiveJournal {
     return s;
   }
 
+  // Compaction keeps the last disposed outcome. Its receipt must still match
+  // the local tip, even when an older volume snapshot has the same spool ID.
+  async verifyProtectedTip(source: SourceBinding, last?: Receipt) {
+    this.generationFor(source);
+    const s = this.current!;
+    if (s.authorityConfirmed !== s.captured || s.captured !== (last?.sequence ?? "0") ||
+        (last && !isDeepStrictEqual(await this.receipt(last.event), last))) {
+      throw new Error("Protected journal needs reconciliation");
+    }
+  }
+
   // This reserves journal capacity only. The execution authority must issue
   // its own durable permit before any effectful work can begin.
-  async reserve(generation: string, sourceEntry: string): Promise<JournalAdmission> {
+  async reserve(generation: string, sourceEntry: string, last?: Receipt): Promise<JournalAdmission> {
     const s = this.admissionState(generation, true);
     const entry = parseRedisEntryId(sourceEntry);
     if (!entry) throw new Error("Invalid journal source entry");
     this.busy = true;
     const done = duration.startTimer({ operation: "reserve" });
     try {
+      if (s.protectedSource) await this.verifyProtectedTip(s.scope.source, last);
       const reservation = this.reservationFor(s, entry, next(s.captured));
       const old = await this.receipt(reservation.event);
       if (old) {
@@ -327,7 +341,8 @@ class LiveJournal {
       }
       if (s.reservation) {
         if (!isDeepStrictEqual(s.reservation, reservation)) throw new Error("Another source entry owns the journal reservation");
-        return { kind: "reserved", reservation };
+        // Replay already holds the result. A protected retry still needs a new permit.
+        if (!s.protectedSource) return { kind: "reserved", reservation };
       }
       const free = await this.volume.free();
       gauge.set({ kind: "free" }, Number(free));
@@ -337,6 +352,7 @@ class LiveJournal {
         throw new JournalAdmissionUnavailable("Live journal capacity exhausted");
       }
       if (this.paused || this.stopping) throw new JournalAdmissionUnavailable("Live journal admission closed");
+      if (s.reservation) return { kind: "reserved", reservation };
       await this.mutate(state => {
         if (state.captured !== s.captured || state.closing || state.blocked || state.reservation) throw new Error("Journal moved");
         state.reservation = reservation;
@@ -447,6 +463,7 @@ class LiveJournal {
       if (this.retries) throw new Error("Journal close pending recovery");
       await delay(25);
     }
+    if (!this.current.settled) throw new Error("Journal close interrupted");
   }
 
   private async publish(s: State) {
@@ -506,6 +523,7 @@ class LiveJournal {
   private async sweep() {
     const s = this.current;
     if (!s || s.blocked || s.settled || (!s.closing && !s.pending.length)) return;
+    if (!s.closing && !s.seal && s.authorityConfirmed === s.confirmed) return;
     if (!s.closing && !s.seal && s.pending.length < 512 && pendingBytes(s) < 4 * MiB && age(s) < 5000) return;
     const remote = await resolveJournal(membership(s.scope));
     if (!remote || remote.generation !== s.scope.generation || remote.epoch !== 0 ||

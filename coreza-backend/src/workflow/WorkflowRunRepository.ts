@@ -304,7 +304,7 @@ export class WorkflowRunRepository {
     const { data, error } = await query.order("started_at", { ascending: false })
       .order("id", { ascending: false }).limit(9).abortSignal(signal);
     if (error) throw createError("Could not export workflow history", 503);
-    const runs = (data ?? []).slice(0, 8);
+    const runs: WorkflowRunRow[] = (data ?? []).slice(0, 8);
     await hydrateLiveResults(runs);
     const last = runs[runs.length - 1];
     const next = data && data.length > runs.length && last
@@ -378,16 +378,18 @@ export class WorkflowRunRepository {
         pending: pending?.count ?? (g.drained ? 0 : null), oldestMs: pending?.oldestMs ?? null };
     };
     const liveScope = async (run: any) => {
+      const knownGraph = Boolean(run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId);
+      const snapshot = run.history_cleared_at || knownGraph ? null : await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id);
+      // Recheck visibility after the graph lookup, including when the client can reuse its graph.
       const journal = !run.history_cleared_at && run.journal ? await liveJournal(run.id, run.journal) : undefined;
       const historyCleared = Boolean(run.history_cleared_at) || journal?.state === "cleared";
-      const graphOmitted = !historyCleared &&
-        Boolean(run.workflow_version_id && run.id === target.knownRunId && run.workflow_version_id === target.knownVersionId);
+      const graphOmitted = !historyCleared && knownGraph;
       return {
         liveJournal: historyCleared ? undefined : journal,
         kind: "live" as const, id: run.id, reportId: run.id, status: run.status,
         historyCleared, versionId: run.workflow_version_id ?? null,
         startedAt: run.started_at, completedAt: run.completed_at, graphOmitted,
-        graph: historyCleared || graphOmitted ? null : graph(await LiveStrategiesRepository.getSnapshot(userId, workflowId, run.id)),
+        graph: historyCleared || graphOmitted ? null : graph(snapshot),
       };
     };
 

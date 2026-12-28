@@ -2372,7 +2372,7 @@ class RedisOwnershipAuthority {
         rejected(reporting === "conflict" ? "revision_conflict" : "precondition_failed");
       if (scope.history) {
         const { protectedLiveJournal } = await import("../history/LiveJournal");
-        await protectedLiveJournal().bindProtected({ ...scope.history, source: trustedSource });
+        await protectedLiveJournal().bindProtected({ ...scope.history, source: trustedSource }, true);
       }
       return this.initializeOrderedSource(trustedSource, exact);
     } catch {
@@ -2706,6 +2706,7 @@ class RedisOwnershipAuthority {
         const ledger = snap.outcome;
         if (!sealOutcome || lifecycle !== "publishing" || !ledger || ledger.state.block || ledger.state.trim ||
             ledger.deliveries.some(delivery => delivery.kind !== "committed" || !delivery.receipt)) return rejected();
+        await (await this.history(scope))?.verifyProtectedTip(source, ledger.records.at(-1)?.journalReceipt);
         const opening = await this.journal.status(scope, "publisher");
         const grant = await this.journal.status(scope, leaseSlot(record));
         if (opening.kind !== "known" || opening.attempt.bootstrapSha256 !== sha256(publisherEvidence(clean.publisher)) ||
@@ -3392,7 +3393,7 @@ class RedisOwnershipAuthority {
       if (performance.now() + FSYNC_MS + CLOCK_TOLERANCE_MS >= deadline) return rejected();
       const owner = { id: this.ownerId, fence: nextFence as Fence, expiresAtMs: expiry };
       const history = await this.history(scope);
-      const admission = history && await history.reserve(scope.history!.generation, row.id).catch(async error => {
+      const admission = history && await history.reserve(scope.history!.generation, row.id, ledger.records.at(-1)?.journalReceipt).catch(async error => {
         const { JournalAdmissionUnavailable } = await import("../history/LiveJournal");
         if (error instanceof JournalAdmissionUnavailable) return null;
         throw error;
@@ -3735,7 +3736,14 @@ class RedisOwnershipAuthority {
           await this.confirmJournalReceipt(scope, ledger.records[index]);
         }
       }
-      if (scope.history) await (await this.history(scope))!.releaseUnadmitted(source, ledger.records.map(row => row.entry));
+      if (scope.history) {
+        // SQL retirement permits clear. Keep the catalog visible until the
+        // independent reporting pass has witnessed each retained publication.
+        if (ledger.records.some(row => !row.publication)) return null;
+        const history = await this.history(scope);
+        await history!.verifyProtectedTip(source, ledger.records.at(-1)?.journalReceipt);
+        await history!.releaseUnadmitted(source, ledger.records.map(row => row.entry));
+      }
       if (journal.kind !== "known") await this.journal.confirm(scope, attempt, "terminal");
       return { digest, status };
     }, null, null, OUTCOME_FOLLOWUP_MS);
@@ -3793,9 +3801,9 @@ class RedisOwnershipAuthority {
             }, deadline);
             if (typeof confirmed === "string") return rejected(confirmed === "conflict" ? "revision_conflict" : "precondition_failed");
             await this.confirmOutcomeWitness(scope, ordinal, delivery);
-            await this.confirmJournalReceipt(scope, last);
             revision = nextRevision;
           }
+          await this.confirmJournalReceipt(scope, last);
         }
         return { kind: "recovery_required", block: recoveryBlock, revision };
       }
@@ -3818,13 +3826,16 @@ class RedisOwnershipAuthority {
         if (typeof result === "string") return rejected(result === "conflict" ? "revision_conflict" : "precondition_failed");
         if (block) {
           // The exact prior disposed prefix was reaffirmed together with the orphan block.
-          if (delivery?.kind === "committed" && delivery.receipt) await this.confirmOutcomeWitness(scope, ordinal, delivery);
+          if (delivery?.kind === "committed" && delivery.receipt) {
+            await this.confirmOutcomeWitness(scope, ordinal, delivery);
+            await this.confirmJournalReceipt(scope, last);
+          }
           return { kind: "recovery_required", revision, block: { reason: block.reason, recordedAtMs: block.at,
             blockingDelivery: { source: scope.evidence.source, entryId: block.entry }, blockId: sha256(encodeRecord(block)) } };
         }
         if (delivery?.kind !== "committed" || !delivery.receipt) throw new OwnershipUncertain("snapshot");
-        await this.confirmJournalReceipt(scope, last);
         await this.confirmOutcomeWitness(scope, ordinal, delivery);
+        await this.confirmJournalReceipt(scope, last);
         return { kind: "retained", value: delivery, revision };
       }
       if (!delivery) throw new OwnershipUncertain("snapshot");
@@ -3859,6 +3870,7 @@ class RedisOwnershipAuthority {
           ...proof, operation: "commitClosed", prior, state, ledger: finalLedger,
         }, deadline);
         if (typeof committed === "string") return rejected(committed === "conflict" ? "revision_conflict" : "precondition_failed");
+        await this.confirmJournalReceipt(scope, records[records.length - 1]);
         return { kind: "retained", value: candidate, revision };
       }
       let prior = snap.prior;
@@ -3896,7 +3908,10 @@ class RedisOwnershipAuthority {
       const durable = result.fields && readOutcomeLedger(snap.bootstrap, result.fields[2], result.fields[6], result.now, scope.admission.profile === "continuous_v1" ? "continuous" : "finite", outcomeLeaseCeiling(scope));
       if (!durable) throw new OwnershipUncertain("revalidation");
       if (durable.state.block) {
-        if (delivery.kind === "committed") await this.confirmOutcomeWitness(scope, ordinal, delivery);
+        if (delivery.kind === "committed") {
+          await this.confirmOutcomeWitness(scope, ordinal, delivery);
+          await this.confirmJournalReceipt(scope, last);
+        }
         return { kind: "recovery_required", revision, block: {
           reason: durable.state.block.reason, blockingDelivery: delivery.claim.delivery,
           blockId: sha256(encodeRecord(durable.state.block)), recordedAtMs: durable.state.block.at,

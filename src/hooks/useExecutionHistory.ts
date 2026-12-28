@@ -422,11 +422,10 @@ export function useExecutionHistory(
           });
           const body = await response.json();
           if (!response.ok) {
-            if (response.status === 404) {
+            if ((response.status === 404 || (scope.runKind === "live" && [401, 403, 409].includes(response.status))) &&
+                isCurrent() && request === detailRequest.current && selection.current === runId) {
               details.current.delete(runId);
-              if (isCurrent() && request === detailRequest.current && selection.current === runId) {
-                publishSelectedExecution(null);
-              }
+              publishSelectedExecution(null);
             }
             throw new Error(body.message || "Failed to load archived history");
           }

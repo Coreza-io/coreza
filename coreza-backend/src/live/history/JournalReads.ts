@@ -54,7 +54,10 @@ function signToken(payload: string, context: readonly unknown[]) {
 }
 
 function verifyToken(token: string, context: readonly unknown[]) {
-  const payload = token.split(".")[0];
+  // Page boundaries contain the fractional seconds of an ISO timestamp.
+  const separator = token.lastIndexOf(".");
+  if (separator < 1) throw stale();
+  const payload = token.slice(0, separator);
   const expected = Buffer.from(signToken(payload, context));
   if (expected.length !== Buffer.byteLength(token) || !timingSafeEqual(expected, Buffer.from(token))) throw stale();
   return payload;

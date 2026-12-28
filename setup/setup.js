@@ -1092,9 +1092,13 @@ VITE_INACTIVITY_TIMEOUT=600000
 
     const pendingFresh = ["migration-intent", "recovery-required"].includes(previous?.phase);
     const pendingPublication = previous?.phase === "publishing";
+    const matches = identity => previous?.manifest?.digest === identity.digest &&
+      previous.manifest.versions.join(",") === identity.versions.join(",");
+    if (previous?.phase === "complete" && previous.manifest &&
+        !matches(manifest.identity) && !manifest.legacyIdentities.some(matches)) {
+      throw new Error("The recorded bootstrap manifest is unrecognized. Review the installed migration lineage before upgrading.");
+    }
     if ((pendingFresh || pendingPublication || previous?.phase === "schema-verified") && previous?.manifest) {
-      const matches = identity => previous.manifest.digest === identity.digest &&
-        previous.manifest.versions.join(",") === identity.versions.join(",");
       // An existing database can reach local publication with the earlier bootstrap manifests.
       const resumeLegacyPublication = pendingPublication && previous.project === this.config.projectId &&
         previous.contract === contractDigest(this.projectRoot) && !empty(initialState) &&
@@ -1201,8 +1205,14 @@ VITE_INACTIVITY_TIMEOUT=600000
         if (remaining.length) throw new Error(`Coreza migrations still pending: ${remaining.join(", ")}.`);
         this.status.migrated = true;
       }
-      if (fresh) verifyFresh(current, pendingFresh);
-      else this.verifyDatabaseContract(current, requiresArchiveContract || current.versions.includes(bootstrapVersions[1]));
+      if (fresh) {
+        verifyFresh(current, pendingFresh);
+        if (bootstrapVersions.every(version => current.versions.includes(version))) {
+          this.lineage = { lineage: "fresh-bootstrap", manifest: manifest.identity };
+        }
+      } else {
+        this.verifyDatabaseContract(current, requiresArchiveContract || current.versions.includes(bootstrapVersions[1]));
+      }
       this.retainSupabaseCredentials();
       console.log("Existing project: database schema verified.");
       return current.versions;

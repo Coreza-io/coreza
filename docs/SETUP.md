@@ -363,6 +363,13 @@ under the cutover plan. During the drain, set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=
 on deployments recovering legacy direct archives without a local journal. Compose
 uses this setting from the root `.env`.
 
+The V2 parent reader migration is additive. It leaves V1 history, archive
+accounting and direct execution leases available during the drain. For a future
+retirement, use the [read-only database inventory](sql/backtest-history-retirement-preflight.sql)
+on the selected pre-retirement project. Compare the migration ledger, verify all
+local spools and remote objects, and resolve undrained V1 data before cutover.
+Existing V2 quota balances and terminal lease rows can be populated.
+
 ## Fresh Supabase project
 
 Setup inspects the selected project through the Supabase Management API's
@@ -385,8 +392,11 @@ For an empty project, setup records its migration intent and stages
 `20261217080000_live_graph_references.sql`,
 `20261217080100_protected_live_graph_projection.sql`,
 `20261217080200_queued_live_graph_references.sql`,
-`20261217080300_full_workflow_graph_references.sql`, and
-`20261217080400_stream_history_lifecycle.sql` in that order in a temporary workspace.
+`20261217080300_full_workflow_graph_references.sql`,
+`20261217080400_stream_history_lifecycle.sql`,
+`20261222090000_live_history_packs.sql`,
+`20261223090000_live_journal_storage.sql`, and
+`20261227090000_backtest_archive_parent_v2.sql` in that order in a temporary workspace.
 It rechecks that the project is empty immediately before pushing, then verifies
 the migration ledger and the base, archive, protected history, retirement, and
 workflow graph contracts.

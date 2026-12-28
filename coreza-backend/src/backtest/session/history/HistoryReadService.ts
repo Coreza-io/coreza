@@ -196,7 +196,7 @@ export async function listJournalHistory(
       return restartHistory();
     }
     if (local) {
-      const parent = options.barSymbol || options.barFrom || options.barTo ? [] : await listLegacyHistory(owner, options, signal);
+      const parent = options.barSymbol || options.barFrom || options.barTo ? [] : await listArchiveParent(owner, options, signal);
       const rows = await listLocalHistory(local, options, parent, signal, check => confirmLocalHistory(local!, check));
       if (rows) {
         const payload = Buffer.from(JSON.stringify([local.events, local.segments])).toString("base64url");
@@ -220,7 +220,7 @@ export async function listJournalHistory(
       : scan?.through ?? run.archived_segments;
     if (scan && scan.through !== through) throw createError("Mismatched backtest history continuation", 400);
     const parent = scan || options.barSymbol || options.barFrom || options.barTo
-      ? [] : await listLegacyHistory(owner, options, signal);
+      ? [] : await listArchiveParent(owner, options, signal);
     const { more, ...page } = await listPackedHistory(owner, run.generation, run.archived_segments, {
       ...options, scanTime: scan?.time, scanIndex: scan?.index, scanThrough: through,
     }, signal, parent);
@@ -234,6 +234,16 @@ export async function listJournalHistory(
   }
   if (options.continuation || options.snapshot) throw createError("Invalid backtest history continuation", 400);
   return { rows: await listLegacyHistory(owner, options, signal) };
+}
+
+async function listArchiveParent(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
+  const rows = await journalRpc<RowOrder[] | null>("list_backtest_archive_parent_v2", {
+    ...scopeArgs(owner), p_status: options.status ?? null, p_ascending: options.ascending ?? false,
+    p_date_from: options.dateFrom ?? null, p_date_to: options.dateTo ?? null,
+    p_after_time: options.afterTime ?? null, p_after_id: options.afterId ?? null,
+  }, signal).catch(() => { throw createError("Backtest history list is unavailable", 503); });
+  if (rows === null) throw createError("Backtest history was not found", 404);
+  return rows;
 }
 
 async function listLegacyHistory(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {

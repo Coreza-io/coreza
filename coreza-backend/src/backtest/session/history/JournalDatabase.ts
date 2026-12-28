@@ -69,7 +69,7 @@ type JournalFunction =
   | "clear_backtest_journal" | "confirm_backtest_journal_cleanup"
   | "open_direct_backtest_archive_v2" | "claim_backtest_history_pack" | "publish_backtest_history_pack"
   | "expire_backtest_history_archives" | "recover_abandoned_direct_history" | "page_backtest_history_packs" | "locate_backtest_history_pack"
-  | "list_backtest_journal_history" | "locate_backtest_journal_event" | "backtest_journal_is_readable";
+  | "list_backtest_archive_parent_v2" | "list_backtest_journal_history" | "locate_backtest_journal_event" | "backtest_journal_is_readable";
 
 type SourceSchema = Database["public"];
 type WorkflowRun = SourceSchema["Tables"]["workflow_runs"]["Row"];

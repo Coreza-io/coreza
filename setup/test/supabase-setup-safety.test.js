@@ -110,7 +110,7 @@ test("an interrupted bootstrap with a confirmed remote ledger does not push agai
   setup.projectRoot = scratch;
   setup.config.projectId = project;
   setup.installation = { state: { phase: "migration-intent", lineage: "fresh-bootstrap", manifest } };
-  const confirmed = { public_objects: 1, history_present: true, versions: manifest.versions, missing: [], archive_missing: [], protected_history_missing: [] };
+  const confirmed = { public_objects: 1, history_present: true, versions: manifest.versions, missing: [], archive_missing: [], archive_retirement_present: true, protected_history_missing: [] };
   setup.verifySupabaseConnection = async () => project;
   setup.inspectDatabase = async () => confirmed;
   setup.retainSupabaseCredentials = () => {};

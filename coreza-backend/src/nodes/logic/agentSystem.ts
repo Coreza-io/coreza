@@ -480,7 +480,7 @@ export class AgentSystem {
       };
       const { data, error } = await supabase
         .from("workflow_runs")
-        .select("*")
+        .select("id,workflow_id,initiated_by,execution_id,workflow_version_id,scope_snapshot,status,started_at,completed_at,result,error_message")
         .eq("id", params.runId)
         .eq("initiated_by", context.userId)
         .is("scope_snapshot->>backtestParentRunId", null)

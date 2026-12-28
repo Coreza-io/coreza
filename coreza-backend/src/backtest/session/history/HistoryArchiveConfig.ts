@@ -40,13 +40,12 @@ export function resolveHistoryAdmission(platform: NodeJS.Platform, env: NodeJS.P
       "Set BACKTEST_HISTORY_WINDOWS_JOURNAL=experimental to opt into Windows journal capture, or turn detailed history off.");
   }
   const spool = resolveHistorySpool(platform, env);
-  const quota = byteLimit(env, "BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES");
   const configuredRetention = env.BACKTEST_HISTORY_RETENTION_DAYS;
   const retentionDays = configuredRetention ? Number(configuredRetention) : null;
   if (retentionDays !== null && (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650)) {
     throw invalid("Set BACKTEST_HISTORY_RETENTION_DAYS to a whole number from 1 to 3650.");
   }
-  return { spool, quota, admissionBytes: Math.min(quota, spool.maxRunBytes), retentionDays };
+  return { spool, retentionDays };
 }
 
 export type HistoryAdmission = ReturnType<typeof resolveHistoryAdmission>;

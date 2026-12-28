@@ -8,7 +8,7 @@ const os = require("os");
 const { brokerOrigin, startLocalBroker, connectSupabase, createOAuthAuth, validateBundle, assertGrant } = require("./supabase-oauth");
 const { readProvisioning, provisionSupabase, waitUntilReady } = require("./supabase-provisioning");
 const { createRuntimeVerifier } = require("./supabase-runtime-validation");
-const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion } = require("./bootstrap-manifest");
+const { bootstrapManifest, versions: bootstrapVersions, protectedHistoryVersion, retirementVersion, queuedLiveGraphVersion, backtestHistoryRetirementVersion } = require("./bootstrap-manifest");
 const { question, closeQuestions, environmentWithoutSupabaseSetupSecrets } = require("./setup-secrets");
 const { createSupabaseManagement, isPersonalAccessToken, projectRef } = require("./supabase-management");
 const { acquireSetupLock, readSetupState, writeSetupState, contractDigest, runtimeBinding, validateRuntimeEnvs, validateStartup, requiresArchiveContract, readFrontendOverrides } = require("./setup-state");
@@ -1013,7 +1013,11 @@ VITE_INACTIVITY_TIMEOUT=600000
     if (state.missing.length) {
       throw new Error(`Database schema is not current: ${state.missing.join(", ")}. Follow docs/SETUP.md for an existing-project upgrade. Migration history was not repaired or rewritten.`);
     }
-    if (requiresArchiveContract && state.archive_missing.length) {
+    const archiveRetired = state.versions?.includes(backtestHistoryRetirementVersion);
+    if (Boolean(archiveRetired) !== state.archive_retirement_present) {
+      throw new Error("Backtest history retirement does not match the migration ledger.");
+    }
+    if (requiresArchiveContract && !archiveRetired && state.archive_missing.length) {
       throw new Error(`Database history archive contract is missing: ${state.archive_missing.join(", ")}. See docs/SETUP.md for the explicit archive upgrade.`);
     }
     if (state.protected_history_missing.length && (requiresProtectedHistory || publish)) {
@@ -1185,6 +1189,16 @@ VITE_INACTIVITY_TIMEOUT=600000
         this.verifyDatabaseContract(current, current.versions.includes(bootstrapVersions[1]), undefined, false);
         const management = createSupabaseManagement(this.oauth ?? this.config.supabaseAccessToken, { signal: this.ui?.signal });
         const hasActivationPins = current.versions.includes(queuedLiveGraphVersion);
+        const retiringArchive = missing.includes(backtestHistoryRetirementVersion);
+        const legacyArchiveInstalled = current.versions.includes(bootstrapVersions[1]);
+        if (retiringArchive) {
+          const label = "Confirm all Coreza writers are stopped, local and remote V1 history is drained, and backups are ready for backtest history retirement.";
+          const approved = process.env.COREZA_SETUP_APPROVE_BACKTEST_RETIREMENT === linkedRef ||
+            (this.ui ? await this.ui.ask(label, { kind: "confirm" }) === true :
+              process.stdin.isTTY && process.stdout.isTTY && /^y(es)?$/i.test((await question(`${label} [y/N] `)).trim()));
+          if (!approved) throw new Error("Backtest history retirement requires confirmed maintenance and drain. See docs/SETUP.md.");
+          if (legacyArchiveInstalled) await management.verifyBacktestHistoryDrain(linkedRef);
+        }
         await management.verifyMigrationUpgradeIdle(linkedRef, hasActivationPins);
 
         const files = manifest.files.filter(([name]) => missing.includes(name.split("_", 1)[0]));
@@ -1198,6 +1212,7 @@ VITE_INACTIVITY_TIMEOUT=600000
           throw new Error("The migration ledger changed during setup. Rerun setup to recalculate pending migrations.");
         }
         await management.verifyMigrationUpgradeIdle(linkedRef, hasActivationPins);
+        if (retiringArchive && legacyArchiveInstalled) await management.verifyBacktestHistoryDrain(linkedRef);
         await this.runOrThrow("Apply pending Coreza migrations", "push", [...push, "--yes"],
           "Could not apply the upgrade. Review which migrations applied before retrying setup.", stageUpgrade);
         current = await this.inspectDatabase();

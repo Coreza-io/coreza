@@ -342,18 +342,6 @@ export type Database = {
         }
         Relationships: []
       }
-      direct_backtest_leases: {
-        Row: { run_id: string; owner_token: string; expires_at: string }
-        Insert: { run_id: string; owner_token: string; expires_at: string }
-        Update: { run_id?: string; owner_token?: string; expires_at?: string }
-        Relationships: [{
-          foreignKeyName: "direct_backtest_leases_run_id_fkey"
-          columns: ["run_id"]
-          isOneToOne: true
-          referencedRelation: "workflow_runs"
-          referencedColumns: ["id"]
-        }]
-      }
       workflow_runs: {
         Row: {
           workflow_version_id: string | null

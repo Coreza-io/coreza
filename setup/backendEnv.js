@@ -7,6 +7,7 @@ const backendRoot = path.resolve(__dirname, "../coreza-backend");
 const backendRequire = createRequire(path.join(backendRoot, "package.json"));
 const { parse } = backendRequire("dotenv");
 const retiredHistoryKeys = [
+  "BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES",
   "BACKTEST_HISTORY_SINK", "BACKTEST_HISTORY_UNSUPPORTED_FALLBACK",
   "BACKTEST_HISTORY_BATCH_PROFILE", "BACKTEST_HISTORY_ADMISSION",
 ];
@@ -19,7 +20,6 @@ const historyKeys = [
   "BACKTEST_HISTORY_MAX_SPOOL_BYTES",
   "BACKTEST_HISTORY_MAX_RUN_BYTES",
   "BACKTEST_HISTORY_MIN_FREE_BYTES",
-  "BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES",
   "BACKTEST_HISTORY_ARCHIVE_CLEANUP",
   "BACKTEST_HISTORY_RETENTION_DAYS",
   "BACKTEST_BENCHMARK_DATASET_DIGEST",

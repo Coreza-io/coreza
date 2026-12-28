@@ -433,7 +433,8 @@ export function useExecutionHistory(
           }
           next = (await response.json()).event;
         } else {
-          let query = supabase.from("workflow_runs").select("*")
+          let query = supabase.from("workflow_runs")
+            .select("id,workflow_id,initiated_by,status,started_at,completed_at,error_message,result,execution_id,schedule_key,nodes,edges,node_clusters,workflow_version_id,source_workflow_revision,scope_kind,scope_cluster_id,scope_snapshot,idempotency_key,request_fingerprint,cancel_requested_at,cancel_acknowledged_at,node_count,edge_count,variable_revision,protected_live_publication")
             .eq("workflow_id", scope.workflowId!).eq("id", runId);
           if (scope.runKind === "backtest" && scope.scopeId) query = query.or(
             `id.eq.${scope.scopeId},${BAR_PARENT}.eq.${scope.scopeId}`,

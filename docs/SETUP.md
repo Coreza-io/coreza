@@ -363,12 +363,28 @@ under the cutover plan. During the drain, set `BACKTEST_HISTORY_ARCHIVE_CLEANUP=
 on deployments recovering legacy direct archives without a local journal. Compose
 uses this setting from the root `.env`.
 
-The V2 parent reader migration is additive. It leaves V1 history, archive
-accounting and direct execution leases available during the drain. For a future
-retirement, use the [read-only database inventory](sql/backtest-history-retirement-preflight.sql)
-on the selected pre-retirement project. Compare the migration ledger, verify all
-local spools and remote objects, and resolve undrained V1 data before cutover.
-Existing V2 quota balances and terminal lease rows can be populated.
+The V2 parent reader migration is additive. Use the preceding release to
+drain V1 history. Then use the [read-only database inventory](sql/backtest-history-retirement-preflight.sql)
+against the intended project and match its results to each local spool and the
+private Storage bucket. Resolve any V1 data before the cutover. V2 quota
+balances and terminal lease rows can be populated.
+
+Migration `20261228090000_retire_backtest_history_v1.sql` removes the V1 event
+index and remote backtest quota accounting, and transfers direct execution
+leases to their existing parent runs. It preserves V2 packs, local capacity
+limits, retention, and cleanup. Published live history has a separate catalog.
+
+For upgrades, stop all Coreza writers and archive workers, verify the drain and
+lease inventory, and take a coordinated database, Storage, and spool backup.
+Approve retirement in interactive setup. For noninteractive setup, set
+`COREZA_SETUP_APPROVE_BACKTEST_RETIREMENT` to the verified project reference
+after completing those checks. The migration repeats database checks while
+holding locks. Install the matching application release before starting workers.
+
+If the migration fails before commit, keep the previous release and resolve the
+reported condition. If it commits, keep writers stopped during forward repair.
+App-only rollback cannot restore the retired RPCs or lease tokens. Use a tested
+coherent backup for rollback. Keep lease tokens in access-controlled backups.
 
 ## Fresh Supabase project
 
@@ -395,8 +411,9 @@ For an empty project, setup records its migration intent and stages
 `20261217080300_full_workflow_graph_references.sql`,
 `20261217080400_stream_history_lifecycle.sql`,
 `20261222090000_live_history_packs.sql`,
-`20261223090000_live_journal_storage.sql`, and
-`20261227090000_backtest_archive_parent_v2.sql` in that order in a temporary workspace.
+`20261223090000_live_journal_storage.sql`,
+`20261227090000_backtest_archive_parent_v2.sql`, and
+`20261228090000_retire_backtest_history_v1.sql` in that order in a temporary workspace.
 It rechecks that the project is empty immediately before pushing, then verifies
 the migration ledger and the base, archive, protected history, retirement, and
 workflow graph contracts.
@@ -642,4 +659,4 @@ Each launch batch has one-shot, expiring requests. Inside VS Code setup first wa
 
 Use node setup/setup.js --start-services for an already verified installation; --wizard --no-start skips service launch. Ordinary terminal setup prepares Redis without opening application terminals. Windows setup.exe --setup-only skips Redis startup too. The standalone start-only launcher uses the same Redis preflight. On verified startup, the wizard closes its local server and attempts to close its tab; browser policy may leave it open. The original PowerShell/IDE terminal is not killed. Revoke named setup PATs using the terminal message or Supabase access tokens dashboard.
 
-Fresh wizard installs use the recommended history quota and retention defaults without asking for confirmation on supported Linux and Windows systems (Windows remains experimental and still requires preflight). Set `COREZA_SETUP_HISTORY=off` before setup to disable history provisioning. Existing bindings, explicit history settings, unsupported-platform behaviour and adoption confirmation remain unchanged. The defaults are disk/archive limits, not RAM allocations.
+Fresh wizard installs use the recommended local history capacity and retention defaults without asking for confirmation on supported Linux and Windows systems (Windows remains experimental and still requires preflight). Set `COREZA_SETUP_HISTORY=off` before setup to disable history provisioning. Existing bindings, explicit history settings, unsupported-platform behaviour and adoption confirmation remain unchanged. These defaults govern local disk capacity and archive retention.

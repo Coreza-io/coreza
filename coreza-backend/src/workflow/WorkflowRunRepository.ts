@@ -22,7 +22,8 @@ import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnersh
 import { z } from "zod";
 import type { Database } from "../types/supabase";
 
-type WorkflowRunRow = Database["public"]["Tables"]["workflow_runs"]["Row"];
+type WorkflowRunRow = Omit<Database["public"]["Tables"]["workflow_runs"]["Row"], "lease_owner_hash" | "lease_expires_at">;
+const RUN_HISTORY_COLUMNS = "id,workflow_id,initiated_by,status,started_at,completed_at,error_message,result,execution_id,schedule_key,nodes,edges,node_clusters,workflow_version_id,source_workflow_revision,scope_kind,scope_cluster_id,scope_snapshot,idempotency_key,request_fingerprint,cancel_requested_at,cancel_acknowledged_at,node_count,edge_count,variable_revision,protected_live_publication";
 export type IdempotentRun = Pick<WorkflowRunRow, "id" | "status" | "request_fingerprint" |
   "workflow_version_id" | "source_workflow_revision" | "scope_kind" | "execution_id">;
 
@@ -293,7 +294,7 @@ export class WorkflowRunRepository {
     }
     // Preserve the existing export's exclusions and hydrate any older pack markers.
     // Keep the page small since legacy result rows can be large.
-    let query = supabase.from("workflow_runs").select("*").eq("workflow_id", workflow)
+    let query = supabase.from("workflow_runs").select(RUN_HISTORY_COLUMNS).eq("workflow_id", workflow)
       .is(BACKTEST_PARENT, null).lte("started_at", state.asOf);
     if (state.from) query = query.gte("started_at", state.from);
     if (state.to) query = query.lt("started_at", state.to);
@@ -316,7 +317,7 @@ export class WorkflowRunRepository {
   async listByWorkflow(workflowId: string) {
     const { data, error } = await supabase
       .from("workflow_runs")
-      .select("*")
+      .select(RUN_HISTORY_COLUMNS)
       .eq("workflow_id", workflowId)
       .is("scope_snapshot->>backtestParentRunId", null)
       .order("started_at", { ascending: false });

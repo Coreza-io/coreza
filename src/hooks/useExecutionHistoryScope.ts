@@ -16,7 +16,7 @@ export interface ExecutionHistoryScope {
     state: "claimed" | "open" | "closing" | "settled"; pending: number | null; oldestMs: number | null;
   };
   journal?: {
-    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "quota_blocked" | "missing" | "clearing" | "cleared" | "expired";
+    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "missing" | "clearing" | "cleared" | "expired";
     captureState: "capturing" | "complete" | "incomplete" | "failed";
     archivedEvents: number;
     expectedEvents: number | null;

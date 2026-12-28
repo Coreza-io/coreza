@@ -68,20 +68,10 @@ export interface Database {
           updated_at?: string;
         };
       };
-      direct_backtest_leases: {
-        Row: { run_id: string; owner_token: string; expires_at: string }
-        Insert: { run_id: string; owner_token: string; expires_at: string }
-        Update: { run_id?: string; owner_token?: string; expires_at?: string }
-        Relationships: [{
-          foreignKeyName: "direct_backtest_leases_run_id_fkey"
-          columns: ["run_id"]
-          isOneToOne: true
-          referencedRelation: "workflow_runs"
-          referencedColumns: ["id"]
-        }]
-      }
       workflow_runs: {
         Row: {
+          lease_owner_hash: string | null;
+          lease_expires_at: string | null;
           protected_live_publication: { version: string; eventId: string; entryId: string; sourceDigest: string; digest: string } | null;
           variable_revision: string | null;
           workflow_version_id: string | null;

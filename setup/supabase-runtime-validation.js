@@ -1,8 +1,9 @@
 const { setTimeout: delay } = require("node:timers/promises");
 const { projectRef } = require("./supabase-management");
-const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion } = require("./bootstrap-manifest");
+const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion } = require("./bootstrap-manifest");
 
 const HISTORY_READINESS = [
+  [backtestHistoryRetirementVersion, "backtest_history_retirement_ready", "Backtest history retirement"],
   [retirementVersion, "protected_live_retirement_ready", "Protected live retirement"],
   [liveGraphVersion, "live_graph_references_ready", "Live graph references"],
   [queuedLiveGraphVersion, "queued_live_graph_references_ready", "Queued live graph references"],

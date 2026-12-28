@@ -11,17 +11,10 @@ export const MAX_PACK_BYTES = 16 * 1024 * 1024;
 function objectPath(key: string): string {
   const parts = key.split("/");
   if (parts.length !== 4 || !parts.slice(0, 3).every(journalUuid)
-    || !/\.(ndjson|pack)$/.test(parts[3]) || !journalUuid(parts[3].split(".")[0]) || parts[3].split(".").length !== 2) {
+    || !/\.pack$/.test(parts[3]) || !journalUuid(parts[3].split(".")[0]) || parts[3].split(".").length !== 2) {
     throw new Error("Invalid backtest archive object key");
   }
   return parts.join("/");
-}
-
-export async function downloadArchiveObject(key: string, bytes: number, hash: string, signal?: AbortSignal): Promise<Buffer> {
-  if (!Number.isInteger(bytes) || bytes < 1 || bytes > MAX_ARCHIVE_BYTES) throw new Error("Invalid archive object size");
-  const payload = Buffer.allocUnsafe(bytes);
-  await readVerifiedObject(`${BUCKET}/${objectPath(key)}`, bytes, hash, signal, payload);
-  return payload;
 }
 
 export async function downloadArchiveRange(

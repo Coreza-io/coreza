@@ -164,7 +164,6 @@ export function ExecutionHistoryPanel({
     incomplete: "History is incomplete",
     failed: "History capture failed",
     retrying: "History upload will retry",
-    quota_blocked: "History upload is waiting for archive quota",
     missing: "Local history is unavailable",
     clearing: "Clearing history",
     cleared: "History cleared",
@@ -296,9 +295,9 @@ export function ExecutionHistoryPanel({
               </p>
             )}
             {journal && (
-              <p className={cn("mt-1 text-xs", ["incomplete", "failed", "retrying", "quota_blocked", "missing"].includes(journal.state) || journal.captureState === "incomplete" ? "text-destructive" : "text-muted-foreground")} role="status">
+              <p className={cn("mt-1 text-xs", ["incomplete", "failed", "retrying", "missing"].includes(journal.state) || journal.captureState === "incomplete" ? "text-destructive" : "text-muted-foreground")} role="status">
                 {journalLabel}
-                {["uploading", "retrying", "quota_blocked"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
+                {["uploading", "retrying"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
                 {journal.expectedEvents !== null && ` · ${journal.archivedEvents.toLocaleString()} of ${journal.expectedEvents.toLocaleString()} events${journal.readSource === "local" ? " archived remotely" : ""}`}
               </p>
             )}

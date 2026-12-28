@@ -23,8 +23,11 @@ BEGIN
     VALUES (rid,wid,uid,gen_random_uuid(),gen_random_uuid(),2);
 
   parent := public.list_backtest_archive_parent_v2(rid,wid,uid,'all');
-  ASSERT parent IS NOT NULL AND parent = public.list_backtest_journal_history(
-    rid,wid,uid,'all',false,NULL,NULL,NULL,NULL,NULL,false,NULL,NULL), 'parent projection parity';
+  ASSERT parent = jsonb_build_array(jsonb_build_object(
+    'id',rid,'workflow_id',wid,'initiated_by',uid,'status','success','execution_id',NULL,
+    'started_at',started,'completed_at',started,'error_message',NULL,'node_count',NULL,'edge_count',NULL,
+    'parent_run_id',NULL,'bar_symbol',NULL,'bar_time',NULL,'bar_index',NULL,
+    'execution_mode','backtest','bar_history',true)), 'parent projection';
   ASSERT jsonb_array_length(parent) = 1 AND NOT (parent->0 ? 'result'), 'summary only';
   ASSERT public.list_backtest_archive_parent_v2(rid,wid,gen_random_uuid()) IS NULL, 'owner scope';
   ASSERT public.list_backtest_archive_parent_v2(rid,gen_random_uuid(),uid) IS NULL, 'workflow scope';
@@ -37,9 +40,9 @@ BEGIN
   ASSERT public.list_backtest_archive_parent_v2(rid,wid,uid,NULL,false,NULL,NULL,
     started,'ffffffff-ffff-ffff-ffff-ffffffffffff') = parent, 'descending tie';
 
-  UPDATE public.backtest_history_archives SET format_version=1 WHERE run_id=rid;
+  UPDATE public.backtest_history_archives SET format_version=1,discarded_at=now(),local_removed=true WHERE run_id=rid;
   ASSERT public.list_backtest_archive_parent_v2(rid,wid,uid) IS NULL, 'V1 excluded';
-  UPDATE public.backtest_history_archives SET format_version=2, expires_at=now() WHERE run_id=rid;
+  UPDATE public.backtest_history_archives SET format_version=2,discarded_at=NULL,expires_at=now() WHERE run_id=rid;
   ASSERT public.list_backtest_archive_parent_v2(rid,wid,uid) = '[]'::jsonb, 'expired parent hidden';
   UPDATE public.backtest_history_archives SET expires_at=NULL, discarded_at=now() WHERE run_id=rid;
   ASSERT public.list_backtest_archive_parent_v2(rid,wid,uid) = '[]'::jsonb, 'discarded parent hidden';

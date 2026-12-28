@@ -22,8 +22,6 @@ export async function initializeLiveArchive() {
   return ready;
 }
 
-export function archiveReady() { return ready; }
-export function recordLiveAdmission() { stats.admitted++; }
 export function recordLiveCleanup(packed: boolean) {
   if (packed) stats.verified++;
   else stats.inlineOversize++;
@@ -32,7 +30,7 @@ export function recordLiveCleanup(packed: boolean) {
 export function liveArchiveStatus() {
   const shadow = liveHistoryShadowStatus();
   return ready ? {
-    mode: "compressed", target: "postgres", eligibleActivations: shadow.eligibleActivations,
+    mode: "legacy_drain", target: "postgres", eligibleActivations: shadow.eligibleActivations,
     excludedByReason: shadow.excludedByReason, ...stats,
   } : { ...shadow, archiveReady: false };
 }

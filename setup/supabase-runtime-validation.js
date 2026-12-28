@@ -1,6 +1,6 @@
 const { setTimeout: delay } = require("node:timers/promises");
 const { projectRef } = require("./supabase-management");
-const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion, sharedHistorySegmentsVersion } = require("./bootstrap-manifest");
+const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion, sharedHistorySegmentsVersion, ordinaryLiveJournalVersion } = require("./bootstrap-manifest");
 
 const HISTORY_READINESS = [
   [backtestHistoryRetirementVersion, "backtest_history_retirement_ready", "Backtest history retirement"],
@@ -81,7 +81,7 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
     async verifyContractAccess(versions = []) {
       await request("/rest/v1/users?select=id&limit=0", "Backend read-only Data API check", backend, "HEAD");
       for (const [version, rpc, label] of HISTORY_READINESS) {
-        if (!versions.includes(version)) continue;
+        if (!versions.includes(version) || (version === livePacksVersion && versions.includes(ordinaryLiveJournalVersion))) continue;
         // These stable RPCs are granted to service_role. PostgREST may still
         // be reloading its schema cache immediately after the migrations.
         const response = await request(`/rest/v1/rpc/${rpc}`, `${label} verification`, backend, "GET", 200, true);

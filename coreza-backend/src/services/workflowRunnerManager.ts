@@ -377,6 +377,7 @@ export class WorkflowRunnerManager {
       executionId,
       reference,
       reporting,
+      reporting ? await LiveStrategiesRepository.ordinaryJournalGeneration(userId, workflowId, executionId) : undefined,
     );
     this.runners.set(workflowId, runner);
     try { await runner.initialize(); }

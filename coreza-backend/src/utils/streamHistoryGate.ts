@@ -3,7 +3,7 @@ import { createError } from "../middleware/errorHandler";
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
-type Action = "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
+type Action = "journalAdmit" | "journalRecord" | "journalAck" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
 
 export async function streamHistoryGate(
   userId: string,
@@ -12,6 +12,7 @@ export async function streamHistoryGate(
   action: Action,
   token = "",
   graph = "",
+  receipt = "",
 ): Promise<string> {
   const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
   // The runner's phase probe needs only the same atomic server and phase checks.
@@ -36,6 +37,28 @@ export async function streamHistoryGate(
     if redis.call('HGET', key, 'server') ~= server then return false end
     local phase = redis.call('HGET', key, 'phase')
     if action ~= 'unlock' and (graph == '' or redis.call('HGET', key, 'graph') ~= graph) then return false end
+    -- One sequential journal delivery owns the gate until its ACK is durable.
+    if action == 'journalAdmit' then
+      if phase ~= 'open' or token == '' or redis.call('HGET', key, 'pending') ~= '0'
+        or redis.call('HLEN', key) ~= 5 then return false end
+      redis.call('HSET', key, 'pending', '1', 'journalReservation', token)
+      return phase
+    end
+    if action == 'journalRecord' or action == 'journalAck' then
+      if (phase ~= 'open' and phase ~= 'closed') or ARGV[5] == ''
+        or redis.call('HGET', key, 'pending') ~= '1'
+        or redis.call('HGET', key, 'journalReservation') ~= token then return false end
+      local saved = redis.call('HGET', key, 'journalReceipt')
+      if action == 'journalRecord' then
+        if saved and saved ~= ARGV[5] then return false end
+        redis.call('HSET', key, 'journalReceipt', ARGV[5])
+      else
+        if saved ~= ARGV[5] then return false end
+        redis.call('HDEL', key, 'journalReservation', 'journalReceipt')
+        redis.call('HSET', key, 'pending', '0')
+      end
+      return phase
+    end
     -- Only the preparer may cross the boundary where a group or producer can exist.
     if action == 'reserve' or action == 'register' then
       if phase ~= 'prepared' or token == '' or redis.call('HGET', key, 'startupOwner') ~= token
@@ -80,7 +103,7 @@ export async function streamHistoryGate(
       return phase
     end
     return false
-  `, 1, gate, action, token, graph, verifyOnly ? "verify" : "");
+  `, 1, gate, action, token, graph, verifyOnly ? "verify" : "", receipt);
   const result = await evaluate(action === "verifyStop").catch(error => {
     // The reply can be lost after acquiring stop ownership. Never adopt a different owner's cutoff.
     if (action === "close" || action === "abort" || action === "drained") return evaluate(true);

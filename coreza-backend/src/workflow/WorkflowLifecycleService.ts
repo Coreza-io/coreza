@@ -7,6 +7,7 @@ import { randomUUID } from "crypto";
 import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
+import { ordinaryJournalEnabled, ordinaryLiveJournal } from "../live/history/LiveJournal";
 import runSync from "../workers/RunSyncService";
 import { removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
 import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
@@ -97,7 +98,9 @@ export class WorkflowLifecycleService {
       claimedId = (reporting ? input.executionId : undefined) ?? randomUUID();
       // Keep claim failures outside cleanup: a competing request owns resources.
       if (queuedLive) await LiveStrategiesRepository.claimQueued(input.userId, workflow.id, claimedId, workflow.revision, reporting);
-      else await LiveStrategiesRepository.claimStreaming(input.userId, workflow.id, claimedId, workflow.revision, reporting);
+      else if (reporting && ordinaryJournalEnabled()) {
+        await ordinaryLiveJournal().claimOrdinary(input.userId, workflow.id, claimedId, workflow.revision);
+      } else await LiveStrategiesRepository.claimStreaming(input.userId, workflow.id, claimedId, workflow.revision, reporting);
     } else if (!input.isActive && reporting && workflow.active_execution_id &&
       await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
       // An interrupted startup rollback can already own a closed cutoff. Let
@@ -157,6 +160,8 @@ export class WorkflowLifecycleService {
         await streamHistoryGate(input.userId, workflow.id, claimedId, "abort", token, streamGraph);
         try {
           await this.streaming.stopStreamingHistorySource(input.userId, workflow.id, claimedId, token, streamGraph);
+          const journal = await LiveStrategiesRepository.ordinaryJournalGeneration(input.userId, workflow.id, claimedId);
+          if (journal) await ordinaryLiveJournal().finishOrdinary(input.userId, workflow.id, claimedId, journal);
           if (reporting) await LiveStrategiesRepository.setStatus(claimedId, input.userId, workflow.id, "failed", String(error));
           await streamHistoryGate(input.userId, workflow.id, claimedId, "drained", token, streamGraph);
           await LiveStrategiesRepository.finishStreamingStop(input.userId, workflow.id, claimedId, streamGraph);
@@ -420,6 +425,8 @@ export class WorkflowLifecycleService {
       try {
         // Older cutoffs could drain with unread input. Recheck before releasing a retained pin.
         await this.streaming.stopStreamingHistorySource(userId, workflow.id, activationId, token, streamGraph);
+        const journal = await LiveStrategiesRepository.ordinaryJournalGeneration(userId, workflow.id, activationId);
+        if (journal) await ordinaryLiveJournal().finishOrdinary(userId, workflow.id, activationId, journal);
         if (initialPhase !== "drained") {
           await runSync.syncPendingRuns(Date.now() + 2_000);
           await streamHistoryGate(userId, workflow.id, activationId, "drained", token, streamGraph);

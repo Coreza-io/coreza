@@ -537,6 +537,9 @@ if op == 'admit' then
      nextState.owner.id ~= expectedOwner or nextState.owner.fence ~= nextState.revision or
      next.fence ~= nextState.owner.fence or nextState.checkpoint ~= state.checkpoint then return 'conflict' end
 elseif op == 'commit' or op == 'commitClosed' or op == 'reaffirmClosed' then
+  if not current or not next or not same(current.journalReservation, next.journalReservation) or
+      (current.journalReservation and not next.journalReceipt) or
+      (current.journalReceipt and not same(current.journalReceipt, next.journalReceipt)) then return 'conflict' end
   if not owner or not firstMatches or #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or
      disposed ~= disposedCount or state.block ~= cjson.null or not current or current.status ~= 'executing' or
      current.entry ~= entry or current.owner ~= owner.id or current.fence ~= owner.fence then return 'conflict' end
@@ -581,6 +584,8 @@ elseif op == 'confirmOrphanOutcome' then
     not firstMatches or #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or
     disposed ~= disposedCount or disposed ~= #prefix + #records or ARGV[16] ~= prior[7] then return 'conflict' end
 elseif op == 'reaffirm' or op == 'ack' or op == 'block' then
+  if not current or not next or not same(current.journalReservation, next.journalReservation) or
+      not same(current.journalReceipt, next.journalReceipt) then return 'conflict' end
   if not current or current.entry ~= entry or current.ack ~= cjson.null or state.block ~= cjson.null or not firstMatches then return 'conflict' end
   if op == 'reaffirm' or op == 'ack' then
     if disposed ~= disposedCount or #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or
@@ -1415,7 +1420,10 @@ if op == 'closeNoEffect' or op == 'closePreparedAbort' then
         not digest(evidence.financialRootDigest) or
         evidence.fingerprint ~= retained.intent.fingerprint then return 'conflict' end
   elseif evidence.preparedAbort ~= nil or evidence.reason == 'prepared_aborted' then return 'conflict' end
+  if not same(current.journalReservation, closed.journalReservation) or
+      (current.journalReservation and not closed.journalReceipt) then return 'conflict' end
   closed.completion = cjson.null
+  closed.journalReceipt = current.journalReceipt
   if not same(state, closedState) or not same(wire, closedWire) then return 'conflict' end
   local final = clock()
   if final < now or final - sample > ${OWNERSHIP_SAMPLE_MS} or final >= cutoff or

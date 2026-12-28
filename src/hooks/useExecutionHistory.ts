@@ -81,6 +81,7 @@ export interface ExecutionResultPayload {
 
 export interface ExecutionRun {
   archive_sequence?: number;
+  live_cursor?: string;
   elapsed_ms?: number | null;
   id: string;
   workflow_id: string;
@@ -241,7 +242,7 @@ const toSummary = (run: ExecutionSummary): ExecutionSummary => ({
   completed_at: run.completed_at, error_message: run.error_message, initiated_by: run.initiated_by,
   node_count: run.node_count, edge_count: run.edge_count,
   parent_run_id: run.parent_run_id, bar_symbol: run.bar_symbol, bar_time: run.bar_time, bar_index: run.bar_index,
-  execution_mode: run.execution_mode, bar_history: run.bar_history, archive_sequence: run.archive_sequence,
+  execution_mode: run.execution_mode, bar_history: run.bar_history, archive_sequence: run.archive_sequence, live_cursor: run.live_cursor,
   elapsed_ms: run.elapsed_ms,
 });
 
@@ -291,9 +292,10 @@ export function useExecutionHistory(
   const scopeGraph = runScope?.graph;
   const versionId = runScope?.versionId;
   const graphAvailable = Boolean(scopeGraph);
-  const journalMode = runKind === "backtest" && Boolean(runScope?.journal);
+  const live = runKind === "live" ? runScope?.liveJournal : undefined;
+  const journalMode = Boolean(live || (runKind === "backtest" && runScope?.journal));
   const journalPath = journalMode && workflowId && scopeId
-    ? `/workflows/${encodeURIComponent(workflowId)}/backtest-history/${encodeURIComponent(scopeId)}`
+    ? `/workflows/${encodeURIComponent(workflowId)}/${live ? "live" : "backtest"}-history/${encodeURIComponent(scopeId)}`
     : null;
   const historyCleared = Boolean(runScope?.historyCleared);
   const canRead = enabled && !runScope?.historyCleared && (!runKind || Boolean(scopeId));
@@ -304,7 +306,9 @@ export function useExecutionHistory(
   const [hasMore, setHasMore] = useState(false);
   const [continuingSearch, setContinuingSearch] = useState(false);
   const journalSearch = useRef<JournalSearch>();
+  const browsingLiveSnapshot = useRef(false);
   const archiveSnapshot = useRef<string>();
+  const liveDetailSnapshot = useRef<string>();
   const journalPageSource = useRef<"local" | "remote">();
   const hasMoreRef = useRef(hasMore);
   hasMoreRef.current = hasMore;
@@ -316,10 +320,10 @@ export function useExecutionHistory(
   const ascending = filters.sort === "oldest";
   const dateFrom = filters.dateFrom?.getTime();
   const dateTo = filters.dateTo?.getTime();
-  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, graphAvailable, journalMode, historyCleared]);
+  const dataScope = useMemo(() => ({}), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, runKind, scopeId, versionId, graphAvailable, journalMode, live?.generation, live?.epoch, historyCleared]);
   const previousDataScope = useRef<object | null>(null);
   const previousAscending = useRef(ascending);
-  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, graphAvailable, historyCleared }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, graphAvailable, historyCleared]);
+  const scope = useMemo(() => ({ owner: user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, enabled: canRead, runKind, scopeId, versionId, graphAvailable, historyCleared, dataScope }), [user?.id, workflowId, status, dateFrom, dateTo, barSymbol, barFrom, barTo, hideWarmupBars, ascending, canRead, runKind, scopeId, versionId, graphAvailable, historyCleared, dataScope]);
   const currentScope = useRef<typeof scope | null>(scope);
   currentScope.current = scope;
   const selectedArchiveSequence = useRef<number>();
@@ -344,7 +348,7 @@ export function useExecutionHistory(
 
   const fetchJournalPage = useCallback(async (
     after?: ExecutionSummary, pending?: JournalSearch, snapshot?: string,
-  ): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean; snapshot?: string; next?: JournalSearch; readSource?: "local" | "remote"; restart?: boolean }> => {
+  ): Promise<{ rows: ExecutionSummary[]; unavailable?: boolean; snapshot?: string; detailSnapshot?: string; next?: JournalSearch; readSource?: "local" | "remote"; restart?: boolean }> => {
     if (!journalPath) return { rows: [] };
     const query = new URLSearchParams();
     if (status && status !== "all") query.set("status", status);
@@ -359,6 +363,7 @@ export function useExecutionHistory(
     if (after && afterTime) {
       query.set("afterTime", afterTime);
       query.set("afterId", after.id);
+      if (after.live_cursor) query.set("afterToken", after.live_cursor);
     }
     if (pending) query.set("continuation", pending.token);
     if (snapshot) query.set("snapshot", snapshot);
@@ -368,13 +373,15 @@ export function useExecutionHistory(
       const response = await apiClient.request(`${journalPath}?${query}`, {
         token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
       });
-      if (response.status === 404) return { rows: [], unavailable: true };
+      if (response.status === 404 || (runKind === "live" && [401, 403].includes(response.status))) {
+        return { rows: [], unavailable: true };
+      }
       const body = await response.json();
       if (body.unavailable) return { rows: [], unavailable: true };
       if (response.status === 409 && body.code === "HISTORY_SNAPSHOT_RESTART") return { rows: [], restart: true };
-      if (!response.ok) throw new Error(body.message || "Failed to load archived backtest history");
+      if (!response.ok) throw new Error(body.message || "Failed to load archived history");
       const rows = mergeSummaries(pending?.rows ?? [], body.rows, compare).slice(0, PAGE_SIZE);
-      const page = { rows, snapshot: body.snapshot as string | undefined,
+      const page = { rows, snapshot: body.snapshot as string | undefined, detailSnapshot: body.detailSnapshot as string | undefined,
         readSource: body.readSource as "local" | "remote" | undefined };
       if (!body.more) return page;
       const boundary = rows[PAGE_SIZE - 1]?.[timeColumn];
@@ -388,7 +395,7 @@ export function useExecutionHistory(
     } finally {
       journalPageRequests.current.delete(controller);
     }
-  }, [journalPath, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token, compare]);
+  }, [journalPath, runKind, status, ascending, normalizedFilters, barSymbol, barFrom, barTo, hideWarmupBars, timeColumn, session?.access_token, compare]);
 
   const updateJournalSearch = useCallback((next?: JournalSearch) => {
     journalSearch.current = next;
@@ -410,23 +417,24 @@ export function useExecutionHistory(
           const controller = new AbortController();
           journalDetailRequest.current = controller;
           const sequence = selectedArchiveSequence.current;
-          const locator = sequence === undefined ? "" : `?sequence=${sequence}`;
+          const locator = scope.runKind === "live" && liveDetailSnapshot.current
+            ? `?snapshot=${encodeURIComponent(liveDetailSnapshot.current)}` : sequence === undefined ? "" : `?sequence=${sequence}`;
           const response = await apiClient.request(`${journalPath}/events/${encodeURIComponent(runId)}${locator}`, {
             token: session?.access_token, signal: controller.signal, headers: { "X-Coreza-History-Source": "local" },
           });
-          const body = await response.json();
           if (!response.ok) {
-            if (response.status === 404) {
+            if ((response.status === 404 || (scope.runKind === "live" && [401, 403, 409].includes(response.status))) &&
+                isCurrent() && request === detailRequest.current && selection.current === runId) {
               details.current.delete(runId);
-              if (isCurrent() && request === detailRequest.current && selection.current === runId) {
-                publishSelectedExecution(null);
-              }
+              publishSelectedExecution(null);
             }
-            throw new Error(body.message || "Failed to load archived backtest history");
+            const body = await response.json().catch(() => null);
+            throw new Error(body?.message || "Failed to load archived history");
           }
-          next = body.event;
+          next = (await response.json()).event;
         } else {
-          let query = supabase.from("workflow_runs").select("*")
+          let query = supabase.from("workflow_runs")
+            .select("id,workflow_id,initiated_by,status,started_at,completed_at,error_message,result,execution_id,schedule_key,nodes,edges,node_clusters,workflow_version_id,source_workflow_revision,scope_kind,scope_cluster_id,scope_snapshot,idempotency_key,request_fingerprint,cancel_requested_at,cancel_acknowledged_at,node_count,edge_count,variable_revision,protected_live_publication")
             .eq("workflow_id", scope.workflowId!).eq("id", runId);
           if (scope.runKind === "backtest" && scope.scopeId) query = query.or(
             `id.eq.${scope.scopeId},${BAR_PARENT}.eq.${scope.scopeId}`,
@@ -554,6 +562,8 @@ export function useExecutionHistory(
     for (const request of journalPageRequests.current) request.abort();
     cursor.current = firstRow.current = null;
     archiveSnapshot.current = undefined;
+    liveDetailSnapshot.current = undefined;
+    browsingLiveSnapshot.current = false;
     journalPageSource.current = undefined;
     updateJournalSearch();
     detailRequest.current++;
@@ -564,7 +574,7 @@ export function useExecutionHistory(
     setDetailLoading(false);
   }, [updateJournalSearch]);
 
-  const resetHistoryRows = useCallback(() => {
+  const resetHistoryRows = useCallback((unavailable = false) => {
     resetJournalSnapshot();
     void setSelectedExecution(null);
     details.current.clear();
@@ -572,14 +582,15 @@ export function useExecutionHistory(
     setHasMore(false);
     setLoading(false);
     setLoadingMore(false);
-  }, [resetJournalSnapshot, setSelectedExecution]);
+    if (unavailable && runKind === "live") setError("Live history is unavailable or has been cleared.");
+  }, [resetJournalSnapshot, setSelectedExecution, runKind]);
 
   const fetchExecutions = useCallback(async function fetchPage(manual = false): Promise<void> {
     if (!isCurrent() || !canRead || !workflowId || !scope.owner) return;
     if (journalPath && manual) resetJournalSnapshot();
     if (firstFlight.current) return;
     if (journalPath && !manual && journalPageSource.current === "local") return;
-    if (!manual && journalPath && (journalSearch.current || pageFlight.current)) return;
+    if (!manual && journalPath && (browsingLiveSnapshot.current || journalSearch.current || pageFlight.current)) return;
     if (manual) {
       pageFlight.current = null;
       for (const request of journalPageRequests.current) request.abort();
@@ -592,13 +603,14 @@ export function useExecutionHistory(
       if (journalPath) {
         const page = await fetchJournalPage(undefined, undefined, manual ? undefined : archiveSnapshot.current);
         if (!isCurrent() || firstFlight.current !== flight) return;
-        if (page.unavailable) { resetHistoryRows(); return; }
+        if (page.unavailable) { resetHistoryRows(true); return; }
         if (page.restart) {
           if (!manual) await fetchPage(true);
-          else setError("Backtest history changed. Refresh and retry.");
+          else setError("Execution history changed. Refresh and retry.");
           return;
         }
         archiveSnapshot.current = page.snapshot;
+        liveDetailSnapshot.current = page.detailSnapshot;
         journalPageSource.current = page.readSource ?? "remote";
         updateJournalSearch(page.next);
         if (page.next) { setHasMore(true); return; }
@@ -640,12 +652,14 @@ export function useExecutionHistory(
     }
   }, [canRead, workflowId, scope.owner, normalizedFilters, runKind, scopeId, ascending, compare, timeQueryColumn, isCurrent, loadDetail, journalPath, fetchJournalPage, resetHistoryRows, resetJournalSnapshot, updateJournalSearch]);
 
-  const refreshClearedHistory = useRef<(owner: string, workflowId: string) => Promise<void>>();
-  refreshClearedHistory.current = async (owner, clearedWorkflowId) => {
+  const refreshClearedHistory = useRef<(owner: string, workflowId: string, clearedLiveId?: string) => Promise<void>>();
+  refreshClearedHistory.current = async (owner, clearedWorkflowId, clearedLiveId) => {
     if (!isCurrent() || scope.owner !== owner || workflowId !== clearedWorkflowId) return;
 
     // Invalidate requests and cached pages that may contain deleted runs.
     resetHistoryRows();
+    // The caller refreshes the scope. A cleared journal no longer serves pages.
+    if (live && clearedLiveId && clearedLiveId === scopeId) return;
     await fetchExecutions(true);
   };
 
@@ -658,6 +672,7 @@ export function useExecutionHistory(
     const key = runKind === "live" ? "liveExecutionId" : "backtestRunId";
     const query = id ? `?${key}=${encodeURIComponent(id)}&batch=1` : "";
     let deleted = 0;
+    let clearedLiveId: string | undefined;
     try {
       for (;;) {
         const response = await apiClient.delete(`/workflows/${encodeURIComponent(workflowId)}/runs${query}`, token);
@@ -666,13 +681,16 @@ export function useExecutionHistory(
           throw new Error(result?.message || "Failed to clear execution history");
         }
         deleted += result.deleted;
-        if (!result.hasMore) return deleted;
+        if (!result.hasMore) {
+          if (runKind === "live" && scopeId) clearedLiveId = scopeId;
+          return deleted;
+        }
         // Leave room for history refreshes under the API rate limit.
         await new Promise<void>(resolve => setTimeout(resolve, 150));
       }
     } finally {
       // Earlier batches may have succeeded even if the request failed.
-      await refreshClearedHistory.current?.(scope.owner, workflowId);
+      await refreshClearedHistory.current?.(scope.owner, workflowId, clearedLiveId);
     }
   }, [canRead, workflowId, scope.owner, session?.access_token, isCurrent, runKind, scopeId]);
 
@@ -680,6 +698,7 @@ export function useExecutionHistory(
     const pending = journalSearch.current;
     if (!isCurrent() || !canRead || !workflowId || !scope.owner || !hasMore || pageFlight.current || firstFlight.current
       || (!cursor.current && !pending)) return;
+    if (journalPath && runKind === "live") browsingLiveSnapshot.current = true;
     const flight = {}; pageFlight.current = flight;
     const after = pending ? pending.after : cursor.current ?? undefined;
     setLoadingMore(true); setError(null);
@@ -688,9 +707,10 @@ export function useExecutionHistory(
       if (journalPath) {
         const page = await fetchJournalPage(after, pending, archiveSnapshot.current);
         if (!isCurrent() || pageFlight.current !== flight) return;
-        if (page.unavailable) { resetHistoryRows(); return; }
+        if (page.unavailable) { resetHistoryRows(true); return; }
         if (page.restart) { await fetchExecutions(true); return; }
         archiveSnapshot.current = page.snapshot;
+        liveDetailSnapshot.current = page.detailSnapshot;
         journalPageSource.current = page.readSource ?? "remote";
         updateJournalSearch(page.next);
         if (page.next) return;
@@ -731,6 +751,8 @@ export function useExecutionHistory(
       previousAscending.current = ascending;
       cursor.current = firstRow.current = null;
       archiveSnapshot.current = undefined;
+      liveDetailSnapshot.current = undefined;
+      browsingLiveSnapshot.current = false;
       journalPageSource.current = undefined;
       updateJournalSearch();
       setExecutions([]); setHasMore(false); setError(null);
@@ -744,6 +766,17 @@ export function useExecutionHistory(
       if (currentScope.current === scope) currentScope.current = null;
     };
   }, [scope, dataScope, ascending, fetchExecutions, enabled, loadDetail, updateJournalSearch]);
+
+  const liveCutoff = useRef<string>();
+  useEffect(() => {
+    const previous = liveCutoff.current;
+    const changed = live?.published !== undefined && previous !== undefined && previous !== live.published;
+    // Keep a paged snapshot until explicit refresh. Let an in-flight first page or detail finish.
+    const refresh = changed && canRead && !browsingLiveSnapshot.current;
+    if (refresh && (firstFlight.current || detailFlight.current || journalSearch.current)) return;
+    liveCutoff.current = live?.published;
+    if (refresh) void fetchExecutions(true);
+  }, [live?.published, canRead, loading, detailLoading, continuingSearch, fetchExecutions]);
 
   const archivedEvents = runScope?.journal?.archivedEvents ?? 0;
   const readSource = runScope?.journal?.readSource;
@@ -776,7 +809,7 @@ export function useExecutionHistory(
   }, [journalPath, canRead, archivedEvents, readSource, cloudComplete, continuingSearch, loading, loadingMore, fetchExecutions]);
 
   useEffect(() => {
-    if (!canRead || !workflowId || !scope.owner) return;
+    if (live?.generation || !canRead || !workflowId || !scope.owner) return;
     let disposed = false;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     let summaryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -838,7 +871,7 @@ export function useExecutionHistory(
       if (summaryTimer) clearTimeout(summaryTimer);
       void supabase.removeChannel(channel);
     };
-  }, [canRead, workflowId, scope.owner, isCurrent, runKind, scopeId, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions, channelId]);
+  }, [canRead, workflowId, scope.owner, isCurrent, runKind, scopeId, normalizedFilters, compare, loadDetail, setSelectedExecution, fetchExecutions, channelId, live?.generation]);
 
   useEffect(() => {
     if (!enabled || !autoRefresh || !workflowId) return;

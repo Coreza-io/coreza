@@ -1,13 +1,15 @@
 const { setTimeout: delay } = require("node:timers/promises");
 const { projectRef } = require("./supabase-management");
-const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion } = require("./bootstrap-manifest");
+const { retirementVersion, liveGraphVersion, queuedLiveGraphVersion, streamHistoryVersion, livePacksVersion, liveJournalVersion, backtestArchiveParentVersion, backtestHistoryRetirementVersion } = require("./bootstrap-manifest");
 
 const HISTORY_READINESS = [
+  [backtestHistoryRetirementVersion, "backtest_history_retirement_ready", "Backtest history retirement"],
   [retirementVersion, "protected_live_retirement_ready", "Protected live retirement"],
   [liveGraphVersion, "live_graph_references_ready", "Live graph references"],
   [queuedLiveGraphVersion, "queued_live_graph_references_ready", "Queued live graph references"],
   [streamHistoryVersion, "stream_history_lifecycle_ready", "Stream history lifecycle"],
   [livePacksVersion, "live_history_packs_ready", "Live history packs"],
+  [liveJournalVersion, "live_journal_ready", "Live journal storage"],
 ];
 
 function backendKeyHeaders(key) {
@@ -85,6 +87,15 @@ function createRuntimeVerifier(ref, publishableKey, secretKey, { fetchImpl = fet
         const response = await request(`/rest/v1/rpc/${rpc}`, `${label} verification`, backend, "GET", 200, true);
         if (await response.json().catch(() => null) !== true) {
           throw new Error(`${label} readiness check failed. Review the database schema before rerunning setup.`);
+        }
+      }
+      if (versions.includes(backtestArchiveParentVersion)) {
+        const nil = "00000000-0000-0000-0000-000000000000";
+        const params = new URLSearchParams({ p_run_id: nil, p_workflow_id: nil, p_user_id: nil });
+        const response = await request("/rest/v1/rpc/list_backtest_archive_parent_v2?" + params,
+          "Backtest archive parent reader", backend, "GET", 200, true);
+        if (await response.json().catch(() => undefined) !== null) {
+          throw new Error("Backtest archive parent reader returned an unexpected readiness response.");
         }
       }
       await verifySettings("Frontend Auth connectivity check", { apikey: publishableKey });

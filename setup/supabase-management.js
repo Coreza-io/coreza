@@ -295,7 +295,7 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
       const names = value => Array.isArray(value) && value.every(name => typeof name === "string" && name.length > 0);
       if (!state || !Number.isSafeInteger(state.public_objects) || state.public_objects < 0 ||
           typeof state.history_present !== "boolean" || !names(state.missing) || !names(state.archive_missing) ||
-          !names(state.protected_history_missing)) {
+          typeof state.archive_retirement_present !== "boolean" || !names(state.protected_history_missing)) {
         throw invalidPreflightResponse();
       }
       return state;
@@ -347,6 +347,29 @@ function createSupabaseManagement(auth, { fetchImpl = fetch, sleep = delay, now 
         throw invalidPreflightResponse();
       }
       return rows[0].existing_data;
+    },
+    async verifyBacktestHistoryDrain(ref) {
+      const rows = await queryDatabase(ref, `
+        SELECT NOT (
+          EXISTS (SELECT FROM public.backtest_history_archive_events)
+          OR EXISTS (SELECT FROM public.backtest_history_archives WHERE format_version=1
+            AND (discarded_at IS NULL OR NOT local_removed))
+          OR EXISTS (SELECT FROM public.backtest_history_archive_segments s
+            JOIN public.backtest_history_archives h USING (run_id,generation)
+            WHERE h.format_version=1 OR s.directory IS NULL)
+          OR EXISTS (SELECT FROM storage.objects WHERE bucket_id='backtest-history' AND name LIKE '%.ndjson')
+          OR EXISTS (SELECT FROM public.backtest_history_archive_segments WHERE NOT published AND cleanup_after IS NULL
+            AND claim_until>statement_timestamp())
+          OR EXISTS (SELECT FROM public.workflow_runs r FULL JOIN public.direct_backtest_leases l ON l.run_id=r.id
+            WHERE coalesce(r.scope_snapshot @> '{"directBacktestLease":true}'::jsonb,false) IS DISTINCT FROM (l.run_id IS NOT NULL)
+              OR (l.run_id IS NOT NULL AND (l.owner_token IS NULL OR l.expires_at IS NULL
+                OR r.scope_kind IS DISTINCT FROM 'workflow'
+                OR r.scope_snapshot->>'executionMode' IS DISTINCT FROM 'backtest'
+                OR r.scope_snapshot->>'backtestParentRunId' IS NOT NULL)))
+        ) AS drained
+      `);
+      if (!Array.isArray(rows) || rows.length !== 1 || typeof rows[0]?.drained !== "boolean") throw invalidPreflightResponse();
+      if (!rows[0].drained) throw new Error("Backtest retirement preflight found undrained V1 history, active archive claims or inconsistent leases. See docs/SETUP.md.");
     },
     async verifyMigrationUpgradeIdle(ref, hasActivationPins) {
       const rows = await queryDatabase(ref, `

@@ -7,10 +7,12 @@ const backendRoot = path.resolve(__dirname, "../coreza-backend");
 const backendRequire = createRequire(path.join(backendRoot, "package.json"));
 const { parse } = backendRequire("dotenv");
 const retiredHistoryKeys = [
+  "BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES",
   "BACKTEST_HISTORY_SINK", "BACKTEST_HISTORY_UNSUPPORTED_FALLBACK",
   "BACKTEST_HISTORY_BATCH_PROFILE", "BACKTEST_HISTORY_ADMISSION",
 ];
 const historyKeys = [
+  "LIVE_HISTORY_SPOOL_DIR", "LIVE_HISTORY_SPOOL_ID",
   ...retiredHistoryKeys,
   "BACKTEST_HISTORY_WINDOWS_JOURNAL",
   "BACKTEST_HISTORY_SPOOL_DIR",
@@ -18,7 +20,6 @@ const historyKeys = [
   "BACKTEST_HISTORY_MAX_SPOOL_BYTES",
   "BACKTEST_HISTORY_MAX_RUN_BYTES",
   "BACKTEST_HISTORY_MIN_FREE_BYTES",
-  "BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES",
   "BACKTEST_HISTORY_ARCHIVE_CLEANUP",
   "BACKTEST_HISTORY_RETENTION_DAYS",
   "BACKTEST_BENCHMARK_DATASET_DIGEST",
@@ -92,7 +93,7 @@ function validateHistory(contents, previous, rendered) {
     }
   }
 
-  if (rendered.BACKTEST_HISTORY_SPOOL_DIR || rendered.BACKTEST_HISTORY_SPOOL_ID) {
+  if (rendered.LIVE_HISTORY_SPOOL_DIR || rendered.LIVE_HISTORY_SPOOL_ID || rendered.BACKTEST_HISTORY_SPOOL_DIR || rendered.BACKTEST_HISTORY_SPOOL_ID) {
     for (const key of ["SUPABASE_URL", "SUPABASE_PROJECT_ID"]) {
       const oldValue = previous[key]?.replace(/\/$/, "");
       const override = process.env[key]?.replace(/\/$/, "");

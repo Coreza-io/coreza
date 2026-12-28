@@ -6,6 +6,7 @@ import { buildLiveMetrics, liveTradeMetricInput, normalizeLiveEquitySnapshots, L
 import { finiteMetrics, reportingPages } from "../reporting/persistence";
 
 import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
+import type { Registration } from "../live/history/JournalCatalog";
 import type { SourceBinding } from "../live/eventLedger";
 import { copySourceBinding, isSourceBinding, protectedHistoryClaimArguments } from "../live/protectedDelivery";
 import type { IsolatedRedisOwnershipAuthority } from "../live/redis/redisOwnershipAuthority";
@@ -32,7 +33,18 @@ export class LiveStrategiesRepository {
 
   static markDirty(id: string): void { this.dirty.add(id); }
 
-  static async claimStreaming(userId: string, workflowId: string, executionId: string, revision: number, reporting: boolean): Promise<void> {
+  static async claimStreaming(userId: string, workflowId: string, executionId: string, revision: number, reporting: boolean, journal?: Registration) {
+    if (journal) {
+      const a = journal.source.provenance.activation;
+      if (!reporting || a.tenantId !== userId || a.workflowId !== workflowId || a.reportingActivationId !== executionId ||
+          a.graphRevision !== String(revision)) throw createError("Invalid journal activation", 409);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const reply = await Promise.resolve(db.rpc("claim_live_journal", { p_registration: journal })
+          .abortSignal(AbortSignal.timeout(8000))).catch(() => null);
+        if (reply && !reply.error && isSourceBinding(reply.data)) return reply.data;
+      }
+      throw createError("Journal claim unconfirmed", 503);
+    }
     const claim = (verifyOnly: boolean) => db.rpc("claim_stream_history_activation", {
       p_user_id: userId, p_workflow_id: workflowId, p_execution_id: executionId, p_revision: revision,
       p_reporting: reporting, p_verify_only: verifyOnly,
@@ -340,7 +352,7 @@ export class LiveStrategiesRepository {
   private static async readSnapshot(userId: string, workflowId: string, executionId: string, legacy: boolean):
     Promise<{ snapshot: LiveWorkflowSnapshot | null; reportingExecutionId?: string; reference?: LiveGraphReference }> {
     const lookup = db.from("live_strategies")
-      .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
+      .select("user_id,workflow_id,execution_id,workflow_version_id,source_workflow_revision,protected_live_source,history_cleared_at,execution_mode:metrics_context->>executionMode,journal:metrics_context->>journalGeneration,workflow_versions!live_strategies_workflow_version_id_fkey(nodes,edges,node_clusters,source_workflow_revision)")
       .eq("id", executionId).eq("mode", "live").eq("workflow_versions.workflow_id", workflowId);
     // Execution routing needs to distinguish an unlinked legacy activation from a row owned by another scope.
     const query = legacy ? lookup : lookup.eq("user_id", userId).eq("workflow_id", workflowId);
@@ -350,6 +362,9 @@ export class LiveStrategiesRepository {
     if (legacy) {
       if (data.user_id !== userId || data.workflow_id !== workflowId || (data.workflow_version_id && !data.workflow_versions)) {
         throw createError("Live activation binding could not be verified", 409);
+      }
+      if (data.journal) {
+        throw createError("Journal activation requires its isolated owner", 409);
       }
       if (data.execution_mode === "protected" || data.protected_live_source != null) throw createError("Protected activation requires isolated execution", 409);
     }

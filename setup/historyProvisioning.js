@@ -12,7 +12,6 @@ const limits = {
   BACKTEST_HISTORY_MAX_SPOOL_BYTES: "2147483648",
   BACKTEST_HISTORY_MAX_RUN_BYTES: "536870912",
   BACKTEST_HISTORY_MIN_FREE_BYTES: "268435456",
-  BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES: "4294967296",
 };
 const runtimeKeys = [...Object.keys(limits), directoryKey, idKey, windowsKey,
   "BACKTEST_HISTORY_ARCHIVE_CLEANUP", "BACKTEST_HISTORY_RETENTION_DAYS"];
@@ -83,13 +82,13 @@ function readRecord(file) {
   }
 }
 
-function preflight(backendRoot, history, option) {
+function preflight(backendRoot, history, option, script = "provision-backtest-history.ts") {
   let tsx;
   try { tsx = require.resolve("tsx/cjs", { paths: [backendRoot] }); } catch {
     throw new Error("Install the backend development dependencies to run local journal preflight.");
   }
   // The process with the timeout also owns the journal lock.
-  const child = spawnSync(process.execPath, ["--require", tsx, path.join(backendRoot, "scripts/provision-backtest-history.ts"),
+  const child = spawnSync(process.execPath, ["--require", tsx, path.join(backendRoot, "scripts", script),
     ...(option ? [option] : [])], {
     cwd: backendRoot,
     env: {
@@ -112,6 +111,37 @@ function preflight(backendRoot, history, option) {
       ? `${detail.code}: ${detail.message} Stop any running backend before retrying setup.`
       : "Could not preflight the history journal. Verify the backend's Node runtime, directory and native dependencies.",
   );
+}
+
+// Independent opt-in provisions storage only. It never selects a trading writer.
+function provisionLiveHistory(backendRoot, existing, project) {
+  const keys = ["LIVE_HISTORY_SPOOL_DIR", "LIVE_HISTORY_SPOOL_ID"];
+  const file = path.join(backendRoot, ".live-history-provisioning.json");
+  let record = readRecord(file);
+  if (!record && !keys.some(key => Object.hasOwn(existing, key)) && process.env.COREZA_SETUP_LIVE_HISTORY !== "experimental") return {};
+  if (!record) {
+    if (keys.some(key => Object.hasOwn(existing, key))) throw new Error("Restore the original live history provisioning record.");
+    const parent = process.platform === "win32" ? process.env.LOCALAPPDATA : os.homedir();
+    const spoolId = randomUUID();
+    const directory = process.env.COREZA_SETUP_LIVE_HISTORY_DIR || path.join(parent, `CorezaLiveHistory-${project}-${spoolId}`);
+    if (!/^[a-z]{20}$/.test(project) || !path.isAbsolute(directory) || fs.existsSync(directory)
+        || isWithin(directory, path.dirname(backendRoot)) || isWithin(directory, os.tmpdir())) {
+      throw new Error("Choose a new private persistent live journal directory outside temporary files and the checkout.");
+    }
+    record = { version: 1, project, platform: process.platform, directory, spoolId, state: "pending" };
+    saveRecord(file, record, true);
+  }
+  const values = { LIVE_HISTORY_SPOOL_DIR: record.directory, LIVE_HISTORY_SPOOL_ID: record.spoolId };
+  if (record.project !== project || record.version !== 1 || record.platform !== process.platform ||
+      !["pending", "complete"].includes(record.state) || keys.some(k => Object.hasOwn(existing, k) && existing[k] !== values[k]) ||
+      (process.env.COREZA_SETUP_LIVE_HISTORY_DIR && process.env.COREZA_SETUP_LIVE_HISTORY_DIR !== record.directory)) {
+    throw new Error("Live journal volume identity changed.");
+  }
+  assertHistoryOverrides(values, keys);
+  const create = record.state === "pending" && !fs.existsSync(record.directory);
+  preflight(backendRoot, values, create ? "--create" : "--existing", "provision-live-history.ts");
+  if (record.state === "pending") saveRecord(file, { ...record, state: "complete" }, false);
+  return values;
 }
 
 async function provisionHistory(backendRoot, existing, project, question, startingFromTty, { useDefaults = false } = {}) {
@@ -177,10 +207,10 @@ async function provisionHistory(backendRoot, existing, project, question, starti
 
   if (!record && !hasBinding) {
     const approved = useDefaults || requested || /^y(es)?$/i.test((await question(
-      "Provision a private journal with a 2 GiB spool, 512 MiB per run, 256 MiB free-space reserve and 4 GiB per-user archive quota, remote cleanup enabled and 7-day history retention? [y/N] ",
+      "Provision a private journal with a 2 GiB spool, 512 MiB per run, 256 MiB free-space reserve, remote cleanup enabled and 7-day history retention? [y/N] ",
     )).trim());
     if (!approved) return skip();
-    if (useDefaults) console.log("Applying default backtest history policy: 2 GiB local spool, 512 MiB per run, 256 MiB free-space reserve, 4 GiB per-user archive quota, remote cleanup and 7-day retention." + (windows ? " Windows native journal is experimental." : ""));
+    if (useDefaults) console.log("Applying default backtest history policy: 2 GiB local spool, 512 MiB per run, 256 MiB free-space reserve, remote cleanup and 7-day retention." + (windows ? " Windows native journal is experimental." : ""));
     const parent = windows ? process.env.LOCALAPPDATA : os.homedir();
     const spoolId = randomUUID();
     // Allocate a separate directory per new spool, including when two checkouts
@@ -248,9 +278,9 @@ async function provisionHistory(backendRoot, existing, project, question, starti
     complete() {
       if (record.state !== "complete") saveRecord(recordFile, { ...record, state: "complete" }, false);
       console.log(`✅ Local ${windows ? "SQLite" : "Linux"} backtest journal verified at ${history[directoryKey]}. Check /health after starting the backend.`);
-      console.log(`   Spool ${history.BACKTEST_HISTORY_MAX_SPOOL_BYTES} bytes, run ${history.BACKTEST_HISTORY_MAX_RUN_BYTES} bytes, free-space reserve ${history.BACKTEST_HISTORY_MIN_FREE_BYTES} bytes, archive quota ${history.BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES} bytes per user.`);
+      console.log(`   Spool ${history.BACKTEST_HISTORY_MAX_SPOOL_BYTES} bytes, run ${history.BACKTEST_HISTORY_MAX_RUN_BYTES} bytes, free-space reserve ${history.BACKTEST_HISTORY_MIN_FREE_BYTES} bytes.`);
     },
   };
 }
 
-module.exports = { provisionHistory, validateConfiguredHistory };
+module.exports = { provisionLiveHistory, provisionHistory, validateConfiguredHistory };

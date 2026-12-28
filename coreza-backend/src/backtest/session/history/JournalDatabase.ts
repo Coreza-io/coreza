@@ -21,7 +21,6 @@ export type ArchiveRun = {
   archived_segments: number;
   archived_objects: number;
   archive_error: boolean;
-  quota_blocked: boolean;
   archive_retry_at: string | null;
   local_missing: boolean;
   storage_verified_at: string | null;
@@ -48,28 +47,14 @@ export type ArchiveSegment = {
   cleaned_at: string | null;
 };
 
-export type ArchiveEvent = {
-  run_id: string;
-  generation: string;
-  segment_index: number;
-  sequence: number;
-  id: string;
-  status: string;
-  started_at: string;
-  completed_at: string;
-  bar_time: string;
-  bar_index: number;
-  bar_symbol: string;
-};
-
 type ReadTable<T> = { Row: T; Insert: never; Update: never; Relationships: [] };
 type JournalFunction =
-  | "open_direct_backtest_journal" | "finish_direct_backtest_journal" | "reconcile_backtest_journal"
-  | "claim_backtest_history_segment" | "publish_backtest_history_segment" | "backtest_journal_archive_progress"
+  | "finish_direct_backtest_journal" | "reconcile_backtest_journal"
+  | "backtest_history_retirement_ready" | "backtest_journal_archive_progress"
   | "clear_backtest_journal" | "confirm_backtest_journal_cleanup"
   | "open_direct_backtest_archive_v2" | "claim_backtest_history_pack" | "publish_backtest_history_pack"
   | "expire_backtest_history_archives" | "recover_abandoned_direct_history" | "page_backtest_history_packs" | "locate_backtest_history_pack"
-  | "list_backtest_journal_history" | "locate_backtest_journal_event" | "backtest_journal_is_readable";
+  | "list_backtest_archive_parent_v2" | "backtest_journal_is_readable";
 
 type SourceSchema = Database["public"];
 type WorkflowRun = SourceSchema["Tables"]["workflow_runs"]["Row"];
@@ -81,7 +66,6 @@ type Schema = {
       | "started_at" | "completed_at" | "error_message" | "node_count" | "edge_count" | "scope_snapshot">>;
     backtest_history_archives: ReadTable<ArchiveRun>;
     backtest_history_archive_segments: ReadTable<ArchiveSegment>;
-    backtest_history_archive_events: ReadTable<ArchiveEvent>;
   };
   Views: {};
   Functions: Record<JournalFunction, { Args: Record<string, unknown>; Returns: unknown }>

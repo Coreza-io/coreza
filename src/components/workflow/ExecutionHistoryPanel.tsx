@@ -164,7 +164,6 @@ export function ExecutionHistoryPanel({
     incomplete: "History is incomplete",
     failed: "History capture failed",
     retrying: "History upload will retry",
-    quota_blocked: "History upload is waiting for archive quota",
     missing: "Local history is unavailable",
     clearing: "Clearing history",
     cleared: "History cleared",
@@ -284,15 +283,21 @@ export function ExecutionHistoryPanel({
             <div className="text-xs text-muted-foreground">
               {runScope ? `${runScope.kind === "live" ? "Live" : "Backtest"} · ${getStatusLabel(runScope.status)}` : "No active executions"}
             </div>
+            {runScope?.liveJournal && (
+              <p className="mt-1 text-xs text-muted-foreground" role="status">
+                {runScope.liveJournal.published} published · {runScope.liveJournal.pending === null
+                  ? "Pending count unavailable" : `${runScope.liveJournal.pending} pending`}
+              </p>
+            )}
             {journal?.readSource === "local" && journal.readableEvents !== undefined && (
               <p className="mt-1 text-xs text-muted-foreground" role="status">
                 {journal.readableEvents.toLocaleString()} events available from the local journal
               </p>
             )}
             {journal && (
-              <p className={cn("mt-1 text-xs", ["incomplete", "failed", "retrying", "quota_blocked", "missing"].includes(journal.state) || journal.captureState === "incomplete" ? "text-destructive" : "text-muted-foreground")} role="status">
+              <p className={cn("mt-1 text-xs", ["incomplete", "failed", "retrying", "missing"].includes(journal.state) || journal.captureState === "incomplete" ? "text-destructive" : "text-muted-foreground")} role="status">
                 {journalLabel}
-                {["uploading", "retrying", "quota_blocked"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
+                {["uploading", "retrying"].includes(journal.state) && journal.captureState === "incomplete" && " · Partial capture"}
                 {journal.expectedEvents !== null && ` · ${journal.archivedEvents.toLocaleString()} of ${journal.expectedEvents.toLocaleString()} events${journal.readSource === "local" ? " archived remotely" : ""}`}
               </p>
             )}

@@ -16,6 +16,7 @@ import { PortfolioManager } from "../../src/simulation/PortfolioManager";
 import { ProtectedPortfolioContinuity } from "../../src/live/redis/protectedPortfolioContinuity";
 import { projectProtectedPortfolio } from "../../src/live/redis/protectedPortfolioProjection";
 import { decodeActivationBootstrap } from "../../src/live/redis/activationBootstrap";
+import { encodeLiveRecord, scopeDigest, sha256, type LiveScope } from "../../src/live/history/LiveHistoryCodec";
 import { completeOutcome, outcomeBootstrapCheckpoint, outcomeGraphDigest, outcomeInput, encodeOutcomeState,
   encodeOutcomeLedger, readOutcomeLedger, type OutcomeRecord } from "../../src/live/redis/outcomeLedger";
 import { financialTimingEnrollment } from "./fixtures/isolatedFinancialTimingEnrollment";
@@ -487,6 +488,25 @@ test("a prepared-abort FULL retains the exact failed event and link without clai
   // Decoding is structural only; the authority independently gates commit
   // and ACK on the release link. Never treat this codec as a release proof.
   expect(final?.deliveries[0]).toMatchObject({ kind: "committed", receipt: null, outcome: complete.outcome });
+
+  const scope: LiveScope = { source: fixture.source, generation: randomUUID(), sink: "linked-runtime/v1" };
+  const journalReservation = { generation: scope.generation, binding: scopeDigest(scope), fence: randomUUID(),
+    entry: order.entryId, event: claim.identity.eventId, run: claim.identity.runId, sequence: "1" };
+  const frame = encodeLiveRecord(scope, "1", { entry: order.entryId, status: "failed",
+    started_at: new Date(10000).toISOString(), completed_at: new Date(10002).toISOString(),
+    node_count: graph.nodes.length, edge_count: graph.edges.length, variable_revision: "0",
+    error_message: reason, result: Buffer.from(complete.payload.base64, "base64") });
+  const { binding: journalBinding, event, run, sequence } = journalReservation;
+  const journalReceipt = { binding: journalBinding, event, run, sequence, hash: sha256(frame), bytes: frame.length, at: 10003 };
+  const withReceipt = readOutcomeLedger(bootstrap, state,
+    encodeOutcomeLedger([{ ...staged, journalReservation, journalReceipt }]), 10003);
+  expect(withReceipt?.records[0]).toMatchObject({ journalReservation, journalReceipt });
+  expect(withReceipt?.deliveries[0].kind).toBe("executing");
+  expect(readOutcomeLedger(bootstrap, state, encodeOutcomeLedger([{ ...staged, journalReservation }]), 10003)).toBeNull();
+  expect(readOutcomeLedger(bootstrap, state, encodeOutcomeLedger([{ ...staged, journalReservation,
+    journalReceipt: { ...journalReceipt, sequence: "2" } }]), 10003)).toBeNull();
+  expect(readOutcomeLedger(bootstrap, state, encodeOutcomeLedger([{ ...staged,
+    journalReservation: { ...journalReservation, generation: randomUUID() }, journalReceipt }]), 10003)).toBeNull();
 });
 
 const linuxTest = process.platform === "linux" ? test : test.skip;

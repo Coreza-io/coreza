@@ -1,13 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createError } from "../../../middleware/errorHandler";
-import { checkRow, decodeJournalJson, journalObject } from "./JournalFormat";
 import { historyBarId } from "./HistorySink";
-import { readBacktestElapsedMs } from "./HistoryTiming";
-import { journalDb, journalRpc, type ArchiveEvent, type ArchiveRun, type ArchiveSegment } from "./JournalDatabase";
+import { journalDb, journalRpc, type ArchiveRun } from "./JournalDatabase";
 import { archiveReadable, invalidatePackedHistory, listPackedHistory, readPackedEvent, type PackCursor, type RowOrder } from "./PackedHistoryRead";
 import { invalidateLocalHistory, listLocalHistory, prepareLocalHistory, probeLocalHistory, readLocalHistoryEvent, type LocalHistoryCoverage } from "./LocalSealedHistory";
 import { isHistorySpoolOwner } from "./HistoryArchiveWorker";
-import { downloadArchiveObject } from "./JournalStorage";
 
 type HistoryOwner = { userId: string; workflowId: string; runId: string };
 export type HistoryPage = {
@@ -82,12 +79,12 @@ export async function journalHistoryStatus(owner: HistoryOwner, executionTermina
   const run = await journalRun(owner);
   const expired = historyExpired(run);
   const unavailable = expired || Boolean(run.discarded_at);
+  if (!unavailable && run.format_version !== 2) throw createError("This backtest uses a retired history format", 409);
   const state = expired ? "expired"
     : run.discarded_at && run.local_removed ? "cleared"
     : run.discarded_at ? "clearing"
     : run.capture_state === "capturing" ? (executionTerminal ? "incomplete" : "capturing")
     : run.local_missing ? "missing"
-    : run.quota_blocked ? "quota_blocked"
     : run.archive_error ? "retrying"
     : run.expected_segments !== null && run.expected_segments > run.archived_segments ? "uploading"
     : run.capture_state === "complete" && run.expected_events === run.archived_events
@@ -162,16 +159,6 @@ function readHistoryCursor<T>(
   return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as T;
 }
 
-function summary(event: ArchiveEvent, owner: HistoryOwner) {
-  return {
-    id: event.id, workflow_id: owner.workflowId, initiated_by: owner.userId, status: event.status,
-    execution_id: null, started_at: event.started_at, completed_at: event.completed_at,
-    error_message: null, node_count: null, edge_count: null, parent_run_id: owner.runId,
-    bar_symbol: event.bar_symbol, bar_time: event.bar_time, bar_index: event.bar_index,
-    execution_mode: null, bar_history: null,
-  };
-}
-
 export async function listJournalHistory(
   owner: HistoryOwner, options: HistoryPage & { continuation?: string; snapshot?: string }, signal: AbortSignal, allowLocal = false,
 ) {
@@ -196,7 +183,7 @@ export async function listJournalHistory(
       return restartHistory();
     }
     if (local) {
-      const parent = options.barSymbol || options.barFrom || options.barTo ? [] : await listLegacyHistory(owner, options, signal);
+      const parent = options.barSymbol || options.barFrom || options.barTo ? [] : await listArchiveParent(owner, options, signal);
       const rows = await listLocalHistory(local, options, parent, signal, check => confirmLocalHistory(local!, check));
       if (rows) {
         const payload = Buffer.from(JSON.stringify([local.events, local.segments])).toString("base64url");
@@ -220,7 +207,7 @@ export async function listJournalHistory(
       : scan?.through ?? run.archived_segments;
     if (scan && scan.through !== through) throw createError("Mismatched backtest history continuation", 400);
     const parent = scan || options.barSymbol || options.barFrom || options.barTo
-      ? [] : await listLegacyHistory(owner, options, signal);
+      ? [] : await listArchiveParent(owner, options, signal);
     const { more, ...page } = await listPackedHistory(owner, run.generation, run.archived_segments, {
       ...options, scanTime: scan?.time, scanIndex: scan?.index, scanThrough: through,
     }, signal, parent);
@@ -232,63 +219,22 @@ export async function listJournalHistory(
     const snapshot = options.snapshot ?? encode(through, "snapshot");
     return { ...page, readSource: "remote" as const, readableEvents: run.archived_events, snapshot, more: more && { token: encode(more, "scan"), nextBound: more.nextBound } };
   }
-  if (options.continuation || options.snapshot) throw createError("Invalid backtest history continuation", 400);
-  return { rows: await listLegacyHistory(owner, options, signal) };
+  throw createError("This backtest uses a retired history format", 409);
 }
 
-async function listLegacyHistory(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
-  const rows = await journalRpc<RowOrder[] | null>("list_backtest_journal_history", {
+async function listArchiveParent(owner: HistoryOwner, options: HistoryPage, signal: AbortSignal) {
+  const rows = await journalRpc<RowOrder[] | null>("list_backtest_archive_parent_v2", {
     ...scopeArgs(owner), p_status: options.status ?? null, p_ascending: options.ascending ?? false,
     p_date_from: options.dateFrom ?? null, p_date_to: options.dateTo ?? null,
-    p_bar_symbol: options.barSymbol || null, p_bar_from: options.barFrom ?? null, p_bar_to: options.barTo ?? null,
-    p_hide_warmup: options.hideWarmup ?? false, p_after_time: options.afterTime ?? null, p_after_id: options.afterId ?? null,
+    p_after_time: options.afterTime ?? null, p_after_id: options.afterId ?? null,
   }, signal).catch(() => { throw createError("Backtest history list is unavailable", 503); });
   if (rows === null) throw createError("Backtest history was not found", 404);
   return rows;
 }
 
-const CACHE_BYTES = 12 * 1024 * 1024;
-const CACHE_ENTRIES = 4;
-const cache = new Map<string, { data: Buffer; expires: number }>();
-const inflight = new Map<string, Promise<Buffer>>();
-let cachedBytes = 0;
-
-function evict(key: string): void {
-  const entry = cache.get(key);
-  if (entry) cachedBytes -= entry.data.length;
-  cache.delete(key);
-}
-
 export function invalidateJournalReadCache(runId: string): void {
   invalidatePackedHistory(runId);
   invalidateLocalHistory(runId);
-  for (const key of cache.keys()) {
-    if (key.split("/")[1] === runId) evict(key);
-  }
-}
-
-function readSegment(segment: ArchiveSegment): Promise<Buffer> {
-  const key = segment.object_key;
-  const entry = cache.get(key);
-  if (entry && entry.expires > Date.now()) {
-    cache.delete(key);
-    cache.set(key, entry);
-    return Promise.resolve(entry.data);
-  }
-  evict(key);
-  const pending = inflight.get(key);
-  if (pending) return pending;
-  if (inflight.size >= 2) throw createError("Backtest history is busy. Try again shortly", 503);
-  const load = downloadArchiveObject(key, segment.object_bytes, segment.object_hash).then(data => {
-    cache.set(key, { data, expires: Date.now() + 60_000 });
-    cachedBytes += data.length;
-    while (cache.size > CACHE_ENTRIES || cachedBytes > CACHE_BYTES) evict(cache.keys().next().value!);
-    return data;
-  }).catch(() => {
-    throw createError("The archived backtest segment is missing or failed integrity verification", 503);
-  }).finally(() => { inflight.delete(key); });
-  inflight.set(key, load);
-  return load;
 }
 
 let activeDetails = 0;
@@ -317,41 +263,8 @@ export async function readJournalEvent(owner: HistoryOwner, eventId: string, sig
       }
       return await readPackedEvent(owner, run.generation, eventId, sequence, signal);
     }
-    return await loadJournalEvent(owner, eventId, signal);
+    throw createError("This backtest uses a retired history format", 409);
   } finally {
     activeDetails--;
   }
-}
-
-async function loadJournalEvent(owner: HistoryOwner, eventId: string, signal: AbortSignal) {
-  const location = await journalRpc<{ event: ArchiveEvent; segment: ArchiveSegment } | null>("locate_backtest_journal_event", {
-    ...scopeArgs(owner), p_event_id: eventId,
-  }, signal).catch(() => { throw createError("Backtest history index is unavailable", 503); });
-  if (!location) throw createError("Backtest history event was not found", 404);
-  const { event, segment } = location;
-  if (event.sequence < segment.first_sequence || event.sequence >= segment.first_sequence + segment.event_count) {
-    throw createError("Backtest history segment metadata is unavailable", 503);
-  }
-  signal.throwIfAborted();
-  const raw = await readSegment(segment);
-  signal.throwIfAborted();
-  let start = 0;
-  for (let sequence = segment.first_sequence; sequence < event.sequence; sequence++) {
-    const end = raw.indexOf(10, start);
-    if (end < 0) throw createError("Backtest history event is missing from its segment", 503);
-    start = end + 1;
-  }
-  const end = raw.indexOf(10, start);
-  if (end < 0) throw createError("Backtest history event is missing from its segment", 503);
-  const row = decodeJournalJson(raw.subarray(start, end));
-  checkRow(row, owner, event.sequence);
-  if (!journalObject(row) || row.id !== eventId) throw createError("Backtest history event identity does not match its index", 503);
-  const readable = await journalRpc<boolean>("backtest_journal_is_readable", {
-    ...scopeArgs(owner), p_generation: event.generation,
-  }, signal).catch(() => { throw createError("Backtest history metadata is unavailable", 503); });
-  if (!readable) {
-    invalidateJournalReadCache(owner.runId);
-    throw createError("Backtest history event was not found", 404);
-  }
-  return { ...summary(event, owner), elapsed_ms: readBacktestElapsedMs(row.scope_snapshot), result: row.result, error_message: row.error_message, nodes: null, edges: null, node_clusters: null };
 }

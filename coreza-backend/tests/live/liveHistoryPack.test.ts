@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TrialArchive } from "../../scripts/live-history/TrialArchive";
 import { TrialJournal } from "../../scripts/live-history/TrialJournal";
-import { buildLivePack, readLiveDetails, readLiveIndex } from "../../src/live/history/LiveArchivePack";
-import { encodeLiveRecord, readLiveRecord, type LiveOutcome, type LiveScope } from "../../src/live/history/LiveHistoryCodec";
+import { buildLivePack, readLiveDetails, readLiveIndex, verifyLivePack } from "../../src/live/history/LiveArchivePack";
+import { encodeLiveRecord, MiB, MAX_FRAME, readLiveRecord, type LiveOutcome, type LiveScope } from "../../src/live/history/LiveHistoryCodec";
 import { readAuthorityFixtureArgs, startOwnedAuthorityRedis } from "./fixtures/ownedAuthorityRedis";
 
 const trial: LiveScope = {
@@ -57,6 +57,25 @@ test("runtime records preserve exact bytes and bind nonconsecutive Redis entries
   expect(() => readLiveRecord(trial, slot, frame)).toThrow();
   const absent = encodeLiveRecord(scope, "9007199254740994", { ...outcome("18446744073709551615-102"), result: undefined });
   expect(readLiveRecord(scope, "9007199254740994", absent).result).toBeUndefined();
+});
+
+test("large incompressible output round-trips exact result bytes and rejects corruption", async () => {
+  const scope: LiveScope = { ...trial, sink: "linked-runtime/v1" };
+  const result = Buffer.from(JSON.stringify({ blob: randomBytes(4 * MiB).toString("base64"), text: "é" }));
+  const frame = encodeLiveRecord(scope, "1", { ...outcome("1-0"), result });
+  expect(frame.length).toBeGreaterThan(4 * MiB);
+  const { metadata, bytes } = await buildLivePack(scope, "1", [frame], 1);
+  expect(metadata.count).toBe(1);
+  const read = async (offset: number, length: number) => bytes.subarray(offset, offset + length);
+  const locators = await readLiveIndex(scope, metadata, read);
+  const [detail] = await readLiveDetails(scope, metadata, locators, read, row => row.result);
+  expect(detail?.equals(result)).toBe(true);
+  const corrupt = Buffer.from(bytes);
+  corrupt[0] ^= 0xff;
+  await expect(verifyLivePack(scope, metadata, corrupt)).rejects.toThrow();
+  const oversize = Buffer.from(JSON.stringify({ blob: "x".repeat(MAX_FRAME - 30) }));
+  expect(oversize.length).toBeLessThan(MAX_FRAME);
+  expect(() => encodeLiveRecord(scope, "2", { ...outcome("2-0"), result: oversize })).toThrow();
 });
 
 const redisArgs = process.env.L5_FIXTURE_ARGS;

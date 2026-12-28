@@ -1,4 +1,5 @@
 const mockReader = {
+  options: { db: 0 },
   connect: jest.fn(), xgroup: jest.fn().mockResolvedValue(1), xpending: jest.fn().mockResolvedValue([0]),
   disconnect: jest.fn(), xack: jest.fn(), xreadgroup: jest.fn(),
 };
@@ -52,6 +53,18 @@ test("a recorded workflow failure can be acknowledged", async () => {
   const runner: any = new WorkflowRunner("workflow", "owner", [], [], "activation");
   await runner.executeMessage(item);
   expect(mockReader.xack).toHaveBeenCalledTimes(1);
+});
+
+test.each(["missing", "lost reply"])("a recorded outcome with an unconfirmed ACK (%s) requires reconciliation", async mode => {
+  mockOutcome.mockResolvedValueOnce(true);
+  if (mode === "lost reply") mockReader.xack.mockRejectedValueOnce(new Error("timeout"));
+  else mockReader.xack.mockResolvedValueOnce(0);
+  const runner = new WorkflowRunner("workflow", "owner", [], [], "activation");
+  const internal = runner as unknown as { executeMessage(input: typeof item): Promise<unknown> };
+  await expect(internal.executeMessage(item)).rejects.toThrow("Live acknowledgement uncertain");
+  expect(mockOutcome).toHaveBeenCalledTimes(1);
+  expect(mockReader.xack).toHaveBeenCalledTimes(1);
+  expect(runner.requiresRecovery).toBe(true);
 });
 
 test("local route check requires no per-event Redis request", () => {

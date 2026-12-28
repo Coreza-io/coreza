@@ -16,6 +16,7 @@ import {
   SystemMessage,
 } from "@langchain/core/messages";
 import { randomBytes } from "crypto";
+import { journalDetail } from "../../live/history/JournalReads";
 import { hydrateLiveResults } from "../../live/history/LiveHistoryArchive";
 import { supabase } from "../../config/supabase";
 
@@ -479,18 +480,18 @@ export class AgentSystem {
       };
       const { data, error } = await supabase
         .from("workflow_runs")
-        .select("*")
+        .select("id,workflow_id,initiated_by,execution_id,workflow_version_id,scope_snapshot,status,started_at,completed_at,result,error_message")
         .eq("id", params.runId)
         .eq("initiated_by", context.userId)
         .is("scope_snapshot->>backtestParentRunId", null)
-        .single();
+        .maybeSingle();
 
       if (error) {
         return { success: false, error: "Workflow lookup failed" };
       }
 
       if (data) await hydrateLiveResults([data]);
-      const run = data as WorkflowRunStatusRow | null;
+      const run: WorkflowRunStatusRow | null = data ?? await journalDetail(context.userId, params.runId);
 
       if (!run) {
         return { success: false, error: "Workflow run not found" };

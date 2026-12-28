@@ -11,8 +11,12 @@ export interface ExecutionHistoryScope {
   graphOmitted?: boolean;
   status: string;
   historyCleared?: boolean;
+  liveJournal?: {
+    mode: "journal_storage_v1"; generation: string; published: string; epoch: number;
+    state: "claimed" | "open" | "closing" | "settled"; pending: number | null; oldestMs: number | null;
+  };
   journal?: {
-    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "quota_blocked" | "missing" | "clearing" | "cleared" | "expired";
+    state: "capturing" | "uploading" | "available" | "incomplete" | "failed" | "retrying" | "missing" | "clearing" | "cleared" | "expired";
     captureState: "capturing" | "complete" | "incomplete" | "failed";
     archivedEvents: number;
     expectedEvents: number | null;
@@ -69,7 +73,9 @@ export function useExecutionHistoryScope(
           `/workflows/${encodeURIComponent(workflowId)}/execution-history-scope?${query}`,
           { token, signal: controller.signal },
         );
-        if ([401, 403, 404].includes(response.status)) previous = undefined;
+        if ([401, 403, 404].includes(response.status) || (response.status === 409 && previous?.liveJournal)) {
+          previous = undefined;
+        }
         const data = await response.json();
         if (!response.ok) throw new Error(data.message || "Could not load execution history");
         if (!active) return;
@@ -93,7 +99,7 @@ export function useExecutionHistoryScope(
     refreshRef.current = () => { void refresh(true); };
     void refresh();
     const onVisible = () => { if (!document.hidden) void refresh(true); };
-    if (backtestId) {
+    if (backtestId || liveExecutionId) {
       document.addEventListener("visibilitychange", onVisible);
       window.addEventListener("focus", onVisible);
       window.addEventListener("online", onVisible);

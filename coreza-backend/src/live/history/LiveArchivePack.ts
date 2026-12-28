@@ -124,7 +124,10 @@ export async function buildLivePack(scope: LiveScope, first: string, frames: Buf
     level: setting, count: rows.length, coverage: coverage.digest("hex"), hash: sha256(bytes), bytes: bytes.length,
     blocks, index: index.part, ...aggregate(rows),
   }));
-  return { metadata, bytes };
+  // Keep the catalog tie-breaker separate from the existing immutable directory format.
+  const latestRun = rows.reduce((id, row) =>
+    row.started_at === metadata.startedMax && row.id > id ? row.id : id, "");
+  return { metadata, bytes, latestRun };
 }
 
 export async function readLiveIndex(scope: LiveScope, d: LiveDirectory, read: ReadRange) {
@@ -165,7 +168,7 @@ function* records(scope: LiveScope, d: LiveDirectory, block: number, raw: Buffer
   if (offset !== raw.length) throw new Error("Trailing live block bytes");
 }
 
-type LiveDetail = ReturnType<typeof readLiveRecord> & { summary: LiveSummary };
+export type LiveDetail = ReturnType<typeof readLiveRecord> & { summary: LiveSummary };
 
 /** The caller supplies locators from the verified index of this authorized pack. */
 export async function readLiveDetails<T>(

@@ -102,7 +102,7 @@ WITH required_tables(name) AS (
       AND pg_catalog.has_table_privilege('service_role',c.oid,'DELETE'))
   UNION ALL
   SELECT 'private table:public.direct_backtest_leases'
-    WHERE NOT EXISTS (
+    WHERE to_regprocedure('public.backtest_history_retirement_ready()') IS NULL AND NOT EXISTS (
       SELECT 1 FROM pg_catalog.pg_class c
       WHERE c.oid=pg_catalog.to_regclass('public.direct_backtest_leases')
         AND c.relrowsecurity
@@ -218,4 +218,5 @@ SELECT (
   pg_catalog.to_regclass('supabase_migrations.schema_migrations') IS NOT NULL AS history_present,
   COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM missing),'[]'::jsonb) AS missing,
   COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM archive_missing),'[]'::jsonb) AS archive_missing,
+  to_regprocedure('public.backtest_history_retirement_ready()') IS NOT NULL AS archive_retirement_present,
   COALESCE((SELECT jsonb_agg(name ORDER BY name) FROM protected_history_missing),'[]'::jsonb) AS protected_history_missing;

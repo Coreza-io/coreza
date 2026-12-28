@@ -1,3 +1,4 @@
+import { readJournalHandoff, type JournalReservation, type JournalReceipt } from "../history/JournalHandoff";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isNodeResult } from "../../contracts/nodeResult";
@@ -48,6 +49,8 @@ export type OutcomeRecord = Readonly<{
   status: "executing" | "committed";
   graph?: Sha256Digest;
   financialNode?: string;
+  journalReservation?: JournalReservation;
+  journalReceipt?: JournalReceipt;
   completion?: Readonly<{ at: number; checkpoint: InlineArtifact; full: InlineArtifact | Sha256Digest; failed?: boolean; effect?: FinancialOutcomeEffect; noEffect?: FinancialNoEffect }>;
   ackIntent?: Readonly<{ owner: string; at: number }>;
   ack?: Readonly<{ owner: string; at: number }>;
@@ -541,7 +544,10 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
   let previousEntry = predecessor.appliedThrough;
   const lastCompacted = prefix?.entries[prefix.entries.length - 1] ?? prefix?.anchor;
   for (const [index, candidate] of decoded.entries()) {
-    const value: unknown = candidate;
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+    const { journalReservation, journalReceipt, ...value } = candidate as Record<string, unknown>;
+    const handoff = journalReservation === undefined ? undefined : readJournalHandoff(source, value.entry as string, journalReservation, journalReceipt);
+    if (journalReservation !== undefined && !handoff || journalReceipt !== undefined && !handoff?.receipt) return null;
     const baseFields = ["entry", "raw", "owner", "fence", "admittedAt", "status", "completion", "ackIntent", "ack", "publication"] as const;
     const financial = hasExactFields(value, [...baseFields, "graph", "financialNode"]);
     const workflow = financial || hasExactFields(value, [...baseFields, "graph"]) ? value.graph : undefined;
@@ -562,16 +568,18 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
     if (previous && (BigInt(fence) <= BigInt(previous.fence) || value.admittedAt < (previous.ack?.at ?? Infinity))) return null;
     if (!previous && lastCompacted && (BigInt(fence) <= BigInt(lastCompacted.fence) || value.admittedAt < lastCompacted.at)) return null;
     const claim: EventClaim = { ...input, predecessor, admittedBy: { source, ownerId: owner, fence }, admittedAtMs: value.admittedAt };
-    const record = { entry, raw: value.raw, owner, fence, admittedAt: value.admittedAt, ...(digest(workflow) && { graph: workflow }), ...(financialNode && { financialNode }) };
+    const record = { ...(handoff && { journalReservation: handoff.reservation, ...(handoff.receipt && { journalReceipt: handoff.receipt }) }), entry, raw: value.raw, owner, fence, admittedAt: value.admittedAt, ...(digest(workflow) && { graph: workflow }), ...(financialNode && { financialNode }) };
     previousEntry = entry;
     if (value.status === "executing") {
       if (index !== decoded.length - 1 || value.ackIntent !== null || value.ack !== null || value.publication !== null) return null;
       if (value.completion === null) {
+        if (handoff?.receipt) return null;
         records.push({ ...record, status: "executing" });
         deliveries.push({ kind: "executing", claim });
         continue;
       }
     }
+    if (handoff && !handoff.receipt) return null;
     const completion = value.completion;
     const completionFields = ["at", "checkpoint", "full"] as const;
     if ((value.status !== "committed" && value.status !== "executing") ||
@@ -645,8 +653,8 @@ export function readOutcomeLedger(bootstrap: DecodedActivationBootstrap, stateBy
 }
 
 export function encodeOutcomeLedger(records: readonly OutcomeRecord[], prefix?: OutcomePrefix): Buffer {
-  const rows = records.map(({ entry, raw, owner, fence, admittedAt, status, graph, financialNode, completion, ackIntent, ack, publication }) =>
-    ({ entry, raw, owner, fence, admittedAt, status, ...(graph && { graph }), ...(financialNode && { financialNode }), completion: completion ?? null,
+  const rows = records.map(({ entry, raw, owner, fence, admittedAt, status, graph, financialNode, completion, ackIntent, ack, publication, journalReservation, journalReceipt }) =>
+    ({ entry, raw, owner, fence, admittedAt, status, ...(journalReservation && { journalReservation }), ...(journalReceipt && { journalReceipt }), ...(graph && { graph }), ...(financialNode && { financialNode }), completion: completion ?? null,
       ackIntent: ackIntent ?? null, ack: ack ?? null, publication: publication ?? null }));
   return encodeRecord(prefix?.anchor ? { version: 3, anchor: prefix.anchor, entries: prefix.entries,
     checkpoint: prefix.checkpoint, records: rows } :

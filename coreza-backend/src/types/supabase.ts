@@ -68,20 +68,10 @@ export interface Database {
           updated_at?: string;
         };
       };
-      direct_backtest_leases: {
-        Row: { run_id: string; owner_token: string; expires_at: string }
-        Insert: { run_id: string; owner_token: string; expires_at: string }
-        Update: { run_id?: string; owner_token?: string; expires_at?: string }
-        Relationships: [{
-          foreignKeyName: "direct_backtest_leases_run_id_fkey"
-          columns: ["run_id"]
-          isOneToOne: true
-          referencedRelation: "workflow_runs"
-          referencedColumns: ["id"]
-        }]
-      }
       workflow_runs: {
         Row: {
+          lease_owner_hash: string | null;
+          lease_expires_at: string | null;
           protected_live_publication: { version: string; eventId: string; entryId: string; sourceDigest: string; digest: string } | null;
           variable_revision: string | null;
           workflow_version_id: string | null;
@@ -269,6 +259,10 @@ export interface Database {
         Returns: undefined;
       };
       live_history_packs_ready: { Args: Record<PropertyKey, never>; Returns: boolean };
+      live_journal_ready: { Args: Record<PropertyKey, never>; Returns: boolean };
+      claim_live_journal: { Args: { p_registration: object }; Returns: unknown };
+      live_journal_change: { Args: { p_action: string; p_input: object }; Returns: unknown };
+      live_journal_read: { Args: { p_action: string; p_input: object }; Returns: unknown };
       publish_live_history_pack: {
         Args: { p_rows: Record<string, unknown>[]; p_block: Record<string, unknown>; p_payload: string };
         Returns: { id: string; status: string; inserted: boolean }[];

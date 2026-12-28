@@ -18,13 +18,15 @@ type AdmissionRegistration = OrderedEnrollment | Readonly<{
   groupStart: "0-0";
 }>;
 
+export type HistoryEnrollment = Readonly<{ generation: string; spool: string; fence: string }>;
+
 export type IsolatedOwnershipManifest = Readonly<{
   journalId: string;
   authorityEpoch: string;
   database: number;
   authorityBudgetBytes: number;
   tenantBudgetBytes: number;
-  scopes: readonly Readonly<{ evidence: BootstrapRegistrationEvidence; quotaBytes: number; admission?: AdmissionRegistration }>[];
+  scopes: readonly Readonly<{ evidence: BootstrapRegistrationEvidence; quotaBytes: number; admission?: AdmissionRegistration; history?: HistoryEnrollment }>[];
   financial?: FinancialEnrollment;
 }>;
 
@@ -33,6 +35,7 @@ export type RegisteredScope = Readonly<{
   evidence: BootstrapRegistrationEvidence;
   quotaBytes: number;
   admission?: AdmissionRegistration;
+  history?: HistoryEnrollment;
 }>;
 
 type JournalSlot = "source" | "producer" | "publisher" | "reader" | "reporting" | "terminal" | "stop" | "financial" |
@@ -77,7 +80,7 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
   const scopes = new Map<string, RegisteredScope>();
   const tenants = new Map<string, number>();
   let allocated = 0;
-  for (const { evidence, quotaBytes, admission } of input.scopes) {
+  for (const { evidence, quotaBytes, admission, history } of input.scopes) {
     if (!hasExactFields(evidence, ["source", "evidenceRef", "initialCheckpoint"]) ||
         !isSourceBinding(evidence.source) || !isBoundedIdentityString(evidence.evidenceRef)) {
       throw new Error("Invalid isolated registration");
@@ -133,7 +136,15 @@ function snapshotManifest(input: IsolatedOwnershipManifest) {
       throw new Error("Isolated ownership allocation exceeds manifest");
     }
     tenants.set(tenant, tenantBytes);
+    if (history !== undefined && (input.scopes.length !== 1 || registration?.kind !== "ordered_synthetic_v2" ||
+        !hasExactFields(history, ["generation", "spool", "fence"]) ||
+        !isCanonicalUuid(history.generation) || !isCanonicalUuid(history.spool) || !isCanonicalUuid(history.fence) ||
+        history.generation === source.provenance.generation || history.generation === source.authority.epoch ||
+        history.generation === source.provenance.activation.reportingActivationId)) {
+      throw new Error("Invalid live history enrollment");
+    }
     const scope = { root, quotaBytes, evidence: bootstrapEvidence,
+      ...(history && { history: Object.freeze({ ...history }) }),
       ...(registration && { admission: registration }) };
     if (registration?.kind === "ordered_synthetic_v2") {
       Object.freeze(source.provenance.activation);

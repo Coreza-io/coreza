@@ -277,14 +277,10 @@ export class WorkflowLifecycleService {
             ? journalDb.rpc("open_direct_backtest_archive_v2", {
               ...args, p_generation: journal.binding.generation, p_spool_id: journal.binding.spoolId,
               p_direct: false, p_retention_days: journal.retentionDays,
-              p_quota: journal.quota, p_admission_bytes: journal.admissionBytes,
             })
             : journalDb.rpc("open_direct_backtest", args);
           const { data, error } = await activation.abortSignal(AbortSignal.timeout(10_000));
           const scope = data as { barHistory?: boolean } | null;
-          if (error?.code === "P1025") {
-            throw new HistoryAdmissionError("HISTORY_USER_QUOTA", "The account's archive byte quota cannot admit this run.", 429);
-          }
           if (journal && (error?.code === "PGRST202" || error?.code === "42883")) {
             throw new HistoryAdmissionError("HISTORY_ARCHIVE_SCHEMA_UNAVAILABLE", "Apply the backtest history archive migration and refresh the database API schema.");
           }

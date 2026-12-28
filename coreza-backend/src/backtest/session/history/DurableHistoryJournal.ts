@@ -1,6 +1,6 @@
+import { checkLinuxHistoryFilesystem, lockHistoryDirectory } from "../../../infra/history/LinuxHistoryLock";
+export { checkLinuxHistoryFilesystem };
 import { createHash, randomUUID, type Hash } from "node:crypto";
-import { spawn } from "node:child_process";
-import { constants } from "node:fs";
 import { lstat, mkdir, open, opendir, realpath, rename, rm, statfs, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { BacktestHistoryMetrics } from "../BacktestBarHistory";
@@ -21,16 +21,6 @@ export type { JournalActivation, JournalSeal } from "./LocalHistorySpool";
 const MIB = 1024 * 1024;
 const MAX_SEGMENT_BYTES = MAX_HISTORY_ROW_BYTES + MAX_METADATA_BYTES;
 const OWNER = ".owner";
-// Linux ext2/3/4, XFS and Btrfs on a local persistent volume.
-const LOCAL_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e]);
-
-export async function checkLinuxHistoryFilesystem(directory: string): Promise<void> {
-  const fsType = (await statfs(directory)).type >>> 0;
-  if (process.platform !== "linux" || !LOCAL_FILESYSTEMS.has(fsType)) {
-    throw new HistoryAdmissionError("HISTORY_FILESYSTEM_UNSUPPORTED", "Use a local Linux journal volume formatted as ext2/3/4, XFS, or Btrfs.");
-  }
-}
-
 async function lockSpool(directory: string, spoolId: string, initialize: boolean) {
   await checkLinuxHistoryFilesystem(directory);
   const owner = join(directory, OWNER);
@@ -48,27 +38,8 @@ async function lockSpool(directory: string, spoolId: string, initialize: boolean
     throw new HistoryAdmissionError("HISTORY_SPOOL_LOCKED", "The journal uses a legacy owner marker. Follow the exclusive spool maintenance procedure.", 409);
   }
   await privateDirectory(owner);
-  const lock = await open(join(owner, "lock"), constants.O_RDWR | constants.O_CREAT
-    | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  const lock = await lockHistoryDirectory(owner);
   try {
-    const stat = await lock.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) {
-      throw new HistoryAdmissionError("HISTORY_SPOOL_UNSAFE_PATH", "The journal lock must be a private file owned by the backend user.");
-    }
-    // File descriptor 3 shares Node's open file description. Closing the helper's
-    // copy leaves the lock held until Node closes its copy or the process exits.
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn("/usr/bin/flock", ["--nonblock", "--conflict-exit-code", "75", "--exclusive", "3"], {
-        stdio: ["ignore", "ignore", "ignore", lock.fd],
-      });
-      const unavailable = new HistoryAdmissionError("HISTORY_BACKEND_UNAVAILABLE", "The journal lock could not start. Check that util-linux flock is installed.");
-      child.once("error", () => reject(unavailable));
-      child.once("close", code => {
-        if (code === 0) resolve();
-        else if (code === 75) reject(new HistoryAdmissionError("HISTORY_SPOOL_LOCKED", "Another backend holds the journal spool lock.", 409));
-        else reject(unavailable);
-      });
-    });
     const volumeIdPath = join(owner, "spool-id");
     const volumeId = await readJournalFile(volumeIdPath, MAX_METADATA_BYTES).catch(error => {
       if (error.code !== "ENOENT") throw error;

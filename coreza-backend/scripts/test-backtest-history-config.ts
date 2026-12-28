@@ -10,7 +10,6 @@ const env = {
   BACKTEST_HISTORY_MAX_SPOOL_BYTES: "2147483648",
   BACKTEST_HISTORY_MAX_RUN_BYTES: "536870912",
   BACKTEST_HISTORY_MIN_FREE_BYTES: "268435456",
-  BACKTEST_HISTORY_MAX_USER_ARCHIVE_BYTES: "4294967296",
   BACKTEST_HISTORY_SPOOL_ID: "12345678-abcd-4abc-8abc-123456789abc",
   BACKTEST_HISTORY_SPOOL_DIR: "/app/backtest-history",
 };
@@ -29,7 +28,7 @@ test("Windows requires explicit opt-in and unsupported platforms reject FULL", (
 test("Linux requires a valid journal binding and retention", () => {
   const admission = resolveHistoryAdmission("linux", env);
   assert.equal(admission.spool.backend, "linux_file");
-  assert.equal(admission.admissionBytes, 536870912);
+  assert.equal(admission.spool.maxRunBytes, 536870912);
   assert.equal(admission.retentionDays, null);
   expectCode(() => resolveHistoryAdmission("linux", {}), "HISTORY_SPOOL_INVALID_CONFIG");
   expectCode(() => resolveHistoryAdmission("linux", { ...env, BACKTEST_HISTORY_RETENTION_DAYS: "7.5" }),

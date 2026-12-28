@@ -2,7 +2,9 @@ const { versions: installerVersions } = require("./bootstrap-manifest");
 
 // Never expose raw CLI text. Only return static diagnostics, known installer
 // versions, and fixed-format PostgreSQL error codes.
-const LIMIT = 16 * 1024;
+// The CLI can print the full failed statement after the SQLSTATE. Keep
+// enough of the tail to cover the 45 kB retirement statement and its error.
+const LIMIT = 64 * 1024;
 const RULES = [
   ["cli-cache", /npx.*(?:cancel(?:l)?ed|missing packages)|npm (?:error|err!).*(?:cancel(?:l)?ed|enoent)|missing packages and no yes option|no matching supabase cli binary package|could not determine executable to run|npm (?:error|err!) code (?:enotcached|e404)/i,
     "Pinned Supabase CLI could not be launched from npm's local package/cache. Check npm availability and rerun setup to prepare CLI 3.0.0."],

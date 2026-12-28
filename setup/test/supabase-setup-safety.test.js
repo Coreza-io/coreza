@@ -199,6 +199,18 @@ test("CLI diagnostics return only fixed categories even when output contains sec
   }
 });
 
+test("CLI diagnostics retain the error header above a long migration statement", () => {
+  const { createCliDiagnostics } = require("../supabase-cli-diagnostics");
+  const capture = createCliDiagnostics();
+  capture.stderr("Applying migration 20261228090000_retire_backtest_history_v1.sql...\n");
+  capture.stderr("ERROR: internal detail (SQLSTATE P0001)\n");
+  capture.stderr("At statement: " + "x".repeat(45 * 1024));
+  const result = capture.finish();
+  assert.equal(result.category, "migration-sql");
+  assert.match(result.message, /20261228090000.*P0001/);
+  assert.doesNotMatch(result.message, /internal detail|At statement/);
+});
+
 test("link failure does not prompt for a database password; list failure can", async t => {
   const CorezaSetup = require("../setup");
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "coreza-link-retry-"));

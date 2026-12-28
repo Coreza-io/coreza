@@ -92,7 +92,16 @@ WITH required_tables(name) AS (
   UNION ALL
   SELECT 'authenticated SELECT:public.' || r.name FROM required_tables r
     JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass('public.' || r.name)
-    WHERE NOT pg_catalog.has_table_privilege('authenticated',c.oid,'SELECT')
+    WHERE CASE
+      WHEN r.name='workflow_runs' AND pg_catalog.to_regprocedure('public.backtest_history_retirement_ready()') IS NOT NULL THEN
+        EXISTS (
+          SELECT 1 FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+            AND pg_catalog.has_column_privilege('authenticated',c.oid,a.attnum,'SELECT') IS DISTINCT FROM
+                (a.attname NOT IN ('lease_owner_hash','lease_expires_at'))
+        )
+      ELSE NOT pg_catalog.has_table_privilege('authenticated',c.oid,'SELECT')
+    END
   UNION ALL
   SELECT 'service_role privileges:public.' || r.name FROM required_tables r
     JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass('public.' || r.name)

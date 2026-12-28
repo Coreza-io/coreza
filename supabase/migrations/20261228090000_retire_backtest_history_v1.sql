@@ -632,37 +632,44 @@ DROP TABLE public.backtest_history_archive_events RESTRICT;
 DROP TABLE public.backtest_history_archive_usage RESTRICT;
 DROP TABLE public.direct_backtest_leases RESTRICT;
 
-CREATE FUNCTION public.backtest_history_retirement_ready() RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
-  SELECT to_regclass('public.backtest_history_archive_events') IS NULL
-    AND to_regclass('public.backtest_history_archive_usage') IS NULL
-    AND to_regclass('public.direct_backtest_leases') IS NULL
-    AND to_regprocedure('public.open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer,bigint,bigint)') IS NULL
-    AND to_regprocedure('public.claim_backtest_history_pack(uuid,uuid,uuid,jsonb,uuid,bigint,uuid)') IS NULL
-    AND to_regprocedure('public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean,boolean)') IS NULL
-    AND to_regprocedure('public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid)') IS NULL
-    AND to_regprocedure('public.locate_backtest_journal_event(uuid,uuid,uuid,uuid)') IS NULL
-    AND to_regprocedure('public.claim_backtest_history_segment(uuid,uuid,uuid,jsonb,uuid)') IS NULL
-    AND to_regprocedure('public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz)') IS NULL
-    AND to_regprocedure('public.release_backtest_history_admission()') IS NULL
-    AND (SELECT count(*)=2 FROM pg_class WHERE oid IN (to_regclass('public.backtest_history_archives'),
-      to_regclass('public.backtest_history_archive_segments')) AND relrowsecurity)
-    AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('public.backtest_history_archives')
-      AND attname IN ('admission_held_bytes','quota_blocked') AND NOT attisdropped)
-    AND EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('public.backtest_history_archives')
-      AND conname='backtest_history_v2_or_drained' AND convalidated)
-    AND EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('public.workflow_runs')
-      AND conname='workflow_runs_direct_lease_pair' AND convalidated)
-    AND EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.workflow_runs_direct_lease_expiry_idx') AND indisvalid)
-    AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid=to_regclass('public.workflow_runs')
-      AND tgname='guard_direct_backtest_verifier' AND tgenabled='O')
-    AND NOT EXISTS (SELECT FROM pg_publication_tables WHERE schemaname='public' AND tablename='workflow_runs'
-      AND attnames && ARRAY['lease_owner_hash','lease_expires_at']::name[])
-    AND NOT EXISTS (SELECT FROM unnest(ARRAY['anon','authenticated']) AS roles(role_name),
+-- Return catalog diagnostics only. The public readiness RPC stays boolean.
+CREATE FUNCTION public.backtest_history_retirement_issue() RETURNS text
+LANGUAGE sql STABLE SET search_path='' AS $$
+  SELECT CASE
+    WHEN to_regclass('public.backtest_history_archive_events') IS NOT NULL THEN 'legacy event table remains'
+    WHEN to_regclass('public.backtest_history_archive_usage') IS NOT NULL THEN 'legacy quota table remains'
+    WHEN to_regclass('public.direct_backtest_leases') IS NOT NULL THEN 'legacy lease table remains'
+    WHEN to_regprocedure('public.open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer,bigint,bigint)') IS NOT NULL THEN 'quota-bearing open RPC remains'
+    WHEN to_regprocedure('public.claim_backtest_history_pack(uuid,uuid,uuid,jsonb,uuid,bigint,uuid)') IS NOT NULL THEN 'quota-bearing pack claim RPC remains'
+    WHEN to_regprocedure('public.backtest_journal_archive_progress(uuid,uuid,uuid,boolean,boolean,boolean,boolean)') IS NOT NULL THEN 'quota-bearing progress RPC remains'
+    WHEN to_regprocedure('public.list_backtest_journal_history(uuid,uuid,uuid,text,boolean,timestamptz,timestamptz,text,timestamptz,timestamptz,boolean,timestamptz,uuid)') IS NOT NULL THEN 'legacy list RPC remains'
+    WHEN to_regprocedure('public.locate_backtest_journal_event(uuid,uuid,uuid,uuid)') IS NOT NULL THEN 'legacy lookup RPC remains'
+    WHEN to_regprocedure('public.claim_backtest_history_segment(uuid,uuid,uuid,jsonb,uuid)') IS NOT NULL THEN 'legacy segment claim RPC remains'
+    WHEN to_regprocedure('public.publish_backtest_history_segment(uuid,uuid,uuid,integer,uuid,jsonb,timestamptz)') IS NOT NULL THEN 'legacy segment publish RPC remains'
+    WHEN to_regprocedure('public.release_backtest_history_admission()') IS NOT NULL THEN 'quota release trigger function remains'
+    WHEN ((SELECT count(*)=2 FROM pg_class WHERE oid IN (to_regclass('public.backtest_history_archives'),
+      to_regclass('public.backtest_history_archive_segments')) AND relrowsecurity)) IS NOT TRUE THEN 'archive table or archive RLS missing'
+    WHEN (NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('public.backtest_history_archives')
+      AND attname IN ('admission_held_bytes','quota_blocked') AND NOT attisdropped)) IS NOT TRUE THEN 'legacy quota column remains'
+    WHEN (EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('public.backtest_history_archives')
+      AND conname='backtest_history_v2_or_drained' AND convalidated)) IS NOT TRUE THEN 'V2 archive format constraint missing'
+    WHEN (EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('public.workflow_runs')
+      AND conname='workflow_runs_direct_lease_pair' AND convalidated)) IS NOT TRUE THEN 'parent lease pair constraint missing'
+    WHEN (EXISTS (SELECT FROM pg_index WHERE indexrelid=to_regclass('public.workflow_runs_direct_lease_expiry_idx') AND indisvalid)) IS NOT TRUE THEN 'parent lease expiry index missing'
+    WHEN (EXISTS (SELECT FROM pg_trigger WHERE tgrelid=to_regclass('public.workflow_runs')
+      AND tgname='guard_direct_backtest_verifier' AND tgenabled='O')) IS NOT TRUE THEN 'parent lease verifier trigger missing'
+    WHEN (NOT EXISTS (SELECT FROM pg_publication_tables WHERE schemaname='public' AND tablename='workflow_runs'
+      AND attnames && ARRAY['lease_owner_hash','lease_expires_at']::name[])) IS NOT TRUE THEN 'lease fields are included in a publication'
+    WHEN (NOT EXISTS (SELECT FROM unnest(ARRAY['anon','authenticated']) AS roles(role_name),
       unnest(ARRAY['lease_owner_hash','lease_expires_at']) AS fields(col)
-      WHERE coalesce(has_column_privilege(role_name,'public.workflow_runs',col,'SELECT,INSERT,UPDATE,REFERENCES'),true))
-    AND NOT EXISTS (
-      SELECT FROM (VALUES
+      WHERE coalesce(has_column_privilege(role_name,'public.workflow_runs',col,'SELECT,INSERT,UPDATE,REFERENCES'),true))) IS NOT TRUE THEN 'browser role has access to lease fields'
+    WHEN failed_rpcs <> '' THEN 'required backtest RPC missing or has unexpected grants: ' || failed_rpcs
+    WHEN (EXISTS (SELECT FROM storage.buckets WHERE id='backtest-history' AND NOT public AND file_size_limit=16777216)) IS NOT TRUE THEN 'private backtest bucket or its size limit does not match'
+  END
+  FROM (SELECT (
+      SELECT coalesce(string_agg(
+        rpc.signature || CASE WHEN p.oid IS NULL THEN ' (missing)' ELSE ' (grants)' END,
+        ', ' ORDER BY rpc.signature),'') FROM (VALUES
         ('public.open_direct_backtest_archive_v2(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean,uuid,uuid,boolean,integer)'),
         ('public.open_direct_backtest(uuid,uuid,uuid,uuid,bigint,text,jsonb,jsonb,jsonb,boolean)'),
         ('public.renew_direct_backtest(uuid,uuid)'),
@@ -682,16 +689,22 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
       ) AS rpc(signature)
       LEFT JOIN pg_proc p ON p.oid=to_regprocedure(rpc.signature)
       WHERE p.oid IS NULL OR NOT has_function_privilege('service_role',p.oid,'EXECUTE')
-        OR has_function_privilege('anon',p.oid,'EXECUTE') OR has_function_privilege('authenticated',p.oid,'EXECUTE'))
-    AND EXISTS (SELECT FROM storage.buckets WHERE id='backtest-history' AND NOT public AND file_size_limit=16777216);
+        OR has_function_privilege('anon',p.oid,'EXECUTE') OR has_function_privilege('authenticated',p.oid,'EXECUTE')) AS failed_rpcs) checks;
+$$;
+REVOKE ALL ON FUNCTION public.backtest_history_retirement_issue() FROM PUBLIC,anon,authenticated,service_role;
+
+CREATE FUNCTION public.backtest_history_retirement_ready() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path='' AS $$
+  SELECT public.backtest_history_retirement_issue() IS NULL;
 $$;
 REVOKE ALL ON FUNCTION public.backtest_history_retirement_ready() FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION public.backtest_history_retirement_ready() TO service_role;
 
 DO $$
+DECLARE issue text := public.backtest_history_retirement_issue();
 BEGIN
-  IF public.backtest_history_retirement_ready() IS NOT TRUE THEN
-    RAISE EXCEPTION 'Final backtest history retirement contract failed';
+  IF issue IS NOT NULL THEN
+    RAISE EXCEPTION 'Final backtest history retirement contract failed: %', issue;
   END IF;
 END $$;
 

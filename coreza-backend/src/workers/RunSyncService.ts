@@ -893,8 +893,8 @@ export class RunSyncService {
             removedByUser.set(userId, (removedByUser.get(userId) ?? 0) + value - 1);
           } else {
             unresolved++;
-            if (!error && value === -1) countHistory(streaming, "invalid_checkpoint_marker", 1);
-            if (!error && value === -2) countHistory(streaming, "checkpoint_unconfirmed", 1);
+            if (!error && value === -1) countLive(stage, "invalid_checkpoint_marker");
+            if (!error && value === -2) countLive(stage, "checkpoint_unconfirmed");
           }
         }
         countHistory(streaming, "cleaned", cleaned);

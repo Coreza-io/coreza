@@ -268,6 +268,17 @@ role and independently verified source facts. Use the existing lifecycle
 for cutoff, verified retirement and fresh activation. This is a proposal
 for review before any forward SQL change or retirement endpoint.
 
+On Windows and Linux, the signed-in workflow owner can inspect the
+current activation with `GET /workflows/{workflowId}/checkpoint-recovery`.
+The endpoint reports a bounded status and, when a matching marker is visible,
+the affected run and stream entry. For a journal, it can still report a
+locally retained checkpoint marker if cache Redis is unavailable. It returns
+`unavailable` for missing or unverifiable scope evidence and
+`no_visible_checkpoint_marker` when the cache gate is readable but has no
+marker. Neither response authorizes ACK, replay or retirement. Keep the
+activation fenced and retain its source, history and broker evidence during
+reconciliation.
+
 No schema or settlement workflow is included here. Cache and source
 durability, authorized recovery, runtime fault qualification (A-R5), native
 dispatch (B/C), serialization measurement and optimization (D), checkpoint

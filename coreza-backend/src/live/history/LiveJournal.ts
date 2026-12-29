@@ -71,6 +71,21 @@ class LiveJournal {
     return { count: pending.length, oldestMs: pending.length ? Math.max(0, Date.now() - pending[0].at) : 0 };
   }
 
+  inspectCheckpoint(owner: string, workflow: string, activation: string, versionId: string, revision: number) {
+    const state = this.current;
+    if (!state || !ordinaryScope(state.scope) || state.protectedSource ||
+        state.scope.source.provenance.activation.workflowVersionId !== versionId ||
+        state.scope.source.provenance.activation.graphRevision !== String(revision) ||
+        !isDeepStrictEqual(membership(state.scope), { owner, workflow, activation })) return undefined;
+
+    const checkpoint = state.checkpointUnconfirmed;
+    if (checkpoint) return { kind: "checkpoint_unconfirmed", entry: checkpoint.entry, runId: checkpoint.run } as const;
+    if (state.reservation && (state.blocked || this.paused)) {
+      return { kind: "delivery_unresolved", entry: state.reservation.entry, runId: state.reservation.run } as const;
+    }
+    return undefined;
+  }
+
   status() {
     const s = this.current;
     return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource || (s && ordinaryScope(s.scope))), retries: this.retries, paused: this.paused || Boolean(s?.blocked) || this.retries >= 5,
@@ -713,6 +728,8 @@ export const ordinaryLiveJournal = () => {
   if (!worker) throw createError(startupIssue, 503);
   return worker;
 };
+export const inspectOrdinaryJournalCheckpoint = (owner: string, workflow: string, activation: string, versionId: string, revision: number) =>
+  worker?.inspectCheckpoint(owner, workflow, activation, versionId, revision);
 export const journalPending = (generation: string, published: string) => worker?.pending(generation, published);
 export const liveJournalStatus = () => worker?.status() ?? {
   mode: "disabled",

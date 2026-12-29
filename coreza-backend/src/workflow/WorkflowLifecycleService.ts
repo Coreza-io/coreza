@@ -7,9 +7,11 @@ import { randomUUID } from "crypto";
 import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { ordinaryLiveJournal } from "../live/history/LiveJournal";
+import { inspectOrdinaryJournalCheckpoint, ordinaryLiveJournal } from "../live/history/LiveJournal";
 import runSync from "../workers/RunSyncService";
-import { removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
+import { inspectStreamCheckpoint, removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
+import { journalReservation } from "../live/history/JournalHandoff";
+import { parseRedisEntryId } from "../live/eventIdentity";
 import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import { serializeNodeResults } from "../contracts/nodeResult";
 import { createError } from "../middleware/errorHandler";
@@ -40,6 +42,51 @@ export class WorkflowLifecycleService {
     private scheduler: SchedulerLifecycleAdapter,
     private backtest: BacktestLifecycleAdapter,
   ) {}
+
+  async inspectCheckpointRecovery(userId: string, workflowId: string) {
+    const current: unknown = await this.workflowRepo.getOwnedWorkflow(
+      userId, workflowId, "active_execution_id,active_workflow_version_id,nodes",
+    );
+    if (!current || typeof current !== "object" || !("active_execution_id" in current)) {
+      return { status: "unavailable" };
+    }
+    if (current.active_execution_id === null) return { status: "no_current_activation" };
+    if (typeof current.active_execution_id !== "string" ||
+        !("active_workflow_version_id" in current) ||
+        (current.active_workflow_version_id !== null && typeof current.active_workflow_version_id !== "string")) {
+      return { status: "unavailable" };
+    }
+    const { workflow, binding } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, {
+      active_execution_id: current.active_execution_id,
+      active_workflow_version_id: current.active_workflow_version_id,
+      nodes: "nodes" in current ? current.nodes : undefined,
+    });
+    if (!binding || !Array.isArray(workflow.nodes) || detectSingleTriggerOrThrow(workflow.nodes).kind !== "streaming") {
+      return { status: "unavailable" };
+    }
+
+    const { activationId, versionId, revision } = binding;
+    const gate = await inspectStreamCheckpoint(userId, workflowId, activationId, `${versionId}:${revision}`)
+      .catch(() => ({ state: "unavailable" } as const));
+    const local = inspectOrdinaryJournalCheckpoint(userId, workflowId, activationId, versionId, revision);
+    if (local?.kind === "checkpoint_unconfirmed") {
+      return { status: "recovery_required", activationId, reason: local.kind, entry: local.entry, runId: local.runId };
+    }
+    if (gate.state === "reference") {
+      return { status: "recovery_required", activationId, reason: "checkpoint_unconfirmed", ...gate.marker };
+    }
+    if (gate.state === "journal") {
+      let value: unknown;
+      try { value = JSON.parse(gate.reservation); }
+      catch { return { status: "unavailable", activationId }; }
+      const parsed = journalReservation.safeParse(value);
+      if (!parsed.success || !parseRedisEntryId(parsed.data.entry)) return { status: "unavailable", activationId };
+      return { status: "recovery_required", activationId, reason: "checkpoint_unconfirmed",
+        entry: parsed.data.entry, runId: parsed.data.run };
+    }
+    if (local) return { status: "recovery_required", activationId, reason: local.kind, entry: local.entry, runId: local.runId };
+    return { status: gate.state === "no_marker" ? "no_visible_checkpoint_marker" : "unavailable", activationId };
+  }
 
   async setActivationState(input: {
     userId: string;

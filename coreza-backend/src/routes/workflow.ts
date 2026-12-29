@@ -283,6 +283,15 @@ router.post("/:workflowId/runs/:runId/cancel", async (req, res, next) => {
   }
 });
 
+router.get("/:workflowId/checkpoint-recovery", async (req, res, next) => {
+  try {
+    const result = await lifecycleService.inspectCheckpointRecovery(requireUserId(req), req.params.workflowId);
+    res.set("Cache-Control", "private, no-store").json(result);
+  } catch (error) {
+    next(normalizeValidationError(error));
+  }
+});
+
 router.put("/:workflowId/schedule", async (req, res, next) => {
   try {
     const userId = requireUserId(req);

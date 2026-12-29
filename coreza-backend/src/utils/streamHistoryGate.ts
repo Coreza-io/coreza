@@ -1,6 +1,6 @@
 import { getRedisCache } from "../config/redis";
 import { createError } from "../middleware/errorHandler";
-import { referenceCheckpointMarkerLua } from "./streamCheckpointMarker";
+import { decodeReferenceCheckpointMarker, referenceCheckpointMarkerLua } from "./streamCheckpointMarker";
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
@@ -138,6 +138,40 @@ export async function streamHistoryGate(
   });
   if (typeof result !== "string") throw createError(`Streaming history ${action} could not be confirmed`, 409);
   return result;
+}
+
+// A read-only projection. Missing cache evidence cannot clear an incident.
+export async function inspectStreamCheckpoint(userId: string, workflowId: string, activationId: string, graph: string) {
+  const reply: unknown = await getRedisCache().eval(`
+    local key = KEYS[1]
+    local phase = redis.call('HGET', key, 'phase')
+    if redis.call('HGET', key, 'server') ~= ${streamHistoryRedisIdentity}
+      or redis.call('HGET', key, 'graph') ~= ARGV[1]
+      or (phase ~= 'open' and phase ~= 'closed') then return 0 end
+    local marker = redis.call('HGET', key, 'checkpointUnconfirmed')
+    if not marker then return 1 end
+    local reservation = redis.call('HGET', key, 'journalReservation')
+    if reservation then
+      if marker == reservation and redis.call('HGET', key, 'pending') == '1' then
+        return {'journal', marker}
+      end
+      return 0
+    end
+    ${referenceCheckpointMarkerLua}
+    local run, entry = decodeReferenceMarker(marker)
+    if not run or redis.call('HGET', key, 'run:' .. run) ~= 'pending:' .. entry then return 0 end
+    return {'reference', marker}
+  `, 1, RedisKeys.streamHistoryGate(userId, workflowId, activationId), graph);
+
+  if (reply === 1) return { state: "no_marker" } as const;
+  if (Array.isArray(reply) && reply.length === 2 && typeof reply[1] === "string") {
+    if (reply[0] === "journal") return { state: "journal", reservation: reply[1] } as const;
+    if (reply[0] === "reference") {
+      const marker = decodeReferenceCheckpointMarker(reply[1]);
+      if (marker) return { state: "reference", marker } as const;
+    }
+  }
+  return { state: "unavailable" } as const;
 }
 
 export async function removeDrainedStreamHistoryGate(userId: string, workflowId: string, activationId: string, token: string, graph: string): Promise<void> {

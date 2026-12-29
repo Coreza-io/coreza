@@ -523,7 +523,7 @@ export class WorkflowRun {
       return "skipped";
     }
 
-    let outcome = this.indicatorStateManager.dirtyCount === 0 ? "empty" : "success";
+    let outcome: IndicatorStateManager["lastFlushOutcome"] = "error";
     try {
       outcome = await this.indicatorStateManager.flushToRedis();
       if (outcome === "error") console.warn("[WorkflowRun] Indicator flush left unconfirmed writes");

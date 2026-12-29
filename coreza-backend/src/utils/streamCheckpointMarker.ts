@@ -27,6 +27,7 @@ export const referenceCheckpointMarkerLua = `
     return ms and seq and entry ~= '0-0' and uint64(ms) and uint64(seq)
   end
   local function decodeReferenceMarker(marker)
+    if #marker < 40 or #marker > 78 then return nil end
     local run, entry = string.match(marker, '^([0-9a-f%-]+):(.+)$')
     if not run or #run ~= 36 or #string.gsub(run, '%-', '') ~= 32
       or string.sub(run, 9, 9) ~= '-' or string.sub(run, 14, 14) ~= '-'

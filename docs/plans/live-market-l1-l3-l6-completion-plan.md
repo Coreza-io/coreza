@@ -227,8 +227,9 @@ The corrections use dev `d80f7a91` and build on the reviewed PR #1136
 commit `569406af`.
 
 - **A-R1.** Managed admissions bind run and source entry in the existing gate.
-  Cleanup validates that binding and retains the marked run and marker.
-  Earlier SQL-verified runs can leave the same queue. Malformed markers,
+  Cleanup verifies the marker, gate membership and retained descriptor against
+  the same owner, workflow, activation and graph. Earlier SQL-verified runs can
+  leave the same queue while the marked run remains pending. Malformed markers,
   including markers from pre-correction draft writers that lack an independent
   entry binding, keep cleanup fenced. Unmarked legacy pending entries remain
   readable and cleanable. Retained terminal descriptors may be checked against
@@ -272,7 +273,7 @@ On Windows and Linux, the signed-in workflow owner can inspect the
 current activation with `GET /workflows/{workflowId}/checkpoint-recovery`.
 The endpoint reports a bounded status and, when a matching marker is visible,
 the affected run and stream entry. For a journal, it can still report a
-locally retained checkpoint marker if cache Redis is unavailable. It returns
+locally retained checkpoint marker without waiting on cache Redis. It returns
 `unavailable` for missing or unverifiable scope evidence and
 `no_visible_checkpoint_marker` when the cache gate is readable but has no
 marker. Neither response authorizes ACK, replay or retirement. Keep the

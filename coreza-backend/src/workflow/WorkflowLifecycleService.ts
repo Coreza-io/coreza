@@ -66,12 +66,12 @@ export class WorkflowLifecycleService {
     }
 
     const { activationId, versionId, revision } = binding;
-    const gate = await inspectStreamCheckpoint(userId, workflowId, activationId, `${versionId}:${revision}`)
-      .catch(() => ({ state: "unavailable" } as const));
     const local = inspectOrdinaryJournalCheckpoint(userId, workflowId, activationId, versionId, revision);
     if (local?.kind === "checkpoint_unconfirmed") {
       return { status: "recovery_required", activationId, reason: local.kind, entry: local.entry, runId: local.runId };
     }
+    const gate = await inspectStreamCheckpoint(userId, workflowId, activationId, `${versionId}:${revision}`)
+      .catch(() => ({ state: "unavailable" } as const));
     if (gate.state === "reference") {
       return { status: "recovery_required", activationId, reason: "checkpoint_unconfirmed", ...gate.marker };
     }

@@ -15,6 +15,7 @@ import { getRedisCache } from "../config/redis";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
+import { referenceCheckpointMarkerLua } from "../utils/streamCheckpointMarker";
 import { streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
 import { validLiveGraphReference } from "../utils/redisRunStorage";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
@@ -821,6 +822,7 @@ export class RunSyncService {
           ...(run.data.completed_at !== undefined ? [["completed_at", run.data.completed_at]] : []),
         ];
         const script = `
+          ${streaming ? referenceCheckpointMarkerLua : ""}
           local lt = redis.call('TYPE', KEYS[2]).ok
           local st = redis.call('TYPE', KEYS[3]).ok
           if (lt ~= 'list' and lt ~= 'none') or (st ~= 'set' and st ~= 'none') then return 0 end
@@ -838,13 +840,24 @@ export class RunSyncService {
             local pending = redis.call('HGET', KEYS[4], 'pending')
             local phase = redis.call('HGET', KEYS[4], 'phase')
             local graph = redis.call('HGET', KEYS[1], 'workflow_version_id') .. ':' .. redis.call('HGET', KEYS[1], 'source_workflow_revision')
+            local mark = redis.call('HGET', KEYS[4], 'checkpointUnconfirmed')
+            local held
+            if mark then
+              local entry
+              held, entry = decodeReferenceMarker(mark)
+              if not held or redis.call('HGET', KEYS[4], 'run:' .. held) ~= 'pending:' .. entry
+                or not redis.call('LPOS', KEYS[2], held) then return -1 end
+            end
             if redis.call('HGET', KEYS[4], 'server') ~= ${streamHistoryRedisIdentity}
               or redis.call('HGET', KEYS[4], 'graph') ~= graph or (phase ~= 'open' and phase ~= 'closed')
-              or redis.call('HGET', KEYS[4], 'run:' .. ARGV[1]) ~= 'pending'
+              or not validPendingRun(redis.call('HGET', KEYS[4], 'run:' .. ARGV[1]))
+              or redis.call('HEXISTS', KEYS[4], 'journalReservation') == 1
+              or redis.call('HEXISTS', KEYS[4], 'journalReceipt') == 1
               or not pending or not string.match(pending, '^[1-9]%d*$') or tonumber(pending) > 10000
               or redis.call('HEXISTS', KEYS[4], 'startupOwner') ~= 1
-              or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending)
+              or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending) + (mark and 1 or 0)
               or redis.call('SISMEMBER', KEYS[3], ARGV[2]) ~= 1 then return 0 end
+            if held == ARGV[1] then return -2 end
             removed = redis.call('LREM', KEYS[2], 0, ARGV[1])
             if removed == 0 then return 0 end
           end
@@ -878,7 +891,11 @@ export class RunSyncService {
             cleaned++;
             const userId = verified[i].userId;
             removedByUser.set(userId, (removedByUser.get(userId) ?? 0) + value - 1);
-          } else unresolved++;
+          } else {
+            unresolved++;
+            if (!error && value === -1) countHistory(streaming, "invalid_checkpoint_marker", 1);
+            if (!error && value === -2) countHistory(streaming, "checkpoint_unconfirmed", 1);
+          }
         }
         countHistory(streaming, "cleaned", cleaned);
         observeStage(`${stage}_cleanup`, cleanupStart, cleaned === verified.length ? "success" : "error");

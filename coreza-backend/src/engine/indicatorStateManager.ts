@@ -174,14 +174,29 @@ export function requiredWarmupBars(
 type FlushOutcome = "empty" | "success" | "pending" | "error";
 type ImmediateWriteOutcome = "confirmed" | "pending" | "superseded";
 
+const MAX_PENDING_INVALIDATIONS = 1024;
+
+function confirmedDeleteCount(reply: unknown, requested: number): number {
+  if (typeof reply !== "number" || !Number.isInteger(reply) || reply < 0 || reply > requested) {
+    throw new Error("Indicator state deletion was not confirmed");
+  }
+  return reply;
+}
+
 export class IndicatorStateManager {
   get dirtyCount(): number { return this.dirtyKeys.size; }
+  get hasPendingInvalidations(): boolean {
+    return this.invalidationLimitExceeded || this.pendingDeletes.size !== 0 || this.pendingClears.size !== 0;
+  }
   // Counters bind a checkpoint to an invocation without clearing shared state.
   checkpointChanges = 0;
   checkpointUncertainties = 0;
   lastFlushOutcome: FlushOutcome = "empty";
   private readonly l1Cache = new Map<string, IndicatorState>();
   private readonly dirtyKeys = new Map<string, symbol>();
+  private readonly pendingDeletes = new Map<string, symbol>();
+  private readonly pendingClears = new Map<string, symbol>();
+  private invalidationLimitExceeded = false;
   private readonly redisReads = new Map<string, Promise<IndicatorState | null>>();
   private redisTail: Promise<void> = Promise.resolve();
   private readonly updaterCache = new Map<string, IncrementalUpdater>();
@@ -226,6 +241,10 @@ export class IndicatorStateManager {
       const current = this.l1Cache.get(key);
       if (current) return current;
       if (this.redisReads.get(key) !== read) return null;
+      if (this.pendingDeletes.has(key)) throw new Error("Indicator state invalidation is unresolved");
+      for (const prefix of this.pendingClears.keys()) {
+        if (key.startsWith(prefix)) throw new Error("Indicator scope invalidation is unresolved");
+      }
       const raw = await getRedisCache().get(key);
       const newer = this.l1Cache.get(key);
       if (newer) return newer;
@@ -325,7 +344,7 @@ export class IndicatorStateManager {
       const batch = captured.filter(({ key, generation }) => this.dirtyKeys.get(key) === generation);
       const serializationFailed = unserialized.some(([key, generation]) => this.dirtyKeys.get(key) === generation);
       if (!batch.length) {
-        this.lastFlushOutcome = serializationFailed ? "error" : this.dirtyKeys.size ? "pending" : "empty";
+        this.lastFlushOutcome = serializationFailed ? "error" : (this.dirtyKeys.size || this.hasPendingInvalidations) ? "pending" : "empty";
         return this.lastFlushOutcome;
       }
 
@@ -345,7 +364,7 @@ export class IndicatorStateManager {
           if (reply?.length === 2 && reply[0] === null && reply[1] === "OK") this.confirmWrite(key, generation);
           else complete = false;
         }
-        this.lastFlushOutcome = complete ? (this.dirtyKeys.size ? "pending" : "success") : "error";
+        this.lastFlushOutcome = complete ? ((this.dirtyKeys.size || this.hasPendingInvalidations) ? "pending" : "success") : "error";
         if (this.measureLive && !complete) countLive("indicator_pipeline", "command_error");
         return this.lastFlushOutcome;
       } catch {
@@ -545,10 +564,10 @@ export class IndicatorStateManager {
 
   async invalidate(key: string): Promise<void> {
     if (this.localOnly) throw new Error("Local indicator invalidation requires a checkpoint codec");
-    this.redisReads.delete(key);
-    this.l1Cache.delete(key);
-    this.dirtyKeys.delete(key);
-    await this.sequenceRedis(() => getRedisCache().del(key));
+    const generation = this.beginInvalidation(this.pendingDeletes, key);
+    this.forgetState(key);
+    await this.finishInvalidation(this.pendingDeletes, key, generation, async () =>
+      confirmedDeleteCount(await getRedisCache().del(key), 1));
   }
 
   async clearWorkflow(userId: string, workflowId: string): Promise<number> {
@@ -559,28 +578,67 @@ export class IndicatorStateManager {
     return this.clearPrefix(`indicator:userId:${userId}:workflowId:${workflowId}:executionId:${executionId}:`);
   }
 
+  private beginInvalidation(operations: Map<string, symbol>, key: string): symbol {
+    if (!operations.has(key) && this.pendingDeletes.size + this.pendingClears.size >= MAX_PENDING_INVALIDATIONS) {
+      this.invalidationLimitExceeded = true;
+      this.checkpointUncertainties++;
+      throw new Error("Too many unresolved indicator invalidations");
+    }
+    const generation = Symbol();
+    operations.set(key, generation);
+    this.checkpointChanges++;
+    return generation;
+  }
+
+  private forgetState(key: string): void {
+    this.redisReads.delete(key);
+    this.l1Cache.delete(key);
+    this.dirtyKeys.delete(key);
+  }
+
+  private finishInvalidation(
+    operations: Map<string, symbol>, key: string, generation: symbol, work: () => Promise<number>,
+  ): Promise<number> {
+    return this.sequenceRedis(async () => {
+      try {
+        const removed = await work();
+        if (operations.get(key) === generation) operations.delete(key);
+        return removed;
+      } catch (error) {
+        this.checkpointUncertainties++;
+        throw error;
+      }
+    });
+  }
+
   private clearPrefix(prefix: string): Promise<number> {
     if (this.localOnly) throw new Error("Local indicator scope cannot be cleared in Redis");
+    const generation = this.beginInvalidation(this.pendingClears, prefix);
     for (const key of this.redisReads.keys()) {
       if (key.startsWith(prefix)) this.redisReads.delete(key);
     }
     for (const key of this.l1Cache.keys()) {
-      if (key.startsWith(prefix)) {
-        this.l1Cache.delete(key);
-        this.dirtyKeys.delete(key);
-      }
+      if (key.startsWith(prefix)) this.forgetState(key);
     }
 
-    return this.sequenceRedis(async () => {
+    const pattern = prefix.replace(/[\\*?\[\]]/g, "\\$&") + "*";
+    return this.finishInvalidation(this.pendingClears, prefix, generation, async () => {
       const redis = getRedisCache();
       let cursor = "0";
       let removed = 0;
       do {
-        const [next, keys] = await redis.scan(cursor, "MATCH", prefix + "*", "COUNT", 200);
+        const reply: unknown = await redis.scan(cursor, "MATCH", pattern, "COUNT", 200);
+        if (!Array.isArray(reply) || reply.length !== 2 || typeof reply[0] !== "string"
+            || !/^(0|[1-9]\d{0,19})$/.test(reply[0])
+            || (reply[0].length === 20 && reply[0] > "18446744073709551615")
+            || !Array.isArray(reply[1]) || !Array.from(reply[1]).every(key => typeof key === "string" && key.startsWith(prefix))) {
+          throw new Error("Indicator scope scan was not confirmed");
+        }
+        const [next, keys] = reply;
         cursor = next;
-        if (keys.length) {
-          removed += keys.length;
-          await redis.del(...keys);
+        for (let offset = 0; offset < keys.length; offset += 200) {
+          const batch = keys.slice(offset, offset + 200);
+          removed += confirmedDeleteCount(await redis.del(...batch), batch.length);
         }
       } while (cursor !== "0");
       return removed;

@@ -23,6 +23,7 @@ import {
   type RedisRunSnapshot,
 } from "../utils/redisRunStorage";
 import { WorkflowExecutionResult } from "../engine/types";
+import { encodeReferenceCheckpointMarker } from "../utils/streamCheckpointMarker";
 import { streamHistoryGate } from "../utils/streamHistoryGate";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { RedisKeys } from "../infra/redisKeys";
@@ -525,6 +526,7 @@ export class WorkflowRunner {
           Boolean(this.graphReference),
           this.reporting,
           this.abortController.signal,
+          messageId,
         );
         if (created && this.shadow) rememberShadowRun(this.shadow, runId, messageId);
         if (previous) this.deliveries.set(messageId, created ? "admitted" : previous);
@@ -586,11 +588,17 @@ export class WorkflowRunner {
       // Execute from downstream nodes only — trigger executors are skipped
       let executionResult: WorkflowExecutionResult;
       try {
+        let checkpointReports = 0;
+        let checkpointConfirmed = false;
         executionResult = await this.engine.executeFromEntries(
           { data: envelope.data },
           this.downstreamEntryIds,
-          checkpoint => { checkpointUnconfirmed = checkpoint !== "confirmed" && checkpoint !== "no_write_needed"; },
+          checkpoint => {
+            checkpointReports++;
+            checkpointConfirmed = checkpoint === "confirmed" || checkpoint === "no_write_needed";
+          },
         );
+        checkpointUnconfirmed = checkpointReports !== 1 || !checkpointConfirmed;
         if (timing) timing.outcome = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
       } catch (error) {
         needsReconciliation = true;
@@ -636,6 +644,12 @@ export class WorkflowRunner {
       if (!recorded && journal && reservation) {
         // A serialization or append error can leave only the original reservation.
         await journalGate("journalCheckpointUnconfirmed").catch(() => undefined);
+      }
+      if (!recorded && !journal && graph) {
+        // The admitted descriptor may still be queued if the engine rejected or the terminal reply was lost.
+        await streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceCheckpointUnconfirmed",
+          encodeReferenceCheckpointMarker(runId, messageId), `${graph.workflow_version_id}:${graph.source_workflow_revision}`)
+          .catch(() => undefined);
       }
       if (timing) timing.outcome = "checkpoint_unconfirmed";
       this.recoveryRequired("Indicator checkpoint unconfirmed", messageId, runId);

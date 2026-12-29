@@ -32,7 +32,10 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockReader.xack.mockResolvedValue(1);
   mockReader.xreadgroup.mockRejectedValue(new Error("Unexpected extra read"));
-  mockEngine.executeFromEntries.mockResolvedValue({ success: true });
+  mockEngine.executeFromEntries.mockImplementation(async (_input, _entries, reportCheckpoint) => {
+    reportCheckpoint?.("no_write_needed");
+    return { success: true };
+  });
 });
 
 test.each(["false", "throw"])("unconfirmed outcome (%s) leaves the batch pending", async mode => {
@@ -48,7 +51,10 @@ test.each(["false", "throw"])("unconfirmed outcome (%s) leaves the batch pending
 });
 
 test("a recorded workflow failure can be acknowledged", async () => {
-  mockEngine.executeFromEntries.mockResolvedValueOnce({ success: false, error: { message: "failed" } });
+  mockEngine.executeFromEntries.mockImplementationOnce(async (_input, _entries, reportCheckpoint) => {
+    reportCheckpoint?.("confirmed");
+    return { success: false, error: { message: "failed" } };
+  });
   mockOutcome.mockResolvedValueOnce(true);
   const runner: any = new WorkflowRunner("workflow", "owner", [], [], "activation");
   await runner.executeMessage(item);
@@ -65,6 +71,52 @@ test.each(["missing", "lost reply"])("a recorded outcome with an unconfirmed ACK
   expect(mockOutcome).toHaveBeenCalledTimes(1);
   expect(mockReader.xack).toHaveBeenCalledTimes(1);
   expect(runner.requiresRecovery).toBe(true);
+});
+
+test.each(["confirmed", "no_write_needed"])("a %s checkpoint and recorded outcome ACK once", async checkpoint => {
+  mockEngine.executeFromEntries.mockImplementationOnce(async (_input, _entries, reportCheckpoint) => {
+    reportCheckpoint?.(checkpoint);
+    return { success: true };
+  });
+  mockOutcome.mockResolvedValueOnce(true);
+  const runner = new WorkflowRunner("workflow", "owner", [], [], "activation");
+  const internal = runner as unknown as { executeMessage(input: typeof item): Promise<void> };
+  await internal.executeMessage(item);
+  expect(mockReader.xack).toHaveBeenCalledTimes(1);
+  expect(runner.requiresRecovery).toBe(false);
+});
+
+test.each<[string, string[]]>([
+  ["missing", []],
+  ["unconfirmed", ["unconfirmed"]],
+  ["inapplicable", ["not_applicable"]],
+  ["invalid", ["unknown"]],
+  ["duplicate", ["unconfirmed", "confirmed"]],
+])("a %s checkpoint report preserves the outcome and does not ACK", async (_case, reports) => {
+  mockEngine.executeFromEntries.mockImplementationOnce(async (_input, _entries, reportCheckpoint) => {
+    for (const report of reports) reportCheckpoint?.(report);
+    return { success: true };
+  });
+  mockOutcome.mockResolvedValueOnce(true);
+  const runner = new WorkflowRunner("workflow", "owner", [], [], "activation");
+  const internal = runner as unknown as { executeMessage(input: typeof item): Promise<void> };
+  await expect(internal.executeMessage(item)).rejects.toThrow("Indicator checkpoint unconfirmed");
+  expect(mockOutcome).toHaveBeenCalledWith("owner", expect.any(String), "success", { success: true },
+    expect.objectContaining({ checkpointUnconfirmedEntry: item.messageId }));
+  expect(mockReader.xack).not.toHaveBeenCalled();
+  expect(runner.requiresRecovery).toBe(true);
+});
+
+test("a thrown execution cannot use its earlier checkpoint report to ACK", async () => {
+  mockEngine.executeFromEntries.mockImplementationOnce(async (_input, _entries, reportCheckpoint) => {
+    reportCheckpoint?.("confirmed");
+    throw new Error("Execution rejected");
+  });
+  const runner = new WorkflowRunner("workflow", "owner", [], [], "activation");
+  const internal = runner as unknown as { executeMessage(input: typeof item): Promise<void> };
+  await expect(internal.executeMessage(item)).rejects.toThrow("Indicator checkpoint unconfirmed");
+  expect(mockOutcome).not.toHaveBeenCalled();
+  expect(mockReader.xack).not.toHaveBeenCalled();
 });
 
 test("local route check requires no per-event Redis request", () => {

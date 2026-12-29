@@ -1,9 +1,10 @@
 import { getRedisCache } from "../config/redis";
 import { createError } from "../middleware/errorHandler";
+import { referenceCheckpointMarkerLua } from "./streamCheckpointMarker";
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
-type Action = "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
+type Action = "referenceCheckpointUnconfirmed" | "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
 
 export async function streamHistoryGate(
   userId: string,
@@ -42,9 +43,22 @@ export async function streamHistoryGate(
     if redis.call('HGET', key, 'server') ~= server then return false end
     local phase = redis.call('HGET', key, 'phase')
     if action ~= 'unlock' and (graph == '' or redis.call('HGET', key, 'graph') ~= graph) then return false end
+    ${action === "referenceCheckpointUnconfirmed" ? `${referenceCheckpointMarkerLua}
+    if action == 'referenceCheckpointUnconfirmed' then
+      local run, entry = decodeReferenceMarker(token)
+      local saved = redis.call('HGET', key, 'checkpointUnconfirmed')
+      if not run or (phase ~= 'open' and phase ~= 'closed') or (saved and saved ~= token)
+        or redis.call('HEXISTS', key, 'journalReservation') == 1
+        or redis.call('HEXISTS', key, 'journalReceipt') == 1
+        or redis.call('HGET', key, 'run:' .. run) ~= 'pending:' .. entry then return false end
+      redis.call('HSET', key, 'checkpointUnconfirmed', token)
+      return phase
+    end
+    ` : ""}
     -- One sequential journal delivery owns the gate until its ACK is durable.
     if action == 'journalAdmit' then
       if phase ~= 'open' or token == '' or redis.call('HGET', key, 'pending') ~= '0'
+        or redis.call('HEXISTS', key, 'checkpointUnconfirmed') == 1
         or redis.call('HLEN', key) ~= 5 then return false end
       redis.call('HSET', key, 'pending', '1', 'journalReservation', token)
       return phase
@@ -80,6 +94,7 @@ export async function streamHistoryGate(
     local untouched = (phase == 'closed' or phase == 'drained') and redis.call('HGET', key, 'beforeRegistration') == '1'
     if (phase == 'drained' or action == 'drained') and
         (redis.call('HGET', key, 'pending') ~= '0' or redis.call('HEXISTS', key, 'startupOwner') ~= 1
+          or redis.call('HEXISTS', key, 'checkpointUnconfirmed') == 1
           or redis.call('HLEN', key) ~= 5 + redis.call('HEXISTS', key, 'stopOwner') + (untouched and 1 or 0)) then return false end
     if ARGV[4] == 'verify' then
       if token == '' or redis.call('HGET', key, 'stopOwner') ~= token then return false end
@@ -130,6 +145,7 @@ export async function removeDrainedStreamHistoryGate(userId: string, workflowId:
     if redis.call('HGET', KEYS[1], 'server') == ${streamHistoryRedisIdentity}
       and redis.call('HGET', KEYS[1], 'phase') == 'drained'
       and redis.call('HGET', KEYS[1], 'pending') == '0'
+      and redis.call('HEXISTS', KEYS[1], 'checkpointUnconfirmed') == 0
       and redis.call('HLEN', KEYS[1]) == 6 + redis.call('HEXISTS', KEYS[1], 'beforeRegistration')
       and redis.call('HEXISTS', KEYS[1], 'startupOwner') == 1
       and redis.call('HGET', KEYS[1], 'graph') == ARGV[2]

@@ -221,6 +221,59 @@ retained when that marker cannot be confirmed. Reconcile the exact activation an
 authorizing retirement or a fresh activation. Retention through a cache Redis
 restart and a supported operator resolution workflow still need qualification.
 
+### PR #1136 corrective follow-up
+
+The corrections use dev `d80f7a91` and build on the reviewed PR #1136
+commit `569406af`.
+
+- **A-R1.** Managed admissions bind run and source entry in the existing gate.
+  Cleanup validates that binding and retains the marked run and marker.
+  Earlier SQL-verified runs can leave the same queue. Malformed markers,
+  including markers from pre-correction draft writers that lack an independent
+  entry binding, keep cleanup fenced. Unmarked legacy pending entries remain
+  readable and cleanable. Retained terminal descriptors may be checked against
+  SQL again on subsequent sync passes.
+- **A-R2.** Per-key and scope invalidation intents remain pending until an
+  ordered Redis reply confirms them. Failed and malformed replies prevent
+  checkpoint confirmation. The manager tracks local operation order. It
+  relies on existing lifecycle ownership to prevent writes from another
+  process sharing the same scope. In the reviewed source, normal live flushes
+  and backtest teardown use the indicator manager. No ordinary live node call
+  to `invalidate` was found.
+- **A-R3.** Corrected the ACK fixtures to report a checkpoint and added
+  regression cases for missing, malformed, duplicate and rejected events,
+  deletion order, and canonical marker encoding. These tests have not been run.
+
+### Recovery and retirement gap
+
+Current journal manifests preserve a local reservation or an exact frame and
+receipt. Managed reference gates preserve the corresponding admitted run and
+entry while the cache survives. Neither history representation records an
+independently verified broker disposition with an authorization and revision
+that survive cache loss. Ordinary broker order intent and ownership lookups
+use cache entries. A terminal history row cannot establish that an unmatched
+broker order did not occur. Unlinked managed activations can also lack a
+reporting row, so reporting metadata alone cannot cover both normal routes.
+
+For A-R4, the proposed schema change is one private incident record per
+activation and source entry, backed by the existing Supabase database.
+Use the activation, graph, stream identity, source incarnation, entry and
+run or reservation as immutable identity. Store a revision, recovery owner,
+phase, history receipt, and bounded references to independently verified
+broker, checkpoint and source settlement evidence. Use compare-and-set
+transitions and preserve the evidence through retirement. Keep incident
+writes service-only. Owner inspection should return a scoped projection,
+with financial reconciliation and settlement gated by a separate authorized
+role and independently verified source facts. Use the existing lifecycle
+for cutoff, verified retirement and fresh activation. This is a proposal
+for review before any forward SQL change or retirement endpoint.
+
+No schema or settlement workflow is included here. Cache and source
+durability, authorized recovery, runtime fault qualification (A-R5), native
+dispatch (B/C), serialization measurement and optimization (D), checkpoint
+latency improvements (E), and release (F) remain pending. Per-event
+checkpoint confirmation remains required.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

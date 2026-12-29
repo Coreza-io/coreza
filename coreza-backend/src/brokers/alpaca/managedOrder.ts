@@ -6,7 +6,6 @@ import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../
 import { orderAmount } from "../../live/orderIdentity";
 import type { NativeAlpacaBody, NativeAlpacaObservation } from "../../live/redis/nativeFinancialAuthority";
 import { decimal } from "../../portfolio/decimal";
-import { OrderOwnerRegistry } from "../../services/OrderOwnerRegistry";
 import CredentialManager from "../../utils/credentialManager";
 import { alpacaConfig } from "./http/config";
 import { validateAlpacaSubmission } from "./http/operations";
@@ -17,17 +16,24 @@ function record(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-const amount = (value: unknown) => orderAmount(typeof value === "number" ? String(value) : value, true);
+const amount = (value: unknown, allowZero = true) => orderAmount(typeof value === "number" ? String(value) : value, allowZero);
 const terminal = new Set(["filled", "canceled", "expired", "rejected"]);
 
 export function readManagedAlpacaObservation(data: unknown, body: NativeAlpacaBody): NativeAlpacaObservation {
   const rejected = validateAlpacaSubmission(data, {}, body) === "confirmed_rejection";
   const raw = record(data);
-  if (!isCanonicalUuid(raw.id) || typeof raw.status !== "string") throw new Error("Unconfirmed Alpaca receipt");
+  if (!isCanonicalUuid(raw.id) || typeof raw.status !== "string" || raw.extended_hours === true ||
+      (raw.order_class != null && raw.order_class !== "" && raw.order_class !== "simple") ||
+      (raw.legs != null && (!Array.isArray(raw.legs) || raw.legs.length !== 0))) {
+    throw new Error("Unconfirmed Alpaca receipt");
+  }
   const filledQuantity = amount(raw.filled_qty);
-  const averagePrice = decimal(filledQuantity).compare("0") > 0 ? orderAmount(String(raw.filled_avg_price)) : null;
-  if (decimal(filledQuantity).compare(body.qty) > 0 ||
-      (raw.status === "filled" && decimal(filledQuantity).compare(body.qty) !== 0) ||
+  const filled = decimal(filledQuantity);
+  const hasFill = filled.compare("0") > 0;
+  const quantityComparison = filled.compare(body.qty);
+  const averagePrice = hasFill ? amount(raw.filled_avg_price, false) : null;
+  if (quantityComparison > 0 || (raw.status === "filled" && quantityComparison !== 0) ||
+      (raw.status === "partially_filled" && (!hasFill || quantityComparison === 0)) ||
       (raw.status === "rejected" && !rejected)) throw new Error("Unconfirmed Alpaca fill totals");
   return { orderId: raw.id, status: raw.status, filledQuantity, averagePrice, terminal: terminal.has(raw.status) };
 }
@@ -106,11 +112,6 @@ export async function executeManagedAlpacaOrder(
         if (position.symbol !== symbol || position.side !== "long") throw new Error("Alpaca sell requires a verified long position");
         return { account: latest.account, available: amount(position.qty_available) };
       },
-      registerOwner: (clientOrderId, orderId) => OrderOwnerRegistry.saveOwner({
-        source: "alpaca_trading", userId: context.userId, workflowId: context.workflowId, nodeId,
-        runId: context.runId, reportingExecutionId: context.reportingExecutionId ?? context.executionId,
-        symbol, createdAt: new Date().toISOString(), clientOrderId, ...(orderId && { orderId }),
-      }),
       submit: async body => {
         dispatchEntered = true;
         if (order.method !== "post" || order.path !== "/v2/orders") throw new Error("Alpaca order route changed");

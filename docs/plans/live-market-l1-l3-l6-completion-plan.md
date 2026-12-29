@@ -444,6 +444,12 @@ The cache and market clients must resolve to the same Redis process and logical 
 
 R15 remains incomplete for the denied operations, prepared-attempt retirement, and automatic source settlement after recovery. The source implementation does not establish release qualification, partial-fill accounting parity, or crash/restart behavior. No database tables or migrations were added.
 
+### PR #1137 R15 review
+
+- **Activation and R14.** Fixed unsupported Alpaca order settings fail before admission. Managed streaming requires a registered adapter for external requests, including GET and HEAD. Existing registered broker reads and the manual HTTP entry point remain available.
+- **Order recovery.** Alpaca Get Order accepts a Client Order ID in the editor. After the provider returns matching order and fill evidence, recovery restores the order-owner aliases using the original retained run and activation. The attempt remains reserved if ownership projection or durable observation cannot be confirmed. Exact lookup can record the order disposition, while the checkpoint and source-ACK gates still govern delivery settlement.
+- **Implementation limits.** The native transition reuses the financial Redis key and one-use permit helpers with a mutually exclusive native schema. The isolated intent and recovery implementations have yet to be generalized to native accounts. Alpaca close and cancellations, other broker mutations, and Portfolio cancellation remain outside the implemented path. Prepared attempts, credential rotation, capacity exhaustion, and Redis and journal watermark mismatch still require a recovery procedure. Durable fill settlement and restart qualification remain open.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

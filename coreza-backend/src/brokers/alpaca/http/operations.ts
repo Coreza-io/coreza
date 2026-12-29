@@ -186,7 +186,7 @@ export const alpacaOperations: Record<string, BrokerOperation> = {
   get_order: {
     method: "get",
     path: (input: any) => {
-      if (input.client_order_id !== undefined) {
+      if (input.client_order_id != null && input.client_order_id !== "") {
         if (input.order_id || typeof input.client_order_id !== "string" || !/^[a-zA-Z0-9_.:-]{1,48}$/.test(input.client_order_id) ||
             (input.environment !== "paper" && input.environment !== "live")) {
           throw new Error("Alpaca client order lookup requires one client order ID and an explicit paper or live environment");

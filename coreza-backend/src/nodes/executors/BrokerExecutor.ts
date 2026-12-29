@@ -456,7 +456,7 @@ export class BrokerExecutor implements INodeExecutor {
 
       resolvedParams = config.normalizeInput?.(resolvedParams) ?? resolvedParams;
       const exactAlpacaLookup = broker === "alpaca" && operation === "get_order" &&
-        resolvedParams.client_order_id !== undefined;
+        resolvedParams.client_order_id != null && resolvedParams.client_order_id !== "";
       if (effectCapable) targetOrderId = safeOrderId(resolvedParams.order_id ?? resolvedParams.orderId);
 
       // Config-driven crypto symbol normalization

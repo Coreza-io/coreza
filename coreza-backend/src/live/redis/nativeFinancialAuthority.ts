@@ -1,9 +1,10 @@
 import type Redis from "ioredis";
 import { z } from "zod";
-import { getMarketStreamRedis, getRedisCache } from "../../config/redis";
+import { createActivationRegistryConnection, getMarketStreamRedis, getRedisCache } from "../../config/redis";
 import { RedisKeys } from "../../infra/redisKeys";
 import { decimal } from "../../portfolio/decimal";
 import { createError } from "../../middleware/errorHandler";
+import { OrderOwnerRegistry } from "../../services/OrderOwnerRegistry";
 import { ordinaryLiveJournal } from "../history/LiveJournal";
 import type { DispatchAttempt, EventId, Fence, OrderIntent, SourceBinding } from "../eventLedger";
 import { deriveOrderAction, deriveOrderAttemptId, orderAccountKey, orderAmount, orderDigest, resolveOrderRequest } from "../orderIdentity";
@@ -49,7 +50,6 @@ type OrderAdapter = {
   account: Account; credential: CredentialVersion; body: Omit<NativeAlpacaBody, "client_order_id">;
   balance: () => Promise<{ account: Account; available: string }>;
   verifyCredential: () => Promise<boolean>;
-  registerOwner: (clientId: string, orderId?: string) => Promise<void>;
   submit: (body: NativeAlpacaBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
   lookup: (body: NativeAlpacaBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
@@ -109,7 +109,7 @@ function ledgerCommand(redis: Redis, target: Target, anchor: string, op: string,
     source.stream] : [FINANCIAL_ROOT];
   return redis.eval(nativeFinancialOrderScript, keys.length, ...keys, "0", String(FINANCIAL_LIMIT), anchor, op,
     before?.ledger.revision ?? "0", before?.raw ?? "", after, action, target.server, ...fields(source), accountKey,
-    proof?.fields ?? "", recoveryUser, "3");
+    proof?.fields ?? "", source?.userId ?? recoveryUser, "3");
 }
 
 async function read(redis: Redis, target: Target, anchor: string): Promise<Snapshot | undefined> {
@@ -193,6 +193,22 @@ function makeIntent(account: Account, body: NativeAlpacaBody, action: ReturnType
   };
 }
 
+async function projectOrderOwner(action: NativeAction, orderId?: string) {
+  const { userId, workflowId, runId, activationId } = action.source;
+  // Use bounded queue commands so a projection failure cannot stall financial authorization.
+  const redis = createActivationRegistryConnection();
+  try {
+    await redis.connect();
+    await OrderOwnerRegistry.saveOwner({
+      source: "alpaca_trading", userId, workflowId, runId, reportingExecutionId: activationId,
+      nodeId: action.intent.action.nodeId, symbol: action.body.symbol, createdAt: new Date().toISOString(),
+      clientOrderId: action.body.client_order_id, orderId,
+    }, redis);
+  } finally {
+    redis.disconnect();
+  }
+}
+
 export type NativeFinancialDelivery = ReturnType<typeof nativeFinancialDelivery>;
 
 export function nativeFinancialDelivery(target: Target, source: OrdinaryFinancialSource, binding: SourceBinding,
@@ -208,8 +224,8 @@ export function nativeFinancialDelivery(target: Target, source: OrdinaryFinancia
       const action = deriveOrderAction(eventId, { nodeId, invocationPath: [{ nodeId, ordinal }], effectSlot: 0 });
       const clientId = "cz-" + action.actionId.slice(0, 40);
       return exclusive(async () => {
-        if (blocked || !live()) return { kind: "unknown", clientId };
         try {
+          if (blocked || !live()) throw unavailable();
           const result = await connection<NativeResult>(target, async redis => {
             let possible = false;
             try {
@@ -218,13 +234,18 @@ export function nativeFinancialDelivery(target: Target, source: OrdinaryFinancia
               const intent = makeIntent(adapter.account, body, action, source);
               const accountKey = orderAccountKey(adapter.account);
               let { snapshot, anchor } = await verifiedRoot(redis, target);
-              if (blocked || !live() || snapshot.ledger.actions[action.actionId]) return { kind: "unknown", clientId };
+              if (blocked || !live()) throw unavailable();
+              const prior = snapshot.ledger.actions[action.actionId];
+              if (prior?.phase === "prepared") throw unavailable();
+              if (prior) return { kind: "unknown", clientId };
               for (const [id, old] of Object.entries(snapshot.ledger.actions)) {
-                if (old.accountKey !== accountKey && old.credential.id !== adapter.credential.id) continue;
+                if (old.accountKey !== accountKey && (old.credential.id !== adapter.credential.id ||
+                    old.account.environment !== adapter.account.environment)) continue;
                 if (old.source.userId !== source.userId) throw unavailable();
                 if (old.phase === "settled") continue;
+                if (old.phase === "prepared") throw unavailable();
                 if (old.accountKey !== accountKey || old.credential.id !== adapter.credential.id ||
-                    old.credential.updatedAt !== adapter.credential.updatedAt || old.phase === "prepared" ||
+                    old.credential.updatedAt !== adapter.credential.updatedAt ||
                     !await adapter.verifyCredential()) return { kind: "unknown", clientId: old.body.client_order_id };
                 const observed = await adapter.lookup(old.body).catch(() => undefined);
                 if (!observed) return { kind: "unknown", clientId: old.body.client_order_id };
@@ -234,8 +255,15 @@ export function nativeFinancialDelivery(target: Target, source: OrdinaryFinancia
                   return { kind: "unknown", clientId: old.body.client_order_id };
                 }
                 if (!await adapter.verifyCredential()) return { kind: "unknown", clientId: old.body.client_order_id };
-                snapshot = await change(redis, target, anchor, snapshot, "observe", id,
-                  { ...old, observation, phase: observation.terminal ? "settled" : "open" }, proof);
+                try {
+                  await projectOrderOwner(old, observation.orderId);
+                  if (JSON.stringify(old.observation) !== JSON.stringify(observation)) {
+                    snapshot = await change(redis, target, anchor, snapshot, "observe", id,
+                      { ...old, observation, phase: observation.terminal ? "settled" : "open" }, proof);
+                  }
+                } catch {
+                  return { kind: "unknown", clientId: old.body.client_order_id };
+                }
                 if (!observation.terminal) return { kind: "busy" };
               }
               const funds = await adapter.balance();
@@ -243,11 +271,11 @@ export function nativeFinancialDelivery(target: Target, source: OrdinaryFinancia
               if (decimal(orderAmount(funds.available, true)).compare(intent.reservation.debits[0].quantity) < 0) {
                 return { kind: "insufficient" };
               }
-              await adapter.registerOwner(clientId);
               const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
                 source, body, intent, phase: "prepared" };
+              await projectOrderOwner(prepared);
               snapshot = await change(redis, target, anchor, snapshot, "prepare", action.actionId, prepared, proof);
-              if (blocked || !live() || !await adapter.verifyCredential()) return { kind: "unknown", clientId };
+              if (blocked || !live() || !await adapter.verifyCredential()) throw unavailable();
               const attempt: DispatchAttempt = { attemptId: deriveOrderAttemptId(action.actionId), actionId: action.actionId,
                 fingerprint: intent.fingerprint, owner: { source: binding, ownerId: source.owner,
                   fence: (BigInt(snapshot.ledger.revision) + 1n).toString() as Fence } };
@@ -264,10 +292,10 @@ export function nativeFinancialDelivery(target: Target, source: OrdinaryFinancia
               const reply = await adapter.submit(body).catch(() => adapter.lookup(body)).catch(() => undefined);
               if (!reply || !await adapter.verifyCredential()) return { kind: "unknown", clientId };
               const observation = observationSchema.parse(reply.observation);
+              await projectOrderOwner(attempted, observation.orderId);
               await change(redis, target, anchor, snapshot, "observe", action.actionId, {
                 ...attempted, observation, phase: observation.terminal ? "settled" : "open",
               }, proof);
-              await adapter.registerOwner(clientId, observation.orderId);
               return { kind: "known", clientId, data: reply.data, observation };
             } catch (error) {
               if (possible) return { kind: "unknown", clientId };
@@ -305,10 +333,10 @@ export function recoverNativeFinancialObservation(userId: string, account: Accou
       if (!await verifyCredential()) throw unavailable();
       if (old.observation && (old.observation.orderId !== observation.orderId ||
           decimal(observation.filledQuantity).compare(old.observation.filledQuantity) < 0)) throw unavailable();
-      if (old.phase === "settled") {
-        if (!old.observation || JSON.stringify(old.observation) !== JSON.stringify(observation)) throw unavailable();
-        return old.phase;
-      }
+      const unchanged = JSON.stringify(old.observation) === JSON.stringify(observation);
+      if (old.phase === "settled" && !unchanged) throw unavailable();
+      await projectOrderOwner(old, observation.orderId);
+      if (unchanged) return old.phase;
       const phase = observation.terminal ? "settled" : "open";
       await change(redis, target, anchor, snapshot, "recover", id, { ...old, observation, phase }, undefined, userId);
       return phase;

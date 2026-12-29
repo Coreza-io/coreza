@@ -1225,6 +1225,7 @@ else
   end
   local state = cjson.decode(before)
   local priorAction = state.actions[action]
+  if priorAction and priorAction.source.userId ~= ARGV[20] then return false end
   if op == 'check' then
     if not priorAction or priorAction.phase ~= 'attempted' or priorAction.source.runId ~= run
       or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner or priorAction.source.server ~= server then return false end
@@ -1240,6 +1241,7 @@ else
   for id in pairs(nextState.actions) do if id ~= action and state.actions[id] == nil then return false end end
   if op == 'prepare' then
     if priorAction or candidate.phase ~= 'prepared' or candidate.source.runId ~= run or candidate.source.entry ~= entry
+      or candidate.source.userId ~= ARGV[20]
       or candidate.source.owner ~= owner or candidate.source.server ~= server or candidate.source.graph ~= graph
       or candidate.source.binding ~= ARGV[12] or candidate.source.stream ~= KEYS[3]
       or candidate.source.group ~= ARGV[13] or candidate.source.consumer ~= ARGV[14]
@@ -1259,8 +1261,7 @@ else
   elseif op == 'observe' or op == 'recover' then
     if not priorAction or (priorAction.phase ~= 'attempted' and priorAction.phase ~= 'open')
       or (candidate.phase ~= 'open' and candidate.phase ~= 'settled')
-      or priorAction.accountKey ~= ARGV[18] or not candidate.observation
-      or (op == 'recover' and priorAction.source.userId ~= ARGV[20]) then return false end
+      or priorAction.accountKey ~= ARGV[18] or not candidate.observation then return false end
     candidate.phase = priorAction.phase
     candidate.observation = priorAction.observation
     if not same(candidate, priorAction) then return false end

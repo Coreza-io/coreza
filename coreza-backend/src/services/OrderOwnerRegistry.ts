@@ -34,8 +34,7 @@ export class OrderOwnerRegistry {
     return `${PREFIX}:${source}:${idType}:${id}`;
   }
 
-  static async saveOwner(input: OrderOwner & OrderOwnerIds): Promise<void> {
-    const redis = getRedisQueue();
+  static async saveOwner(input: OrderOwner & OrderOwnerIds, redis = getRedisQueue()): Promise<void> {
     const owner: OrderOwner = {
       userId: input.userId,
       workflowId: input.workflowId,

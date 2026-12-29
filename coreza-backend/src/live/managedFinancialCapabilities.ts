@@ -29,17 +29,12 @@ export function brokerAuthorityUnavailable(broker: string, operation: string): s
   return prefix + ". Native account, attempt and recovery authorization is unavailable.";
 }
 
-export function isGenericHttpRead(method: unknown): boolean {
-  return method === undefined || (typeof method === "string" && ["GET", "HEAD"].includes(method.toUpperCase()));
-}
-
 export type NativeFinancialCapability = "none" | "optional" | "required";
 
 export function assertManagedFinancialCapabilities(
   nodes: readonly WorkflowNode[], edges: readonly WorkflowEdge[], triggerId: string,
 ): NativeFinancialCapability {
   let native: NativeFinancialCapability = "none";
-  let genericHttp = false;
   const byId = new Map(nodes.map(node => [node.id, node]));
   const outgoing = new Map<string, string[]>();
   const tools = new Map<string, string[]>();
@@ -74,8 +69,15 @@ export function assertManagedFinancialCapabilities(
         if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
           throw createError("Native Alpaca order nodes require an explicit paper or live environment.", 409);
         }
-        if (getFieldValueMode(values, "type") === "fixed" && values.type !== "limit") {
-          throw createError("Native Alpaca execution supports limit orders for whole shares of US equities.", 409);
+        const fixed = (key: string) => values[key] !== undefined && getFieldValueMode(values, key) === "fixed";
+        const assetKey = values.assetType == null ? "asset_type" : "assetType";
+        if ((getFieldValueMode(values, "type") === "fixed" && values.type !== "limit") ||
+            (fixed("side") && values.side !== "buy" && values.side !== "sell") ||
+            (fixed("time_in_force") && values.time_in_force !== "day" && values.time_in_force !== "gtc") ||
+            (fixed(assetKey) && values[assetKey] === "crypto") ||
+            (fixed("extended_hours") && (values.extended_hours === true || values.extended_hours === "true")) ||
+            (fixed("notional") && values.notional != null && values.notional !== "")) {
+          throw createError("Native Alpaca supports DAY or GTC limit orders for whole shares of US equities during regular hours.", 409);
         }
         native = "required";
       }
@@ -88,17 +90,10 @@ export function assertManagedFinancialCapabilities(
       throw createError("Managed streaming cannot authorize portfolio.cancel_order without verified order disposition.", 409);
     }
     if (category === "HttpRequest" || (tool && name === "HttpRequest" && values.credential_id)) {
-      genericHttp = true;
-      if (getFieldValueMode(values, "method") === "fixed" && !isGenericHttpRead(values.method)) {
-        throw createError("Managed streaming cannot authorize a write through a generic HTTP endpoint.", 409);
-      }
+      throw createError("Managed streaming requires a registered adapter for external requests.", 409);
     }
     if (!tool) for (const next of outgoing.get(id) ?? []) pending.push({ id: next, tool: false });
     if (category === "AIAgent") for (const next of tools.get(id) ?? []) pending.push({ id: next, tool: true });
-  }
-  if (genericHttp) {
-    if (native === "required") throw createError("Native financial workflows require registered adapters for external requests.", 409);
-    return "none";
   }
   return native;
 }

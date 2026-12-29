@@ -194,7 +194,20 @@
           "operation": ["cancel_order", "get_order"]
         }
       },
-      "description": "Only for get_order/cancel_order operations."
+      "description": "Required for Cancel Order. For Get Order, supply either Order ID or Client Order ID."
+    },
+    {
+      "key": "client_order_id",
+      "label": "Client Order ID",
+      "type": "text",
+      "placeholder": "Client order ID from the order result",
+      "required": false,
+      "displayOptions": {
+        "show": {
+          "operation": ["get_order"]
+        }
+      },
+      "description": "Look up the exact order in the selected Alpaca environment. Leave Order ID empty."
     },
     {
       "key": "symbol",

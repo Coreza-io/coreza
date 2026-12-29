@@ -9,6 +9,7 @@ import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { z } from "zod";
 import { parseRedisEntryId } from "../live/eventIdentity";
+import { createLiveFinancialFence } from "../live/financialFence";
 import { randomUUID } from "crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import {
@@ -662,6 +663,8 @@ export class WorkflowRunner {
       }
     }
 
+    // Each admitted delivery owns this fence through graph execution and settlement.
+    const financialFence = createLiveFinancialFence();
     // Phase 4: Execute workflow — skip trigger, start from downstream
     if (timing) {
       timing.executionStartedEpoch = Date.now();
@@ -675,6 +678,7 @@ export class WorkflowRunner {
       this.engine.clearNodeTiming();
       this.engine.setRunId(runId);
       this.engine.setVariableEventId(`${this.streamKey}:${messageId}`);
+      this.engine.setLiveFinancialFence(financialFence);
       if (timing) this.engine.setLiveTiming(timing);
 
       // Preload trigger node results with actual stream data so downstream
@@ -717,6 +721,9 @@ export class WorkflowRunner {
           },
         );
         checkpointUnconfirmed = checkpointReports !== 1 || !checkpointConfirmed;
+        if (financialFence.failure) {
+          executionResult = { ...executionResult, success: false, error: financialFence.failure };
+        }
         if (timing) timing.outcome = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
       } catch (error) {
         needsReconciliation = true;
@@ -759,7 +766,7 @@ export class WorkflowRunner {
     if (!recorded && timing) timing.outcome = "outcome_error";
     if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
-    if (!recorded || checkpointUnconfirmed || needsReconciliation) {
+    if (!recorded || checkpointUnconfirmed || needsReconciliation || financialFence.failure) {
       await retainJournalDelivery(checkpointUnconfirmed);
     }
     if (checkpointUnconfirmed) {
@@ -772,6 +779,7 @@ export class WorkflowRunner {
       if (timing) timing.outcome = "checkpoint_unconfirmed";
       this.recoveryRequired("Indicator checkpoint unconfirmed", messageId, runId);
     }
+    if (financialFence.failure) this.recoveryRequired(financialFence.failure.message, messageId, runId);
     if (needsReconciliation) this.recoveryRequired("Live execution outcome needs reconciliation", messageId, runId);
     if (!recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
     // Phase 6: Ack

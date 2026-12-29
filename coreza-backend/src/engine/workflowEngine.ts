@@ -102,6 +102,9 @@ export class WorkflowEngine {
     this.run.setExecutionContextExtras({ liveTiming });
   }
   setVariableEventId(eventId: string): void { this.run.setExecutionContextExtras({ variableEventId: eventId }); }
+  setLiveFinancialFence(liveFinancialFence: import("../live/financialFence").LiveFinancialFence): void {
+    this.run.setExecutionContextExtras({ liveFinancialFence });
+  }
   checkCancellation(): boolean {
     return this.run.checkCancellation();
   }

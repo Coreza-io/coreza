@@ -2,7 +2,7 @@ import { getErrorStatus, safeTransportError } from "../../utils/credentialDiagno
 import type { NodeResult } from '../types';
 
 const localCodes = new Set([
-  'INVALID_OUTPUT', 'ORDER_STATUS_UNKNOWN', 'OAUTH_RECONNECT_REQUIRED', 'OAUTH_REFRESH_FAILED',
+  'INVALID_OUTPUT', 'ORDER_STATUS_UNKNOWN', 'LIVE_FINANCIAL_AUTHORITY_UNAVAILABLE', 'OAUTH_RECONNECT_REQUIRED', 'OAUTH_REFRESH_FAILED',
 ]);
 
 /** Only explicit, safe evidence crosses the model boundary; never flatten provider bodies. */
@@ -14,6 +14,7 @@ export function toolFailure(result: NodeResult, providerRequestSent: boolean) {
   const status = code === 'RESOURCE_LIMIT' ? 'resource_limit'
     : code === 'INVALID_OUTPUT' ? 'invalid_output'
     : code === 'ORDER_STATUS_UNKNOWN' ? 'reconciliation_required'
+    : code === 'LIVE_FINANCIAL_AUTHORITY_UNAVAILABLE' ? 'financial_authority_unavailable'
     : httpStatus === 401 || code === 'OAUTH_RECONNECT_REQUIRED' || code === 'OAUTH_REFRESH_FAILED' ? 'authentication_failed'
     : httpStatus === 403 ? 'permission_denied'
     : httpStatus === 429 ? 'rate_limited'
@@ -24,6 +25,7 @@ export function toolFailure(result: NodeResult, providerRequestSent: boolean) {
     resource_limit: 'The response exceeds the run memory budget. Request a smaller explicit range or fewer pages.',
     invalid_output: 'Provider returned malformed market data.',
     reconciliation_required: 'Order status is unknown. Reconcile with the exchange before submitting again.',
+    financial_authority_unavailable: 'This live event has no verified authorization for the requested financial effect.',
     authentication_failed: 'The configured credentials were rejected.',
     permission_denied: 'The provider denied this request. Preserve the configured account and requested feed.',
     rate_limited: 'The provider rate limit was reached.',

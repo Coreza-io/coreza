@@ -53,6 +53,7 @@ export interface WorkflowRunOptions {
 
 interface ExecutionContextExtras {
   liveTiming?: LiveExecutionTiming;
+  liveFinancialFence?: import("../live/financialFence").LiveFinancialFence;
   variableEventId?: string;
   multiBarContext?: MultiBarExecutionContext;
   isWarmingUp?: boolean;

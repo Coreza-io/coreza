@@ -329,7 +329,7 @@ this source pass.
 |---|---|---|
 | Source and admission | `WorkflowRunner` uses the prepared reader binding, Redis incarnation, consumer ownership, and exact stream entry. Journal mode uses `eventIdentity.ts` and its local reservation. Reference mode keeps the original run ID and entry together in the managed Redis gate and queued run hash. | Reference run IDs are allocated at first admission. An erased reference descriptor cannot be treated as prior authorization or rebuilt from a broker lookup. |
 | Outcome and cleanup | `LiveJournal.record` commits the existing FULL frame, receipt, and recorded-delivery descriptor together. It retains that frame while settlement is unresolved, with separate packs for older outcomes. The ordinary runner clears the descriptor only after guarded XACK, the existing journal WAITAOF check, and confirmed cache gate settlement. The reference gate holds the exact run from admission through XACK and terminal-run settlement. `RunSyncService` retains that hash and queue entry while clearing eligible unrelated records. | Reference mode retains its existing source-ACK durability contract. There are no new per-event SQL writes in journal mode. |
-| Ordinary broker dispatch | `BrokerExecutor.execute` calls the configured provider adapter or HTTP operation. Place and close use the run/node-based key and 24-hour Redis intent in `orderIdempotency.ts`. `OrderOwnerRegistry` associates supported client IDs and returned broker IDs with orders/fills. Failed or cancelled managed executions now halt before ACK in both history modes. | The ordinary cache is incomplete as recovery evidence. Modify and cancel bypass that intent branch. Some close operations lack a pre-dispatch provider ID. Ordinary execution cannot prove all effects or partial fills after broker acceptance and a crash. |
+| Ordinary broker dispatch | The managed `WorkflowRunner` passes an event-local financial fence to `BrokerExecutor`. Financial operations fail before dispatch while ordinary provider authority is unavailable. Broker reads and existing fill reporting remain available. | The shared executor's place/close intent cache and owner links remain lookup evidence. Some operations lack a pre-dispatch provider ID, and modify/cancel bypass the place/close projection. |
 | Protected L1 dispatch and reconciliation | `protectedOutcomeWorkflow.ts` constructs an isolated engine/executor. `redisOwnershipAuthority.ts`, `orderIntentState.ts`, and `durableOwnershipWriter.ts` bind order identity, account ownership, funds reservation, and a witnessed one-use attempt. `orderRecovery.ts` verifies account-bound order and fill evidence under a recovery grant. | The currently wired protected dispatch is isolated. Ordinary paper and real-broker paths lack the required verified account/operation mapping and independent attempt witness. Wiring these paths and qualifying exact provider lookup, open orders, partial fills, and modify/cancel requires a separate decision. Ordinary recovery remains fenced when it cannot establish effect or source disposition. |
 | Lifecycle | Managed status checks the matching owner, graph, activation, gate and local reader. A retained journal or reporting graph can still identify an interrupted activation after its workflow link is missing. Journal finish, gate drain, and database lifecycle guards keep unresolved runs, receipts and graph pins. Workflow deletion uses the inactive-row guard before cleaning shared streaming keys. | Missing storage or ambiguous ownership reports unavailable. An unlinked reference activation with its workflow link and Redis evidence erased has no independent recovery index. |
 
@@ -354,6 +354,49 @@ Independent incident storage, generalized recovery and retirement (R9/R10),
 ordinary protected L1 broker integration, and L8 qualification remain open.
 No tests, migrations, broker operations, or runtime qualification were
 performed for this follow-up.
+
+### PR #1137 broker safety follow-up
+
+| Adapter and environment | Source inventory | Managed ordinary streaming |
+|---|---|---|
+| Alpaca paper and live | Generic place sends `client_order_id`. Close and cancel (one or all) use separate DELETE endpoints. The adapter reads orders by native ID and can return IDs in responses. | Reads stay available. Place, close, and cancel require a native account enrollment and a verified attempt/lookup contract. |
+| Binance testnet and live | Generic place covers spot, futures and algo orders. Close Spot reads instrument/account data before sending its sell. Regular and algo cancellation use different endpoints. | Market/account reads and listen-key maintenance stay available. Place, close and cancel are blocked. |
+| Dhan configured account | Place, modify and cancel use distinct endpoints. Historical candles use read-only POSTs. | Reads stay available. All three order mutations are blocked. |
+| Schwab configured account | Place and cancel use an account hash and native order paths. Place can return the native order ID in Location. | Reads stay available. Place and cancel are blocked. |
+| Hyperliquid supported environments | The registered workflow broker operation uses only the candle/info read path. | Reads stay available. There is no registered workflow order adapter. |
+
+**R13.** The shared broker executor distinguishes preparation failures from
+errors after a mutating request starts. Lost replies, ambiguous provider
+failures and errors after a reply preserve the pending intent and owner links.
+Where available, the executor retains bounded client, native order and target
+IDs and returns `ORDER_STATUS_UNKNOWN`. Cache settlement compares the
+invocation's prior pending record and writes the terminal projection after
+its reverse link. The cache still expires and supplies neither an exclusive
+attempt claim nor durable broker authorization.
+
+**R14.** The standard queue and nested agent tools share the current
+delivery's fence. An uncertain result stays latched through error routing and
+later successes. The runner records its typed failure in the existing FULL
+outcome and leaves ACK and the next delivery fenced. Managed Loops execute
+locally and sequentially so BullMQ child jobs cannot lose that fence.
+The Portfolio executor routes provider calls through the broker executor,
+blocks unverified cancellation, and leaves fill synchronization in place.
+The generic HTTP executor permits GET and HEAD for managed streaming and
+rejects other methods because its targets have no verified financial
+contract. Fixed-provider communications remain separate. Arbitrary
+third-party endpoint semantics are outside the provider inventory.
+
+**R15 remains blocked.** `orderIntentState.ts` validates only synthetic,
+isolated enrollment. `redisOwnershipAuthority.ts` binds its one-use permit to
+that enrollment and retained attempt, and its consumer returns
+`synthetic_consumed`. `orderRecovery.ts` verifies isolated order and fill
+observations. The ordinary journal's event identity and the reference
+gate's admitted run are retained, but neither carries a native provider
+account enrollment, attempt witness or verified broker lookup. Native
+effect dispatch and reconciliation require that integration and qualification
+before enablement. The source changes add no tables, second ledgers or journal
+SQL writes. Broker behavior, retained-storage recovery and L8 remain
+runtime-unverified. No tests or broker operations were performed.
 
 ## 10. Delivery checklist and definition of done
 

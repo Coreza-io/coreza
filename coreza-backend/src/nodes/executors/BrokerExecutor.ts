@@ -1,6 +1,6 @@
 import { FINANCIAL_REJECTIONS, type IsolatedOrderResult } from "../../live/orderIdentity";
 import type { NodeExecutionContext } from "../../engine/types/executionContext";
-import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
+import { NodeResultError, resultSuccess, resultFailure } from "../../contracts/nodeResult";
 /**
  * Coreza - Open-source trading workflow automation platform
  * Copyright (C) 2026 Coreza-io
@@ -12,7 +12,7 @@ import { resultSuccess, resultFailure } from "../../contracts/nodeResult";
  */
 
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
-import axios from "axios";
+import axios, { type AxiosResponse } from "axios";
 import { performance } from "perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataService";
@@ -43,7 +43,8 @@ import {
   updateOrderCache,
 } from "../../utils/orderIdempotency";
 import { createSuccessOutput, createErrorOutput } from "../../utils/nodeResultHelpers";
-import { OrderOwnerRegistry } from "../../services/OrderOwnerRegistry";
+import { OrderOwnerRegistry, type OrderOwnerIds } from "../../services/OrderOwnerRegistry";
+import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../live/financialFence";
 import {
   BROKER_CAPABILITIES,
   getOrderOwnerExtractor,
@@ -55,6 +56,39 @@ const TIMED_HTTP_METHODS = new Set(["request", "get", "delete", "head", "options
 const SUBMISSION_HTTP_METHODS = new Set(["post", "put", "patch", "delete", "postform", "putform", "patchform"]);
 const slowOrderMs = Number(process.env.LIVE_TIMING_SLOW_ORDER_MS ?? 0);
 let lastSlowOrderAt = -Infinity;
+
+function configuredHttpMethod(config: unknown): string {
+  return config && typeof config === "object" && "method" in config && typeof config.method === "string" ? config.method : "get";
+}
+
+function wrapBrokerRequests(
+  client: typeof axios,
+  observe: (invoke: () => Promise<AxiosResponse<unknown>>, method: string) => Promise<AxiosResponse<unknown>>,
+): typeof axios {
+  return new Proxy(client, {
+    apply(target, receiver, args) {
+      const config = typeof args[0] === "string" ? args[1] : args[0];
+      return observe(() => Reflect.apply(target, receiver, args), configuredHttpMethod(config));
+    },
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver);
+      if (property === "create" && typeof value === "function") {
+        return (...args: unknown[]) => wrapBrokerRequests(Reflect.apply(value, target, args), observe);
+      }
+      return typeof property === "string" && TIMED_HTTP_METHODS.has(property) && typeof value === "function"
+        ? (...args: unknown[]) => observe(() => Reflect.apply(value, target, args), property === "request" ? configuredHttpMethod(args[0]) : property)
+        : value;
+    },
+  });
+}
+
+// These adapters use POST for historical reads or change only the market feed subscription.
+function isNonFinancialBrokerWrite(broker: string, operation: string): boolean {
+  return (operation === "get_candle" && (broker === "dhan" || broker === "hyperliquid")) ||
+    (broker === "binance" && ["start_user_data_stream", "keepalive_user_data_stream", "close_user_data_stream"].includes(operation));
+}
+
+const safeOrderId = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value) ? value : undefined;
 
 function brokerEnvironment(host: string): string {
   switch (host) {
@@ -194,21 +228,8 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome }, elapsedMs / 1000);
     }
   };
-  const wrap = (client: typeof axios, role?: BrokerHttpRole): typeof axios => new Proxy(client, {
-    apply(target, receiver, args) {
-      const config = typeof args[0] === "string" ? args[1] : args[0];
-      return observe(() => Reflect.apply(target, receiver, args), config?.method ?? "get", role);
-    },
-    get(target, property, receiver) {
-      const value = Reflect.get(target, property, receiver);
-      if (property === "create" && typeof value === "function") {
-        return (...args: any[]) => wrap(Reflect.apply(value, target, args), role);
-      }
-      return typeof property === "string" && TIMED_HTTP_METHODS.has(property) && typeof value === "function"
-        ? (...args: any[]) => observe(() => Reflect.apply(value, target, args), property === "request" ? args[0]?.method ?? "get" : property, role)
-        : value;
-    },
-  });
+  const wrap = (client: typeof axios, role?: BrokerHttpRole) =>
+    wrapBrokerRequests(client, (invoke, method) => observe(invoke, method, role));
   return {
     configure: (broker: string, operation: string) => {
       metricBroker = ["alpaca", "binance", "dhan", "hyperliquid", "schwab"].includes(broker) ? broker : "other";
@@ -336,9 +357,37 @@ export class BrokerExecutor implements INodeExecutor {
     let fetchStart: number | undefined;
     let requestCount = () => 0;
     let readCancellation = false;
+    const fence: LiveFinancialFence | undefined = context?.liveFinancialFence;
+    let dispatched = false;
+    let dispatchUncertain = false;
+    let pendingIntent: string | undefined;
 
-    let preRegisteredClientOrderId: string | null = null;
-    let acknowledgedClientOrderId: string | null = null;
+    let preRegisteredClientOrderId: string | undefined;
+    let orderIds: OrderOwnerIds = {};
+    let targetOrderId: string | undefined;
+    const rememberOrderIds = (data: unknown) => {
+      const extractor = getOrderOwnerExtractor(broker);
+      if (!extractor) return;
+      orderIds = { ...orderIds, ...Object.fromEntries(Object.entries(extractor(data)).filter(([, id]) => safeOrderId(id))) };
+    };
+    const retainOwner = (ids: OrderOwnerIds, symbol: string) => OrderOwnerRegistry.saveOwner({
+      source: `${broker}_trading`, userId, workflowId, nodeId: node.id, runId: context?.runId,
+      reportingExecutionId: context?.reportingExecutionId ?? (context?.executionMode === "live" ? context.executionId : undefined),
+      symbol, createdAt: new Date().toISOString(), ...ids,
+    });
+    const unknownOrder = (clientId?: string | null) => {
+      const clientOrderId = safeOrderId(clientId) ?? orderIds.clientOrderId ??
+        (broker === "alpaca" && operation === "place_order" ? preRegisteredClientOrderId : undefined);
+      const intentId = safeOrderId(idempotencyKey);
+      const ids = { ...orderIds, ...(clientOrderId ? { clientOrderId } : {}),
+        ...(intentId && intentId !== clientOrderId ? { intentId } : {}), ...(targetOrderId ? { targetOrderId } : {}) };
+      const identity = Object.entries(ids).map(([key, id]) => `${key} ${id}`).join(", ");
+      const message = `Broker operation requires reconciliation${identity ? " (" + identity + ")" : ""}. Check the exchange before submitting again.`;
+      fence?.block({ code: "ORDER_STATUS_UNKNOWN", message, nodeId: node.id, phase: "execute", retryable: false });
+      return resultFailure(message, { data: identity ? ids : null,
+        details: { code: "ORDER_STATUS_UNKNOWN", provider: broker, recoverable: false } });
+    };
+    let orderSymbol = "";
     try {
       operation = node.values?.operation;
       if (context?.isWarmingUp && /^(place|modify|replace|cancel|close|liquidate)(_|$)/.test(operation)) {
@@ -365,6 +414,12 @@ export class BrokerExecutor implements INodeExecutor {
       if (!op) {
         return resultFailure(`Unsupported operation: ${operation} for ${broker}`, { data: null });
       }
+      const nonFinancialWrite = isNonFinancialBrokerWrite(broker, operation);
+      const effectCapable = !nonFinancialWrite && (op.method !== "get" || op.execute !== undefined);
+      if (fence && effectCapable) {
+        return rejectUnverifiedFinancialEffect(fence, node.id,
+          `Managed streaming has no verified broker authority for ${broker}.${operation}`);
+      }
 
       timing.mark("parameters");
       if (LOG) timing.source("parameters", {
@@ -386,6 +441,7 @@ export class BrokerExecutor implements INodeExecutor {
       );
 
       resolvedParams = config.normalizeInput?.(resolvedParams) ?? resolvedParams;
+      if (effectCapable) targetOrderId = safeOrderId(resolvedParams.order_id ?? resolvedParams.orderId);
 
       // Config-driven crypto symbol normalization
       const brokerCap = BROKER_CAPABILITIES[broker];
@@ -399,11 +455,35 @@ export class BrokerExecutor implements INodeExecutor {
         fields: toolInputFields(resolvedParams, operation) }), 'debug');
       const client = readCancellation && context?.abortSignal ? axios.create({ signal: context.abortSignal }) as typeof axios : axios;
       const transport = context?.agentDataTrace ? traceToolHttp(client, context.agentDataTrace, resolvedParams) : undefined;
-      const request = timing.wrap(transport?.client ?? client);
+      const requestForRole = (role?: BrokerHttpRole) => {
+        const measured = timing.wrap(transport?.client ?? client, role);
+        if (nonFinancialWrite || (!effectCapable && !fence)) return measured;
+        return wrapBrokerRequests(measured, async (invoke, method) => {
+          if (role !== "order_submit" && !SUBMISSION_HTTP_METHODS.has(method.toLowerCase())) return invoke();
+          if (fence) {
+            throw new NodeResultError(rejectUnverifiedFinancialEffect(
+              fence, node.id, "Managed streaming has no verified broker dispatch authority",
+            ));
+          }
+          if (dispatchUncertain) throw new Error("Previous broker request requires reconciliation");
+          dispatched = true;
+          try {
+            const response = await invoke();
+            rememberOrderIds(response.data);
+            return response;
+          } catch (error) {
+            dispatchUncertain = true;
+            unknownOrder();
+            throw error;
+          }
+        });
+      };
+      const request = requestForRole();
       if (transport) requestCount = transport.requestCount;
 
       isOrderOperation =
         operation === "place_order" || operation === "close_position";
+      if (isOrderOperation) orderSymbol = String(resolvedParams?.symbol || "");
 
       timing.mark("idempotency");
       if (isOrderOperation) {
@@ -450,12 +530,12 @@ export class BrokerExecutor implements INodeExecutor {
 
             if (cached.status === "pending") {
               timingStatus = "pending";
-              return resultFailure("Order is already being processed", { data: null, meta: { cached: true } });
+              return { ...unknownOrder(), meta: { cached: true } };
             }
           }
 
           timing.orderDecision();
-          await cacheOrderIntent(userId, workflowId, idempotencyKey, broker);
+          pendingIntent = await cacheOrderIntent(userId, workflowId, idempotencyKey, broker);
           timing.orderIntentCached();
         }
         resolvedParams._idempotencyKey = idempotencyKey;
@@ -523,19 +603,10 @@ export class BrokerExecutor implements INodeExecutor {
         if (shouldPreRegisterOrderOwner) {
           timing.mark("ownerBeforeRequest");
           if (LOG) timing.source("ownerBeforeRequest", "redis_queue");
-          preRegisteredClientOrderId = resolvedParams._idempotencyKey.trim();
+          const clientOrderId: string = resolvedParams._idempotencyKey.trim();
+          preRegisteredClientOrderId = clientOrderId;
           try {
-            await OrderOwnerRegistry.saveOwner({
-              source: `${broker}_trading`,
-              userId,
-              workflowId,
-              nodeId: node.id,
-              runId: context?.runId,
-              reportingExecutionId: context?.reportingExecutionId ?? (context?.executionMode === "live" ? context.executionId : undefined),
-              symbol: String(resolvedParams?.symbol || ""),
-              createdAt: new Date().toISOString(),
-              clientOrderId: preRegisteredClientOrderId || "",
-            });
+            await retainOwner({ clientOrderId }, orderSymbol);
           } catch (err) {
             console.warn("Failed to pre-save order-owner mapping", safeToolError(err));
             if (required) throw err;
@@ -553,9 +624,8 @@ export class BrokerExecutor implements INodeExecutor {
           baseUrl,
           headers,
           request,
-          requestForRole: LIVE_TIMING_ENABLED && orderOperation ? role => timing.wrap(transport?.client ?? client, role) : undefined,
+          requestForRole: LIVE_TIMING_ENABLED && orderOperation ? requestForRole : undefined,
         });
-        if (op.preRegisterOrderOwner) acknowledgedClientOrderId = preRegisteredClientOrderId;
       } else {
         const path =
           typeof op.path === "function"
@@ -567,7 +637,7 @@ export class BrokerExecutor implements INodeExecutor {
         const body = op.makeBody
           ? await op.makeBody(resolvedParams, workingCreds)
           : undefined;
-        if (operation === "place_order") await preRegisterOwner();
+        if (operation === "place_order") await preRegisterOwner(broker === "alpaca" || broker === "binance");
 
         timing.mark("requestPreparation");
         if (LOG) console.log(`📤 [BROKER] Executing ${broker}.${operation}`);
@@ -618,6 +688,8 @@ export class BrokerExecutor implements INodeExecutor {
         }
       }
 
+      if (dispatchUncertain) throw new Error("Previous broker request requires reconciliation");
+      if (isOrderOperation) rememberOrderIds(data);
       if (op.finalizeResult) {
         const started = historical ? performance.now() : 0;
         try {
@@ -649,52 +721,41 @@ export class BrokerExecutor implements INodeExecutor {
       timing.mark("ownerAfterRequest");
       if (isOrderOperation) {
         if (LOG) timing.source("ownerAfterRequest", "redis_queue");
-        try {
-          const extractor = getOrderOwnerExtractor(broker);
-          const ids = extractor ? extractor(data) : {};
-
-          // Keep this post-response save:
-          // - pre-save (before request) protects early WS fills via clientOrderId
-          // - post-save enriches mapping with broker-assigned IDs (orderId/algoId),
-          //   which later lifecycle events may reference instead of clientOrderId.
-          // - close_position also creates an order; its response IDs must be
-          //   registered even when the broker cannot accept a client ID upfront.
-          // This is broker-agnostic: any broker may emit later lifecycle events with
-          // broker-native IDs rather than clientOrderId.
-          await OrderOwnerRegistry.saveOwner({
-            source: `${broker}_trading`,
-            userId,
-            workflowId,
-            nodeId: node.id,
-            runId: context?.runId,
-            reportingExecutionId: context?.reportingExecutionId ?? (context?.executionMode === "live" ? context.executionId : undefined),
-            symbol: String(resolvedParams?.symbol || ""),
-            createdAt: new Date().toISOString(),
-            ...ids,
-          });
-        } catch (err) {
-          console.warn("Failed to save order-owner mapping", safeToolError(err));
-        }
+        rememberOrderIds(data);
+        if (dispatched && !Object.keys(orderIds).length) throw new Error("Broker order identity unconfirmed");
+        await retainOwner(orderIds, orderSymbol);
       }
 
+      const normalized = createSuccessOutput(data);
       timing.mark("orderCache");
       if (shouldPersistRedisState && isOrderOperation && idempotencyKey) {
         if (LOG) timing.source("orderCache", "redis_cache");
-        await updateOrderCache(
+        const confirmed = await updateOrderCache(
           userId,
           workflowId,
           idempotencyKey,
           "success",
           data,
-          data?.orderId || data?.order_id || data?.id,
+          orderIds.orderId ?? orderIds.algoId ?? orderIds.exchangeOrderId,
+          pendingIntent,
         );
+        if (!confirmed) throw new Error("Order cache settlement unconfirmed");
       }
 
       timing.mark("result");
-      const normalized = createSuccessOutput(data);
       timingStatus = "success";
       return normalized;
     } catch (error) {
+      if (dispatched || error instanceof OrderSubmissionUnknownError) {
+        timingStatus = "unknown";
+        const result = unknownOrder(error instanceof OrderSubmissionUnknownError ? error.clientOrderId : undefined);
+        // Retain IDs recovered from the reply even if transformation or persistence failed.
+        if (isOrderOperation && Object.keys(orderIds).length) {
+          await retainOwner(orderIds, orderSymbol).catch(err => console.warn("Order-owner evidence write unconfirmed", safeToolError(err)));
+        }
+        return result;
+      }
+      if (error instanceof NodeResultError) return error.result;
       if (readCancellation && (context?.abortSignal?.aborted || axios.isCancel(error))) throw error;
       timing.mark("errorHandling");
       if (fetchStart !== undefined) context?.agentDataTrace?.('broker_fetch', {
@@ -720,36 +781,11 @@ export class BrokerExecutor implements INodeExecutor {
         });
       }
 
-      const unresolvedClientOrderId = error instanceof OrderSubmissionUnknownError
-        ? error.clientOrderId : acknowledgedClientOrderId;
-      if (unresolvedClientOrderId) {
-        timingStatus = "unknown";
-        // Do not release the pending intent/owner for a possibly accepted order.
-        return resultFailure(
-          `Order submission requires reconciliation for client order ID ${unresolvedClientOrderId}. Check the exchange before submitting again.`,
-          { data: { clientOrderId: unresolvedClientOrderId },
-            details: { code: "ORDER_STATUS_UNKNOWN", provider: broker, recoverable: false } },
-        );
-      }
-
-      if (shouldPersistRedisState && isOrderOperation && idempotencyKey) {
+      if (pendingIntent && idempotencyKey) {
         if (LOG) timing.source("orderCache", "redis_cache");
         await updateOrderCache(userId, workflowId, idempotencyKey, "failed", {
           error: enrichedError,
-        });
-      }
-
-      if (preRegisteredClientOrderId) {
-        try {
-          await OrderOwnerRegistry.deleteOwnerIds(`${broker}_trading`, {
-            clientOrderId: preRegisteredClientOrderId,
-          });
-        } catch (cleanupErr) {
-          console.warn(
-            "Failed to cleanup pre-saved order-owner mapping",
-            safeToolError(cleanupErr),
-          );
-        }
+        }, undefined, pendingIntent).catch(err => console.warn("Unattempted order cache write unconfirmed", safeToolError(err)));
       }
 
       if (isBrokerAuthError(error)) {

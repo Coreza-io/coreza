@@ -29,6 +29,7 @@ import {
 } from "../../utils/portfolioHelpers";
 import { isOurOrder } from "../../utils/orderIdempotency";
 import { NodeExecutionContext } from "../../engine/types";
+import { rejectUnverifiedFinancialEffect } from "../../live/financialFence";
 import { FillEventBus, FillStreamEvent } from "../../services/FillEventBus";
 import {
   SnapshotCache,
@@ -373,6 +374,11 @@ export class PortfolioExecutor implements INodeExecutor {
     let reportingOwner: OrderOwner | null = null;
     if (context.isWarmingUp && !operation.startsWith("get_")) {
       return createErrorOutput("ORDER_DURING_WARMUP");
+    }
+    if (context.liveFinancialFence && (operation === "cancel_order" ||
+        (operation === "register_order_intent" && context.liveFinancialFence.failure))) {
+      return rejectUnverifiedFinancialEffect(context.liveFinancialFence, context.nodeId,
+        `Managed streaming has no verified authority for portfolio.${operation}`);
     }
     const currentActivationId = context.reportingExecutionId ?? context.executionId;
     if (operation === "sync_order_event" && (context.executionMode === "live" || context.reportingExecutionId) && params.broker) {

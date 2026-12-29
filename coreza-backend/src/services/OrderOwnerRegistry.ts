@@ -54,7 +54,7 @@ export class OrderOwnerRegistry {
       algoId: input.algoId,
       exchangeOrderId: input.exchangeOrderId,
     };
-    await Promise.all(
+    const replies = await Promise.all(
       (Object.keys(ids) as Array<keyof OrderOwnerIds>)
         .filter((k) => String(ids[k] || "").trim())
         .map((k) =>
@@ -66,6 +66,7 @@ export class OrderOwnerRegistry {
           ),
         ),
     );
+    if (replies.some(reply => reply !== "OK")) throw new Error("Order-owner write unconfirmed");
   }
 
   static async deleteOwnerIds(

@@ -75,7 +75,7 @@ export async function cacheOrderIntent(
   workflowId: string,
   idempotencyKey: string,
   broker: string
-): Promise<void> {
+): Promise<string> {
   const redis = getRedisCache();
   const order: CachedOrder = {
     idempotencyKey,
@@ -83,11 +83,12 @@ export async function cacheOrderIntent(
     createdAt: new Date().toISOString(),
     broker,
   };
-  await Promise.all([
+  const pending = JSON.stringify(order);
+  const replies = await Promise.all([
     redis.setex(
       RedisKeys.order(userId, workflowId, idempotencyKey),
       ORDER_CACHE_TTL,
-      JSON.stringify(order),
+      pending,
     ),
     // Pre-register reverse index: idempotency key IS the client_order_id sent to brokers.
     // This ensures fills arriving before updateOrderCache() can still be verified.
@@ -97,6 +98,8 @@ export async function cacheOrderIntent(
       idempotencyKey,
     ),
   ]);
+  if (replies.some(reply => reply !== "OK")) throw new Error("Order intent write unconfirmed");
+  return pending;
 }
 
 /**
@@ -110,32 +113,24 @@ export async function updateOrderCache(
   idempotencyKey: string,
   status: "success" | "failed",
   result: any,
-  orderId?: string
-): Promise<void> {
+  orderId?: string,
+  intent?: string,
+): Promise<boolean> {
   const redis = getRedisCache();
-  const existing = await getOrderFromCache(userId, workflowId, idempotencyKey);
-  if (existing) {
-    const updated: CachedOrder = {
-      ...existing,
-      status,
-      result,
-      orderId,
-    };
-    await redis.setex(
-      RedisKeys.order(userId, workflowId, idempotencyKey),
-      ORDER_CACHE_TTL,
-      JSON.stringify(updated),
-    );
-
-    // Create reverse index for order ownership verification
-    if (orderId) {
-      await redis.setex(
-        RedisKeys.orderReverse(userId, workflowId, orderId),
-        ORDER_CACHE_TTL,
-        idempotencyKey,
-      );
-    }
-  }
+  const key = RedisKeys.order(userId, workflowId, idempotencyKey);
+  const expected = intent ?? await redis.get(key);
+  if (!expected) return false;
+  const existing: CachedOrder = JSON.parse(expected);
+  if (existing.status !== "pending" || existing.idempotencyKey !== idempotencyKey) return false;
+  const updated: CachedOrder = { ...existing, status, result, orderId };
+  const keys = orderId ? [key, RedisKeys.orderReverse(userId, workflowId, orderId)] : [key];
+  // Set the terminal projection last, so a reverse-index error leaves the pending intent.
+  return await redis.eval(`
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+    if KEYS[2] then redis.call('SETEX', KEYS[2], ARGV[2], ARGV[3]) end
+    redis.call('SETEX', KEYS[1], ARGV[2], ARGV[4])
+    return 1
+  `, keys.length, ...keys, expected, ORDER_CACHE_TTL, idempotencyKey, JSON.stringify(updated)) === 1;
 }
 
 /**

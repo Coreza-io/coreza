@@ -13,12 +13,17 @@ export async function streamHistoryGate(
   token = "",
   graph = "",
   receipt = "",
+  checkpointUnconfirmed = false,
 ): Promise<string> {
   const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
   // The runner's phase probe needs only the same atomic server and phase checks.
   const evaluate = (verifyOnly: boolean) => action === "phase" ? getRedisCache().eval(`
     local server = ${streamHistoryRedisIdentity}
-    if server and redis.call('HGET', KEYS[1], 'server') == server then return redis.call('HGET', KEYS[1], 'phase') end
+    if server and redis.call('HGET', KEYS[1], 'server') == server then
+      local phase = redis.call('HGET', KEYS[1], 'phase')
+      if phase == 'open' and redis.call('HEXISTS', KEYS[1], 'checkpointUnconfirmed') == 1 then return 'recoveryRequired' end
+      return phase
+    end
     return false
   `, 1, gate) : getRedisCache().eval(`
     local key, action, token, graph = KEYS[1], ARGV[1], ARGV[2], ARGV[3]
@@ -52,8 +57,9 @@ export async function streamHistoryGate(
       if action == 'journalRecord' then
         if saved and saved ~= ARGV[5] then return false end
         redis.call('HSET', key, 'journalReceipt', ARGV[5])
+        if ARGV[6] == '1' then redis.call('HSET', key, 'checkpointUnconfirmed', token) end
       else
-        if saved ~= ARGV[5] then return false end
+        if saved ~= ARGV[5] or redis.call('HEXISTS', key, 'checkpointUnconfirmed') == 1 then return false end
         redis.call('HDEL', key, 'journalReservation', 'journalReceipt')
         redis.call('HSET', key, 'pending', '0')
       end
@@ -77,6 +83,7 @@ export async function streamHistoryGate(
       return false
     end
     if action == 'open' and (phase == 'prepared' or phase == 'open') then
+      if redis.call('HEXISTS', key, 'checkpointUnconfirmed') == 1 then return false end
       local owner = redis.call('HGET', key, 'startupOwner')
       if not owner or owner == '' or (token ~= '' and owner ~= token) or redis.call('HEXISTS', key, 'stopOwner') == 1 then return false end
       -- Duplicate starts may observe an open activation. Only its preparer may open it.
@@ -103,7 +110,7 @@ export async function streamHistoryGate(
       return phase
     end
     return false
-  `, 1, gate, action, token, graph, verifyOnly ? "verify" : "", receipt);
+  `, 1, gate, action, token, graph, verifyOnly ? "verify" : "", receipt, checkpointUnconfirmed ? "1" : "0");
   const result = await evaluate(action === "verifyStop").catch(error => {
     // The reply can be lost after acquiring stop ownership. Never adopt a different owner's cutoff.
     if (action === "close" || action === "abort" || action === "drained") return evaluate(true);

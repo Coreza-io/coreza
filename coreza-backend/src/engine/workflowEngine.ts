@@ -3,7 +3,7 @@ import { DataContext } from "./DataContext";
 import { IndicatorStateManager } from "./indicatorStateManager";
 import { ExecutionMode, WorkflowExecutionResult } from "./types";
 import { WorkflowPlan } from "./workflowPlan";
-import { WorkflowRun, WorkflowEntryActivation } from "./workflowRun";
+import { WorkflowRun, WorkflowEntryActivation, type IndicatorCheckpoint } from "./workflowRun";
 
 export class WorkflowEngine {
   private readonly plan: WorkflowPlan;
@@ -132,8 +132,9 @@ export class WorkflowEngine {
   async executeFromEntries(
     input: unknown,
     entryNodeIds: string[],
+    onCheckpoint?: (checkpoint: IndicatorCheckpoint) => void,
   ): Promise<WorkflowExecutionResult> {
-    return this.run.executeFromEntries(input, entryNodeIds);
+    return this.run.executeFromEntries(input, entryNodeIds, onCheckpoint);
   }
 
   async executeFromActivations(activations: readonly WorkflowEntryActivation[]): Promise<WorkflowExecutionResult> {

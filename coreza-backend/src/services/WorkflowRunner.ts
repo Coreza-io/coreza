@@ -306,7 +306,7 @@ export class WorkflowRunner {
         if (this.deliveries.has(item.messageId)) return;
       }
     } catch (err) {
-      if (this.graphReference) throw err;
+      if (this.graphReference || this.interrupted) throw err;
       // Legacy readers tolerate Redis servers without XAUTOCLAIM.
       console.warn(
         "[WorkflowRunner] XAUTOCLAIM failed (non-fatal):",
@@ -464,10 +464,10 @@ export class WorkflowRunner {
     let reservation = "";
     let receipt = "";
     const graph = this.graphReference;
-    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck") => {
+    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck", checkpointUnconfirmed = false) => {
       if (!graph) throw new Error("Journal activation requires a pinned graph");
       return streamHistoryGate(this.userId, this.workflowId, this.executionId, action, reservation,
-        `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt);
+        `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt, checkpointUnconfirmed);
     };
     if (journal && this.journalGeneration) {
       for (;;) {
@@ -572,8 +572,8 @@ export class WorkflowRunner {
     }
 
     let recorded = false;
-    let recording = false;
     let needsReconciliation = false;
+    let checkpointUnconfirmed = true;
     try {
       // Execute from downstream nodes only — trigger executors are skipped
       let executionResult: WorkflowExecutionResult;
@@ -581,16 +581,17 @@ export class WorkflowRunner {
         executionResult = await this.engine.executeFromEntries(
           { data: envelope.data },
           this.downstreamEntryIds,
+          checkpoint => { checkpointUnconfirmed = checkpoint !== "confirmed" && checkpoint !== "no_write_needed"; },
         );
         if (timing) timing.outcome = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
       } catch (error) {
+        needsReconciliation = true;
         if (timing) timing.outcome = this.abortController.signal.aborted ? "cancelled" : "failed";
         throw error;
       } finally {
         this.observeExecution(timing, messageId, admissionOutcome);
       }
 
-      recording = true;
       if (journal && admission && started) {
         const status = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
         const committed = await journal.record(admission, {
@@ -599,34 +600,36 @@ export class WorkflowRunner {
           variable_revision: this.engine.variableRevision ?? "0",
           error_message: executionResult.error?.message?.slice(0, 4096) ?? null,
           result: Buffer.from(stringifyWorkflowRunResult(executionResult)),
-        });
+        }, checkpointUnconfirmed);
         receipt = JSON.stringify(committed);
-        await journalGate("journalRecord");
+        await journalGate("journalRecord", checkpointUnconfirmed);
         // Ordinary broker workflows do not prove that a failed execution had
         // no effect. Preserve the outcome and leave the source delivery pending.
         needsReconciliation = !executionResult.success ||
           Object.values(executionResult.nodeResults).some(node => node.status === "error" || node.status === "cancelled");
         recorded = true;
       } else {
-        recorded = executionResult.success ? await this.recordSuccess(runId, executionResult) : await this.recordFailure(
+        const checkpointEntry = checkpointUnconfirmed ? messageId : undefined;
+        recorded = executionResult.success ? await this.recordSuccess(runId, executionResult, checkpointEntry) : await this.recordFailure(
           runId,
           new Error(executionResult.error?.message ?? "Workflow execution failed"),
           executionResult,
+          checkpointEntry,
         );
       }
-    } catch (error) {
-      // A thrown outcome write must never turn an executed success into a failure.
-      if (!journal && (!recording || !hasMarketStream)) {
-        try { recorded = await this.recordFailure(runId, error); }
-        catch (writeError) { if (!hasMarketStream) throw writeError; }
-      }
+    } catch {
+      // Preserve the admitted obligation when execution or the outcome write is ambiguous.
     }
 
     if (!recorded && timing) timing.outcome = "outcome_error";
     if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
+    if (checkpointUnconfirmed) {
+      if (timing) timing.outcome = "checkpoint_unconfirmed";
+      this.recoveryRequired("Indicator checkpoint unconfirmed", messageId, runId);
+    }
     if (needsReconciliation) this.recoveryRequired("Live execution outcome needs reconciliation", messageId, runId);
-    if ((hasMarketStream || this.graphReference) && !recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
+    if (!recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
     // Phase 6: Ack
     const acknowledged = await this.ack(messageId, timing, runId);
     if (journal && acknowledged) await journalGate("journalAck");
@@ -720,6 +723,7 @@ export class WorkflowRunner {
   private async recordSuccess(
     runId: string,
     executionResult: WorkflowExecutionResult,
+    checkpointUnconfirmedEntry?: string,
   ): Promise<boolean> {
     const startedAt = timingNow();
     let outcome = "error";
@@ -732,6 +736,7 @@ export class WorkflowRunner {
         {
           variableRevision: this.engine.variableRevision,
           measureLiveClock: LIVE_TIMING_ENABLED,
+          checkpointUnconfirmedEntry,
           ...(this.graphReference ? { reference: this.graphReference, workflowId: this.workflowId, executionId: this.executionId } : {}),
         },
       );
@@ -752,6 +757,7 @@ export class WorkflowRunner {
     runId: string,
     error: unknown,
     executionResult?: WorkflowExecutionResult,
+    checkpointUnconfirmedEntry?: string,
   ): Promise<boolean> {
     const startedAt = timingNow();
     let outcome = "error";
@@ -773,6 +779,7 @@ export class WorkflowRunner {
         {
           variableRevision: this.engine.variableRevision,
           measureLiveClock: LIVE_TIMING_ENABLED,
+          checkpointUnconfirmedEntry,
           ...(this.graphReference ? { reference: this.graphReference, workflowId: this.workflowId, executionId: this.executionId } : {}),
         },
       );

@@ -196,6 +196,29 @@ Run the actual repository scripts/package commands from the pinned checkout (e.g
 4. Ship D only after exact parity, byte/durability and measured/no-regression gates. E only when its prerequisites and measured benefit justify it. Do not treat improvement of serialization or checkpoint timing as financial reliability qualification.
 5. Rollback closes affected new admissions / disables new eligible modes at quiescent boundary; retain compatible readers and all pending orders, checkpoints, source entries, journal reservations, graph pins and archive receipts. Do not route uncertain protected effects into ordinary runner, force ACK, recreate stream/group, purge evidence or drop financial hold. Restart only with verified prior disposition or authorized fresh activation. Repair forward when downgrade incompatible with retained codec/authority.
 
+## Development status
+
+| Workstream | Implementation and outstanding evidence |
+|---|---|
+| A0 | Traced ordinary streaming admission, engine flush, journal and reference outcome publication, ACK and cleanup. The timing baseline and cache Redis persistence and failover model still need qualification. |
+| A1 | The ordinary runner receives the checkpoint disposition from its own engine call. Unresolved dirty state, failed reads or immediate writes, partial flushes and discarded dirty generations fail closed. Confirmed cache replies establish command success only. |
+| A2 | Unconfirmed checkpoints stop the reader and keep the delivery pending. The local journal commits the marker with the original FULL frame and holds that volume for reconciliation. The managed reference path marks the activation gate when storing the terminal run. Its obligations block further admission and gate retirement. Legacy runners halt with the delivery pending and retain their existing Redis history semantics. This path still needs a qualified restart disposition. |
+| A3 and F | Runtime fault injection, Windows and Linux recovery, Redis topology and paper qualification, and rollout remain pending. |
+| B and C | Native protected dispatch and normal activation remain gated on provider, account, recovery and timing qualification. |
+| D | The independent capture and byte parity fixtures and timing baseline are pending. Serialization remains unchanged. |
+| E | Keep per-event checkpoint confirmation. Periodic checkpoints are deferred until retained inputs support exact replay and measurements justify the optimization. |
+
+When a runner reports `Indicator checkpoint unconfirmed`, keep the activation
+stopped, retain its source delivery, spool and Redis state, and reconcile any
+broker effects separately. The journal reports `checkpointUnconfirmed` under
+`liveJournal` in `/health` when the local marker was committed. A confirmed
+workflow outcome remains available in the appropriate history store or retained
+locally for reconciliation. Journal publication and managed reference cleanup
+hold affected evidence. A failed outcome write can leave only a pending
+reservation or admitted run. Reconcile the exact activation and delivery before
+authorizing retirement or a fresh activation. Retention through a cache Redis
+restart and a supported operator resolution workflow still need qualification.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

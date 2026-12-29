@@ -176,6 +176,9 @@ type ImmediateWriteOutcome = "confirmed" | "pending" | "superseded";
 
 export class IndicatorStateManager {
   get dirtyCount(): number { return this.dirtyKeys.size; }
+  // Counters bind a checkpoint to an invocation without clearing shared state.
+  checkpointChanges = 0;
+  checkpointUncertainties = 0;
   lastFlushOutcome: FlushOutcome = "empty";
   private readonly l1Cache = new Map<string, IndicatorState>();
   private readonly dirtyKeys = new Map<string, symbol>();
@@ -203,6 +206,7 @@ export class IndicatorStateManager {
   }
 
   private markDirty(key: string): symbol {
+    this.checkpointChanges++;
     const generation = Symbol();
     this.dirtyKeys.set(key, generation);
     return generation;
@@ -239,6 +243,9 @@ export class IndicatorStateManager {
     this.redisReads.set(key, read);
     try {
       return await read;
+    } catch (error) {
+      this.checkpointUncertainties++;
+      throw error;
     } finally {
       if (this.redisReads.get(key) === read) this.redisReads.delete(key);
     }
@@ -275,7 +282,11 @@ export class IndicatorStateManager {
         return "confirmed";
       });
       outcome = written === "confirmed" ? "success" : written === "superseded" ? "skipped" : written;
+      if (written === "superseded") this.checkpointUncertainties++;
       return written;
+    } catch (error) {
+      this.checkpointUncertainties++;
+      throw error;
     } finally {
       if (this.measureLive) observeStage("indicator_immediate_write", startedAt, outcome);
     }
@@ -347,6 +358,7 @@ export class IndicatorStateManager {
   }
 
   clearL1Cache(): void {
+    if (this.dirtyKeys.size) this.checkpointUncertainties++;
     this.redisReads.clear();
     this.l1Cache.clear();
     this.dirtyKeys.clear();

@@ -27,6 +27,8 @@ import {
 
 type NodeResults = NonNullable<WorkflowExecutionResult["nodeResults"]>;
 
+export type IndicatorCheckpoint = "confirmed" | "no_write_needed" | "unconfirmed" | "not_applicable";
+
 export interface WorkflowRunOptions {
   executionId: string;
   reportingExecutionId?: string;
@@ -223,13 +225,14 @@ export class WorkflowRun {
   async executeFromEntries(
     input: unknown,
     entryNodeIds: string[],
+    onCheckpoint?: (checkpoint: IndicatorCheckpoint) => void,
   ): Promise<WorkflowExecutionResult> {
     return this.runExecution(() => {
       for (const entryNodeId of entryNodeIds) {
         this.ensureNodeExists(entryNodeId);
         this.runtime.enqueueEntry(entryNodeId, input);
       }
-    });
+    }, onCheckpoint);
   }
 
   async executeFromResult(nodeId: string, result: NodeResult): Promise<WorkflowExecutionResult> {
@@ -354,8 +357,14 @@ export class WorkflowRun {
 
   private async runExecution(
     enqueueWork: () => void,
+    onCheckpoint?: (checkpoint: IndicatorCheckpoint) => void,
   ): Promise<WorkflowExecutionResult> {
     this._lastBuildResultMs = 0;
+    const manager = this.indicatorStateManager;
+    const tracksCheckpoint = onCheckpoint && this.plan.executionMode === "live" && !manager.localOnly;
+    const changes = tracksCheckpoint ? manager.checkpointChanges : 0;
+    const uncertainties = tracksCheckpoint ? manager.checkpointUncertainties : 0;
+    const startedDirty = tracksCheckpoint && manager.dirtyCount !== 0;
 
     try {
       await this.initialize();
@@ -390,7 +399,21 @@ export class WorkflowRun {
       try { return this.buildFailureResult(error); }
       finally { if (this.plan.executionMode === "live") observeStage("result_build", startedAtMs, "error"); }
     } finally {
-      await this.flushIfNeeded();
+      const flush = await this.flushIfNeeded();
+      if (onCheckpoint) {
+        let checkpoint: IndicatorCheckpoint = "not_applicable";
+        if (tracksCheckpoint) {
+          if (flush === "error" || flush === "pending" || manager.dirtyCount ||
+              manager.checkpointUncertainties !== uncertainties) {
+            checkpoint = "unconfirmed";
+          } else if (startedDirty || manager.checkpointChanges !== changes) {
+            checkpoint = "confirmed";
+          } else {
+            checkpoint = "no_write_needed";
+          }
+        }
+        onCheckpoint(checkpoint);
+      }
     }
   }
 
@@ -489,7 +512,7 @@ export class WorkflowRun {
     return createNodeOutcomes(scopedNodeIds, nodeResults, missingOutcome);
   }
 
-  private async flushIfNeeded(): Promise<void> {
+  private async flushIfNeeded(): Promise<IndicatorStateManager["lastFlushOutcome"] | "skipped"> {
     const startedAt = timingNow();
     const shouldFlush =
       this.flushPolicy === "always" ||
@@ -497,22 +520,20 @@ export class WorkflowRun {
 
     if (!shouldFlush) {
       if (this.plan.executionMode === "live") observeStage("indicator_flush", startedAt, "skipped");
-      return;
+      return "skipped";
     }
 
     let outcome = this.indicatorStateManager.dirtyCount === 0 ? "empty" : "success";
     try {
       outcome = await this.indicatorStateManager.flushToRedis();
       if (outcome === "error") console.warn("[WorkflowRun] Indicator flush left unconfirmed writes");
-    } catch (error) {
+    } catch {
       outcome = "error";
-      console.warn(
-        "[WorkflowRun] flushToRedis failed:",
-        error instanceof Error ? error.message : String(error),
-      );
+      console.warn("[WorkflowRun] Indicator persistence unconfirmed");
     } finally {
       if (this.plan.executionMode === "live") observeStage("indicator_flush", startedAt, outcome);
     }
+    return outcome;
   }
 }
 

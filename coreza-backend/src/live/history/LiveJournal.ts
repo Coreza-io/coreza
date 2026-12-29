@@ -29,6 +29,7 @@ type Seal = { directory: LiveDirectory; latestRun: string; claim: string; runs: 
 type State = {
   scope: LiveScope; spool: string; fence: string; binding: string;
   nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
+  checkpointUnconfirmed?: Reservation;
   authorityConfirmed?: string; protectedSource?: string; reservation?: Reservation; closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
 };
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -72,8 +73,8 @@ class LiveJournal {
 
   status() {
     const s = this.current;
-    return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource || (s && ordinaryScope(s.scope))), retries: this.retries, paused: this.paused || this.retries >= 5,
-      settled: s?.settled, published: this.published, authorityConfirmed: s?.authorityConfirmed, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
+    return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource || (s && ordinaryScope(s.scope))), retries: this.retries, paused: this.paused || Boolean(s?.blocked) || this.retries >= 5,
+      settled: s?.settled, checkpointUnconfirmed: Boolean(s?.checkpointUnconfirmed), published: this.published, authorityConfirmed: s?.authorityConfirmed, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
       reclaimed: s?.reclaimed, reserved: s?.reservation ? 1 : 0, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
   }
 
@@ -122,6 +123,13 @@ class LiveJournal {
         if (!entry || s.closing || s.settled ||
             !isDeepStrictEqual(s.reservation, this.reservationFor(s, entry, next(s.captured))) ||
             await this.receipt(s.reservation.event)) throw new Error("Invalid journal reservation");
+      }
+      const checkpoint = s.checkpointUnconfirmed;
+      if (checkpoint) {
+        const entry = parseRedisEntryId(checkpoint.entry);
+        if (!s.blocked || !ordinaryScope(s.scope) || s.closing || s.settled || s.reservation || !entry ||
+            !isDeepStrictEqual(checkpoint, this.reservationFor(s, entry, s.captured)) ||
+            s.pending.at(-1)?.event !== checkpoint.event) throw new Error("Invalid unconfirmed indicator checkpoint");
       }
       this.current = s;
       this.paused = true; // Explicit recorded-input resume only, even on an intact volume.
@@ -445,11 +453,14 @@ class LiveJournal {
     } finally { done(); this.busy = false; }
   }
 
-  async record(admission: JournalAdmission, outcome: LiveOutcome): Promise<Receipt> {
+  async record(admission: JournalAdmission, outcome: LiveOutcome, checkpointUnconfirmed = false): Promise<Receipt> {
     const generation = admission.kind === "reserved" ? admission.reservation.generation : admission.generation;
     // Publishing backpressure stops new reservations. A previously reserved
     // result still needs its reserved slot.
     const s = this.admissionState(generation, false);
+    if (checkpointUnconfirmed && (!ordinaryScope(s.scope) || admission.kind !== "reserved")) {
+      throw new Error("Indicator checkpoint requires an ordinary journal reservation");
+    }
     const entry = parseRedisEntryId(outcome.entry);
     if (!entry) throw new Error("Invalid journal source entry");
     this.busy = true;
@@ -490,6 +501,10 @@ class LiveJournal {
         delete state.reservation;
         state.captured = slot;
         state.pending.push({ ...receipt });
+        if (checkpointUnconfirmed) {
+          state.checkpointUnconfirmed = reservation;
+          state.blocked = true;
+        }
         return { ["frame-" + slot]: frame, ["event-" + event]: json(receipt) };
       });
       // Wake the idle worker before the sparse-pack age limit.

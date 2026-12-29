@@ -3,7 +3,7 @@ import { createError } from "../middleware/errorHandler";
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
-type Action = "journalAdmit" | "journalRecord" | "journalAck" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
+type Action = "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
 
 export async function streamHistoryGate(
   userId: string,
@@ -49,10 +49,15 @@ export async function streamHistoryGate(
       redis.call('HSET', key, 'pending', '1', 'journalReservation', token)
       return phase
     end
-    if action == 'journalRecord' or action == 'journalAck' then
-      if (phase ~= 'open' and phase ~= 'closed') or ARGV[5] == ''
+    if action == 'journalRecord' or action == 'journalAck' or action == 'journalCheckpointUnconfirmed' then
+      if (phase ~= 'open' and phase ~= 'closed') or token == ''
         or redis.call('HGET', key, 'pending') ~= '1'
         or redis.call('HGET', key, 'journalReservation') ~= token then return false end
+      if action == 'journalCheckpointUnconfirmed' then
+        redis.call('HSET', key, 'checkpointUnconfirmed', token)
+        return phase
+      end
+      if ARGV[5] == '' then return false end
       local saved = redis.call('HGET', key, 'journalReceipt')
       if action == 'journalRecord' then
         if saved and saved ~= ARGV[5] then return false end

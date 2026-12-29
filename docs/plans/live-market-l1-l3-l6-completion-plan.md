@@ -202,7 +202,7 @@ Run the actual repository scripts/package commands from the pinned checkout (e.g
 |---|---|
 | A0 | Traced ordinary streaming admission, engine flush, journal and reference outcome publication, ACK and cleanup. The timing baseline and cache Redis persistence and failover model still need qualification. |
 | A1 | The ordinary runner receives the checkpoint disposition from its own engine call. Unresolved dirty state, failed reads or immediate writes, partial flushes and discarded dirty generations fail closed. Confirmed cache replies establish command success only. |
-| A2 | Unconfirmed checkpoints stop the reader and keep the delivery pending. The local journal commits the marker with the original FULL frame and holds that volume for reconciliation. The managed reference path marks the activation gate when storing the terminal run. Its obligations block further admission and gate retirement. Legacy runners halt with the delivery pending and retain their existing Redis history semantics. This path still needs a qualified restart disposition. |
+| A2 | Unconfirmed checkpoints stop the reader and keep the delivery pending. The local journal commits the marker with the original FULL frame and can publish the history while retaining the affected local pack for reconciliation. The managed reference path records the gate marker even if terminal serialization fails. Managed readers refuse to restart over pending deliveries on both Redis routes. Legacy runners without a pinned graph halt in-process and retain their existing Redis history semantics. Restart on that legacy path remains unqualified. |
 | A3 and F | Runtime fault injection, Windows and Linux recovery, Redis topology and paper qualification, and rollout remain pending. |
 | B and C | Native protected dispatch and normal activation remain gated on provider, account, recovery and timing qualification. |
 | D | The independent capture and byte parity fixtures and timing baseline are pending. Serialization remains unchanged. |
@@ -213,9 +213,11 @@ stopped, retain its source delivery, spool and Redis state, and reconcile any
 broker effects separately. The journal reports `checkpointUnconfirmed` under
 `liveJournal` in `/health` when the local marker was committed. A confirmed
 workflow outcome remains available in the appropriate history store or retained
-locally for reconciliation. Journal publication and managed reference cleanup
-hold affected evidence. A failed outcome write can leave only a pending
-reservation or admitted run. Reconcile the exact activation and delivery before
+locally for reconciliation. Publication and checkpoint reconciliation are separate.
+The journal retains the affected local pack, and managed reference cleanup keeps
+the admitted run and gate marker. If outcome recording fails, the gate is marked
+when Redis can confirm the write. The pending reservation or admitted run is
+retained when that marker cannot be confirmed. Reconcile the exact activation and delivery before
 authorizing retirement or a fresh activation. Retention through a cache Redis
 restart and a supported operator resolution workflow still need qualification.
 

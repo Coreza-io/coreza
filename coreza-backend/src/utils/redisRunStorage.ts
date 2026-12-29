@@ -182,10 +182,17 @@ export async function updateRunStatusInRedis(
     if (metadata?.measureLiveClock) updates.completed_clock_verified = liveClocksHealthy() ? "1" : "0";
   }
 
+  let encoded = true;
   if (executionResult !== undefined) {
-    const normalized = normalizeRedisRunResultUpdate(executionResult);
-    if (normalized.result !== undefined) updates.result = stringifyWorkflowRunResult(normalized.result);
-    if (normalized.errorMessage) updates.error_message = normalized.errorMessage;
+    try {
+      const normalized = normalizeRedisRunResultUpdate(executionResult);
+      if (normalized.result !== undefined) updates.result = stringifyWorkflowRunResult(normalized.result);
+      if (normalized.errorMessage) updates.error_message = normalized.errorMessage;
+    } catch (error) {
+      if (!updates.completed_at || !metadata?.reference || !metadata.checkpointUnconfirmedEntry) throw error;
+      // Record the checkpoint obligation even if FULL could not be encoded.
+      encoded = false;
+    }
   }
 
   if (metadata?.variableRevision !== undefined) {
@@ -223,12 +230,13 @@ export async function updateRunStatusInRedis(
           redis.call('HSET', gate, 'checkpointUnconfirmed', ARGV[1] .. ':' .. ARGV[8])
         end
       end
-      redis.call('HSET', KEYS[1], unpack(ARGV, 9))
+      if ARGV[9] ~= '1' then return 0 end
+      redis.call('HSET', KEYS[1], unpack(ARGV, 10))
       if managed then return 1 end
       return redis.call('EXPIRE', KEYS[1], ARGV[7])`, 2, runKey,
       RedisKeys.streamHistoryGate(userId, metadata.workflowId, metadata.executionId), runId, userId, metadata.workflowId,
       metadata.executionId, reference.workflow_version_id, reference.source_workflow_revision, String(RUN_TTL_SECONDS),
-      metadata.checkpointUnconfirmedEntry ?? "", ...Object.entries(updates).flat()) === 1;
+      metadata.checkpointUnconfirmedEntry ?? "", encoded ? "1" : "0", ...Object.entries(updates).flat()) === 1;
   } else if (updates.completed_at) {
     const results = await RedisOps.pipeline().hset(runKey, updates).expire(runKey, RUN_TTL_SECONDS).exec();
     written = results?.length === 2 && results.every(([error]) => !error) && results[1][1] === 1;

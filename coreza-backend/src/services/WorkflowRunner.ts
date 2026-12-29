@@ -183,6 +183,7 @@ export class WorkflowRunner {
         const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
         if (this.stopRequested) return;
         if (phase === "open") break;
+        if (phase === "recoveryRequired") this.recoveryRequired("Indicator checkpoint unconfirmed");
         if (phase !== "prepared") return;
         await wait(100, undefined, { signal: this.abortController.signal }).catch(error => {
           if (!this.stopRequested) throw error;
@@ -191,7 +192,17 @@ export class WorkflowRunner {
     }
     if (this.stopRequested || this.abortController.signal.aborted) return;
     this.running = true;
-    if (!hasMarketStream) await this.reclaimPendingMessages();
+    if (!hasMarketStream) {
+      if (this.graphReference) {
+        // The shared group can still contain deliveries from an interrupted reader.
+        const pending = await this.streamRedisClient.xpending(this.streamKey, this.group);
+        if (!Array.isArray(pending) || pending[0] !== 0) {
+          this.recoveryRequired("Pending live events require reconciliation before starting");
+        }
+      } else {
+        await this.reclaimPendingMessages();
+      }
+    }
     if (!this.stopRequested && !this.deliveries.size) await this.pollLoop();
   }
 
@@ -271,9 +282,9 @@ export class WorkflowRunner {
     }
   }
 
-  private rememberBatch(messages: [string, string[]][], reclaimed = false): void {
+  private rememberBatch(messages: [string, string[]][]): void {
     if (!this.graphReference && !hasMarketStream) return;
-    for (const [id] of messages) this.deliveries.set(id, reclaimed ? "unknown" : "unadmitted");
+    for (const [id] of messages) this.deliveries.set(id, "unadmitted");
   }
 
   private async reclaimPendingMessages(): Promise<void> {
@@ -291,11 +302,6 @@ export class WorkflowRunner {
 
       // xautoclaim returns [nextStartId, [[id, fields], ...], deletedIds]
       const messages = claimed?.[1];
-      if (messages?.length) this.rememberBatch(messages, true);
-      if (this.graphReference && claimed?.[2]?.length) {
-        for (const id of claimed[2]) this.deliveries.set(id, "unknown");
-        this.recoveryRequired("Reclaimed stream entries missing");
-      }
       if (!messages?.length || !this.running) return;
 
       const parsed = this.parseAndSortMessages(messages, captureStreamRead("reclaimed"));
@@ -306,7 +312,7 @@ export class WorkflowRunner {
         if (this.deliveries.has(item.messageId)) return;
       }
     } catch (err) {
-      if (this.graphReference || this.interrupted) throw err;
+      if (this.interrupted) throw err;
       // Legacy readers tolerate Redis servers without XAUTOCLAIM.
       console.warn(
         "[WorkflowRunner] XAUTOCLAIM failed (non-fatal):",
@@ -317,8 +323,10 @@ export class WorkflowRunner {
 
   private async pollLoop(): Promise<void> {
     while (this.running) {
-      if (this.graphReference && await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase") !== "open") {
-        break;
+      if (this.graphReference) {
+        const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+        if (phase === "recoveryRequired") this.recoveryRequired("Indicator checkpoint unconfirmed");
+        if (phase !== "open") break;
       }
       let results: [string, [string, string[]][]][] | null = null;
       let readTiming: StreamReadTiming | undefined;
@@ -464,7 +472,7 @@ export class WorkflowRunner {
     let reservation = "";
     let receipt = "";
     const graph = this.graphReference;
-    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck", checkpointUnconfirmed = false) => {
+    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed", checkpointUnconfirmed = false) => {
       if (!graph) throw new Error("Journal activation requires a pinned graph");
       return streamHistoryGate(this.userId, this.workflowId, this.executionId, action, reservation,
         `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt, checkpointUnconfirmed);
@@ -625,6 +633,10 @@ export class WorkflowRunner {
     if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
     if (checkpointUnconfirmed) {
+      if (!recorded && journal && reservation) {
+        // A serialization or append error can leave only the original reservation.
+        await journalGate("journalCheckpointUnconfirmed").catch(() => undefined);
+      }
       if (timing) timing.outcome = "checkpoint_unconfirmed";
       this.recoveryRequired("Indicator checkpoint unconfirmed", messageId, runId);
     }

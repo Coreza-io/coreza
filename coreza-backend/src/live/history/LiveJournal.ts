@@ -613,7 +613,9 @@ class LiveJournal {
 
   private async sweep() {
     const s = this.current;
-    if (!s || s.blocked || s.settled || (!s.closing && !s.pending.length)) return;
+    if (!s || (s.blocked && !s.checkpointUnconfirmed) || s.settled || (!s.closing && !s.pending.length)) return;
+    // Publish verified history but retain the pack containing the unresolved frame.
+    if (s.checkpointUnconfirmed && BigInt(s.confirmed) >= BigInt(s.checkpointUnconfirmed.sequence)) return;
     if (!s.closing && !s.seal && s.authorityConfirmed === s.confirmed) return;
     if (!s.closing && !s.seal && s.pending.length < 512 && pendingBytes(s) < 4 * MiB && age(s) < 5000) return;
     const remote = await resolveJournal(membership(s.scope));

@@ -113,7 +113,7 @@ export class WorkflowRunner {
   private stopTask?: Promise<void>;
   private stopIncomplete = false;
   private readonly usesVariables: boolean;
-  private managedSourceServer?: string;
+  private managedSource?: z.infer<typeof readerSource>;
   private sourceConnectionLost = false;
   private readonly onManagedSourceClosed = () => { this.sourceConnectionLost = true; };
   get runnerInstanceId(): string { return this.executionId; }
@@ -197,13 +197,25 @@ export class WorkflowRunner {
         if (this.stopRequested) return;
         if (phase === "open") break;
         if (phase === "recoveryRequired") this.recoveryRequired("Indicator checkpoint unconfirmed");
-        if (phase !== "prepared") return;
+        if (phase === "closed" || phase === "drained") return;
+        if (phase !== "prepared") this.recoveryRequired("Managed stream gate state unverified");
         await wait(100, undefined, { signal: this.abortController.signal }).catch(error => {
           if (!this.stopRequested) throw error;
         });
       }
     }
     if (this.stopRequested || this.abortController.signal.aborted) return;
+    if (this.graphReference) {
+      const source = this.managedSource;
+      try {
+        this.verifyRoute();
+        if (!source || await this.verifyManagedSource(source, false) !== 1) {
+          throw new Error("Managed source binding changed");
+        }
+        this.verifyRoute();
+      } catch { this.recoveryRequired("Managed stream source changed before the first read"); }
+      if (this.stopRequested || this.abortController.signal.aborted) return;
+    }
     this.running = true;
     if (!hasMarketStream && !this.graphReference) await this.reclaimPendingMessages();
     if (!this.stopRequested && !this.deliveries.size) await this.pollLoop();
@@ -257,19 +269,9 @@ export class WorkflowRunner {
       await verifyMarketReader(this.streamRedisClient);
     }
     // Only the prepared reader creates a consumer. The lifecycle owns group creation.
-    const claimed = await this.streamRedisClient.eval(`
-      local server = ${streamHistoryRedisIdentity}
-      if server ~= ARGV[1] or redis.call('TYPE', KEYS[1]).ok ~= 'stream' then return 0 end
-      local groups = redis.call('XINFO', 'GROUPS', KEYS[1])
-      if #groups ~= 1 then return 0 end
-      local group = {}
-      for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
-      if group.name ~= ARGV[2] or group['last-delivered-id'] ~= ARGV[3] or group.pending ~= 0 then return 0 end
-      if ARGV[3] ~= '0-0' and #redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3], 'COUNT', 1) ~= 1 then return 0 end
-      return redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], ARGV[2], ARGV[4])
-    `, 1, this.streamKey, source.server, this.group, source.cursor, this.consumerName);
+    const claimed = await this.verifyManagedSource(source, true);
     if (claimed !== 1 || await prepared() !== binding) throw new Error("Prepared stream reader unconfirmed");
-    this.managedSourceServer = source.server;
+    this.managedSource = source;
     this.verifyRoute();
     if (this.journalGeneration) {
       if (!hasMarketStream) throw new Error("Live journal requires a dedicated market stream");
@@ -279,6 +281,28 @@ export class WorkflowRunner {
       this.journalAuthority = { ...authority, clientId: String(await this.streamRedisClient.call("CLIENT", "ID")) };
       await this.waitForJournalSource();
     }
+  }
+
+  private verifyManagedSource(source: z.infer<typeof readerSource>, register: boolean) {
+    return this.streamRedisClient.eval(`
+      local server = ${streamHistoryRedisIdentity}
+      if server ~= ARGV[1] or redis.call('TYPE', KEYS[1]).ok ~= 'stream' then return 0 end
+      local groups = redis.call('XINFO', 'GROUPS', KEYS[1])
+      if #groups ~= 1 then return 0 end
+      local group = {}
+      for i = 1, #groups[1], 2 do group[groups[1][i]] = groups[1][i+1] end
+      if group.name ~= ARGV[2] or group['last-delivered-id'] ~= ARGV[3] or group.pending ~= 0 then return 0 end
+      if ARGV[3] ~= '0-0' and #redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3], 'COUNT', 1) ~= 1 then return 0 end
+      if ARGV[5] == 'register' then
+        return redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], ARGV[2], ARGV[4])
+      end
+      for _, consumer in ipairs(redis.call('XINFO', 'CONSUMERS', KEYS[1], ARGV[2])) do
+        for i = 1, #consumer, 2 do
+          if consumer[i] == 'name' and consumer[i+1] == ARGV[4] then return 1 end
+        end
+      end
+      return 0
+    `, 1, this.streamKey, source.server, this.group, source.cursor, this.consumerName, register ? "register" : "verify");
   }
 
   private async confirmJournalSource() {
@@ -636,6 +660,8 @@ export class WorkflowRunner {
         preload[triggerId] = triggerOutput;
       }
       this.engine.preloadResults(preload);
+      // Admission can wait on storage. Recheck connection continuity before any node can submit effects.
+      this.verifyRoute(messageId);
     } catch (error) {
       this.observeExecution(timing, messageId, admissionOutcome);
       if (journal && reservation) {
@@ -893,7 +919,7 @@ export class WorkflowRunner {
     try {
       this.verifyRoute(messageId);
       if (this.journalAuthority) await this.confirmJournalSource();
-      const server = this.journalAuthority?.epoch ?? this.managedSourceServer;
+      const server = this.journalAuthority?.epoch ?? this.managedSource?.server;
       const acknowledged = server
         ? await this.streamRedisClient.eval(`
             local server = string.match(redis.call('INFO','server'), 'run_id:(%w+)')
@@ -1052,7 +1078,7 @@ export class WorkflowRunner {
           if ARGV[2] == 'verify' then return 0 end
           redis.call('SET', KEYS[2], server, 'EX', 86400)
           return 1
-        `, 2, this.streamKey, key, this.group, verifyOnly ? "verify" : "write", this.managedSourceServer ?? "") === 1;
+        `, 2, this.streamKey, key, this.group, verifyOnly ? "verify" : "write", this.managedSource?.server ?? "") === 1;
       }
       const confirmed = await getMarketStreamRedis().eval(`
         if ARGV[4] ~= '' and ${streamHistoryRedisIdentity} ~= ARGV[4] then return 0 end
@@ -1074,7 +1100,7 @@ export class WorkflowRunner {
         if stopped then return 1 end
         if ARGV[3] == 'verify' then return 0 end
         return redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], ARGV[1], 'coreza:runner-stopped')
-      `, 1, this.streamKey, this.group, this.consumerName, verifyOnly ? "verify" : "write", this.managedSourceServer ?? "");
+      `, 1, this.streamKey, this.group, this.consumerName, verifyOnly ? "verify" : "write", this.managedSource?.server ?? "");
       return confirmed === 1;
     };
     const confirmed = await check(alreadyConfirmed).catch(() => check(true));

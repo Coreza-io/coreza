@@ -273,7 +273,8 @@ On Windows and Linux, the signed-in workflow owner can inspect the
 current activation with `GET /workflows/{workflowId}/checkpoint-recovery`.
 The endpoint reports a bounded status and, when a matching marker is visible,
 the affected run and stream entry. For a journal, it can still report a
-locally retained checkpoint marker without waiting on cache Redis. It returns
+locally retained checkpoint marker or unresolved reservation without waiting
+on cache Redis. It returns
 `unavailable` for missing or unverifiable scope evidence and
 `no_visible_checkpoint_marker` when the cache gate is readable but has no
 marker. Neither response authorizes ACK, replay or retirement. Keep the
@@ -297,8 +298,10 @@ checkpoint confirmation remains required.
 | R5 | Owner inspection, activation, deletion and Live history clearing respect a retained local incident even when the current link is absent. New activation also checks retained reporting history before claiming a replacement. Stop uses the existing cutoff and drain guards. A cross-process incident fence for unlinked reference runs remains dependent on R3. |
 | R6 | Source and durability boundaries recorded below. Runtime qualification remains outstanding. |
 
-Managed readers verify the lifecycle's reservation before registering and
-recheck the prepared owner afterward. A matching group name and an empty
+Managed readers verify the lifecycle's reservation before registering,
+recheck the prepared owner afterward, and revalidate the source, cursor
+and consumer after the gate opens and before the first read. They also
+recheck connection continuity after admission and before running any nodes. A matching group name and an empty
 PEL cannot authorize a restart. In-flight activations from before the
 reader-source field existed need normal verified stop and fresh activation.
 The Redis gate adds the reader-source field to its existing hash, so deploy

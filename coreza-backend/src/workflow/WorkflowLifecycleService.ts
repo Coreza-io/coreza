@@ -7,7 +7,7 @@ import { randomUUID } from "crypto";
 import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { ordinaryJournalEnabled, ordinaryLiveJournal } from "../live/history/LiveJournal";
+import { ordinaryLiveJournal } from "../live/history/LiveJournal";
 import runSync from "../workers/RunSyncService";
 import { removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
 import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
@@ -98,7 +98,7 @@ export class WorkflowLifecycleService {
       claimedId = (reporting ? input.executionId : undefined) ?? randomUUID();
       // Keep claim failures outside cleanup: a competing request owns resources.
       if (queuedLive) await LiveStrategiesRepository.claimQueued(input.userId, workflow.id, claimedId, workflow.revision, reporting);
-      else if (reporting && ordinaryJournalEnabled()) {
+      else if (reporting) {
         await ordinaryLiveJournal().claimOrdinary(input.userId, workflow.id, claimedId, workflow.revision);
       } else await LiveStrategiesRepository.claimStreaming(input.userId, workflow.id, claimedId, workflow.revision, reporting);
     } else if (!input.isActive && reporting && workflow.active_execution_id &&

@@ -18,7 +18,7 @@ The isolated recorded-outcome and protected execution paths implement parts of t
 
 ## Isolated replay protocol
 
-Use a disposable loopback Supabase installation, a synthetic streaming workflow and sanitized simulated outcomes only. No shared or production project. The normal installer provisions an independent private directory only when `COREZA_SETUP_LIVE_HISTORY=experimental` is selected, with optional absolute `COREZA_SETUP_LIVE_HISTORY_DIR`. Preserve its provisioning record, volume and generated `LIVE_HISTORY_SPOOL_ID`. The backend requires both the ID and `LIVE_HISTORY_SPOOL_DIR`. For a standalone local environment the provisioning script accepts these same settings with `--create` for a new private directory or `--existing` for verification. Never reinitialize a missing expected volume.
+Use a disposable loopback Supabase installation, a synthetic streaming workflow and sanitized simulated outcomes only. No shared or production project. The installer provisions an independent private directory and accepts an optional absolute `COREZA_SETUP_LIVE_HISTORY_DIR`. Preserve its provisioning record, volume and generated `LIVE_HISTORY_SPOOL_ID`. The backend requires both the ID and `LIVE_HISTORY_SPOOL_DIR`. For a standalone local environment the provisioning script accepts these same settings with `--create` for a new private directory or `--existing` for verification. Never reinitialize a missing expected volume.
 
 The backend and `scripts/live-history/replay-journal.ts` take the same exclusive lock. Stop the other owner first. The script requires `L5_DISPOSABLE=synthetic-only`, the dedicated local backend environment and two arguments, the NDJSON file and the action. The first line is a registration with UUID fields `generation`, `spool`, `fence` and the existing `SourceBinding` in `source`. Use consumer group `synthetic`, the saved graph revision as a decimal string and the nil UUID for the version placeholder. SQL supplies the actual graph pin before event derivation. All later lines are trusted, already validated `LiveOutcome` records from a simulated source with canonical base64 for the exact result bytes. Preserve null and omitted results. Use matching graph counts and unique qualified source entry IDs.
 
@@ -31,9 +31,8 @@ Before appending a new result, replay reserves capacity for one maximum-size fra
 
 ## Ordinary paper and live streaming
 
-Provision the live journal before starting the backend. Journaling defaults to
-on for new reporting-linked streaming activations, which require a dedicated
-market Redis route that supports local AOF confirmation. Qualify
+Provision the live journal before starting the backend. New reporting-linked
+streaming activations use the journal and require a dedicated market Redis route that supports local AOF confirmation. Qualify
 with an explicitly selected paper account before any separate decision to
 enable real-money trading. One activation owns the volume at a time, and a completed
 ordinary activation can release the volume after the archive and SQL stop

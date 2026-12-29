@@ -392,12 +392,11 @@ coherent backup for rollback. Keep lease tokens in access-controlled backups.
 
 ### Ordinary live journal and PostgreSQL pack retirement
 
-Ordinary live journaling is on by default for new reporting-linked streaming
-activations. It requires a dedicated market Redis route with local AOF. Stop
+New reporting-linked streaming activations use ordinary live journaling.
+It requires a dedicated market Redis route with local AOF. Stop
 the backend and run Coreza Setup to provision or validate the persistent spool
 and apply any required schema updates. Restart the backend and check
-`liveJournal` in `/health` before activating. To use inline history for new
-ordinary activations, set `LIVE_ORDINARY_JOURNAL=false` in `coreza-backend/.env`.
+`liveJournal` in `/health` before activating.
 See the [journal runbook](plans/live-market-l5-journal-replay.md) for restart and
 stop behavior.
 

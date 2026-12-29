@@ -426,6 +426,10 @@ export class WorkflowRunnerManager {
     return !!runner && !runner.requiresRecovery;
   }
 
+  streamingStatus(userId: string, workflowId: string, activationId: string, awaitingEntry?: string) {
+    return this.runners.get(workflowId)?.streamingStatus(userId, activationId, awaitingEntry) ?? "unavailable";
+  }
+
   async stopAll(): Promise<void> {
     const failures: unknown[] = [];
     const workflowIds = new Set([...this.runners.keys(), ...this.transitions.keys()]);

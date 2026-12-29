@@ -31,6 +31,7 @@ type State = {
   nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
   checkpointUnconfirmed?: Reservation;
   unresolvedReservation?: { kind: "delivery_unresolved"; reservation: Reservation };
+  recordedDelivery?: { reservation: Reservation; receipt: Receipt; unresolved?: true };
   authorityConfirmed?: string; protectedSource?: string; reservation?: Reservation; closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
 };
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -85,7 +86,9 @@ class LiveJournal {
     if (checkpoint) {
       return { activationId: scope.activation, kind: "checkpoint_unconfirmed", entry: checkpoint.entry, runId: checkpoint.run } as const;
     }
-    const unresolved = state.unresolvedReservation?.reservation ?? ((state.blocked || this.paused) ? state.reservation : undefined);
+    const recorded = state.recordedDelivery;
+    const unresolved = state.unresolvedReservation?.reservation ??
+      (recorded?.unresolved || state.blocked || this.paused ? recorded?.reservation ?? state.reservation : undefined);
     if (unresolved) {
       return { activationId: scope.activation, kind: "delivery_unresolved", entry: unresolved.entry, runId: unresolved.run } as const;
     }
@@ -95,7 +98,7 @@ class LiveJournal {
   status() {
     const s = this.current;
     return { mode: "journal_storage_v1", tradingWriter: Boolean(s?.protectedSource || (s && ordinaryScope(s.scope))), retries: this.retries, paused: this.paused || Boolean(s?.blocked) || this.retries >= 5,
-      settled: s?.settled, checkpointUnconfirmed: Boolean(s?.checkpointUnconfirmed), published: this.published, authorityConfirmed: s?.authorityConfirmed, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
+      settled: s?.settled, checkpointUnconfirmed: Boolean(s?.checkpointUnconfirmed), awaitingSettlement: Boolean(s?.recordedDelivery), published: this.published, authorityConfirmed: s?.authorityConfirmed, captured: s?.captured, sealed: s?.seal?.directory.last ?? s?.confirmed, confirmed: s?.confirmed,
       reclaimed: s?.reclaimed, reserved: s?.reservation ? 1 : 0, pending: s?.pending.length, pendingBytes: s && pendingBytes(s), oldestMs: s && age(s) };
   }
 
@@ -159,6 +162,19 @@ class LiveJournal {
             !isDeepStrictEqual(checkpoint, this.reservationFor(s, entry, s.captured)) ||
             s.pending.at(-1)?.event !== checkpoint.event) throw new Error("Invalid unconfirmed indicator checkpoint");
       }
+      const recorded = s.recordedDelivery;
+      if (recorded !== undefined) {
+        const entry = parseRedisEntryId(recorded?.reservation?.entry);
+        if (!entry || !ordinaryScope(s.scope) || s.protectedSource || s.closing || s.settled || s.reservation ||
+            !isDeepStrictEqual(recorded.reservation, this.reservationFor(s, entry, s.captured)) ||
+            !isDeepStrictEqual(recorded.receipt, s.pending.at(-1)) ||
+            recorded.receipt?.sequence !== s.captured || recorded.receipt.event !== recorded.reservation.event ||
+            recorded.receipt.run !== recorded.reservation.run ||
+            (recorded.unresolved !== undefined && (recorded.unresolved !== true || !s.blocked)) ||
+            (checkpoint && !isDeepStrictEqual(checkpoint, recorded.reservation))) {
+          throw new Error("Invalid recorded journal delivery");
+        }
+      }
       this.current = s;
       this.paused = true; // Explicit recorded-input resume only, even on an intact volume.
     }
@@ -182,7 +198,7 @@ class LiveJournal {
         const prior = await resolveJournal(membership(previous.scope));
         if (prior?.generation !== previous.scope.generation || !prior.drained ||
             (prior.state !== "settled" && prior.state !== "cleared") ||
-            previous.captured !== previous.reclaimed || previous.pending.length || previous.reservation) {
+            previous.captured !== previous.reclaimed || previous.pending.length || previous.reservation || previous.recordedDelivery) {
           throw new Error("Previous live journal cutoff is unconfirmed");
         }
       }
@@ -416,7 +432,8 @@ class LiveJournal {
 
   private admissionState(generation: string, accepting: boolean) {
     const s = this.current;
-    if (!s || s.scope.generation !== generation || this.stopping || this.busy || s.closing || s.blocked || (accepting && (this.paused || this.retries >= 5))) {
+    if (!s || s.scope.generation !== generation || this.stopping || this.busy || s.closing || s.blocked ||
+        (accepting && (this.paused || s.recordedDelivery || this.retries >= 5))) {
       throw new JournalAdmissionUnavailable("Live journal admission closed");
     }
     return s;
@@ -489,7 +506,11 @@ class LiveJournal {
     const entry = parseRedisEntryId(reservation.entry);
     if (!entry) throw new Error("Invalid journal source entry");
     this.paused = true;
-    let retained = false;
+    const committed = this.current?.recordedDelivery;
+    if (committed && (!isDeepStrictEqual(committed.reservation, reservation) ||
+        !isDeepStrictEqual(await this.receipt(reservation.event), committed.receipt))) {
+      throw new Error("Journal recovery receipt unconfirmed");
+    }
     await this.mutate(state => {
       const pinned = state.scope.source.provenance.activation;
       if (!ordinaryScope(state.scope) || state.protectedSource || state.closing || state.settled ||
@@ -498,31 +519,37 @@ class LiveJournal {
           !isDeepStrictEqual(reservation, this.reservationFor(state, entry, reservation.sequence))) {
         throw new Error("Journal recovery reservation binding changed");
       }
-      // A completed append may have lost its reply. Preserve its frame and receipt.
-      if (!state.reservation && BigInt(state.captured) >= BigInt(reservation.sequence)) return {};
-      if (!isDeepStrictEqual(state.reservation, reservation) ||
-          !isDeepStrictEqual(reservation, this.reservationFor(state, entry, next(state.captured)))) {
-        throw new Error("Journal recovery reservation changed");
+      if (committed && isDeepStrictEqual(state.recordedDelivery, committed)) {
+        state.recordedDelivery = { ...committed, unresolved: true };
+      } else {
+        if (!isDeepStrictEqual(state.reservation, reservation) ||
+            !isDeepStrictEqual(reservation, this.reservationFor(state, entry, next(state.captured)))) {
+          throw new Error("Journal recovery reservation changed");
+        }
+        state.unresolvedReservation = { kind: "delivery_unresolved", reservation };
       }
       state.blocked = true;
-      state.unresolvedReservation = { kind: "delivery_unresolved", reservation };
-      retained = true;
       return {};
     });
-    if (!retained) {
-      const recorded = await this.receipt(reservation.event);
-      if (!recorded || recorded.binding !== reservation.binding || recorded.event !== reservation.event ||
-          recorded.run !== reservation.run || recorded.sequence !== reservation.sequence) {
-        throw new Error("Journal recovery receipt unconfirmed");
-      }
-    } else {
-      const saved = await this.volume.get("state");
-      const state: State | undefined = saved && JSON.parse(saved.toString());
-      if (!state?.blocked || state.unresolvedReservation?.kind !== "delivery_unresolved" ||
-          !isDeepStrictEqual(state.unresolvedReservation.reservation, reservation)) {
-        throw new Error("Journal recovery reservation commit unconfirmed");
-      }
+    const saved = await this.volume.get("state");
+    const state: State | undefined = saved && JSON.parse(saved.toString());
+    if (!state?.blocked || (committed
+      ? !isDeepStrictEqual(state.recordedDelivery, { ...committed, unresolved: true })
+      : !isDeepStrictEqual(state.unresolvedReservation, { kind: "delivery_unresolved", reservation }))) {
+      throw new Error("Journal recovery delivery commit unconfirmed");
     }
+  }
+
+  // The bound ordinary runner calls this only after source ACK and gate settlement.
+  async settleOrdinaryDelivery(reservation: Reservation, receipt: Receipt): Promise<void> {
+    await this.mutate(state => {
+      if (state.blocked || state.closing || state.captured !== reservation.sequence ||
+          !isDeepStrictEqual(state.recordedDelivery, { reservation, receipt })) {
+        throw new Error("Journal delivery settlement changed");
+      }
+      delete state.recordedDelivery;
+      return {};
+    });
   }
 
   async record(admission: JournalAdmission, outcome: LiveOutcome, checkpointUnconfirmed = false): Promise<Receipt> {
@@ -573,6 +600,9 @@ class LiveJournal {
         delete state.reservation;
         state.captured = slot;
         state.pending.push({ ...receipt });
+        if (!state.protectedSource && ordinaryScope(state.scope)) {
+          state.recordedDelivery = { reservation, receipt };
+        }
         if (checkpointUnconfirmed) {
           state.checkpointUnconfirmed = reservation;
           state.blocked = true;
@@ -610,7 +640,7 @@ class LiveJournal {
 
   async finish(generation: string) {
     if (this.stopping || this.busy || !this.current || this.current.scope.generation !== generation ||
-        this.current.blocked || this.current.reservation ||
+        this.current.blocked || this.current.reservation || this.current.recordedDelivery ||
         (this.current.protectedSource && this.current.authorityConfirmed !== this.current.captured)) {
       throw new Error("Unsettled live journal");
     }
@@ -635,8 +665,11 @@ class LiveJournal {
     if (!seal) {
       let size = 0;
       const frames: Buffer[] = [];
+      const retained = s.recordedDelivery?.reservation ?? s.checkpointUnconfirmed;
       for (const row of s.pending) {
         if (s.protectedSource && BigInt(row.sequence) > BigInt(s.authorityConfirmed ?? "0")) break;
+        // Publish older outcomes in their own pack so they can be reclaimed independently.
+        if (frames.length && row.sequence === retained?.sequence) break;
         if (frames.length >= 512 || (frames.length && size + row.bytes > 4 * MiB)) break;
         frames.push(await this.frame(row));
         size += row.bytes;
@@ -685,9 +718,11 @@ class LiveJournal {
 
   private async sweep() {
     const s = this.current;
-    if (!s || (s.blocked && !s.checkpointUnconfirmed && !s.unresolvedReservation) || s.settled || (!s.closing && !s.pending.length)) return;
+    if (!s || (s.blocked && !s.checkpointUnconfirmed && !s.unresolvedReservation && !s.recordedDelivery) ||
+        s.settled || (!s.closing && !s.pending.length)) return;
     // Publish verified history but retain the pack containing the unresolved frame.
-    if (s.checkpointUnconfirmed && BigInt(s.confirmed) >= BigInt(s.checkpointUnconfirmed.sequence)) return;
+    const retained = s.recordedDelivery?.reservation ?? s.checkpointUnconfirmed;
+    if (retained && BigInt(s.confirmed) >= BigInt(retained.sequence)) return;
     if (!s.closing && !s.seal && s.authorityConfirmed === s.confirmed) return;
     if (!s.closing && !s.seal && s.pending.length < 512 && pendingBytes(s) < 4 * MiB && age(s) < 5000) return;
     const remote = await resolveJournal(membership(s.scope));

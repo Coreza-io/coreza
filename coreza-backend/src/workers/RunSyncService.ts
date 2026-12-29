@@ -854,6 +854,13 @@ export class RunSyncService {
             local phase = redis.call('HGET', KEYS[4], 'phase')
             local graph = redis.call('HGET', KEYS[1], 'workflow_version_id') .. ':' .. redis.call('HGET', KEYS[1], 'source_workflow_revision')
             local mark = redis.call('HGET', KEYS[4], 'checkpointUnconfirmed')
+            local delivery = redis.call('HGET', KEYS[4], 'referenceDelivery')
+            if delivery then
+              local run, entry = decodeReferenceMarker(delivery)
+              if not run or (mark and mark ~= delivery)
+                or redis.call('HGET', KEYS[4], 'run:' .. run) ~= 'pending:' .. entry then return -1 end
+              if run == ARGV[1] and not mark then return -3 end
+            end
             local held
             if mark then
               local entry
@@ -878,7 +885,7 @@ export class RunSyncService {
               or not pending or not string.match(pending, '^[1-9]%d*$') or tonumber(pending) > 10000
               or redis.call('HEXISTS', KEYS[4], 'startupOwner') ~= 1
               or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending) + (mark and 1 or 0)
-                + redis.call('HEXISTS', KEYS[4], 'readerSource')
+                + redis.call('HEXISTS', KEYS[4], 'readerSource') + (delivery and 1 or 0)
               or redis.call('SISMEMBER', KEYS[3], ARGV[2]) ~= 1 then return 0 end
             if held == ARGV[1] then return -2 end
             removed = redis.call('LREM', KEYS[2], 0, ARGV[1])
@@ -922,6 +929,7 @@ export class RunSyncService {
             unresolved++;
             if (!error && value === -1) countLive(stage, "invalid_checkpoint_marker");
             if (!error && value === -2) countLive(stage, "checkpoint_unconfirmed");
+            if (!error && value === -3) countLive(stage, "delivery_unsettled");
           }
         }
         countHistory(streaming, "cleaned", cleaned);

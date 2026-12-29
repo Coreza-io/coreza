@@ -102,32 +102,36 @@ export async function createRunInRedis(
   if (managedStreaming) {
     const entry = parseRedisEntryId(sourceEntryId);
     if (!executionId || !snapshot || !validLiveGraphReference(snapshot) || !entry) return false;
+    const delivery = encodeReferenceCheckpointMarker(runId, entry);
     // An untouched variable scope starts at revision zero.
     runData.variable_revision ??= "0";
     runData.history_activation_id = executionId;
     if (!reporting) runData.unlinked_history = "1";
     const admit = () => getRedisCache().eval(`
       local gate = KEYS[4]
-      local count = tonumber(redis.call('HGET', gate, 'pending'))
-      if not count or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1
+      local pending = redis.call('HGET', gate, 'pending')
+      if not pending or not string.match(pending, '^%d+$')
+        or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1
+        or redis.call('HEXISTS', gate, 'referenceDelivery') == 1
         or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
         or redis.call('HGET', gate, 'phase') ~= 'open' or redis.call('HGET', gate, 'graph') ~= ARGV[3] then return 0 end
       local listType = redis.call('TYPE', KEYS[2]).ok
       local setType = redis.call('TYPE', KEYS[3]).ok
       if (listType ~= 'list' and listType ~= 'none') or (setType ~= 'set' and setType ~= 'none')
-        or redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+        or redis.call('EXISTS', KEYS[1]) ~= 0 or redis.call('HEXISTS', gate, 'run:' .. ARGV[1]) == 1 then return 0 end
+      local count = tonumber(pending)
       if count >= 10000 or redis.call('LLEN', KEYS[2]) >= 10000 then return -1 end
       -- Record the obligation before the descriptor. A command error leaves
       -- the gate conservative and the caller cannot start execution.
-      redis.call('HSET', gate, 'run:' .. ARGV[1], 'pending:' .. ARGV[4])
-      redis.call('HINCRBY', gate, 'pending', 1)
-      redis.call('HSET', KEYS[1], unpack(ARGV, 5))
+      redis.call('HSET', gate, 'run:' .. ARGV[1], 'pending:' .. ARGV[4],
+        'referenceDelivery', ARGV[5], 'pending', count + 1)
+      redis.call('HSET', KEYS[1], unpack(ARGV, 6))
       redis.call('LPUSH', KEYS[2], ARGV[1])
       redis.call('SADD', KEYS[3], ARGV[2])
       return 1
     `, 4, RedisKeys.userRun(userId, runId), RedisKeys.userRunsPending(userId, true),
     RedisKeys.registryRunsPending(true), RedisKeys.streamHistoryGate(userId, workflowId, executionId),
-    runId, userId, `${snapshot.workflow_version_id}:${snapshot.source_workflow_revision}`, entry, ...Object.entries(runData).flat());
+    runId, userId, `${snapshot.workflow_version_id}:${snapshot.source_workflow_revision}`, entry, delivery, ...Object.entries(runData).flat());
     let admitted = await admit();
     while (admitted === -1 && !signal?.aborted) {
       // Keep this event pending. Closing the gate wakes this loop without
@@ -227,16 +231,18 @@ export async function updateRunStatusInRedis(
       if managed then
         local gate = KEYS[2]
         local phase = redis.call('HGET', gate, 'phase')
+        local delivery = redis.call('HGET', gate, 'referenceDelivery')
+        local run, entry
+        if delivery then run, entry = decodeReferenceMarker(delivery) end
         if managed ~= ARGV[4] or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
           or redis.call('HGET', gate, 'graph') ~= ARGV[5] .. ':' .. ARGV[6]
           or (phase ~= 'open' and phase ~= 'closed')
-          or not validPendingRun(redis.call('HGET', gate, 'run:' .. ARGV[1]))
+          or run ~= ARGV[1] or redis.call('HGET', gate, 'run:' .. run) ~= 'pending:' .. entry
           or redis.call('HEXISTS', gate, 'journalReservation') == 1
           or redis.call('HEXISTS', gate, 'journalReceipt') == 1
           or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1 then return 0 end
         if ARGV[8] ~= '' then
-          local run, entry = decodeReferenceMarker(ARGV[8])
-          if run ~= ARGV[1] or redis.call('HGET', gate, 'run:' .. run) ~= 'pending:' .. entry then return 0 end
+          if ARGV[8] ~= delivery then return 0 end
           redis.call('HSET', gate, 'checkpointUnconfirmed', ARGV[8])
         end
       end

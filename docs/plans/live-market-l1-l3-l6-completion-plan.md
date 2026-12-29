@@ -323,6 +323,38 @@ source entries, queue descriptors, graph pins and independent broker evidence
 for reconciliation. No tests or runtime qualification were performed in
 this source pass.
 
+### PR #1137 ordinary recovery follow-up
+
+| Capability | Ordinary path and stored evidence | Remaining limit |
+|---|---|---|
+| Source and admission | `WorkflowRunner` uses the prepared reader binding, Redis incarnation, consumer ownership, and exact stream entry. Journal mode uses `eventIdentity.ts` and its local reservation. Reference mode keeps the original run ID and entry together in the managed Redis gate and queued run hash. | Reference run IDs are allocated at first admission. An erased reference descriptor cannot be treated as prior authorization or rebuilt from a broker lookup. |
+| Outcome and cleanup | `LiveJournal.record` commits the existing FULL frame, receipt, and recorded-delivery descriptor together. It retains that frame while settlement is unresolved, with separate packs for older outcomes. The ordinary runner clears the descriptor only after guarded XACK, the existing journal WAITAOF check, and confirmed cache gate settlement. The reference gate holds the exact run from admission through XACK and terminal-run settlement. `RunSyncService` retains that hash and queue entry while clearing eligible unrelated records. | Reference mode retains its existing source-ACK durability contract. There are no new per-event SQL writes in journal mode. |
+| Ordinary broker dispatch | `BrokerExecutor.execute` calls the configured provider adapter or HTTP operation. Place and close use the run/node-based key and 24-hour Redis intent in `orderIdempotency.ts`. `OrderOwnerRegistry` associates supported client IDs and returned broker IDs with orders/fills. Failed or cancelled managed executions now halt before ACK in both history modes. | The ordinary cache is incomplete as recovery evidence. Modify and cancel bypass that intent branch. Some close operations lack a pre-dispatch provider ID. Ordinary execution cannot prove all effects or partial fills after broker acceptance and a crash. |
+| Protected L1 dispatch and reconciliation | `protectedOutcomeWorkflow.ts` constructs an isolated engine/executor. `redisOwnershipAuthority.ts`, `orderIntentState.ts`, and `durableOwnershipWriter.ts` bind order identity, account ownership, funds reservation, and a witnessed one-use attempt. `orderRecovery.ts` verifies account-bound order and fill evidence under a recovery grant. | The currently wired protected dispatch is isolated. Ordinary paper and real-broker paths lack the required verified account/operation mapping and independent attempt witness. Wiring these paths and qualifying exact provider lookup, open orders, partial fills, and modify/cancel requires a separate decision. Ordinary recovery remains fenced when it cannot establish effect or source disposition. |
+| Lifecycle | Managed status checks the matching owner, graph, activation, gate and local reader. A retained journal or reporting graph can still identify an interrupted activation after its workflow link is missing. Journal finish, gate drain, and database lifecycle guards keep unresolved runs, receipts and graph pins. Workflow deletion uses the inactive-row guard before cleaning shared streaming keys. | Missing storage or ambiguous ownership reports unavailable. An unlinked reference activation with its workflow link and Redis evidence erased has no independent recovery index. |
+
+After a process crash with the journal volume intact, reopening validates the
+stored delivery against its reservation, receipt and FULL frame. A temporary
+Redis outage interrupts managed work when continuity or settlement cannot be
+verified. An intact Redis restart retains persisted records subject to its
+configured persistence; the changed incarnation still fences the old
+activation. Each case requires exact source and effect disposition before
+retirement. A missing PEL entry by itself cannot authorize settlement. This
+follow-up does not automatically replay, reconcile or reactivate an uncertain
+ordinary workflow.
+
+Drain and stop affected ordinary streaming activations before upgrading. Roll
+the runner, manager, journal, gate, and RunSync worker together. Older settled
+journals are readable. An older in-flight activation without the new
+descriptor has unknown disposition. Keep the original volume, cache
+descriptors, source entries, graph and broker evidence available for
+reconciliation. After complete volume or Redis data loss, freeze affected live
+execution until an operator verifies which workflows and effects were impacted.
+Independent incident storage, generalized recovery and retirement (R9/R10),
+ordinary protected L1 broker integration, and L8 qualification remain open.
+No tests, migrations, broker operations, or runtime qualification were
+performed for this follow-up.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

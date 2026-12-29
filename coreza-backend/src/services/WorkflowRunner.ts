@@ -26,6 +26,7 @@ import {
 } from "../utils/redisRunStorage";
 import { WorkflowExecutionResult } from "../engine/types";
 import { encodeReferenceCheckpointMarker } from "../utils/streamCheckpointMarker";
+import type { JournalReceipt } from "../live/history/JournalHandoff";
 import { streamHistoryGate, streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { RedisKeys } from "../infra/redisKeys";
@@ -89,6 +90,7 @@ export class WorkflowRunner {
   private readonly generation = marketGeneration();
   private readonly executionId: string;
   private running = false;
+  private readerActive = false;
   private interrupted = false;
   private startup?: Promise<void>;
   private initialized = false;
@@ -110,6 +112,7 @@ export class WorkflowRunner {
   };
   private stopOwner?: string;
   private activeMessage?: Promise<void>;
+  private activeEntry?: string;
   private stopTask?: Promise<void>;
   private stopIncomplete = false;
   private readonly usesVariables: boolean;
@@ -118,6 +121,18 @@ export class WorkflowRunner {
   private readonly onManagedSourceClosed = () => { this.sourceConnectionLost = true; };
   get runnerInstanceId(): string { return this.executionId; }
   get requiresRecovery(): boolean { return this.stopIncomplete || this.interrupted; }
+
+  streamingStatus(userId: string, activationId: string, awaitingEntry?: string) {
+    if (userId !== this.userId || activationId !== this.executionId) return "unavailable";
+    if (this.requiresRecovery || this.sourceConnectionLost || (!this.readerActive && this.readAttempted && this.deliveries.size)) {
+      return "recovery_required";
+    }
+    if (awaitingEntry && awaitingEntry !== this.activeEntry) return "unavailable";
+    if (this.stopRequested) return "stopping";
+    if (this.generation !== marketGeneration()) return "recovery_required";
+    if (this.readerActive) return this.streamRedisClient.status === "ready" ? "running" : "unavailable";
+    return this.readAttempted ? "stopped" : "starting";
+  }
   private readonly abortController: AbortController;
   private readonly consumerName: string;
   private readonly serializedSnapshot: RedisRunSnapshot;
@@ -185,6 +200,8 @@ export class WorkflowRunner {
     return this.readerTask ??= this.runReader().catch(error => {
       this.interrupted = true;
       throw error;
+    }).finally(() => {
+      this.readerActive = false;
     });
   }
 
@@ -218,7 +235,10 @@ export class WorkflowRunner {
     }
     this.running = true;
     if (!hasMarketStream && !this.graphReference) await this.reclaimPendingMessages();
-    if (!this.stopRequested && !this.deliveries.size) await this.pollLoop();
+    if (!this.stopRequested && !this.deliveries.size) {
+      this.readerActive = true;
+      await this.pollLoop();
+    }
   }
 
   initialize(): Promise<void> {
@@ -473,9 +493,15 @@ export class WorkflowRunner {
     const traceStartedEpoch = timing?.trace ? Date.now() : undefined;
     if (timing && message.readTiming) observeStage("consumer_batch_wait", message.readTiming.receivedAt);
     try {
+      this.activeEntry = message.messageId;
       const task = this.executeMessage(message, timing);
       this.activeMessage = task;
-      try { await task; } finally { if (this.activeMessage === task) this.activeMessage = undefined; }
+      try { await task; } finally {
+        if (this.activeMessage === task) {
+          this.activeMessage = undefined;
+          this.activeEntry = undefined;
+        }
+      }
     } finally {
       if (timing) {
         const seconds = (timingNow() - timing.startedAt) / 1000;
@@ -544,17 +570,19 @@ export class WorkflowRunner {
     let admission: Awaited<ReturnType<ReturnType<typeof ordinaryLiveJournal>["reserve"]>> | undefined;
     let reservation = "";
     let receipt = "";
+    let committedReceipt: JournalReceipt | undefined;
     const graph = this.graphReference;
     const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved", checkpointUnconfirmed = false) => {
       if (!graph) throw new Error("Journal activation requires a pinned graph");
       return streamHistoryGate(this.userId, this.workflowId, this.executionId, action, reservation,
         `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt, checkpointUnconfirmed);
     };
-    const retainJournalReservation = async () => {
+    const retainJournalDelivery = async (checkpointUnconfirmed = false) => {
       if (!journal || !graph || admission?.kind !== "reserved") return;
       await journal.markOrdinaryDeliveryUnresolved(this.userId, this.workflowId, this.executionId,
         graph.workflow_version_id, graph.source_workflow_revision, admission.reservation)
         .catch(() => { countLive("journal_recovery", "local_commit_unconfirmed"); });
+      await journalGate(checkpointUnconfirmed ? "journalCheckpointUnconfirmed" : "journalDeliveryUnresolved").catch(() => undefined);
     };
     if (journal && this.journalGeneration) {
       for (;;) {
@@ -573,9 +601,7 @@ export class WorkflowRunner {
       reservation = JSON.stringify(admission.reservation);
       try {
         await this.waitForJournalSource();
-        const pending = await this.streamRedisClient.xpending(this.streamKey, this.group, messageId, messageId, 1);
-        if (pending.length !== 1 || !Array.isArray(pending[0]) || pending[0][0] !== messageId || pending[0][1] !== this.consumerName ||
-            pending[0][3] !== 1) {
+        if (await this.managedDelivery(messageId) !== 1) {
           this.recoveryRequired("Live journal delivery ownership changed", messageId);
         }
         if (this.stopRequested || await journalGate("journalAdmit") !== "open") {
@@ -583,8 +609,7 @@ export class WorkflowRunner {
         }
         this.deliveries.set(messageId, "admitted");
       } catch (error) {
-        await retainJournalReservation();
-        await journalGate("journalDeliveryUnresolved").catch(() => undefined);
+        await retainJournalDelivery();
         throw error;
       }
     }
@@ -662,12 +687,15 @@ export class WorkflowRunner {
       this.engine.preloadResults(preload);
       // Admission can wait on storage. Recheck connection continuity before any node can submit effects.
       this.verifyRoute(messageId);
+      if (graph && !journal) {
+        if (await this.managedDelivery(messageId) !== 1) {
+          this.recoveryRequired("Live delivery ownership changed", messageId, runId);
+        }
+        this.verifyRoute(messageId);
+      }
     } catch (error) {
       this.observeExecution(timing, messageId, admissionOutcome);
-      if (journal && reservation) {
-        await retainJournalReservation();
-        await journalGate("journalDeliveryUnresolved").catch(() => undefined);
-      }
+      await retainJournalDelivery();
       throw error; // Preserve the existing pending-event behavior on preparation failure.
     }
 
@@ -698,21 +726,22 @@ export class WorkflowRunner {
         this.observeExecution(timing, messageId, admissionOutcome);
       }
 
+      // A failed graph or a failed node does not prove that no broker effect occurred.
+      if (graph || journal) {
+        needsReconciliation = !executionResult.success ||
+          Object.values(executionResult.nodeResults).some(node => node.status === "error" || node.status === "cancelled");
+      }
       if (journal && admission && started) {
         const status = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
-        const committed = await journal.record(admission, {
+        committedReceipt = await journal.record(admission, {
           entry: messageId, status, started_at: started, completed_at: new Date().toISOString(),
           node_count: this.serializedSnapshot.node_count!, edge_count: this.serializedSnapshot.edge_count!,
           variable_revision: this.engine.variableRevision ?? "0",
           error_message: executionResult.error?.message?.slice(0, 4096) ?? null,
           result: Buffer.from(stringifyWorkflowRunResult(executionResult)),
         }, checkpointUnconfirmed);
-        receipt = JSON.stringify(committed);
+        receipt = JSON.stringify(committedReceipt);
         await journalGate("journalRecord", checkpointUnconfirmed);
-        // Ordinary broker workflows do not prove that a failed execution had
-        // no effect. Preserve the outcome and leave the source delivery pending.
-        needsReconciliation = !executionResult.success ||
-          Object.values(executionResult.nodeResults).some(node => node.status === "error" || node.status === "cancelled");
         recorded = true;
       } else {
         const checkpointEntry = checkpointUnconfirmed ? messageId : undefined;
@@ -730,9 +759,8 @@ export class WorkflowRunner {
     if (!recorded && timing) timing.outcome = "outcome_error";
     if (timing?.trace) timing.trace.outcomeRecorded = recorded;
     markLiveTrace(timing, "outcomeWriteSettled");
-    if (!recorded && journal && reservation) {
-      await retainJournalReservation();
-      await journalGate(checkpointUnconfirmed ? "journalCheckpointUnconfirmed" : "journalDeliveryUnresolved").catch(() => undefined);
+    if (!recorded || checkpointUnconfirmed || needsReconciliation) {
+      await retainJournalDelivery(checkpointUnconfirmed);
     }
     if (checkpointUnconfirmed) {
       if (!recorded && !journal && graph) {
@@ -747,8 +775,23 @@ export class WorkflowRunner {
     if (needsReconciliation) this.recoveryRequired("Live execution outcome needs reconciliation", messageId, runId);
     if (!recorded) this.recoveryRequired("Terminal outcome unconfirmed", messageId, runId);
     // Phase 6: Ack
-    const acknowledged = await this.ack(messageId, timing, runId);
-    if (journal && acknowledged) await journalGate("journalAck");
+    let acknowledged: boolean;
+    try {
+      if (journal && (admission?.kind !== "reserved" || !committedReceipt)) {
+        throw new Error("Journal settlement requires the exact committed receipt");
+      }
+      acknowledged = await this.ack(messageId, timing, runId);
+      if (acknowledged && journal && admission?.kind === "reserved" && committedReceipt) {
+        await journalGate("journalAck");
+        await journal.settleOrdinaryDelivery(admission.reservation, committedReceipt);
+      } else if (acknowledged && graph && !journal) {
+        await streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceAck",
+          encodeReferenceCheckpointMarker(runId, messageId), `${graph.workflow_version_id}:${graph.source_workflow_revision}`);
+      }
+    } catch {
+      await retainJournalDelivery();
+      this.recoveryRequired("Live delivery settlement unconfirmed", messageId, runId);
+    }
     if (!acknowledged && timing) {
       timing.outcome = timing.outcome === "outcome_error" ? "outcome_and_ack_error" : "ack_error";
     }
@@ -913,24 +956,31 @@ export class WorkflowRunner {
     return outcome === "success";
   }
 
+  private managedDelivery(messageId: string, acknowledge = false) {
+    const server = this.journalAuthority?.epoch ?? this.managedSource?.server;
+    if (!server) throw new Error("Managed stream source unconfirmed");
+    return this.streamRedisClient.eval(`
+      local server = ${streamHistoryRedisIdentity}
+      if server ~= ARGV[3] then return 0 end
+      local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+      if #pending ~= 1 or pending[1][1] ~= ARGV[2] or pending[1][2] ~= ARGV[4] or pending[1][4] ~= 1 then return 0 end
+      if ARGV[5] == 'ack' then return redis.call('XACK', KEYS[1], ARGV[1], ARGV[2]) end
+      return 1
+    `, 1, this.streamKey, this.group, messageId, server, this.consumerName, acknowledge ? "ack" : "verify");
+  }
+
   private async ack(messageId: string, timing?: LiveExecutionTiming, runId?: string): Promise<boolean> {
     const startedAt = timingNow();
     let outcome: "success" | "missing" | "error" = "error";
     try {
       this.verifyRoute(messageId);
       if (this.journalAuthority) await this.confirmJournalSource();
-      const server = this.journalAuthority?.epoch ?? this.managedSource?.server;
-      const acknowledged = server
-        ? await this.streamRedisClient.eval(`
-            local server = string.match(redis.call('INFO','server'), 'run_id:(%w+)')
-            if server ~= ARGV[3] then return 0 end
-            local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
-            if #pending ~= 1 or pending[1][1] ~= ARGV[2] or pending[1][2] ~= ARGV[4] or pending[1][4] ~= 1 then return 0 end
-            return redis.call('XACK',KEYS[1],ARGV[1],ARGV[2])
-          `, 1, this.streamKey, this.group, messageId, server, this.consumerName)
+      const acknowledged = this.graphReference || this.journalAuthority
+        ? await this.managedDelivery(messageId, true)
         : await this.streamRedisClient.xack(this.streamKey, this.group, messageId);
       if (typeof acknowledged !== "number") throw new Error("Malformed acknowledgement");
       if (acknowledged > 0 && this.journalAuthority) await this.waitForJournalSource();
+      if (acknowledged > 0 && this.graphReference) this.verifyRoute(messageId);
       outcome = acknowledged > 0 ? "success" : "missing";
       if (acknowledged > 0) this.deliveries.delete(messageId);
     } catch (err) {

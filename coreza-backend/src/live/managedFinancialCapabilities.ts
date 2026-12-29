@@ -93,6 +93,10 @@ export function assertManagedFinancialCapabilities(
       if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
         throw createError("Managed Portfolio cancellation requires an explicit Alpaca paper or live environment.", 409);
       }
+      if (getFieldValueMode(values, "credential_id") === "fixed" &&
+          (typeof values.credential_id !== "string" || !values.credential_id.trim())) {
+        throw createError("Managed Portfolio cancellation requires a saved Alpaca credential.", 409);
+      }
       native = "required";
     } else if (category === "Portfolio" && native === "none" &&
         (getFieldValueMode(values, "operation") === "expression" || getFieldValueMode(values, "mode") === "expression")) {

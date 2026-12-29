@@ -428,9 +428,13 @@ export class BrokerExecutor implements INodeExecutor {
       if (fence && effectCapable) {
         if (!fence.failure && fence.native && supportsNativeBrokerOperation(broker, operation)) {
           const params = dynamic ?? (context?.resolveNodeParameters ? context.resolveNodeParameters(node, input) : { ...saved, ...input });
+          const credential = params.credential_id ?? credential_id;
+          if (typeof credential !== "string" || !credential.trim()) {
+            return rejectUnverifiedFinancialEffect(fence, node.id, "Native Alpaca requires a saved credential");
+          }
           const { executeManagedAlpacaCancel, executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
           const execute = operation === "cancel_order" ? executeManagedAlpacaCancel : executeManagedAlpacaOrder;
-          return execute(node.id, params, credential_id, context, fence);
+          return execute(node.id, params, credential, context, fence);
         }
         return rejectUnverifiedFinancialEffect(fence, node.id, brokerAuthorityUnavailable(broker, operation));
       }

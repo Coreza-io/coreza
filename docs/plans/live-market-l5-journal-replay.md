@@ -29,11 +29,11 @@ The backend and `scripts/live-history/replay-journal.ts` take the same exclusive
 
 Before appending a new result, replay reserves capacity for one maximum-size frame and persists the exact source entry, event ID, run ID, next sequence and fence. The same transaction replaces that reservation with the terminal frame and receipt. A receipt contains the scope digest, deterministic event and run IDs, decimal sequence, frame SHA-256, byte length and capture time. The 8 MiB frame includes a four-byte prefix and at most 64 KiB of header. Initial replay limits are 100,000 events per dedicated volume, 1,024 pending frames, 256 MiB pending, 384 MiB minimum free, and five minutes maximum pending age. Supabase Storage provider limits still apply. A pack targets 4 MiB or 512 frames or five seconds, with a larger frame isolated. These are experimental bounds. Each pack stores one bounded UUID array with a GIN index for direct lookup. SQL row count follows pack count, while locator bytes still scale with event count. The Dashboard ranks packs by their newest start time and highest run UUID at that time, so at most 50 pack indexes are needed even on ties. Paging through live history keeps the selected snapshot until refresh or a filter or sort change.
 
-## Opt-in ordinary paper and live streaming
+## Ordinary paper and live streaming
 
-Provision the live journal and set `LIVE_ORDINARY_JOURNAL=true` before starting
-the backend. This enrolls new reporting-linked streaming activations on a
-dedicated market Redis route that supports local AOF confirmation. Qualify
+Provision the live journal before starting the backend. Journaling defaults to
+on for new reporting-linked streaming activations, which require a dedicated
+market Redis route that supports local AOF confirmation. Qualify
 with an explicitly selected paper account before any separate decision to
 enable real-money trading. One activation owns the volume at a time, and a completed
 ordinary activation can release the volume after the archive and SQL stop

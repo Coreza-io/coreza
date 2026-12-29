@@ -692,7 +692,7 @@ export const protectedLiveJournal = () => {
   if (!worker) throw new Error("Protected live journal unavailable");
   return worker;
 };
-export const ordinaryJournalEnabled = () => process.env.LIVE_ORDINARY_JOURNAL === "true";
+export const ordinaryJournalEnabled = () => (process.env.LIVE_ORDINARY_JOURNAL ?? "true") === "true";
 export const ordinaryLiveJournal = () => {
   if (!worker) throw createError(startupIssue, 503);
   return worker;

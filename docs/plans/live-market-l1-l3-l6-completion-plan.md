@@ -398,6 +398,34 @@ before enablement. The source changes add no tables, second ledgers or journal
 SQL writes. Broker behavior, retained-storage recovery and L8 remain
 runtime-unverified. No tests or broker operations were performed.
 
+### PR #1137 native integration follow-up
+
+- **R15-A and R14.** The ordinary lifecycle checks reachable broker nodes, Portfolio cancellation, and attached agent tools before claiming the activation or opening its source. It rechecks the pinned graph before source registration. A dynamic operation is resolved at the managed executor and checked before dispatch. A genuinely ambiguous result stays held through the existing journal or reference disposition. Generic HTTP still blocks non-read methods and redirects. Arbitrary third-party GET and HEAD endpoints carry no verified financial capability.
+- **R15-B and R15-D.** New managed reference runs derive identity from the registered startup owner, pinned activation and exact source entry through the existing event codec. Journal runs continue using their reserved identity. Reference runs already written keep their recorded IDs. Both modes retain existing checkpoint and ACK ordering. A source identity or history reservation supplies no native order authorization.
+- **R13 and R15-C.** [Alpaca’s client-order lookup](https://github.com/alpacahq/alpaca-py/blob/master/alpaca/trading/client.py) is available through the existing `get_order` adapter for an explicit paper or live environment. The executor uses the owner’s uncached credential version, reads the authenticated account, checks the exact returned client ID, and rechecks the credential version before returning. The read supplies observation evidence and does not settle a retained order. Alpaca place replies must match the original request, and a rejected response requires a confirmed zero fill. An unmatched reply remains unknown and cannot write new order-owner aliases. The legacy cache writes its pending projection after credential and request preparation and compares the exact projection before settlement. Conflicting reverse or owner aliases are preserved.
+
+| Native operation | Exact source dependency | Still required before dispatch |
+|---|---|---|
+| Alpaca paper/live place | `POST /v2/orders` supplies a client ID. `GET /v2/orders:by_client_order_id` reads it in the authenticated account. | Native financial enrollment, a durable one-use attempt, cash/quantity reservation and verified fill reconciliation. A lookup miss leaves the attempt unresolved. |
+| Alpaca single cancel | `DELETE /v2/orders/:id` identifies the target. `GET /v2/orders/:id` can read its status. | Bind the prior order, account, target and in-flight fills to the cancel attempt. The DELETE response alone does not establish terminal disposition. |
+| Alpaca close and bulk cancel | Close creates a new order without a request client-ID field. Bulk cancellation returns attempted targets after DELETE. | Approval of a recovery contract for a lost close reply and of a fixed before-dispatch target set or a verified provider equivalent for bulk cancellation. Symbol/size correlation and an empty order list leave ambiguity. |
+| Binance spot/futures/algo, Dhan place/modify/cancel, Schwab place/cancel | Existing operations use different account, market, client-ID and target-ID namespaces. Schwab place can return its ID only in the response Location. | Exact native account enrollment/reservations, route-specific attempt and observation proof, and partial-fill/replace reconciliation. |
+
+The current L1 transition in `ownershipTransitions.ts` requires the existing
+protected root, producer control and pending source entry in one atomic Redis
+operation. The ordinary reader uses a cache-side gate and may use a different
+market Redis server for the PEL. `redisOwnershipAuthority.ts` only consumes
+synthetic permits, and `orderIntentState.ts` grants a synthetic spot limit
+reservation. The ordinary reference run has no independent financial attempt
+witness. The smallest native extension must bind ordinary source ownership to
+the existing financial transition before permit issuance, require a retained
+attempt witness in both history modes, and extend the existing order/fill
+decoder to native observations. A same-target deployment for the first native
+stage versus an approved durable proof across split Redis routes is a scope
+decision. Native dispatch and settlement remain blocked. No partial provider
+rollout, tables, migrations, tests, Redis script execution, or broker traffic
+were included.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

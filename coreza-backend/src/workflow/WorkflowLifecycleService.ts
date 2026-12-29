@@ -8,6 +8,7 @@ import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
 import { inspectOrdinaryJournalCheckpoint, ordinaryLiveJournal } from "../live/history/LiveJournal";
+import { assertManagedFinancialCapabilities } from "../live/managedFinancialCapabilities";
 import runSync from "../workers/RunSyncService";
 import { inspectStreamCheckpoint, removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
 import { journalReservation } from "../live/history/JournalHandoff";
@@ -155,6 +156,9 @@ export class WorkflowLifecycleService {
       throw createError(HTTP_CREDENTIAL_REQUIRED, 400);
     }
     const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
+    if (input.isActive && !workflow.is_active && trigger.kind === "streaming") {
+      assertManagedFinancialCapabilities(activation.nodes ?? [], activation.edges ?? [], trigger.node.id);
+    }
 
     const existingReportingStatus = workflow.active_execution_id ? await LiveStrategiesRepository.status(workflow.active_execution_id) : null;
     const reporting = workflow.is_active || !input.isActive

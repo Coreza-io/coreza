@@ -41,7 +41,7 @@ export interface BrokerOperation {
   makeBody?: (input: any, creds?: any) => any | Promise<any>;
   transformResult?: (data: any, input: any, response?: BrokerHttpResponse) => any;
   supportsCancellation?: boolean;
-  validateResponse?: (data: any, input: any) => void;
+  validateResponse?: (data: unknown, input: any, requestBody?: unknown) => void | "confirmed_rejection";
   pagination?: PaginationConfig;
   execute?: (ctx: BrokerOperationExecuteContext) => Promise<any>;
   finalizeResult?: (data: any, ctx: BrokerOperationExecuteContext) => Promise<any>;

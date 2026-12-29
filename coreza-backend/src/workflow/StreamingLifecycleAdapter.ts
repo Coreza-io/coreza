@@ -16,6 +16,7 @@ import { resolveStreamSourceId } from "./subscriptionPolicy";
 import { classifyTrigger, findStreamingDataNodes } from "./triggerClassifier";
 import { parseRedisEntryId } from "../live/eventIdentity";
 import { streamHistoryGate, streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
+import { assertManagedFinancialCapabilities } from "../live/managedFinancialCapabilities";
 import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
 import { MAX_LISTENERS_PER_USER } from "../config/streaming";
@@ -144,6 +145,7 @@ export class StreamingLifecycleAdapter {
   ): Promise<string> {
     const executionId = requestedId;
     if (!executionId || !startupToken) throw new Error("Streaming activation requires a prepared execution ID");
+    assertManagedFinancialCapabilities(allNodes, allEdges, triggerNode.id);
     await this.clearSessionData(userId, workflowId, true);
     const redis = getRedisCache();
     const nodeValues = ((

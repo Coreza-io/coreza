@@ -54,19 +54,27 @@ export class OrderOwnerRegistry {
       algoId: input.algoId,
       exchangeOrderId: input.exchangeOrderId,
     };
-    const replies = await Promise.all(
-      (Object.keys(ids) as Array<keyof OrderOwnerIds>)
-        .filter((k) => String(ids[k] || "").trim())
-        .map((k) =>
-          redis.set(
-            this.key(input.source, k, String(ids[k]).trim()),
-            payload,
-            "EX",
-            TTL_SECONDS,
-          ),
-        ),
-    );
-    if (replies.some(reply => reply !== "OK")) throw new Error("Order-owner write unconfirmed");
+    const keys = ORDER_OWNER_ID_KEYS.flatMap(key => {
+      const id = ids[key]?.trim();
+      return id ? [this.key(input.source, key, id)] : [];
+    });
+    if (!keys.length) return;
+    const written = await redis.eval(`
+      local owner = cjson.decode(ARGV[1])
+      local fields = {'userId', 'workflowId', 'nodeId', 'runId', 'reportingExecutionId', 'source'}
+      for _, key in ipairs(KEYS) do
+        local value = redis.call('GET', key)
+        if value then
+          local existing = cjson.decode(value)
+          for _, field in ipairs(fields) do
+            if existing[field] ~= owner[field] then return 0 end
+          end
+        end
+      end
+      for _, key in ipairs(KEYS) do redis.call('SETEX', key, ARGV[2], ARGV[1]) end
+      return 1
+    `, keys.length, ...keys, payload, TTL_SECONDS);
+    if (written !== 1) throw new Error("Order-owner aliases could not be confirmed");
   }
 
   static async deleteOwnerIds(

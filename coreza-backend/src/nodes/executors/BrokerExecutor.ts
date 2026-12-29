@@ -45,6 +45,9 @@ import {
 import { createSuccessOutput, createErrorOutput } from "../../utils/nodeResultHelpers";
 import { OrderOwnerRegistry, type OrderOwnerIds } from "../../services/OrderOwnerRegistry";
 import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../live/financialFence";
+import { brokerAuthorityUnavailable, brokerOperationMayTrade, isNonFinancialBrokerWrite } from "../../live/managedFinancialCapabilities";
+import { getFieldValueMode } from "../../utils/fieldValueModes";
+import { isCanonicalUuid } from "../../live/eventIdentity";
 import {
   BROKER_CAPABILITIES,
   getOrderOwnerExtractor,
@@ -80,12 +83,6 @@ function wrapBrokerRequests(
         : value;
     },
   });
-}
-
-// These adapters use POST for historical reads or change only the market feed subscription.
-function isNonFinancialBrokerWrite(broker: string, operation: string): boolean {
-  return (operation === "get_candle" && (broker === "dhan" || broker === "hyperliquid")) ||
-    (broker === "binance" && ["start_user_data_stream", "keepalive_user_data_stream", "close_user_data_stream"].includes(operation));
 }
 
 const safeOrderId = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value) ? value : undefined;
@@ -360,11 +357,15 @@ export class BrokerExecutor implements INodeExecutor {
     const fence: LiveFinancialFence | undefined = context?.liveFinancialFence;
     let dispatched = false;
     let dispatchUncertain = false;
+    let replyCanBindOwner = false;
     let pendingIntent: string | undefined;
 
     let preRegisteredClientOrderId: string | undefined;
     let orderIds: OrderOwnerIds = {};
     let targetOrderId: string | undefined;
+    const rejectedOrder = (ids: unknown) => resultFailure("Broker rejected this order without a fill", {
+      data: ids, details: { code: "ORDER_REJECTED", provider: broker, recoverable: false },
+    });
     const rememberOrderIds = (data: unknown) => {
       const extractor = getOrderOwnerExtractor(broker);
       if (!extractor) return;
@@ -376,10 +377,12 @@ export class BrokerExecutor implements INodeExecutor {
       symbol, createdAt: new Date().toISOString(), ...ids,
     });
     const unknownOrder = (clientId?: string | null) => {
-      const clientOrderId = safeOrderId(clientId) ?? orderIds.clientOrderId ??
-        (broker === "alpaca" && operation === "place_order" ? preRegisteredClientOrderId : undefined);
+      const submittedAlpacaId = broker === "alpaca" && operation === "place_order" ? preRegisteredClientOrderId : undefined;
+      const clientOrderId = submittedAlpacaId ?? safeOrderId(clientId) ?? orderIds.clientOrderId;
+      const observedClientOrderId = orderIds.clientOrderId !== clientOrderId ? orderIds.clientOrderId : undefined;
       const intentId = safeOrderId(idempotencyKey);
       const ids = { ...orderIds, ...(clientOrderId ? { clientOrderId } : {}),
+        ...(observedClientOrderId ? { observedClientOrderId } : {}),
         ...(intentId && intentId !== clientOrderId ? { intentId } : {}), ...(targetOrderId ? { targetOrderId } : {}) };
       const identity = Object.entries(ids).map(([key, id]) => `${key} ${id}`).join(", ");
       const message = `Broker operation requires reconciliation${identity ? " (" + identity + ")" : ""}. Check the exchange before submitting again.`;
@@ -389,18 +392,24 @@ export class BrokerExecutor implements INodeExecutor {
     };
     let orderSymbol = "";
     try {
-      operation = node.values?.operation;
+      const saved = node.values ?? {};
+      const dynamic = fence && getFieldValueMode(saved, "operation") === "expression"
+        ? context?.resolveNodeParameters?.(node, input) : undefined;
+      const resolvedOperation: unknown = dynamic?.operation ?? saved.operation;
+      operation = typeof resolvedOperation === "string" ? resolvedOperation : "";
       if (context?.isWarmingUp && /^(place|modify|replace|cancel|close|liquidate)(_|$)/.test(operation)) {
         return resultFailure("ORDER_DURING_WARMUP");
       }
       const brokerNode = node as WorkflowNode & { subCategory: string };
-      broker = (brokerNode.subCategory ?? node.name).toLowerCase();
+      broker = (brokerNode.subCategory ?? node.name ?? "").toLowerCase();
       timing.configure(broker, operation);
-      const credential_id = node.values?.credential_id;
+      const credential_id = saved.credential_id;
       //shouldPersistRedisState = context?.executionMode === "live";
 
       if (!credential_id) {
-        return resultFailure(`${broker || "Broker"} credential_id is required`, { data: null });
+        return resultFailure(`${broker || "Broker"} credential_id is required`, {
+          details: { code: "BROKER_CREDENTIALS_UNAVAILABLE", provider: broker, recoverable: false },
+        });
       }
 
       // Get broker config (in-memory lookup, no HTTP)
@@ -415,11 +424,11 @@ export class BrokerExecutor implements INodeExecutor {
         return resultFailure(`Unsupported operation: ${operation} for ${broker}`, { data: null });
       }
       const nonFinancialWrite = isNonFinancialBrokerWrite(broker, operation);
-      const effectCapable = !nonFinancialWrite && (op.method !== "get" || op.execute !== undefined);
+      const effectCapable = brokerOperationMayTrade(broker, operation, op);
       if (fence && effectCapable) {
-        return rejectUnverifiedFinancialEffect(fence, node.id,
-          `Managed streaming has no verified broker authority for ${broker}.${operation}`);
+        return rejectUnverifiedFinancialEffect(fence, node.id, brokerAuthorityUnavailable(broker, operation));
       }
+      replyCanBindOwner = !op.validateResponse;
 
       timing.mark("parameters");
       if (LOG) timing.source("parameters", {
@@ -433,14 +442,16 @@ export class BrokerExecutor implements INodeExecutor {
       if (LOG) console.log(
         `🔧 [BROKER] Starting parameter resolution for node ${node.id}`,
       );
-      let resolvedParams = context?.resolveNodeParameters
+      let resolvedParams = dynamic ?? (context?.resolveNodeParameters
         ? context.resolveNodeParameters(node, input)
-        : { ...node.values, ...input };
+        : { ...node.values, ...input });
       if (LOG) console.log(
         `🔧 [BROKER] Parameter resolution completed for node ${node.id}`,
       );
 
       resolvedParams = config.normalizeInput?.(resolvedParams) ?? resolvedParams;
+      const exactAlpacaLookup = broker === "alpaca" && operation === "get_order" &&
+        resolvedParams.client_order_id !== undefined;
       if (effectCapable) targetOrderId = safeOrderId(resolvedParams.order_id ?? resolvedParams.orderId);
 
       // Config-driven crypto symbol normalization
@@ -453,7 +464,11 @@ export class BrokerExecutor implements INodeExecutor {
       }
       context?.agentDataTrace?.('broker_parameters', () => ({ broker, operation,
         fields: toolInputFields(resolvedParams, operation) }), 'debug');
-      const client = readCancellation && context?.abortSignal ? axios.create({ signal: context.abortSignal }) as typeof axios : axios;
+      const signal = readCancellation || exactAlpacaLookup ? context?.abortSignal : undefined;
+      const noRedirects = Boolean(fence || effectCapable || exactAlpacaLookup);
+      const client = noRedirects || signal
+        ? axios.create({ signal, ...(noRedirects ? { maxRedirects: 0 } : {}) }) as typeof axios
+        : axios;
       const transport = context?.agentDataTrace ? traceToolHttp(client, context.agentDataTrace, resolvedParams) : undefined;
       const requestForRole = (role?: BrokerHttpRole) => {
         const measured = timing.wrap(transport?.client ?? client, role);
@@ -528,15 +543,15 @@ export class BrokerExecutor implements INodeExecutor {
               return resultSuccess(cached.result, { meta: { cached: true } });
             }
 
+            if (cached.status === "rejected") {
+              timingStatus = "rejected";
+              return { ...rejectedOrder(cached.result), meta: { cached: true } };
+            }
             if (cached.status === "pending") {
               timingStatus = "pending";
               return { ...unknownOrder(), meta: { cached: true } };
             }
           }
-
-          timing.orderDecision();
-          pendingIntent = await cacheOrderIntent(userId, workflowId, idempotencyKey, broker);
-          timing.orderIntentCached();
         }
         resolvedParams._idempotencyKey = idempotencyKey;
       }
@@ -544,16 +559,18 @@ export class BrokerExecutor implements INodeExecutor {
       timing.mark("credentials");
       if (LOG) timing.source("credentials", "not_resolved");
       // Fetch credentials directly (no HTTP)
-      const { credentials } = await CredentialManager.getCredentials(
+      const { credentials, version } = await CredentialManager.getCredentials(
         context?.userId,
         broker,
         credential_id,
-        { useCache: shouldPersistRedisState, onLookup: timing.credentialLookup },
+        { useCache: shouldPersistRedisState, requireVersion: exactAlpacaLookup, onLookup: timing.credentialLookup },
       );
 
       if (!credentials) {
         if (LOG) timing.source("credentials", "not_found_or_error");
-        return resultFailure(`Credentials not found for ${broker}`, { data: null });
+        return resultFailure(`Credentials not found for ${broker}`, {
+          details: { code: "BROKER_CREDENTIALS_UNAVAILABLE", provider: broker, recoverable: false },
+        });
       }
 
       // credential_id is the saved name: CredentialManager resolves it with eq("name", ...),
@@ -592,7 +609,17 @@ export class BrokerExecutor implements INodeExecutor {
 
       timing.mark("requestPreparation");
       let data: any;
+      let lookupAccountId: string | undefined;
+      let confirmedRejection = false;
       fetchStart = performance.now();
+
+      const stageOrderProjection = async () => {
+        if (!shouldPersistRedisState || !idempotencyKey) return;
+        timing.orderDecision();
+        pendingIntent = await cacheOrderIntent(userId, workflowId, idempotencyKey, broker);
+        if (!pendingIntent) throw new NodeResultError(unknownOrder());
+        timing.orderIntentCached();
+      };
 
       const preRegisterOwner = async (required = false) => {
         const shouldPreRegisterOrderOwner =
@@ -615,6 +642,7 @@ export class BrokerExecutor implements INodeExecutor {
       };
 
       if (op.execute) {
+        if (isOrderOperation) await stageOrderProjection();
         if (op.preRegisterOrderOwner) await preRegisterOwner(true);
         if (LOG) console.log(`📤 [BROKER] Executing custom ${broker}.${operation}`);
         timing.mark("brokerOperation");
@@ -637,6 +665,7 @@ export class BrokerExecutor implements INodeExecutor {
         const body = op.makeBody
           ? await op.makeBody(resolvedParams, workingCreds)
           : undefined;
+        if (isOrderOperation) await stageOrderProjection();
         if (operation === "place_order") await preRegisterOwner(broker === "alpaca" || broker === "binance");
 
         timing.mark("requestPreparation");
@@ -670,6 +699,13 @@ export class BrokerExecutor implements INodeExecutor {
             historical,
           );
         } else {
+          if (exactAlpacaLookup) {
+            if (!version) throw new Error("Alpaca credential version unavailable");
+            const account = await request.get<unknown>(`${baseUrl}/v2/account`, { headers, timeout: 30000 });
+            const identity = account.data && typeof account.data === "object" && "id" in account.data ? account.data.id : undefined;
+            if (!isCanonicalUuid(identity)) throw new Error("Authenticated Alpaca account unavailable");
+            lookupAccountId = identity;
+          }
           // Single request (no pagination or disabled)
           const response = await request({
             method: op.method,
@@ -683,6 +719,13 @@ export class BrokerExecutor implements INodeExecutor {
           });
 
           const transformStarted = historical ? performance.now() : 0;
+          if (effectCapable || exactAlpacaLookup) {
+            confirmedRejection = op.validateResponse?.(response.data, resolvedParams, body) === "confirmed_rejection";
+          }
+          replyCanBindOwner = true;
+          if (exactAlpacaLookup && (!version || !await CredentialManager.matchesCredentialVersion(userId, broker, credential_id, version))) {
+            throw new Error("Alpaca credential changed during order lookup");
+          }
           data = op.transformResult ? op.transformResult(response.data, resolvedParams, response) : response.data;
           if (historical) historical.transformationMs += performance.now() - transformStarted;
         }
@@ -705,7 +748,7 @@ export class BrokerExecutor implements INodeExecutor {
       fetchStart = undefined;
       if (LOG) console.log(`✅ [BROKER] ${broker}.${operation} completed successfully`);
 
-      if (operation === "place_order") {
+      if (operation === "place_order" && !confirmedRejection) {
         timing.mark("enrichment");
         data = await this.enrichPlacedOrder({
           broker,
@@ -726,7 +769,13 @@ export class BrokerExecutor implements INodeExecutor {
         await retainOwner(orderIds, orderSymbol);
       }
 
-      const normalized = createSuccessOutput(data);
+      const normalized = confirmedRejection ? rejectedOrder(orderIds) : createSuccessOutput(data);
+      if (lookupAccountId && version) {
+        normalized.meta = { ...normalized.meta, orderLookup: {
+          broker, accountId: lookupAccountId, environment: resolvedParams.environment,
+          credentialId: version.id, credentialVersion: version.updatedAt,
+        } };
+      }
       timing.mark("orderCache");
       if (shouldPersistRedisState && isOrderOperation && idempotencyKey) {
         if (LOG) timing.source("orderCache", "redis_cache");
@@ -734,8 +783,8 @@ export class BrokerExecutor implements INodeExecutor {
           userId,
           workflowId,
           idempotencyKey,
-          "success",
-          data,
+          confirmedRejection ? "rejected" : "success",
+          confirmedRejection ? orderIds : data,
           orderIds.orderId ?? orderIds.algoId ?? orderIds.exchangeOrderId,
           pendingIntent,
         );
@@ -743,14 +792,14 @@ export class BrokerExecutor implements INodeExecutor {
       }
 
       timing.mark("result");
-      timingStatus = "success";
+      timingStatus = confirmedRejection ? "rejected" : "success";
       return normalized;
     } catch (error) {
       if (dispatched || error instanceof OrderSubmissionUnknownError) {
         timingStatus = "unknown";
         const result = unknownOrder(error instanceof OrderSubmissionUnknownError ? error.clientOrderId : undefined);
         // Retain IDs recovered from the reply even if transformation or persistence failed.
-        if (isOrderOperation && Object.keys(orderIds).length) {
+        if (isOrderOperation && replyCanBindOwner && Object.keys(orderIds).length) {
           await retainOwner(orderIds, orderSymbol).catch(err => console.warn("Order-owner evidence write unconfirmed", safeToolError(err)));
         }
         return result;

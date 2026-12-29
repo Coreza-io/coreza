@@ -23,11 +23,13 @@ export interface OrderIdempotencyParams {
 
 export interface CachedOrder {
   idempotencyKey: string;
-  status: "pending" | "success" | "failed";
+  status: "pending" | "success" | "failed" | "rejected";
   orderId?: string;
   result?: any;
   createdAt: string;
   broker: string;
+  projectionId?: string;
+  confirmedNoEffect?: true;
 }
 
 const ORDER_CACHE_TTL = 86400; // 24 hours in seconds
@@ -75,31 +77,31 @@ export async function cacheOrderIntent(
   workflowId: string,
   idempotencyKey: string,
   broker: string
-): Promise<string> {
+): Promise<string | undefined> {
   const redis = getRedisCache();
   const order: CachedOrder = {
     idempotencyKey,
     status: "pending",
     createdAt: new Date().toISOString(),
     broker,
+    projectionId: crypto.randomUUID(),
   };
   const pending = JSON.stringify(order);
-  const replies = await Promise.all([
-    redis.setex(
-      RedisKeys.order(userId, workflowId, idempotencyKey),
-      ORDER_CACHE_TTL,
-      pending,
-    ),
-    // Pre-register reverse index: idempotency key IS the client_order_id sent to brokers.
-    // This ensures fills arriving before updateOrderCache() can still be verified.
-    redis.setex(
-      RedisKeys.orderReverse(userId, workflowId, idempotencyKey),
-      ORDER_CACHE_TTL,
-      idempotencyKey,
-    ),
-  ]);
-  if (replies.some(reply => reply !== "OK")) throw new Error("Order intent write unconfirmed");
-  return pending;
+  const written = await redis.eval(`
+    local saved = redis.call('GET', KEYS[1])
+    local reverse = redis.call('GET', KEYS[2])
+    if reverse and reverse ~= ARGV[2] then return 0 end
+    if saved then
+      local prior = cjson.decode(saved)
+      if prior.status ~= 'failed' or prior.confirmedNoEffect ~= true or prior.idempotencyKey ~= ARGV[2] then return 0 end
+    end
+    redis.call('SETEX', KEYS[2], ARGV[1], ARGV[2])
+    redis.call('SETEX', KEYS[1], ARGV[1], ARGV[3])
+    return 1
+  `, 2, RedisKeys.order(userId, workflowId, idempotencyKey), RedisKeys.orderReverse(userId, workflowId, idempotencyKey),
+  ORDER_CACHE_TTL, idempotencyKey, pending);
+  if (written === 1) return pending;
+  if (written !== 0) throw new Error("Order intent write unconfirmed");
 }
 
 /**
@@ -111,23 +113,27 @@ export async function updateOrderCache(
   userId: string,
   workflowId: string,
   idempotencyKey: string,
-  status: "success" | "failed",
+  status: "success" | "failed" | "rejected",
   result: any,
   orderId?: string,
   intent?: string,
 ): Promise<boolean> {
   const redis = getRedisCache();
   const key = RedisKeys.order(userId, workflowId, idempotencyKey);
-  const expected = intent ?? await redis.get(key);
+  const expected = intent;
   if (!expected) return false;
   const existing: CachedOrder = JSON.parse(expected);
-  if (existing.status !== "pending" || existing.idempotencyKey !== idempotencyKey) return false;
-  const updated: CachedOrder = { ...existing, status, result, orderId };
+  if (existing.status !== "pending" || !existing.projectionId || existing.idempotencyKey !== idempotencyKey) return false;
+  const updated: CachedOrder = { ...existing, status, result, orderId, ...(status === "failed" && { confirmedNoEffect: true }) };
   const keys = orderId ? [key, RedisKeys.orderReverse(userId, workflowId, orderId)] : [key];
   // Set the terminal projection last, so a reverse-index error leaves the pending intent.
   return await redis.eval(`
     if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-    if KEYS[2] then redis.call('SETEX', KEYS[2], ARGV[2], ARGV[3]) end
+    if KEYS[2] then
+      local reverse = redis.call('GET', KEYS[2])
+      if reverse and reverse ~= ARGV[3] then return 0 end
+      redis.call('SETEX', KEYS[2], ARGV[2], ARGV[3])
+    end
     redis.call('SETEX', KEYS[1], ARGV[2], ARGV[4])
     return 1
   `, keys.length, ...keys, expected, ORDER_CACHE_TTL, idempotencyKey, JSON.stringify(updated)) === 1;

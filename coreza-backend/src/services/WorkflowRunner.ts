@@ -8,7 +8,7 @@ import { LiveStrategiesRepository } from "../repositories/LiveStrategiesReposito
 import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { z } from "zod";
-import { parseRedisEntryId } from "../live/eventIdentity";
+import { deriveEventIdentity, parseRedisEntryId } from "../live/eventIdentity";
 import { createLiveFinancialFence } from "../live/financialFence";
 import { randomUUID } from "crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -615,7 +615,22 @@ export class WorkflowRunner {
       }
     }
 
-    const runId = admission?.kind === "reserved" ? admission.reservation.run : randomUUID();
+    let runId: string;
+    if (admission?.kind === "reserved") {
+      runId = admission.reservation.run;
+    } else if (graph) {
+      const entry = parseRedisEntryId(messageId);
+      const source = this.managedSource;
+      const registration = this.startupToken;
+      if (!entry || !source || !registration) this.recoveryRequired("Managed delivery identity unavailable", messageId);
+      runId = deriveEventIdentity({
+        activation: { tenantId: this.userId, workflowId: this.workflowId, reportingActivationId: this.executionId,
+          workflowVersionId: graph.workflow_version_id, graphRevision: graph.source_workflow_revision },
+        streamKey: source.stream, consumerGroup: source.group, generation: registration,
+      }, entry).runId;
+    } else {
+      runId = randomUUID();
+    }
     const started = journal ? new Date().toISOString() : undefined;
     if (timing?.trace) timing.trace.runId = runId;
     const admissionStartedAt = timingNow();

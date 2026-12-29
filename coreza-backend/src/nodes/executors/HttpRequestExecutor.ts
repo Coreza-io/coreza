@@ -1,5 +1,6 @@
 import { resultFailure, resultState, resultSuccess } from "../../contracts/nodeResult";
 import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../live/financialFence";
+import { isGenericHttpRead } from "../../live/managedFinancialCapabilities";
 import { HTTP_CREDENTIAL_REQUIRED, hasInlineHttpAuth } from "../../workflow/httpCredentialPolicy";
 import { HttpService, type HttpInput } from "../logic/http";
 import type { INodeExecutor, NodeInput, WorkflowNode } from "../types";
@@ -24,8 +25,7 @@ export class HttpRequestExecutor implements INodeExecutor {
   }) {
     const values = context?.resolveNodeParameters?.(node, input) ?? { ...node.values, ...input };
     if (hasInlineHttpAuth({ name: "HttpRequest", values })) return resultFailure(HTTP_CREDENTIAL_REQUIRED);
-    const method: unknown = values.method ?? "GET";
-    if (context?.liveFinancialFence && (typeof method !== "string" || !["GET", "HEAD"].includes(method.trim().toUpperCase()))) {
+    if (context?.liveFinancialFence && !isGenericHttpRead(values.method)) {
       return rejectUnverifiedFinancialEffect(context.liveFinancialFence, node.id,
         "Managed streaming cannot authorize a write through a generic HTTP endpoint");
     }

@@ -1,0 +1,79 @@
+import { getBrokerConfig, type BrokerOperation } from "../brokers";
+import { buildExecutorCategoryMap } from "../brokers/capabilities";
+import { createError } from "../middleware/errorHandler";
+import { resolveCategory } from "../nodes/categoryMap";
+import type { WorkflowEdge, WorkflowNode } from "../nodes/types";
+import { getFieldValueMode } from "../utils/fieldValueModes";
+
+export function isNonFinancialBrokerWrite(broker: string, operation: string): boolean {
+  return (operation === "get_candle" && (broker === "dhan" || broker === "hyperliquid")) ||
+    (broker === "binance" && ["start_user_data_stream", "keepalive_user_data_stream", "close_user_data_stream"].includes(operation));
+}
+
+export function brokerOperationMayTrade(broker: string, operation: string, adapter: BrokerOperation): boolean {
+  return !isNonFinancialBrokerWrite(broker, operation) && (adapter.method !== "get" || adapter.execute !== undefined);
+}
+
+export function brokerAuthorityUnavailable(broker: string, operation: string): string {
+  const prefix = `Managed streaming cannot authorize ${broker}.${operation}`;
+  if (broker === "alpaca" && operation === "close_position") {
+    return prefix + ". The close endpoint cannot bind a client order ID to the liquidation request.";
+  }
+  if (broker === "alpaca" && (operation === "cancel_orders" || operation === "cancel_all_orders")) {
+    return prefix + ". Bulk cancellation has no verified pre-dispatch target set.";
+  }
+  return prefix + ". Native account, attempt and recovery authorization is unavailable.";
+}
+
+export function isGenericHttpRead(method: unknown): boolean {
+  return method === undefined || (typeof method === "string" && ["GET", "HEAD"].includes(method.toUpperCase()));
+}
+
+export function assertManagedFinancialCapabilities(
+  nodes: readonly WorkflowNode[], edges: readonly WorkflowEdge[], triggerId: string,
+): void {
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const outgoing = new Map<string, string[]>();
+  const tools = new Map<string, string[]>();
+  for (const edge of edges) {
+    const index = edge.targetHandle === "tool" ? tools : outgoing;
+    const key = edge.targetHandle === "tool" ? edge.target : edge.source;
+    const next = edge.targetHandle === "tool" ? edge.source : edge.target;
+    const entries = index.get(key);
+    if (entries) entries.push(next);
+    else index.set(key, [next]);
+  }
+
+  const checked = new Set<string>([`workflow:${triggerId}`]);
+  const pending = (outgoing.get(triggerId) ?? []).map(id => ({ id, tool: false }));
+  const brokerTools = buildExecutorCategoryMap();
+  for (const { id, tool } of pending) {
+    const key = `${tool ? "tool" : "workflow"}:${id}`;
+    const node = byId.get(id);
+    if (!node || checked.has(key) || (!tool && node.node_type === "sub")) continue;
+    checked.add(key);
+    const directCategory = resolveCategory(node);
+    const delegated = tool || directCategory === "Tool";
+    const name = delegated ? node.name?.replace(/Tool$/, "") : node.name;
+    const category = (delegated && name ? brokerTools[name] : undefined) ?? directCategory;
+    const values = node.values ?? {};
+    const operation: unknown = values.operation;
+    if (category === "Broker" && typeof operation === "string" && getFieldValueMode(values, "operation") === "fixed") {
+      const broker = (node.subCategory ?? name ?? "").toLowerCase();
+      const adapter = getBrokerConfig(broker)?.operations[operation];
+      if (adapter && brokerOperationMayTrade(broker, operation, adapter)) {
+        throw createError(brokerAuthorityUnavailable(broker, operation), 409);
+      }
+    }
+    if (category === "Portfolio" && values.mode === "broker" && operation === "cancel_order" &&
+        getFieldValueMode(values, "mode") === "fixed" && getFieldValueMode(values, "operation") === "fixed") {
+      throw createError("Managed streaming cannot authorize portfolio.cancel_order without verified order disposition.", 409);
+    }
+    if ((category === "HttpRequest" || (tool && name === "HttpRequest" && values.credential_id)) &&
+        getFieldValueMode(values, "method") === "fixed" && !isGenericHttpRead(values.method)) {
+      throw createError("Managed streaming cannot authorize a write through a generic HTTP endpoint.", 409);
+    }
+    if (!tool) for (const next of outgoing.get(id) ?? []) pending.push({ id: next, tool: false });
+    if (category === "AIAgent") for (const next of tools.get(id) ?? []) pending.push({ id: next, tool: true });
+  }
+}

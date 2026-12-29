@@ -44,7 +44,7 @@ function readAlpacaOrder(data: unknown): Record<string, unknown> {
   return order;
 }
 
-function validateAlpacaSubmission(data: unknown, _input: unknown, request: unknown) {
+export function validateAlpacaSubmission(data: unknown, _input: unknown, request: unknown) {
   const order = readAlpacaOrder(data);
   if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("Alpaca order request unavailable");
   const body = request as Record<string, unknown>;

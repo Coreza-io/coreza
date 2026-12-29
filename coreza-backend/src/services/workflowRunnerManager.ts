@@ -7,6 +7,8 @@ import { WorkflowEdge, WorkflowNode } from "../nodes/types";
 import { WorkflowRunner } from "./WorkflowRunner";
 import { ISOLATED_FINANCIAL_TIMING, ORDERED_ADOPTION_MS, type ProducerRenewal, type ProducerMaintenance, type PublisherIdentity } from "../../market-stream-service/ordered-source.cjs";
 import { parseRedisEntryId } from "../live/eventIdentity";
+import { detectSingleTriggerOrThrow } from "../workflow/triggerClassifier";
+import { assertManagedFinancialCapabilities } from "../live/managedFinancialCapabilities";
 import type { Checkpoint, RedisEntryId, SourceBinding } from "../live/eventLedger";
 import type { IsolatedPortfolioFixtureBarrier, IsolatedOwnershipOptions, IsolatedRedisOwnershipAuthority, OutcomeDrainBoundary } from "../live/redis/redisOwnershipAuthority";
 
@@ -372,6 +374,8 @@ export class WorkflowRunnerManager {
       if (admitted !== "OK") throw new Error("Variable-dependent activation interrupted; stop it and activate again");
     }
 
+    const trigger = detectSingleTriggerOrThrow(nodes);
+    const nativeCapability = assertManagedFinancialCapabilities(nodes, edges, trigger.node.id);
     const runner = new WorkflowRunner(
       workflowId,
       userId,
@@ -382,6 +386,7 @@ export class WorkflowRunnerManager {
       reporting,
       reporting ? await LiveStrategiesRepository.ordinaryJournalGeneration(userId, workflowId, executionId) : undefined,
       startupToken,
+      nativeCapability,
     );
     this.runners.set(workflowId, runner);
     try { await runner.initialize(); }

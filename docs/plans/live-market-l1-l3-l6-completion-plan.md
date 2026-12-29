@@ -426,6 +426,24 @@ decision. Native dispatch and settlement remain blocked. No partial provider
 rollout, tables, migrations, tests, Redis script execution, or broker traffic
 were included.
 
+### PR #1137 native execution on one Redis target
+
+Ordinary paper and live streaming can submit Alpaca DAY/GTC limit orders for whole shares of active US equities. A fixed order node validates the Redis target before the activation claim. The runner rechecks the pinned graph and the registered reader before creating its consumer. Dynamic Alpaca tools can use the authority when the target was verified. Read-only workflows can start without it. Native-order graphs require registered adapters for external requests.
+
+The attempt uses the existing financial root and one-use permit. The Redis transition compares the exact gate owner, pinned graph, journal reservation or reference run hold, and the exact unclaimed-again stream entry. The ledger holds the deterministic client order ID, account and environment, credential revision, request, reservation, and disposition. The worker confirms the order attempt in Redis AOF and commits the root digest to the original journal volume before consuming the permit. The adapter sends one request to the authenticated paper or live endpoint. An ambiguous reply permits an exact client-order lookup. A missing or mismatched result keeps the attempt and source held. The existing authenticated lookup can record a verified disposition, including cumulative fills, but cannot clear a source hold or ACK it. The runner still requires its event outcome and checkpoint confirmation before ACK, and native reference ACKs also wait for Redis AOF.
+
+| Operation | Behavior |
+|---|---|
+| Alpaca paper and live equity limit placement | Native path for cash-funded buys and eligible long sells. A verified open order keeps the account reserved until a later exact lookup records terminal disposition. Existing fill synchronization supplies portfolio updates. |
+| Alpaca single cancellation | Denied. It requires a separate attempt bound to the prior native order and verified final disposition, including fills that race the request. |
+| Alpaca close and bulk cancellation | Denied. Close lacks an input client order ID. Bulk cancellation lacks a verified set of targets before dispatch. |
+| Binance, Dhan and Schwab mutations and Portfolio cancellation | Denied. Each route needs a verified account, request and target identity, and recovery of the exact order, replacement or final fill state. |
+| Registered broker reads | Existing read paths remain available, including authenticated Alpaca recovery lookup. |
+
+The cache and market clients must resolve to the same Redis process and logical database. The primary must run Redis 7.4 or newer in standalone mode with healthy AOF and `noeviction`. Both history modes require the original provisioned live journal volume. For an authorized fresh installation, `LIVE_R15_BOOTSTRAP_REDIS_RUN_ID` binds one-time initialization to the exact Redis `run_id`. Remove it after initialization. The existing isolated financial state and native state are mutually exclusive on a target. A missing root, mismatched digest, or lost volume fences the native path. The volume holds a digest and revision, so it detects Redis loss but cannot reconstruct a missing attempt. Keep the original AOF and volume for recovery. The bounded root retains attempts without automatic compaction. Capacity exhaustion, missing evidence, and a left-over prepared record require operator recovery.
+
+R15 remains incomplete for the denied operations, prepared-attempt retirement, and automatic source settlement after recovery. The source implementation does not establish release qualification, partial-fill accounting parity, or crash/restart behavior. No database tables or migrations were added.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

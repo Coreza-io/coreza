@@ -45,7 +45,7 @@ import {
 import { createSuccessOutput, createErrorOutput } from "../../utils/nodeResultHelpers";
 import { OrderOwnerRegistry, type OrderOwnerIds } from "../../services/OrderOwnerRegistry";
 import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../live/financialFence";
-import { brokerAuthorityUnavailable, brokerOperationMayTrade, isNonFinancialBrokerWrite } from "../../live/managedFinancialCapabilities";
+import { brokerAuthorityUnavailable, brokerOperationMayTrade, isNonFinancialBrokerWrite, supportsNativeBrokerOperation } from "../../live/managedFinancialCapabilities";
 import { getFieldValueMode } from "../../utils/fieldValueModes";
 import { isCanonicalUuid } from "../../live/eventIdentity";
 import {
@@ -426,6 +426,11 @@ export class BrokerExecutor implements INodeExecutor {
       const nonFinancialWrite = isNonFinancialBrokerWrite(broker, operation);
       const effectCapable = brokerOperationMayTrade(broker, operation, op);
       if (fence && effectCapable) {
+        if (!fence.failure && fence.native && supportsNativeBrokerOperation(broker, operation)) {
+          const params = dynamic ?? (context?.resolveNodeParameters ? context.resolveNodeParameters(node, input) : { ...saved, ...input });
+          const { executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
+          return executeManagedAlpacaOrder(node.id, params, credential_id, context, fence);
+        }
         return rejectUnverifiedFinancialEffect(fence, node.id, brokerAuthorityUnavailable(broker, operation));
       }
       replyCanBindOwner = !op.validateResponse;
@@ -771,9 +776,24 @@ export class BrokerExecutor implements INodeExecutor {
 
       const normalized = confirmedRejection ? rejectedOrder(orderIds) : createSuccessOutput(data);
       if (lookupAccountId && version) {
+        const environment: unknown = resolvedParams.environment;
+        const clientId: unknown = resolvedParams.client_order_id;
+        let nativeDisposition: string | undefined;
+        if ((environment === "paper" || environment === "live") &&
+            typeof clientId === "string" && /^cz-[a-f0-9]{40}$/.test(clientId)) {
+          const [{ recoverNativeFinancialObservation }, { readManagedAlpacaObservation }] = await Promise.all([
+            import("../../live/redis/nativeFinancialAuthority"), import("../../brokers/alpaca/managedOrder"),
+          ]);
+          nativeDisposition = await recoverNativeFinancialObservation(userId, {
+            broker: "alpaca", environment, accountId: lookupAccountId,
+          }, version, clientId, body => readManagedAlpacaObservation(data, body),
+          () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version))
+            .catch(() => "unconfirmed");
+        }
         normalized.meta = { ...normalized.meta, orderLookup: {
           broker, accountId: lookupAccountId, environment: resolvedParams.environment,
           credentialId: version.id, credentialVersion: version.updatedAt,
+          ...(nativeDisposition && { nativeDisposition }),
         } };
       }
       timing.mark("orderCache");

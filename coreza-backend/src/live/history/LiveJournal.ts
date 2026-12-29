@@ -66,6 +66,26 @@ class LiveJournal {
 
   constructor(private readonly volume: Volume) {}
 
+  // The financial ledger lives in Redis. The volume retains only its confirmed
+  // root watermark, so a missing or rolled-back Redis root cannot be reopened.
+  nativeFinancialWatermark() {
+    return this.volume.get("native-financial-root");
+  }
+
+  confirmNativeFinancialWatermark(value: Buffer) {
+    return this.volume.commit({ "native-financial-root": value });
+  }
+
+  nativeFinancialAnchor() { return this.volume.spool; }
+
+  nativeSourceBinding(reservation: Reservation): SourceBinding {
+    const state = this.current;
+    if (!state || state.protectedSource || !this.ordinaryReader || !isDeepStrictEqual(state.reservation, reservation)) {
+      throw new Error("Native order requires the original journal reservation");
+    }
+    return state.scope.source;
+  }
+
   pending(generation: string, published: string) {
     const s = this.current;
     if (!s || generation !== s.scope.generation) return;

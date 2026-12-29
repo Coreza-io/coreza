@@ -1125,7 +1125,7 @@ export function decodeOwnershipSnapshot(reply: unknown): OwnershipSnapshot {
   return { now, fields: row as Fields };
 }
 
-const financialRoot = (keyIndex = "#KEYS") => `
+const financialRoot = (keyIndex = "#KEYS", native = false) => `
 local financial = KEYS[${keyIndex}]
 local financialQuota, anchor = tonumber(ARGV[2]), ARGV[3]
 local financialSchema = ARGV[#ARGV]
@@ -1155,7 +1155,7 @@ local function hasRecoveryCapacity(state, action)
 end
 local function loadFinancial()
   if not financialQuota or financialQuota < 1 or financialQuota > ${FINANCIAL_LIMIT} or not digest(anchor)
-      or (financialSchema ~= '1' and financialSchema ~= '2') then return false end
+      or ${native ? "financialSchema ~= '3'" : "(financialSchema ~= '1' and financialSchema ~= '2')"} then return false end
   local kind = redis.call('TYPE', financial).ok
   if kind == 'none' then return nil end
   if kind ~= 'hash' or redis.call('PTTL', financial) ~= -1 or redis.call('HLEN', financial) ~= 6 then return false end
@@ -1186,6 +1186,93 @@ if #KEYS ~= 1 or #ARGV ~= 4 then return false end
 local time = string.format('%.0f', now)
 if not financialRow then return {time} end
 return {time, unpack(financialRow)}
+`;
+
+// Native orders share the financial root. The ordinary gate and its exact PEL
+// entry replace the isolated producer proof, on this same Redis server and DB.
+export const nativeFinancialOrderScript = common + structuralComparison + financialRoot("1", true) + `
+local op, expected, before, after, action = ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8]
+local server = string.match(redis.call('INFO','server'), 'run_id:(%w+)')
+if #ARGV ~= 21 or not server or server ~= ARGV[9] then return false end
+if op == 'read' then
+  if not financialRow then return {'0', ''} end
+  return {financialRow[4], financialRow[3]}
+end
+if op == 'initialize' then
+  if financialRow or expected ~= '0' or before ~= '' or after ~= '{"revision":"1","actions":{}}' then return false end
+else
+  if not financialRow or financialRow[4] ~= expected or financialRow[3] ~= before or not digest(action) then return false end
+  local owner, graph, run, entry = ARGV[10], ARGV[11], ARGV[16], ARGV[15]
+  if op ~= 'recover' then
+    if #KEYS ~= 3 or not entryId(entry) then return false end
+    local gate, stream, binding, group, consumer, reservation =
+      KEYS[2], KEYS[3], ARGV[12], ARGV[13], ARGV[14], ARGV[17]
+    local phase = redis.call('HGET',gate,'phase')
+    if (phase ~= 'open' and not (op == 'observe' and phase == 'closed'))
+      or redis.call('HGET',gate,'server') ~= server or redis.call('HGET',gate,'startupOwner') ~= owner
+      or redis.call('HGET',gate,'graph') ~= graph or redis.call('HGET',gate,'readerSource') ~= binding
+      or redis.call('HEXISTS',gate,'checkpointUnconfirmed') == 1
+      or (op ~= 'observe' and redis.call('HEXISTS',gate,'stopOwner') == 1) then return false end
+    if reservation ~= '' then
+      if redis.call('HGET',gate,'pending') ~= '1' or redis.call('HGET',gate,'journalReservation') ~= reservation
+        or redis.call('HEXISTS',gate,'journalReceipt') == 1 then return false end
+    elseif redis.call('HGET',gate,'referenceDelivery') ~= run .. ':' .. entry
+      or redis.call('HGET',gate,'run:' .. run) ~= 'pending:' .. entry then return false end
+    local pending = redis.call('XPENDING',stream,group,entry,entry,1)
+    if #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or pending[1][4] ~= 1 then return false end
+    local source = redis.call('XRANGE',stream,entry,entry,'COUNT',1)
+    if #source ~= 1 or source[1][1] ~= entry or not same(source[1][2], cjson.decode(ARGV[19])) then return false end
+  end
+  local state = cjson.decode(before)
+  local priorAction = state.actions[action]
+  if op == 'check' then
+    if not priorAction or priorAction.phase ~= 'attempted' or priorAction.source.runId ~= run
+      or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner or priorAction.source.server ~= server then return false end
+    return 1
+  end
+  local nextState = cjson.decode(after)
+  local candidate = nextState.actions[action]
+  if not candidate or not digest(candidate.accountKey) or candidate.accountKey ~= ARGV[18]
+    or nextState.revision ~= increment(expected) then return false end
+  for id, item in pairs(state.actions) do
+    if id ~= action and not same(item, nextState.actions[id]) then return false end
+  end
+  for id in pairs(nextState.actions) do if id ~= action and state.actions[id] == nil then return false end end
+  if op == 'prepare' then
+    if priorAction or candidate.phase ~= 'prepared' or candidate.source.runId ~= run or candidate.source.entry ~= entry
+      or candidate.source.owner ~= owner or candidate.source.server ~= server or candidate.source.graph ~= graph
+      or candidate.source.binding ~= ARGV[12] or candidate.source.stream ~= KEYS[3]
+      or candidate.source.group ~= ARGV[13] or candidate.source.consumer ~= ARGV[14]
+      or candidate.source.reservation ~= ARGV[17] or candidate.intent.action.actionId ~= action then return false end
+    for _, item in pairs(state.actions) do
+      if item.accountKey == candidate.accountKey and item.phase ~= 'settled' then return false end
+    end
+  elseif op == 'authorize' then
+    if not priorAction or priorAction.phase ~= 'prepared' or candidate.phase ~= 'attempted'
+      or priorAction.source.runId ~= run or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner
+      or priorAction.source.server ~= server or not candidate.attempt
+      or candidate.attempt.actionId ~= action or candidate.attempt.fingerprint ~= priorAction.intent.fingerprint
+      or candidate.attempt.owner.ownerId ~= owner or candidate.attempt.owner.fence ~= nextState.revision then return false end
+    candidate.phase = 'prepared'
+    candidate.attempt = nil
+    if not same(candidate, priorAction) then return false end
+  elseif op == 'observe' or op == 'recover' then
+    if not priorAction or (priorAction.phase ~= 'attempted' and priorAction.phase ~= 'open')
+      or (candidate.phase ~= 'open' and candidate.phase ~= 'settled')
+      or priorAction.accountKey ~= ARGV[18] or not candidate.observation
+      or (op == 'recover' and priorAction.source.userId ~= ARGV[20]) then return false end
+    candidate.phase = priorAction.phase
+    candidate.observation = priorAction.observation
+    if not same(candidate, priorAction) then return false end
+  else return false end
+end
+local revision = op == 'initialize' and '1' or increment(expected)
+local time = string.format('%.0f',now)
+local size = usedBytes(#after,#revision,#time)
+if size > financialQuota then return false end
+redis.call('HSET',financial,'schema',financialSchema,'anchor',anchor,'state',after,
+  'revision',revision,'clockMs',time,'usedBytes',tostring(size))
+return 1
 `;
 
 const financialOrderTransition = `

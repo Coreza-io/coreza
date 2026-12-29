@@ -157,7 +157,10 @@ export class WorkflowLifecycleService {
     }
     const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
     if (input.isActive && !workflow.is_active && trigger.kind === "streaming") {
-      assertManagedFinancialCapabilities(activation.nodes ?? [], activation.edges ?? [], trigger.node.id);
+      if (assertManagedFinancialCapabilities(activation.nodes ?? [], activation.edges ?? [], trigger.node.id) === "required") {
+        const { verifyNativeFinancialTopology } = await import("../live/redis/nativeFinancialAuthority");
+        await verifyNativeFinancialTopology();
+      }
     }
 
     const existingReportingStatus = workflow.active_execution_id ? await LiveStrategiesRepository.status(workflow.active_execution_id) : null;

@@ -9,6 +9,9 @@ import { resultSuccess } from "../contracts/nodeResult";
 import Redis from "ioredis";
 import { z } from "zod";
 import { deriveEventIdentity, parseRedisEntryId } from "../live/eventIdentity";
+import type { EventId, SourceBinding } from "../live/eventLedger";
+import type { NativeFinancialCapability } from "../live/managedFinancialCapabilities";
+import type { NativeFinancialTarget } from "../live/redis/nativeFinancialAuthority";
 import { createLiveFinancialFence } from "../live/financialFence";
 import { randomUUID } from "crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -86,6 +89,8 @@ export class WorkflowRunner {
   private readonly streamRedisClient: Redis;
   private readonly streamKey: string;
   private journalAuthority?: { epoch: string; database: number; clientId: string };
+  private nativeTarget?: NativeFinancialTarget;
+  private readerRegistration?: string;
   private readonly shadow?: ReturnType<typeof shadowSession>;
   private readonly group: string;
   private readonly generation = marketGeneration();
@@ -152,6 +157,7 @@ export class WorkflowRunner {
     private readonly reporting = true,
     private readonly journalGeneration?: string,
     private readonly startupToken?: string,
+    private readonly nativeCapability: NativeFinancialCapability = "none",
   ) {
     if (graphReference && !executionId) throw new Error("Reference history requires a bound streaming activation");
     this.executionId = executionId ?? "";
@@ -289,10 +295,23 @@ export class WorkflowRunner {
       await this.streamRedisClient.connect();
       await verifyMarketReader(this.streamRedisClient);
     }
+    if (this.nativeCapability !== "none") {
+      const { verifyNativeFinancialTopology } = await import("../live/redis/nativeFinancialAuthority");
+      try {
+        const target = await verifyNativeFinancialTopology(this.nativeCapability === "required");
+        if (target.server !== source.server || target.database !== source.database) {
+          throw new Error("Native financial Redis target differs from the registered reader");
+        }
+        this.nativeTarget = target;
+      } catch (error) {
+        if (this.nativeCapability === "required") throw error;
+      }
+    }
     // Only the prepared reader creates a consumer. The lifecycle owns group creation.
     const claimed = await this.verifyManagedSource(source, true);
     if (claimed !== 1 || await prepared() !== binding) throw new Error("Prepared stream reader unconfirmed");
     this.managedSource = source;
+    this.readerRegistration = binding;
     this.verifyRoute();
     if (this.journalGeneration) {
       if (!hasMarketStream) throw new Error("Live journal requires a dedicated market stream");
@@ -546,7 +565,7 @@ export class WorkflowRunner {
     }
   }
 
-  private async executeMessage({ messageId, payload }: StreamMessageWithSequence, timing?: LiveExecutionTiming): Promise<void> {
+  private async executeMessage({ messageId, payload, fields }: StreamMessageWithSequence, timing?: LiveExecutionTiming): Promise<void> {
     // Phase 1: Missing payload — permanent failure
     if (payload.status === "missing") {
       if (timing) timing.outcome = "missing";
@@ -616,6 +635,8 @@ export class WorkflowRunner {
     }
 
     let runId: string;
+    let referenceEvent: EventId | undefined;
+    let referenceBinding: SourceBinding | undefined;
     if (admission?.kind === "reserved") {
       runId = admission.reservation.run;
     } else if (graph) {
@@ -623,11 +644,15 @@ export class WorkflowRunner {
       const source = this.managedSource;
       const registration = this.startupToken;
       if (!entry || !source || !registration) this.recoveryRequired("Managed delivery identity unavailable", messageId);
-      runId = deriveEventIdentity({
-        activation: { tenantId: this.userId, workflowId: this.workflowId, reportingActivationId: this.executionId,
+      referenceBinding = {
+        provenance: { activation: { tenantId: this.userId, workflowId: this.workflowId, reportingActivationId: this.executionId,
           workflowVersionId: graph.workflow_version_id, graphRevision: graph.source_workflow_revision },
-        streamKey: source.stream, consumerGroup: source.group, generation: registration,
-      }, entry).runId;
+          streamKey: source.stream, consumerGroup: source.group, generation: registration },
+        authority: { epoch: source.server, database: source.database },
+      };
+      const identity = deriveEventIdentity(referenceBinding.provenance, entry);
+      runId = identity.runId;
+      referenceEvent = identity.eventId;
     } else {
       runId = randomUUID();
     }
@@ -679,7 +704,22 @@ export class WorkflowRunner {
     }
 
     // Each admitted delivery owns this fence through graph execution and settlement.
-    const financialFence = createLiveFinancialFence();
+    const financialFence = createLiveFinancialFence(await (async () => {
+      if (!this.nativeTarget || !graph || !this.readerRegistration || !this.startupToken) return;
+      const local = admission?.kind === "reserved" ? admission.reservation : undefined;
+      const binding = local ? journal?.nativeSourceBinding(local) : referenceBinding;
+      const event = local ? local.event as EventId : referenceEvent;
+      if (!binding || !event) this.recoveryRequired("Native financial delivery binding unavailable", messageId, runId);
+      const { nativeFinancialDelivery } = await import("../live/redis/nativeFinancialAuthority");
+      return nativeFinancialDelivery(this.nativeTarget, {
+        userId: this.userId, workflowId: this.workflowId, activationId: this.executionId,
+        graph: `${graph.workflow_version_id}:${graph.source_workflow_revision}`, owner: this.startupToken,
+        server: this.nativeTarget.server, binding: this.readerRegistration, stream: this.streamKey,
+        group: this.group, consumer: this.consumerName, entry: messageId, runId, reservation,
+      }, binding, event, fields, () => !this.stopRequested && !this.interrupted && !this.sourceConnectionLost &&
+        !this.abortController.signal.aborted && this.generation === marketGeneration() &&
+        this.activeEntry === messageId && this.deliveries.get(messageId) === "admitted");
+    })());
     // Phase 4: Execute workflow — skip trigger, start from downstream
     if (timing) {
       timing.executionStartedEpoch = Date.now();
@@ -1003,6 +1043,13 @@ export class WorkflowRunner {
         : await this.streamRedisClient.xack(this.streamKey, this.group, messageId);
       if (typeof acknowledged !== "number") throw new Error("Malformed acknowledgement");
       if (acknowledged > 0 && this.journalAuthority) await this.waitForJournalSource();
+      else if (acknowledged > 0 && this.nativeTarget) {
+        const durable = await this.streamRedisClient.call("WAITAOF", 1, 0, 1000);
+        if (!Array.isArray(durable) || durable[0] !== 1 ||
+            (await this.streamRedisClient.info("server")).match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1] !== this.nativeTarget.server) {
+          throw new Error("Native financial acknowledgement durability is unconfirmed");
+        }
+      }
       if (acknowledged > 0 && this.graphReference) this.verifyRoute(messageId);
       outcome = acknowledged > 0 ? "success" : "missing";
       if (acknowledged > 0) this.deliveries.delete(messageId);

@@ -14,6 +14,10 @@ export function brokerOperationMayTrade(broker: string, operation: string, adapt
   return !isNonFinancialBrokerWrite(broker, operation) && (adapter.method !== "get" || adapter.execute !== undefined);
 }
 
+export function supportsNativeBrokerOperation(broker: string, operation: string): boolean {
+  return broker === "alpaca" && operation === "place_order";
+}
+
 export function brokerAuthorityUnavailable(broker: string, operation: string): string {
   const prefix = `Managed streaming cannot authorize ${broker}.${operation}`;
   if (broker === "alpaca" && operation === "close_position") {
@@ -29,9 +33,13 @@ export function isGenericHttpRead(method: unknown): boolean {
   return method === undefined || (typeof method === "string" && ["GET", "HEAD"].includes(method.toUpperCase()));
 }
 
+export type NativeFinancialCapability = "none" | "optional" | "required";
+
 export function assertManagedFinancialCapabilities(
   nodes: readonly WorkflowNode[], edges: readonly WorkflowEdge[], triggerId: string,
-): void {
+): NativeFinancialCapability {
+  let native: NativeFinancialCapability = "none";
+  let genericHttp = false;
   const byId = new Map(nodes.map(node => [node.id, node]));
   const outgoing = new Map<string, string[]>();
   const tools = new Map<string, string[]>();
@@ -62,18 +70,35 @@ export function assertManagedFinancialCapabilities(
       const broker = (node.subCategory ?? name ?? "").toLowerCase();
       const adapter = getBrokerConfig(broker)?.operations[operation];
       if (adapter && brokerOperationMayTrade(broker, operation, adapter)) {
-        throw createError(brokerAuthorityUnavailable(broker, operation), 409);
+        if (!supportsNativeBrokerOperation(broker, operation)) throw createError(brokerAuthorityUnavailable(broker, operation), 409);
+        if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
+          throw createError("Native Alpaca order nodes require an explicit paper or live environment.", 409);
+        }
+        if (getFieldValueMode(values, "type") === "fixed" && values.type !== "limit") {
+          throw createError("Native Alpaca execution supports limit orders for whole shares of US equities.", 409);
+        }
+        native = "required";
       }
+    } else if (category === "Broker" && (node.subCategory ?? name ?? "").toLowerCase() === "alpaca") {
+      // A reachable dynamic Alpaca tool can resolve to place_order.
+      if (native === "none") native = "optional";
     }
     if (category === "Portfolio" && values.mode === "broker" && operation === "cancel_order" &&
         getFieldValueMode(values, "mode") === "fixed" && getFieldValueMode(values, "operation") === "fixed") {
       throw createError("Managed streaming cannot authorize portfolio.cancel_order without verified order disposition.", 409);
     }
-    if ((category === "HttpRequest" || (tool && name === "HttpRequest" && values.credential_id)) &&
-        getFieldValueMode(values, "method") === "fixed" && !isGenericHttpRead(values.method)) {
-      throw createError("Managed streaming cannot authorize a write through a generic HTTP endpoint.", 409);
+    if (category === "HttpRequest" || (tool && name === "HttpRequest" && values.credential_id)) {
+      genericHttp = true;
+      if (getFieldValueMode(values, "method") === "fixed" && !isGenericHttpRead(values.method)) {
+        throw createError("Managed streaming cannot authorize a write through a generic HTTP endpoint.", 409);
+      }
     }
     if (!tool) for (const next of outgoing.get(id) ?? []) pending.push({ id: next, tool: false });
     if (category === "AIAgent") for (const next of tools.get(id) ?? []) pending.push({ id: next, tool: true });
   }
+  if (genericHttp) {
+    if (native === "required") throw createError("Native financial workflows require registered adapters for external requests.", 409);
+    return "none";
+  }
+  return native;
 }

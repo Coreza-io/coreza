@@ -25,6 +25,10 @@ export class HttpRequestExecutor implements INodeExecutor {
   }) {
     const values = context?.resolveNodeParameters?.(node, input) ?? { ...node.values, ...input };
     if (hasInlineHttpAuth({ name: "HttpRequest", values })) return resultFailure(HTTP_CREDENTIAL_REQUIRED);
+    if (context?.liveFinancialFence?.native) {
+      return rejectUnverifiedFinancialEffect(context.liveFinancialFence, node.id,
+        "Native financial workflows require registered adapters for external requests");
+    }
     if (context?.liveFinancialFence && !isGenericHttpRead(values.method)) {
       return rejectUnverifiedFinancialEffect(context.liveFinancialFence, node.id,
         "Managed streaming cannot authorize a write through a generic HTTP endpoint");

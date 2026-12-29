@@ -14,7 +14,8 @@ import { bullMqJobQueue as jobQueue } from "../infra/jobQueue/jobQueueManager";
 import { SubscriptionService } from "../services/SubscriptionService";
 import { resolveStreamSourceId } from "./subscriptionPolicy";
 import { classifyTrigger, findStreamingDataNodes } from "./triggerClassifier";
-import { streamHistoryGate } from "../utils/streamHistoryGate";
+import { parseRedisEntryId } from "../live/eventIdentity";
+import { streamHistoryGate, streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
 import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
 import { MAX_LISTENERS_PER_USER } from "../config/streaming";
@@ -372,27 +373,37 @@ export class StreamingLifecycleAdapter {
       const client = hasMarketStream ? getMarketStreamRedis() : getRedisQueue();
       const reserved = await client.eval(`${streamCursor}
         local key, target = KEYS[1], ARGV[1]
+        local server = ${streamHistoryRedisIdentity}
+        if not server then return 0 end
         if redis.call('EXISTS', key) == 0 then
           redis.call('XGROUP', 'CREATE', key, target, '0', 'MKSTREAM')
-          return 1
+          return {server, '0-0'}
         end
         local cursor, name = drainedCursor(key)
         if not cursor then return 0 end
-        if target == 'strategy-group' then return name == target and 1 or 0 end
+        if target == 'strategy-group' then
+          if name == target then return {server, cursor} end
+          return 0
+        end
         local old = string.match(name, '^strategy%-group:(.+)$')
         if not old or name == target or not dedicatedStopped(key, name, ARGV[2] .. old) then return 0 end
         -- Rotate the dedicated group only after validating the previous owner.
         redis.call('XGROUP', 'CREATE', key, target, cursor)
         redis.call('XGROUP', 'DESTROY', key, name)
-        return 1
+        return {server, cursor}
       `, 1, stream, hasMarketStream ? "strategy-group:" + executionId : "strategy-group", `consumer-${workflowId}-`);
-      if (reserved !== 1 || !route || generation !== marketGeneration() || route !== marketStreamRoute()) {
+      if (!Array.isArray(reserved) || reserved.length !== 2 || typeof reserved[0] !== "string" || !/^[a-f0-9]{40}$/.test(reserved[0]) ||
+          (reserved[1] !== "0-0" && !parseRedisEntryId(reserved[1])) ||
+          !route || generation !== marketGeneration() || route !== marketStreamRoute()) {
         throw Object.assign(createError("Stream input requires reconciliation before startup", 409), {
           details: { activation_id: executionId, stage: "unread_stream" },
         });
       }
       // No producer request can precede this durable, owner-checked boundary.
-      await streamHistoryGate(userId, workflowId, executionId, "register", startupToken, graph);
+      await streamHistoryGate(userId, workflowId, executionId, "register", startupToken, graph, JSON.stringify({
+        server: reserved[0], cursor: reserved[1], route, stream,
+        database: client.options.db ?? 0, group: hasMarketStream ? "strategy-group:" + executionId : "strategy-group",
+      }));
       // 3. NOW register the workflow (subscriptions are materialized)
       await RegistrationService.publishRegisterWorkflow({
         readinessChecks: [
@@ -438,6 +449,7 @@ export class StreamingLifecycleAdapter {
       allNodes,
       allEdges,
       executionId,
+      startupToken,
     );
     return sourceId;
   }

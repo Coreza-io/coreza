@@ -50,7 +50,11 @@ export class WorkflowLifecycleService {
     if (!current || typeof current !== "object" || !("active_execution_id" in current)) {
       return { status: "unavailable" };
     }
-    if (current.active_execution_id === null) return { status: "no_current_activation" };
+    if (current.active_execution_id === null) {
+      const local = inspectOrdinaryJournalCheckpoint(userId, workflowId);
+      return local ? { status: "recovery_required", activationId: local.activationId, reason: local.kind,
+        entry: local.entry, runId: local.runId } : { status: "no_current_activation" };
+    }
     if (typeof current.active_execution_id !== "string" ||
         !("active_workflow_version_id" in current) ||
         (current.active_workflow_version_id !== null && typeof current.active_workflow_version_id !== "string")) {
@@ -81,7 +85,7 @@ export class WorkflowLifecycleService {
       catch { return { status: "unavailable", activationId }; }
       const parsed = journalReservation.safeParse(value);
       if (!parsed.success || !parseRedisEntryId(parsed.data.entry)) return { status: "unavailable", activationId };
-      return { status: "recovery_required", activationId, reason: "checkpoint_unconfirmed",
+      return { status: "recovery_required", activationId, reason: gate.reason,
         entry: parsed.data.entry, runId: parsed.data.run };
     }
     if (local) return { status: "recovery_required", activationId, reason: local.kind, entry: local.entry, runId: local.runId };
@@ -100,8 +104,14 @@ export class WorkflowLifecycleService {
       "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,active_workflow_version_id,backtest_execution_history_enabled",
     )) as any;
 
+    if (input.isActive && inspectOrdinaryJournalCheckpoint(input.userId, workflow.id)) {
+      throw createError("Live journal delivery requires reconciliation before activation", 409);
+    }
     if (input.isActive && workflow.active_workflow_version_id && !workflow.is_active) {
       throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
+    }
+    if (input.isActive && !workflow.is_active && await LiveStrategiesRepository.hasRetainedStreamGraph(input.userId, workflow.id)) {
+      throw createError("Retained live history requires reconciliation before activation", 409);
     }
     if (input.isActive && !workflow.is_active && await this.runRepo.hasQueuedLiveHistory(input.userId, workflow.id, true)) {
       throw createError("Wait for the queued live activation to finish draining before restarting", 409);
@@ -546,6 +556,9 @@ export class WorkflowLifecycleService {
 
     if (!workflow.is_active && workflow.active_workflow_version_id) {
       throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
+    }
+    if (inspectOrdinaryJournalCheckpoint(userId, workflowId)) {
+      throw createError("Live journal delivery requires reconciliation before workflow deletion", 409);
     }
     // Avoid destructive runner/subscription cleanup before the database rejects
     // a workflow with retained or unpublished reference history.

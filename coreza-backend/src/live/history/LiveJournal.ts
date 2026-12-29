@@ -30,6 +30,7 @@ type State = {
   scope: LiveScope; spool: string; fence: string; binding: string;
   nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
   checkpointUnconfirmed?: Reservation;
+  unresolvedReservation?: { kind: "delivery_unresolved"; reservation: Reservation };
   authorityConfirmed?: string; protectedSource?: string; reservation?: Reservation; closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
 };
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -71,17 +72,22 @@ class LiveJournal {
     return { count: pending.length, oldestMs: pending.length ? Math.max(0, Date.now() - pending[0].at) : 0 };
   }
 
-  inspectCheckpoint(owner: string, workflow: string, activation: string, versionId: string, revision: number) {
+  inspectCheckpoint(owner: string, workflow: string, activation?: string, versionId?: string, revision?: number) {
     const state = this.current;
-    if (!state || !ordinaryScope(state.scope) || state.protectedSource ||
-        state.scope.source.provenance.activation.workflowVersionId !== versionId ||
-        state.scope.source.provenance.activation.graphRevision !== String(revision) ||
-        !isDeepStrictEqual(membership(state.scope), { owner, workflow, activation })) return undefined;
+    if (!state || !ordinaryScope(state.scope) || state.protectedSource) return undefined;
+    const scope = membership(state.scope);
+    const pinned = state.scope.source.provenance.activation;
+    if (scope.owner !== owner || scope.workflow !== workflow || (activation && scope.activation !== activation) ||
+        (versionId !== undefined && pinned.workflowVersionId !== versionId) ||
+        (revision !== undefined && pinned.graphRevision !== String(revision))) return undefined;
 
     const checkpoint = state.checkpointUnconfirmed;
-    if (checkpoint) return { kind: "checkpoint_unconfirmed", entry: checkpoint.entry, runId: checkpoint.run } as const;
-    if (state.reservation && (state.blocked || this.paused)) {
-      return { kind: "delivery_unresolved", entry: state.reservation.entry, runId: state.reservation.run } as const;
+    if (checkpoint) {
+      return { activationId: scope.activation, kind: "checkpoint_unconfirmed", entry: checkpoint.entry, runId: checkpoint.run } as const;
+    }
+    const unresolved = state.unresolvedReservation?.reservation ?? ((state.blocked || this.paused) ? state.reservation : undefined);
+    if (unresolved) {
+      return { activationId: scope.activation, kind: "delivery_unresolved", entry: unresolved.entry, runId: unresolved.run } as const;
     }
     return undefined;
   }
@@ -138,6 +144,13 @@ class LiveJournal {
         if (!entry || s.closing || s.settled ||
             !isDeepStrictEqual(s.reservation, this.reservationFor(s, entry, next(s.captured))) ||
             await this.receipt(s.reservation.event)) throw new Error("Invalid journal reservation");
+      }
+      const unresolved = s.unresolvedReservation;
+      if (unresolved !== undefined &&
+          (!unresolved || unresolved.kind !== "delivery_unresolved" || !s.blocked || !ordinaryScope(s.scope) ||
+            s.protectedSource || s.closing || s.settled || s.checkpointUnconfirmed || !s.reservation ||
+            !isDeepStrictEqual(unresolved.reservation, s.reservation))) {
+        throw new Error("Invalid unresolved journal reservation");
       }
       const checkpoint = s.checkpointUnconfirmed;
       if (checkpoint) {
@@ -465,7 +478,51 @@ class LiveJournal {
       }
       activity.inc({ operation: "reserved" });
       return { kind: "reserved", reservation: { ...reservation } };
+    } catch (error) {
+      if (ordinaryScope(s.scope) && !s.protectedSource && !(error instanceof JournalAdmissionUnavailable)) this.paused = true;
+      throw error;
     } finally { done(); this.busy = false; }
+  }
+
+  async markOrdinaryDeliveryUnresolved(owner: string, workflow: string, activation: string,
+    versionId: string, revision: string, reservation: Reservation): Promise<void> {
+    const entry = parseRedisEntryId(reservation.entry);
+    if (!entry) throw new Error("Invalid journal source entry");
+    this.paused = true;
+    let retained = false;
+    await this.mutate(state => {
+      const pinned = state.scope.source.provenance.activation;
+      if (!ordinaryScope(state.scope) || state.protectedSource || state.closing || state.settled ||
+          !isDeepStrictEqual(membership(state.scope), { owner, workflow, activation }) ||
+          pinned.workflowVersionId !== versionId || pinned.graphRevision !== revision ||
+          !isDeepStrictEqual(reservation, this.reservationFor(state, entry, reservation.sequence))) {
+        throw new Error("Journal recovery reservation binding changed");
+      }
+      // A completed append may have lost its reply. Preserve its frame and receipt.
+      if (!state.reservation && BigInt(state.captured) >= BigInt(reservation.sequence)) return {};
+      if (!isDeepStrictEqual(state.reservation, reservation) ||
+          !isDeepStrictEqual(reservation, this.reservationFor(state, entry, next(state.captured)))) {
+        throw new Error("Journal recovery reservation changed");
+      }
+      state.blocked = true;
+      state.unresolvedReservation = { kind: "delivery_unresolved", reservation };
+      retained = true;
+      return {};
+    });
+    if (!retained) {
+      const recorded = await this.receipt(reservation.event);
+      if (!recorded || recorded.binding !== reservation.binding || recorded.event !== reservation.event ||
+          recorded.run !== reservation.run || recorded.sequence !== reservation.sequence) {
+        throw new Error("Journal recovery receipt unconfirmed");
+      }
+    } else {
+      const saved = await this.volume.get("state");
+      const state: State | undefined = saved && JSON.parse(saved.toString());
+      if (!state?.blocked || state.unresolvedReservation?.kind !== "delivery_unresolved" ||
+          !isDeepStrictEqual(state.unresolvedReservation.reservation, reservation)) {
+        throw new Error("Journal recovery reservation commit unconfirmed");
+      }
+    }
   }
 
   async record(admission: JournalAdmission, outcome: LiveOutcome, checkpointUnconfirmed = false): Promise<Receipt> {
@@ -628,7 +685,7 @@ class LiveJournal {
 
   private async sweep() {
     const s = this.current;
-    if (!s || (s.blocked && !s.checkpointUnconfirmed) || s.settled || (!s.closing && !s.pending.length)) return;
+    if (!s || (s.blocked && !s.checkpointUnconfirmed && !s.unresolvedReservation) || s.settled || (!s.closing && !s.pending.length)) return;
     // Publish verified history but retain the pack containing the unresolved frame.
     if (s.checkpointUnconfirmed && BigInt(s.confirmed) >= BigInt(s.checkpointUnconfirmed.sequence)) return;
     if (!s.closing && !s.seal && s.authorityConfirmed === s.confirmed) return;
@@ -728,7 +785,7 @@ export const ordinaryLiveJournal = () => {
   if (!worker) throw createError(startupIssue, 503);
   return worker;
 };
-export const inspectOrdinaryJournalCheckpoint = (owner: string, workflow: string, activation: string, versionId: string, revision: number) =>
+export const inspectOrdinaryJournalCheckpoint = (owner: string, workflow: string, activation?: string, versionId?: string, revision?: number) =>
   worker?.inspectCheckpoint(owner, workflow, activation, versionId, revision);
 export const journalPending = (generation: string, published: string) => worker?.pending(generation, published);
 export const liveJournalStatus = () => worker?.status() ?? {

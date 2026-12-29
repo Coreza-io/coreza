@@ -878,6 +878,7 @@ export class RunSyncService {
               or not pending or not string.match(pending, '^[1-9]%d*$') or tonumber(pending) > 10000
               or redis.call('HEXISTS', KEYS[4], 'startupOwner') ~= 1
               or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending) + (mark and 1 or 0)
+                + redis.call('HEXISTS', KEYS[4], 'readerSource')
               or redis.call('SISMEMBER', KEYS[3], ARGV[2]) ~= 1 then return 0 end
             if held == ARGV[1] then return -2 end
             removed = redis.call('LREM', KEYS[2], 0, ARGV[1])

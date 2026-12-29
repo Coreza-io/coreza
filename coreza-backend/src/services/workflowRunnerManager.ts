@@ -38,8 +38,9 @@ export class WorkflowRunnerManager {
     nodes: WorkflowNode[],
     edges: WorkflowEdge[],
     executionId?: string,
+    startupToken?: string,
   ): Promise<void> {
-    return this.transition(workflowId, () => this.startRunner(workflowId, userId, nodes, edges, executionId));
+    return this.transition(workflowId, () => this.startRunner(workflowId, userId, nodes, edges, executionId, startupToken));
   }
 
   /** Explicit isolated entry point. Ordinary streaming starts still use their established lifecycle. */
@@ -336,6 +337,7 @@ export class WorkflowRunnerManager {
     nodes: WorkflowNode[],
     edges: WorkflowEdge[],
     requestedId?: string,
+    startupToken?: string,
   ): Promise<void> {
     const { executionId, nodes: pinnedNodes, edges: pinnedEdges, reference, reporting } =
       await LiveStrategiesRepository.resolveStreamingActivation(userId, workflowId, requestedId);
@@ -359,6 +361,7 @@ export class WorkflowRunnerManager {
     nodes = pinnedNodes;
     edges = pinnedEdges;
 
+    if (!startupToken) throw new Error("Streaming restart requires the prepared activation owner");
     const usesVariables = referencesVariables(nodes.map(node => node.values)) || nodes.some(isPersistentVariableEdit);
     if (usesVariables) {
       if (!executionId) throw new Error("Variable-dependent live strategies require a new activation ID");
@@ -378,6 +381,7 @@ export class WorkflowRunnerManager {
       reference,
       reporting,
       reporting ? await LiveStrategiesRepository.ordinaryJournalGeneration(userId, workflowId, executionId) : undefined,
+      startupToken,
     );
     this.runners.set(workflowId, runner);
     try { await runner.initialize(); }

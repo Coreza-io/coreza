@@ -286,6 +286,40 @@ dispatch (B/C), serialization measurement and optimization (D), checkpoint
 latency improvements (E), and release (F) remain pending. Per-event
 checkpoint confirmation remains required.
 
+### PR #1137 source follow-up
+
+| Item | Source status |
+|---|---|
+| R1 | Managed reader startup requires the prepared lifecycle owner and the recorded source route, Redis server/database, group and initial cursor. The lifecycle retains group creation and rotation. The reader can register its consumer only on that source with an empty PEL and can ACK only its exact pending entry. Lost reader connectivity fences the reader. |
+| R2 | A failed admitted ordinary journal delivery records an explicit local unresolved reservation before attempting the Redis marker. A committed frame and receipt keep their original meaning. Earlier verified history remains publishable while the unresolved reservation is retained. |
+| R3 | Journal pre-effect reservations and reference Redis admissions provide existing route-specific evidence. A durable incident record with revision-bound recovery ownership and independently verified order/effect disposition remains a dependent change. |
+| R4 | Exact settlement and retirement remain gated on that durable record, provider correlation, and verified source, state and history disposition. No recovery command can ACK or release the hold from this follow-up. |
+| R5 | Owner inspection, activation, deletion and Live history clearing respect a retained local incident even when the current link is absent. New activation also checks retained reporting history before claiming a replacement. Stop uses the existing cutoff and drain guards. A cross-process incident fence for unlinked reference runs remains dependent on R3. |
+| R6 | Source and durability boundaries recorded below. Runtime qualification remains outstanding. |
+
+Managed readers verify the lifecycle's reservation before registering and
+recheck the prepared owner afterward. A matching group name and an empty
+PEL cannot authorize a restart. In-flight activations from before the
+reader-source field existed need normal verified stop and fresh activation.
+The Redis gate adds the reader-source field to its existing hash, so deploy
+the matching lifecycle, runner and cleanup readers together at a verified
+quiescent boundary. Existing valid journal manifests remain readable.
+The new reservation tag retains the existing blocked flag on disk. No
+database migration is required for these source changes.
+
+The gate binds the separately connected source's observed server, database
+and cursor. Cache Redis command confirmation is separate from source Redis
+durability. The journal persists its reservation, exact FULL frame and
+unresolved markers under its existing volume guarantees. Losing the volume,
+the gate, a source group, or a cache incarnation does not establish a clean
+prior disposition. Arbitrary administrator mutation or same-incarnation
+group recreation outside the lifecycle is outside the source continuity
+guarantee. Cache/source restart, failover, disk fault behavior and ordinary
+broker correlation still require runtime qualification. Preserve the volume,
+source entries, queue descriptors, graph pins and independent broker evidence
+for reconciliation. No tests or runtime qualification were performed in
+this source pass.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

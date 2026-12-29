@@ -90,6 +90,25 @@
       }
     },
     {
+      "key": "credential_id",
+      "label": "Alpaca Credential Name",
+      "type": "text",
+      "required": true,
+      "displayOptions": {
+        "show": { "mode": ["broker"], "broker": ["alpaca"], "operation": ["cancel_order"] }
+      }
+    },
+    {
+      "key": "environment",
+      "label": "Alpaca Environment",
+      "type": "select",
+      "required": true,
+      "options": [{ "id": "paper", "name": "Paper Trading" }, { "id": "live", "name": "Live Trading" }],
+      "displayOptions": {
+        "show": { "mode": ["broker"], "broker": ["alpaca"], "operation": ["cancel_order"] }
+      }
+    },
+    {
       "key": "operation",
       "label": "Operation",
       "type": "select",

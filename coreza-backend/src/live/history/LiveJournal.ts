@@ -66,14 +66,21 @@ class LiveJournal {
 
   constructor(private readonly volume: Volume) {}
 
-  // The financial ledger lives in Redis. The volume retains only its confirmed
-  // root watermark, so a missing or rolled-back Redis root cannot be reopened.
+  // The volume records a single in-flight Redis transition alongside the root watermark.
   nativeFinancialWatermark() {
     return this.volume.get("native-financial-root");
   }
 
+  nativeFinancialPending() {
+    return this.volume.get("native-financial-pending");
+  }
+
+  stageNativeFinancialTransition(value: Buffer) {
+    return this.volume.commit({ "native-financial-pending": value });
+  }
+
   confirmNativeFinancialWatermark(value: Buffer) {
-    return this.volume.commit({ "native-financial-root": value });
+    return this.volume.commit({ "native-financial-root": value, "native-financial-pending": null });
   }
 
   nativeFinancialAnchor() { return this.volume.spool; }

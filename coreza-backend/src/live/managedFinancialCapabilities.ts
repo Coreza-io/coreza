@@ -15,7 +15,7 @@ export function brokerOperationMayTrade(broker: string, operation: string, adapt
 }
 
 export function supportsNativeBrokerOperation(broker: string, operation: string): boolean {
-  return broker === "alpaca" && operation === "place_order";
+  return broker === "alpaca" && (operation === "place_order" || operation === "cancel_order");
 }
 
 export function brokerAuthorityUnavailable(broker: string, operation: string): string {
@@ -71,12 +71,12 @@ export function assertManagedFinancialCapabilities(
         }
         const fixed = (key: string) => values[key] !== undefined && getFieldValueMode(values, key) === "fixed";
         const assetKey = values.assetType == null ? "asset_type" : "assetType";
-        if ((getFieldValueMode(values, "type") === "fixed" && values.type !== "limit") ||
+        if (operation === "place_order" && ((getFieldValueMode(values, "type") === "fixed" && values.type !== "limit") ||
             (fixed("side") && values.side !== "buy" && values.side !== "sell") ||
             (fixed("time_in_force") && values.time_in_force !== "day" && values.time_in_force !== "gtc") ||
             (fixed(assetKey) && values[assetKey] === "crypto") ||
             (fixed("extended_hours") && (values.extended_hours === true || values.extended_hours === "true")) ||
-            (fixed("notional") && values.notional != null && values.notional !== "")) {
+            (fixed("notional") && values.notional != null && values.notional !== ""))) {
           throw createError("Native Alpaca supports DAY or GTC limit orders for whole shares of US equities during regular hours.", 409);
         }
         native = "required";
@@ -87,7 +87,16 @@ export function assertManagedFinancialCapabilities(
     }
     if (category === "Portfolio" && values.mode === "broker" && operation === "cancel_order" &&
         getFieldValueMode(values, "mode") === "fixed" && getFieldValueMode(values, "operation") === "fixed") {
-      throw createError("Managed streaming cannot authorize portfolio.cancel_order without verified order disposition.", 409);
+      if (getFieldValueMode(values, "broker") === "fixed" && values.broker !== "alpaca") {
+        throw createError("Managed Portfolio cancellation requires a retained native Alpaca order.", 409);
+      }
+      if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
+        throw createError("Managed Portfolio cancellation requires an explicit Alpaca paper or live environment.", 409);
+      }
+      native = "required";
+    } else if (category === "Portfolio" && native === "none" &&
+        (getFieldValueMode(values, "operation") === "expression" || getFieldValueMode(values, "mode") === "expression")) {
+      native = "optional";
     }
     if (category === "HttpRequest" || (tool && name === "HttpRequest" && values.credential_id)) {
       throw createError("Managed streaming requires a registered adapter for external requests.", 409);

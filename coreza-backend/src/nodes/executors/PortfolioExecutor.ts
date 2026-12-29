@@ -30,6 +30,7 @@ import {
 import { isOurOrder } from "../../utils/orderIdempotency";
 import { NodeExecutionContext } from "../../engine/types";
 import { rejectUnverifiedFinancialEffect } from "../../live/financialFence";
+import { isCanonicalUuid } from "../../live/eventIdentity";
 import { FillEventBus, FillStreamEvent } from "../../services/FillEventBus";
 import {
   SnapshotCache,
@@ -375,17 +376,30 @@ export class PortfolioExecutor implements INodeExecutor {
     if (context.isWarmingUp && !operation.startsWith("get_")) {
       return createErrorOutput("ORDER_DURING_WARMUP");
     }
-    if (context.liveFinancialFence && (operation === "cancel_order" ||
+    if (context.liveFinancialFence && ((operation === "cancel_order" &&
+        (params.broker !== "alpaca" || !context.liveFinancialFence.native)) ||
         (operation === "register_order_intent" && context.liveFinancialFence.failure))) {
       return rejectUnverifiedFinancialEffect(context.liveFinancialFence, context.nodeId,
         `Managed streaming has no verified authority for portfolio.${operation}`);
     }
     const currentActivationId = context.reportingExecutionId ?? context.executionId;
     if (operation === "sync_order_event" && (context.executionMode === "live" || context.reportingExecutionId) && params.broker) {
-      const owner = await OrderOwnerRegistry.findOwner(`${params.broker}_trading`, {
+      let owner = await OrderOwnerRegistry.findOwner(`${params.broker}_trading`, {
         orderId: params.orderId, clientOrderId: params.clientOrderId,
         algoId: params.algoId, clientAlgoId: params.clientAlgoId,
       });
+      if (!owner && params.broker === "alpaca" && isCanonicalUuid(params.orderId)) {
+        const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
+        const clientOrderId = typeof params.clientOrderId === "string" ? params.clientOrderId : undefined;
+        owner = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId, clientOrderId).catch(() => undefined) ?? null;
+        if (!owner && clientOrderId && /^cz-[a-f0-9]{40}$/.test(clientOrderId)) {
+          return createErrorOutput("Native Alpaca fill requires verified original order attribution");
+        }
+      }
+      if (owner?.accountId && (owner.userId !== userId || owner.workflowId !== context.workflowId ||
+          (params.environment && params.environment !== owner.environment))) {
+        return createErrorOutput("Native order belongs to a different workflow or broker environment");
+      }
       if (owner?.reportingExecutionId && owner.userId === userId && owner.workflowId === context.workflowId) {
         reportingOwner = owner;
         context = { ...context, reportingExecutionId: owner.reportingExecutionId };
@@ -557,11 +571,21 @@ export class PortfolioExecutor implements INodeExecutor {
       case "get_trades":
         return this.brokerGetTrades(pm);
       case "cancel_order": {
-        const cancelOrderId = params.broker_order_id;
+        const cancelOrderId = params.broker_order_id ?? params.orderId;
         if (!cancelOrderId) {
           return createErrorOutput(
               "broker_order_id (or fill_id) is required for cancel_order",
             );
+        }
+
+        if (context.liveFinancialFence && params.broker === "alpaca") {
+          const disposition = await this.callBrokerOperation("cancel_order", {
+            credential_id: params.credential_id, environment: params.environment, order_id: cancelOrderId,
+          }, "alpaca", context);
+          // Fill sync owns cumulative fills, including fills that race a cancellation.
+          const removed = disposition?.status === "canceled" &&
+            (disposition.filled_qty === "0" || disposition.filled_qty === 0) ? pm.cancelOrder(cancelOrderId) : undefined;
+          return createSuccessOutput({ removed: removed?.removed ?? false, cancelledOrder: removed?.order ?? null, disposition });
         }
 
         const openOrder = pm
@@ -689,7 +713,7 @@ export class PortfolioExecutor implements INodeExecutor {
   ): Promise<any> {
     const result = await this.brokerExecutor.execute(
       {
-        id: `portfolio-sync-${operation}`,
+        id: operation === "cancel_order" && context?.liveFinancialFence ? context.nodeId : `portfolio-sync-${operation}`,
         name: broker,
         category: "Broker",
         node_type: broker,

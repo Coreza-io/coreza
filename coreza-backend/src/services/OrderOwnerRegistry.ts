@@ -16,6 +16,9 @@ export interface OrderOwner {
   nodeId: string;
   runId?: string;
   reportingExecutionId?: string;
+  accountId?: string;
+  environment?: string;
+  nativeClientOrderId?: string;
   source: string;
   symbol?: string;
   createdAt: string;
@@ -41,6 +44,9 @@ export class OrderOwnerRegistry {
       nodeId: input.nodeId,
       runId: input.runId,
       reportingExecutionId: input.reportingExecutionId,
+      accountId: input.accountId,
+      environment: input.environment,
+      nativeClientOrderId: input.nativeClientOrderId,
       source: input.source,
       symbol: input.symbol,
       createdAt: input.createdAt || new Date().toISOString(),
@@ -68,9 +74,14 @@ export class OrderOwnerRegistry {
           for _, field in ipairs(fields) do
             if existing[field] ~= owner[field] then return 0 end
           end
+          for _, field in ipairs({'accountId', 'environment', 'nativeClientOrderId'}) do
+            if existing[field] and owner[field] and existing[field] ~= owner[field] then return 0 end
+            owner[field] = owner[field] or existing[field]
+          end
         end
       end
-      for _, key in ipairs(KEYS) do redis.call('SETEX', key, ARGV[2], ARGV[1]) end
+      local confirmed = cjson.encode(owner)
+      for _, key in ipairs(KEYS) do redis.call('SETEX', key, ARGV[2], confirmed) end
       return 1
     `, keys.length, ...keys, payload, TTL_SECONDS);
     if (written !== 1) throw new Error("Order-owner aliases could not be confirmed");
@@ -102,8 +113,17 @@ export class OrderOwnerRegistry {
       .map(([k, v]) => this.key(source, k, v));
     if (keys.length === 0) return null;
     const hits = await redis.mget(...keys);
-    const first = hits.find(Boolean);
-    return first ? (JSON.parse(first) as OrderOwner) : null;
+    const owners = hits.flatMap(value => value ? [JSON.parse(value) as OrderOwner] : []);
+    const native = owners.find(owner => owner.accountId);
+    if (native && ((ids.clientOrderId && native.nativeClientOrderId && ids.clientOrderId !== native.nativeClientOrderId) ||
+        owners.some(owner => owner.userId !== native.userId || owner.workflowId !== native.workflowId ||
+        owner.runId !== native.runId || owner.reportingExecutionId !== native.reportingExecutionId ||
+        owner.nodeId !== native.nodeId || (owner.accountId && owner.accountId !== native.accountId) ||
+        (owner.environment && owner.environment !== native.environment) ||
+        (owner.nativeClientOrderId && owner.nativeClientOrderId !== native.nativeClientOrderId)))) {
+      throw new Error("Conflicting native order-owner aliases");
+    }
+    return native ?? owners[0] ?? null;
   }
 
   static async cleanupByWorkflow(workflowId: string): Promise<number> {

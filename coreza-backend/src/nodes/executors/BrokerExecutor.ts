@@ -428,8 +428,9 @@ export class BrokerExecutor implements INodeExecutor {
       if (fence && effectCapable) {
         if (!fence.failure && fence.native && supportsNativeBrokerOperation(broker, operation)) {
           const params = dynamic ?? (context?.resolveNodeParameters ? context.resolveNodeParameters(node, input) : { ...saved, ...input });
-          const { executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
-          return executeManagedAlpacaOrder(node.id, params, credential_id, context, fence);
+          const { executeManagedAlpacaCancel, executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
+          const execute = operation === "cancel_order" ? executeManagedAlpacaCancel : executeManagedAlpacaOrder;
+          return execute(node.id, params, credential_id, context, fence);
         }
         return rejectUnverifiedFinancialEffect(fence, node.id, brokerAuthorityUnavailable(broker, operation));
       }
@@ -786,7 +787,7 @@ export class BrokerExecutor implements INodeExecutor {
           ]);
           nativeDisposition = await recoverNativeFinancialObservation(userId, {
             broker: "alpaca", environment, accountId: lookupAccountId,
-          }, version, clientId, body => readManagedAlpacaObservation(data, body),
+          }, clientId, body => readManagedAlpacaObservation(data, body),
           () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version))
             .catch(() => "unconfirmed");
         }

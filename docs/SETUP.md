@@ -392,14 +392,13 @@ coherent backup for rollback. Keep lease tokens in access-controlled backups.
 
 ### Ordinary live journal and PostgreSQL pack retirement
 
-Set `LIVE_ORDINARY_JOURNAL=true` in the backend environment for new
-reporting-linked streaming activations on a qualified dedicated market Redis
-route with local AOF. Set the flag in `coreza-backend/.env`, stop the backend
-and run Coreza Setup to provision or validate the persistent spool. Restart
-the backend and check `liveJournal` in `/health` before activating. Setup also
-applies any required schema updates. See the [journal runbook](plans/live-market-l5-journal-replay.md)
-for restart and stop behavior. New activations outside that route retain inline
-history.
+New reporting-linked streaming activations use ordinary live journaling.
+It requires a dedicated market Redis route with local AOF. Stop
+the backend and run Coreza Setup to provision or validate the persistent spool
+and apply any required schema updates. Restart the backend and check
+`liveJournal` in `/health` before activating.
+See the [journal runbook](plans/live-market-l5-journal-replay.md) for restart and
+stop behavior.
 
 Setup applies [the PostgreSQL live pack retirement migration](../supabase/legacy/20261230100000_remove_live_postgres_packs.sql)
 only when upgrading older projects that still need it. It permanently deletes archived

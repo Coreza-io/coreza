@@ -166,7 +166,7 @@ function renderBackendEnv(snapshot, template, updates, removeRetired) {
     source = { contents: snapshot.contents.includes("\r\n") ? contents.replace(/\n/g, "\r\n") : contents,
       values };
   }
-  const rendered = renderServiceEnv(source, template, updates);
+  const rendered = removeEnvKeys(renderServiceEnv(source, template, updates), ["LIVE_ORDINARY_JOURNAL"], windows);
   if (removeRetired && retiredHistoryKeys.some(key => Object.hasOwn(parseEnv(rendered, windows), key))) {
     throw new Error("Could not remove retired history settings from backend .env. Review its formatting.");
   }

@@ -113,14 +113,12 @@ function preflight(backendRoot, history, option, script = "provision-backtest-hi
   );
 }
 
-// Independent opt-in provisions storage only. It never selects a trading writer.
+// Provision or verify storage for ordinary live history.
 function provisionLiveHistory(backendRoot, existing, project) {
   const keys = ["LIVE_HISTORY_SPOOL_DIR", "LIVE_HISTORY_SPOOL_ID"];
   const file = path.join(backendRoot, ".live-history-provisioning.json");
   let record = readRecord(file);
-  const ordinaryEnabled = (process.env.LIVE_ORDINARY_JOURNAL ?? existing.LIVE_ORDINARY_JOURNAL) === "true";
   const hasSpoolSettings = keys.some(key => Object.hasOwn(existing, key) || process.env[key] !== undefined);
-  if (!record && !hasSpoolSettings && !ordinaryEnabled && process.env.COREZA_SETUP_LIVE_HISTORY !== "experimental") return {};
   if (!record) {
     if (hasSpoolSettings) throw new Error("Restore the original live history provisioning record.");
     const parent = process.platform === "win32" ? process.env.LOCALAPPDATA : os.homedir();

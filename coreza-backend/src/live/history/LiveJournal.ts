@@ -692,7 +692,6 @@ export const protectedLiveJournal = () => {
   if (!worker) throw new Error("Protected live journal unavailable");
   return worker;
 };
-export const ordinaryJournalEnabled = () => process.env.LIVE_ORDINARY_JOURNAL === "true";
 export const ordinaryLiveJournal = () => {
   if (!worker) throw createError(startupIssue, 503);
   return worker;
@@ -701,14 +700,13 @@ export const journalPending = (generation: string, published: string) => worker?
 export const liveJournalStatus = () => worker?.status() ?? {
   mode: "disabled",
   tradingWriter: false,
-  ...(ordinaryJournalEnabled() ? { startupIssue } : {}),
+  startupIssue,
 };
 export const stopLiveJournal = () => worker?.stop();
 export async function startLiveJournal() {
   const { LIVE_HISTORY_SPOOL_DIR: dir, LIVE_HISTORY_SPOOL_ID: id } = process.env;
   if (worker) throw new Error("Live journal is already running");
   startupIssue = "Live journal requires LIVE_HISTORY_SPOOL_DIR and LIVE_HISTORY_SPOOL_ID. Run Coreza Setup, then restart the backend.";
-  if (!dir && !id && !ordinaryJournalEnabled()) return;
   if (!dir || !id) throw new Error(startupIssue);
   startupIssue = "Live journal schema is unavailable. Verify the selected Supabase project in Coreza Setup.";
   const { data, error } = await supabase.rpc("live_journal_ready").abortSignal(AbortSignal.timeout(5000));

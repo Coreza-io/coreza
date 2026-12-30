@@ -12,9 +12,12 @@ let tick: Promise<void> | undefined;
 // Stream events only affect priority. The authenticated, retained account
 // and exact broker order must still be confirmed by REST.
 export function hintNativeTradeUpdate(userId: string, workflowId: string, data: unknown) {
-  if (hints.size >= 256 || !data || typeof data !== "object" || !("type" in data) || data.type !== "trade_updates" ||
-      !("source" in data) || data.source !== "alpaca" || !("orderId" in data) || !isCanonicalUuid(data.orderId)) return;
-  hints.set(`${userId}:${data.orderId}`, { userId, workflowId, orderId: data.orderId });
+  if (hints.size >= 256 || !data || typeof data !== "object" || !("type" in data) ||
+      data.type !== "trade_updates" || !("order" in data)) return;
+  const order = data.order;
+  if (!order || typeof order !== "object" || !("source" in order) || order.source !== "alpaca" ||
+      !("orderId" in order) || !isCanonicalUuid(order.orderId)) return;
+  hints.set(`${userId}:${order.orderId}`, { userId, workflowId, orderId: order.orderId });
 }
 
 async function maintain(signal: AbortSignal) {

@@ -30,6 +30,7 @@ import {
 import { isOurOrder } from "../../utils/orderIdempotency";
 import { NodeExecutionContext } from "../../engine/types";
 import { rejectUnverifiedFinancialEffect } from "../../live/financialFence";
+import { portfolioCancellationUnavailable } from "../../live/managedFinancialCapabilities";
 import { isCanonicalUuid } from "../../live/eventIdentity";
 import { FillEventBus, FillStreamEvent } from "../../services/FillEventBus";
 import {
@@ -376,9 +377,13 @@ export class PortfolioExecutor implements INodeExecutor {
     if (context.isWarmingUp && !operation.startsWith("get_")) {
       return createErrorOutput("ORDER_DURING_WARMUP");
     }
-    if (context.liveFinancialFence && ((operation === "cancel_order" &&
-        (params.broker !== "alpaca" || !context.liveFinancialFence.native)) ||
-        (operation === "register_order_intent" && context.liveFinancialFence.failure))) {
+    if (operation === "cancel_order") {
+      if (context.liveFinancialFence) {
+        return rejectUnverifiedFinancialEffect(context.liveFinancialFence, context.nodeId, portfolioCancellationUnavailable);
+      }
+      return createErrorOutput(portfolioCancellationUnavailable);
+    }
+    if (operation === "register_order_intent" && context.liveFinancialFence?.failure) {
       return rejectUnverifiedFinancialEffect(context.liveFinancialFence, context.nodeId,
         `Managed streaming has no verified authority for portfolio.${operation}`);
     }
@@ -570,66 +575,6 @@ export class PortfolioExecutor implements INodeExecutor {
         return this.brokerGetPosition(pm, symbols);
       case "get_trades":
         return this.brokerGetTrades(pm);
-      case "cancel_order": {
-        const cancelOrderId = params.broker_order_id ?? params.orderId;
-        if (!cancelOrderId) {
-          return createErrorOutput(
-              "broker_order_id (or fill_id) is required for cancel_order",
-            );
-        }
-
-        if (context.liveFinancialFence && params.broker === "alpaca") {
-          const disposition = await this.callBrokerOperation("cancel_order", {
-            credential_id: params.credential_id, environment: params.environment, order_id: cancelOrderId,
-          }, "alpaca", context);
-          // Fill sync owns cumulative fills, including fills that race a cancellation.
-          const removed = disposition?.status === "canceled" &&
-            (disposition.filled_qty === "0" || disposition.filled_qty === 0) ? pm.cancelOrder(cancelOrderId) : undefined;
-          return createSuccessOutput({ removed: removed?.removed ?? false, cancelledOrder: removed?.order ?? null, disposition });
-        }
-
-        const openOrder = pm
-          .getOpenOrders()
-          .find(
-            (o) =>
-              o.orderId === cancelOrderId ||
-              (o.clientOrderId && o.clientOrderId === cancelOrderId),
-          );
-        const orderType = String(
-          openOrder?.orderType || params.orderType || "",
-        ).toUpperCase();
-        const isAlgoOrder = [
-          "STOP",
-          "STOP_MARKET",
-          "TAKE_PROFIT",
-          "TAKE_PROFIT_MARKET",
-          "TRAILING_STOP_MARKET",
-        ].includes(orderType);
-
-        if (this.supportsAlgoOrders(params.broker) && params.credential_id) {
-          await this.callBrokerOperation(
-            "cancel_order",
-            {
-              credential_id: params.credential_id,
-              environment: params.environment || "testnet",
-              marketType: params.marketType || "futures",
-              symbol: params.symbol || openOrder?.symbol,
-              order_id: cancelOrderId,
-              orderType,
-              isAlgo: params.isAlgo === true || isAlgoOrder,
-            },
-            "binance",
-            context,
-          );
-        }
-
-        const cancelResult = pm.cancelOrder(cancelOrderId);
-        return createSuccessOutput({
-            removed: cancelResult.removed,
-            cancelledOrder: cancelResult.order || null,
-            isAlgo: params.isAlgo === true || isAlgoOrder,
-          });
-      }
       case "get_open_algo_orders": {
         if (!this.supportsAlgoOrders(params.broker)) {
           return createErrorOutput(
@@ -713,7 +658,7 @@ export class PortfolioExecutor implements INodeExecutor {
   ): Promise<any> {
     const result = await this.brokerExecutor.execute(
       {
-        id: operation === "cancel_order" && context?.liveFinancialFence ? context.nodeId : `portfolio-sync-${operation}`,
+        id: `portfolio-sync-${operation}`,
         name: broker,
         category: "Broker",
         node_type: broker,

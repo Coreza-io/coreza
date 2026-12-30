@@ -27,6 +27,9 @@ export function brokerAuthorityUnavailable(broker: string, operation: string): s
   return prefix + ". Native account, attempt and recovery authorization is unavailable.";
 }
 
+export const portfolioCancellationUnavailable =
+  "Use the Broker node to cancel the order, then send the verified broker order update to Portfolio sync_order_event.";
+
 export type NativeFinancialCapability = "none" | "optional" | "required";
 
 export function assertManagedFinancialCapabilities(
@@ -79,20 +82,7 @@ export function assertManagedFinancialCapabilities(
     }
     if (category === "Portfolio" && values.mode === "broker" && operation === "cancel_order" &&
         getFieldValueMode(values, "mode") === "fixed" && getFieldValueMode(values, "operation") === "fixed") {
-      if (getFieldValueMode(values, "broker") === "fixed" && values.broker !== "alpaca") {
-        throw createError("Managed Portfolio cancellation requires a retained native Alpaca order.", 409);
-      }
-      if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
-        throw createError("Managed Portfolio cancellation requires an explicit Alpaca paper or live environment.", 409);
-      }
-      if (getFieldValueMode(values, "credential_id") === "fixed" &&
-          (typeof values.credential_id !== "string" || !values.credential_id.trim())) {
-        throw createError("Managed Portfolio cancellation requires a saved Alpaca credential.", 409);
-      }
-      native = "required";
-    } else if (category === "Portfolio" && native === "none" &&
-        (getFieldValueMode(values, "operation") === "expression" || getFieldValueMode(values, "mode") === "expression")) {
-      native = "optional";
+      throw createError(portfolioCancellationUnavailable, 409);
     }
     if (category === "HttpRequest" || (tool && name === "HttpRequest" && values.credential_id)) {
       throw createError("Managed streaming requires a registered adapter for external requests.", 409);

@@ -716,6 +716,8 @@ export class WorkflowRunner {
         graph: `${graph.workflow_version_id}:${graph.source_workflow_revision}`, owner: this.startupToken,
         server: this.nativeTarget.server, binding: this.readerRegistration, stream: this.streamKey,
         group: this.group, consumer: this.consumerName, entry: messageId, runId, reservation,
+        // Ordinary runners do not receive the protected portfolio's allocation authority.
+        allocationPolicy: "broker-managed-v1",
       }, binding, event, fields, () => !this.stopRequested && !this.interrupted && !this.sourceConnectionLost &&
         !this.abortController.signal.aborted && this.generation === marketGeneration() &&
         this.activeEntry === messageId && this.deliveries.get(messageId) === "admitted");
@@ -854,6 +856,9 @@ export class WorkflowRunner {
     } catch {
       await retainJournalDelivery();
       this.recoveryRequired("Live delivery settlement unconfirmed", messageId, runId);
+    }
+    if (acknowledged) {
+      await financialFence.native?.compactAcknowledged().catch(() => countLive("native_financial_retirement", "unconfirmed"));
     }
     if (!acknowledged && timing) {
       timing.outcome = timing.outcome === "outcome_error" ? "outcome_and_ack_error" : "ack_error";

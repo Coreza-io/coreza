@@ -432,8 +432,9 @@ export class BrokerExecutor implements INodeExecutor {
           if (typeof credential !== "string" || !credential.trim()) {
             return rejectUnverifiedFinancialEffect(fence, node.id, "Native Alpaca requires a saved credential");
           }
-          const { executeManagedAlpacaCancel, executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
-          const execute = operation === "cancel_order" ? executeManagedAlpacaCancel : executeManagedAlpacaOrder;
+          const { executeManagedAlpacaCancel, executeManagedAlpacaClose, executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
+          const execute = operation === "cancel_order" ? executeManagedAlpacaCancel
+            : operation === "close_position" ? executeManagedAlpacaClose : executeManagedAlpacaOrder;
           return execute(node.id, params, credential, context, fence);
         }
         return rejectUnverifiedFinancialEffect(fence, node.id, brokerAuthorityUnavailable(broker, operation));
@@ -785,14 +786,15 @@ export class BrokerExecutor implements INodeExecutor {
         const clientId: unknown = resolvedParams.client_order_id;
         let nativeDisposition: string | undefined;
         if ((environment === "paper" || environment === "live") &&
-            typeof clientId === "string" && /^cz-[a-f0-9]{40}$/.test(clientId)) {
-          const [{ recoverNativeFinancialObservation }, { readManagedAlpacaObservation }] = await Promise.all([
+            typeof clientId === "string" && (/^cz-[a-f0-9]{40}$/.test(clientId) || isCanonicalUuid(clientId))) {
+          const [{ recoverNativeFinancialObservation }, { readManagedAlpacaObservation, readManagedAlpacaCloseObservation }] = await Promise.all([
             import("../../live/redis/nativeFinancialAuthority"), import("../../brokers/alpaca/managedOrder"),
           ]);
           nativeDisposition = await recoverNativeFinancialObservation(userId, {
             broker: "alpaca", environment, accountId: lookupAccountId,
           }, clientId, body => readManagedAlpacaObservation(data, body),
-          () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version))
+          () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version),
+          body => readManagedAlpacaCloseObservation(data, body))
             .catch(() => "unconfirmed");
         }
         normalized.meta = { ...normalized.meta, orderLookup: {

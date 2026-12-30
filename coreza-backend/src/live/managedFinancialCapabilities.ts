@@ -1,4 +1,5 @@
 import { getBrokerConfig, type BrokerOperation } from "../brokers";
+import { alpacaManagedOrderTypes } from "../brokers/alpaca/http/operations";
 import { buildExecutorCategoryMap } from "../brokers/capabilities";
 import { createError } from "../middleware/errorHandler";
 import { resolveCategory } from "../nodes/categoryMap";
@@ -15,14 +16,11 @@ export function brokerOperationMayTrade(broker: string, operation: string, adapt
 }
 
 export function supportsNativeBrokerOperation(broker: string, operation: string): boolean {
-  return broker === "alpaca" && (operation === "place_order" || operation === "cancel_order");
+  return broker === "alpaca" && (operation === "place_order" || operation === "cancel_order" || operation === "close_position");
 }
 
 export function brokerAuthorityUnavailable(broker: string, operation: string): string {
   const prefix = `Managed streaming cannot authorize ${broker}.${operation}`;
-  if (broker === "alpaca" && operation === "close_position") {
-    return prefix + ". The close endpoint cannot bind a client order ID to the liquidation request.";
-  }
   if (broker === "alpaca" && (operation === "cancel_orders" || operation === "cancel_all_orders")) {
     return prefix + ". Bulk cancellation has no verified pre-dispatch target set.";
   }
@@ -69,15 +67,9 @@ export function assertManagedFinancialCapabilities(
         if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
           throw createError("Native Alpaca order nodes require an explicit paper or live environment.", 409);
         }
-        const fixed = (key: string) => values[key] !== undefined && getFieldValueMode(values, key) === "fixed";
-        const assetKey = values.assetType == null ? "asset_type" : "assetType";
-        if (operation === "place_order" && ((getFieldValueMode(values, "type") === "fixed" && values.type !== "limit") ||
-            (fixed("side") && values.side !== "buy" && values.side !== "sell") ||
-            (fixed("time_in_force") && values.time_in_force !== "day" && values.time_in_force !== "gtc") ||
-            (fixed(assetKey) && values[assetKey] === "crypto") ||
-            (fixed("extended_hours") && (values.extended_hours === true || values.extended_hours === "true")) ||
-            (fixed("notional") && values.notional != null && values.notional !== ""))) {
-          throw createError("Native Alpaca supports DAY or GTC limit orders for whole shares of US equities during regular hours.", 409);
+        if (operation === "place_order" && getFieldValueMode(values, "type") === "fixed" &&
+            !alpacaManagedOrderTypes.some(type => type === values.type)) {
+          throw createError("Order type is unavailable for managed Alpaca placement.", 409);
         }
         native = "required";
       }

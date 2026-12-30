@@ -28,13 +28,15 @@ function validateBarsResponse(raw: any, input: any): void {
   }
 }
 
+export const alpacaManagedOrderTypes = ["market", "limit", "stop", "stop_limit", "trailing_stop"] as const;
+
 const alpacaOrderStates = new Set([
   "accepted", "accepted_for_bidding", "pending_new", "new", "partially_filled", "filled",
   "done_for_day", "pending_cancel", "pending_replace", "canceled", "expired", "replaced",
   "stopped", "suspended", "calculated", "held", "rejected",
 ]);
 
-function readAlpacaOrder(data: unknown): Record<string, unknown> {
+export function readAlpacaOrder(data: unknown): Record<string, unknown> {
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Alpaca order response unavailable");
   const order = data as Record<string, unknown>;
   if (!isCanonicalUuid(order.id) || typeof order.client_order_id !== "string" ||

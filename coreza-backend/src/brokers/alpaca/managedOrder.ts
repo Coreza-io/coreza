@@ -4,11 +4,11 @@ import type { NodeExecutionContext } from "../../engine/types";
 import { isCanonicalUuid } from "../../live/eventIdentity";
 import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../live/financialFence";
 import { orderAmount } from "../../live/orderIdentity";
-import type { NativeAlpacaBody, NativeAlpacaObservation } from "../../live/redis/nativeFinancialAuthority";
+import { alpacaNativeRequest, type NativeAlpacaBody, type NativeAlpacaCloseRequest, type NativeAlpacaObservation } from "../../live/redis/nativeFinancialAuthority";
 import { decimal } from "../../portfolio/decimal";
 import CredentialManager from "../../utils/credentialManager";
 import { alpacaConfig } from "./http/config";
-import { validateAlpacaSubmission } from "./http/operations";
+import { readAlpacaOrder, validateAlpacaSubmission } from "./http/operations";
 import { alpacaTradingBaseUrl } from "./helpers";
 
 function record(value: unknown): Record<string, unknown> {
@@ -22,7 +22,7 @@ const terminal = new Set(["filled", "canceled", "expired", "rejected"]);
 export function readManagedAlpacaObservation(data: unknown, body: NativeAlpacaBody): NativeAlpacaObservation {
   const rejected = validateAlpacaSubmission(data, {}, body) === "confirmed_rejection";
   const raw = record(data);
-  if (!isCanonicalUuid(raw.id) || typeof raw.status !== "string" || raw.extended_hours === true ||
+  if (!isCanonicalUuid(raw.id) || typeof raw.status !== "string" || (raw.extended_hours === true) !== (body.extended_hours === true) ||
       (raw.order_class != null && raw.order_class !== "" && raw.order_class !== "simple") ||
       (raw.legs != null && (!Array.isArray(raw.legs) || raw.legs.length !== 0))) {
     throw new Error("Unconfirmed Alpaca receipt");
@@ -30,12 +30,30 @@ export function readManagedAlpacaObservation(data: unknown, body: NativeAlpacaBo
   const filledQuantity = amount(raw.filled_qty);
   const filled = decimal(filledQuantity);
   const hasFill = filled.compare("0") > 0;
-  const quantityComparison = filled.compare(body.qty);
+  const quantityComparison = body.qty === undefined ? undefined : filled.compare(body.qty);
   const averagePrice = hasFill ? amount(raw.filled_avg_price, false) : null;
-  if (quantityComparison > 0 || (raw.status === "filled" && quantityComparison !== 0) ||
+  if ((quantityComparison !== undefined && quantityComparison > 0) ||
+      (raw.status === "filled" && (!hasFill || (quantityComparison !== undefined && quantityComparison !== 0))) ||
       (raw.status === "partially_filled" && (!hasFill || quantityComparison === 0)) ||
       (raw.status === "rejected" && !rejected)) throw new Error("Unconfirmed Alpaca fill totals");
   return { orderId: raw.id, status: raw.status, filledQuantity, averagePrice, terminal: terminal.has(raw.status) };
+}
+
+const nativeSymbol = (symbol: unknown) => typeof symbol === "string" ? symbol.replace("/", "").toUpperCase() : "";
+
+export function readManagedAlpacaCloseObservation(data: unknown, original: NativeAlpacaCloseRequest): NativeAlpacaObservation {
+  const raw = readAlpacaOrder(data);
+  const qty = amount(raw.qty, false);
+  const clientId = raw.client_order_id;
+  if (typeof clientId !== "string" || !/^[a-zA-Z0-9_.:-]{1,48}$/.test(clientId) ||
+      decimal(qty).compare(original.positionQuantity) > 0 ||
+      (original.params.qty && decimal(qty).compare(original.params.qty) !== 0) ||
+      (!original.params.qty && !original.params.percentage && decimal(qty).compare(original.positionQuantity) !== 0)) {
+    throw new Error("Alpaca close acknowledgement did not match the retained position request");
+  }
+  const order = alpacaNativeRequest.parse({ symbol: original.symbol, side: original.side, type: "market", qty,
+    time_in_force: raw.time_in_force });
+  return { ...readManagedAlpacaObservation(raw, { ...order, client_order_id: clientId }), providerClientOrderId: clientId };
 }
 
 async function managedAlpacaConnection(environment: "paper" | "live", credentialName: string, context: NodeExecutionContext) {
@@ -47,17 +65,11 @@ async function managedAlpacaConnection(environment: "paper" | "live", credential
   const base = alpacaTradingBaseUrl(environment);
   const headers = await alpacaConfig.makeAuthHeaders(credentials.client_json);
   const request = axios.create({ baseURL: base, headers, maxRedirects: 0, timeout: 10000, signal: context.abortSignal });
-  const readAccount = async () => {
-    const { data } = await request.get<unknown>("/v2/account");
-    const raw = record(data);
-    if (!isCanonicalUuid(raw.id) || raw.status !== "ACTIVE" || raw.trading_blocked !== false || raw.account_blocked !== false) {
-      throw new Error("Authenticated Alpaca account is unavailable for trading");
-    }
-    const account = { broker: "alpaca", environment, accountId: raw.id } as const;
-    return { account, raw };
-  };
-  const { account } = await readAccount();
-  return { account, version, request, verifyCredential, readAccount };
+  const { data } = await request.get<unknown>("/v2/account");
+  const raw = record(data);
+  if (!isCanonicalUuid(raw.id)) throw new Error("Authenticated Alpaca account identity is unavailable");
+  const account = { broker: "alpaca", environment, accountId: raw.id } as const;
+  return { account, version, request, verifyCredential };
 }
 
 export async function executeManagedAlpacaOrder(
@@ -70,30 +82,14 @@ export async function executeManagedAlpacaOrder(
   }
   let dispatchEntered = false;
   try {
-    if (input.type !== "limit" || (input.side !== "buy" && input.side !== "sell") ||
-        (input.time_in_force !== "day" && input.time_in_force !== "gtc") ||
-        (input.assetType ?? input.asset_type) === "crypto" || input.extended_hours === true || input.extended_hours === "true" ||
-        (input.notional != null && input.notional !== "")) {
-      return rejectUnverifiedFinancialEffect(fence, nodeId, "Native Alpaca supports DAY or GTC equity limit orders in whole shares");
-    }
     const order = alpacaConfig.operations.place_order;
+    const path = order.path;
+    if (order.method !== "post" || path !== "/v2/orders" || !order.makeBody || context.protectedOutcome) {
+      return rejectUnverifiedFinancialEffect(fence, nodeId, "Native Alpaca placement route or allocation policy is unavailable");
+    }
     const params = { ...input, _idempotencyKey: undefined };
-    const normalized = record(await order.makeBody?.(params));
-    const symbol = typeof normalized.symbol === "string" ? normalized.symbol.toUpperCase() : "";
-    const qty = amount(normalized.qty);
-    const price = orderAmount(normalized.limit_price);
-    const priceDecimals = price.split(".")[1]?.length ?? 0;
-    if (priceDecimals > (decimal(price).compare("1") < 0 ? 4 : 2)) {
-      return rejectUnverifiedFinancialEffect(fence, nodeId, "Native Alpaca limit price exceeds the allowed decimal precision");
-    }
-    if (!/^[A-Z][A-Z0-9.]{0,14}$/.test(symbol) || !/^[1-9][0-9]{0,8}$/.test(qty)) {
-      return rejectUnverifiedFinancialEffect(fence, nodeId, "Native Alpaca order requires a US equity symbol and whole shares");
-    }
-    const { account, version, request, verifyCredential, readAccount } = await managedAlpacaConnection(environment, credentialName, context);
-    const { data: assetData } = await request.get<unknown>(`/v2/assets/${encodeURIComponent(symbol)}`);
-    const asset = record(assetData);
-    if (asset.symbol !== symbol || (asset.class ?? asset.asset_class) !== "us_equity" ||
-        asset.status !== "active" || asset.tradable !== true) throw new Error("Unsupported native Alpaca asset");
+    const body = alpacaNativeRequest.parse(await order.makeBody(params));
+    const { account, version, request, verifyCredential } = await managedAlpacaConnection(environment, credentialName, context);
 
     const validate = (data: unknown, body: NativeAlpacaBody) => ({
       observation: readManagedAlpacaObservation(data, body),
@@ -101,22 +97,10 @@ export async function executeManagedAlpacaOrder(
     });
     const result = await fence.native.submit(nodeId, {
       account, credential: version,
-      body: { symbol, qty, limit_price: price, side: input.side, type: "limit", time_in_force: input.time_in_force },
-      verifyCredential,
-      balance: async () => {
-        const latest = await readAccount();
-        if (latest.account.accountId !== account.accountId) throw new Error("Alpaca account changed");
-        if (input.side === "buy") {
-          return { account: latest.account, gross: amount(latest.raw.cash), available: amount(latest.raw.buying_power) };
-        }
-        const position = record((await request.get<unknown>(`/v2/positions/${encodeURIComponent(symbol)}`)).data);
-        if (position.symbol !== symbol || position.side !== "long") throw new Error("Alpaca sell requires a verified long position");
-        return { account: latest.account, gross: amount(position.qty), available: amount(position.qty_available) };
-      },
+      body, verifyCredential,
       submit: async body => {
         dispatchEntered = true;
-        if (order.method !== "post" || order.path !== "/v2/orders") throw new Error("Alpaca order route changed");
-        return validate((await request.post<unknown>(order.path, body)).data, body);
+        return validate((await request.post<unknown>(path, body)).data, body);
       },
       lookup: async body => {
         const lookup = alpacaConfig.operations.get_order;
@@ -127,13 +111,14 @@ export async function executeManagedAlpacaOrder(
         return validate((await request.get<unknown>(path, { params: lookup.makeParams?.(lookupParams) })).data, body);
       },
     });
-    if (result.kind === "insufficient") {
-      return rejectUnverifiedFinancialEffect(fence, nodeId, "Available Alpaca funds or quantity do not cover this order and retained reservations");
+    if (result.kind === "legacy-reservation") {
+      return rejectUnverifiedFinancialEffect(fence, nodeId, "A prior Coreza order reservation still requires reconciliation");
     }
     if (result.kind === "unknown") {
       const message = "Alpaca order disposition requires reconciliation";
       fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
-      return resultFailure(message, { data: { clientOrderId: result.clientId }, details: { code: "ORDER_STATUS_UNKNOWN" } });
+      const data = result.localOnly ? { retainedIntentId: result.clientId } : { clientOrderId: result.clientId };
+      return resultFailure(message, { data, details: { code: "ORDER_STATUS_UNKNOWN" } });
     }
     if (result.observation.status === "rejected") {
       return resultFailure("Alpaca rejected the order without a fill", {
@@ -154,7 +139,7 @@ export async function executeManagedAlpacaCancel(nodeId: string, input: Record<s
   context: NodeExecutionContext, fence: LiveFinancialFence,
 ) {
   const { environment, order_id: orderId } = input;
-  if (!fence.native || (environment !== "paper" && environment !== "live") || !isCanonicalUuid(orderId)) {
+  if (!fence.native || context.protectedOutcome || (environment !== "paper" && environment !== "live") || !isCanonicalUuid(orderId)) {
     return rejectUnverifiedFinancialEffect(fence, nodeId, "Native Alpaca cancellation requires a native order ID and explicit paper or live mode");
   }
   try {
@@ -175,7 +160,7 @@ export async function executeManagedAlpacaCancel(nodeId: string, input: Record<s
       },
       lookup: async body => {
         const { data } = await request.get<unknown>(expectedPath);
-        return { data, observation: readManagedAlpacaObservation(data, body) };
+        return { data, observation: "client_order_id" in body ? readManagedAlpacaObservation(data, body) : readManagedAlpacaCloseObservation(data, body) };
       },
     });
     if (result.kind === "unknown") {
@@ -192,5 +177,55 @@ export async function executeManagedAlpacaCancel(nodeId: string, input: Record<s
     return rejectUnverifiedFinancialEffect(fence, nodeId, "Alpaca cancellation could not be authorized");
   } catch {
     return rejectUnverifiedFinancialEffect(fence, nodeId, "Alpaca cancellation requires an exact retained order in the authenticated account");
+  }
+}
+
+export async function executeManagedAlpacaClose(nodeId: string, input: Record<string, unknown>, credentialName: string,
+  context: NodeExecutionContext, fence: LiveFinancialFence,
+) {
+  const { environment } = input;
+  if (!fence.native || context.protectedOutcome || (environment !== "paper" && environment !== "live")) {
+    return rejectUnverifiedFinancialEffect(fence, nodeId, "Native Alpaca close requires an explicit paper or live account");
+  }
+  try {
+    const operation = alpacaConfig.operations.close_position;
+    if (operation.method !== "delete" || typeof operation.path !== "function" || !operation.makeParams) throw new Error("Unexpected close route");
+    const path = operation.path(input);
+    if (!/^\/v2\/positions\/[A-Za-z0-9.%-]{1,96}$/.test(path)) throw new Error("Unexpected close target");
+    const symbol = decodeURIComponent(path.slice("/v2/positions/".length));
+    const query = operation.makeParams(input);
+    const params = {
+      ...(query.qty !== undefined && { qty: amount(query.qty, false) }),
+      ...(query.percentage !== undefined && { percentage: amount(query.percentage) }),
+    };
+    const { account, version, request, verifyCredential } = await managedAlpacaConnection(environment, credentialName, context);
+    const position = record((await request.get<unknown>(path)).data);
+    if (nativeSymbol(position.symbol) !== nativeSymbol(symbol) || (position.side !== "long" && position.side !== "short") ||
+        (typeof position.qty !== "number" && typeof position.qty !== "string")) throw new Error("Alpaca close position unverified");
+    const positionQuantity = orderAmount(String(position.qty).replace(/^-/, ""));
+    const result = await fence.native.close(nodeId, {
+      account, credential: version, verifyCredential,
+      body: { symbol, path, params, positionQuantity, side: position.side === "long" ? "sell" : "buy" },
+      submit: async original => {
+        const { data } = await request.delete<unknown>(original.path, { params: original.params });
+        const observation = readManagedAlpacaCloseObservation(data, original);
+        return { observation, data: operation.transformResult ? operation.transformResult(data, input) : data };
+      },
+    });
+    if (result.kind === "unknown") {
+      const message = "Alpaca close disposition requires manual reconciliation";
+      fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
+      const data = result.localOnly ? { retainedIntentId: result.clientId } : { clientOrderId: result.clientId };
+      return resultFailure(message, { data, details: { code: "ORDER_STATUS_UNKNOWN" } });
+    }
+    if (result.kind === "legacy-reservation") {
+      return rejectUnverifiedFinancialEffect(fence, nodeId, "A prior Coreza order reservation still requires reconciliation");
+    }
+    return result.observation.status === "rejected" ? resultFailure("Alpaca rejected the close order without a fill", {
+      data: { clientOrderId: result.clientId, orderId: result.observation.orderId },
+      details: { code: "ORDER_REJECTED", recoverable: false },
+    }) : resultSuccess(result.data);
+  } catch {
+    return rejectUnverifiedFinancialEffect(fence, nodeId, "Native Alpaca close preconditions could not be verified");
   }
 }

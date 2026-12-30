@@ -1198,18 +1198,16 @@ local function resourceUnits(value)
   if not whole or #whole > 30 or #fraction > 18 then return nil end
   return string.rep('0', 31 - #whole) .. whole .. fraction .. string.rep('0', 18 - #fraction)
 end
-local function addUnits(left, right)
-  local result, carry = {}, 0
-  for i = #left, 1, -1 do
-    local sum = left:byte(i) + right:byte(i) - 96 + carry
-    result[i], carry = string.char(48 + sum % 10), math.floor(sum / 10)
-  end
-  if carry ~= 0 then return nil end
-  return table.concat(result)
+local function entryAtMost(left, right)
+  if type(left) ~= 'string' or type(right) ~= 'string' or not entryId(left) or not entryId(right) then return false end
+  local ltime, lseq = left:match('^(%d+)%-(%d+)$')
+  local rtime, rseq = right:match('^(%d+)%-(%d+)$')
+  if ltime ~= rtime then return #ltime < #rtime or (#ltime == #rtime and ltime < rtime) end
+  return #lseq < #rseq or (#lseq == #rseq and lseq <= rseq)
 end
 local op, expected, before, after, action = ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8]
 local server = string.match(redis.call('INFO','server'), 'run_id:(%w+)')
-if #ARGV ~= 21 or not server or server ~= ARGV[9] then return false end
+if #ARGV ~= 22 or not server or server ~= ARGV[9] then return false end
 if op == 'read' then
   if not financialRow then return {'0', ''} end
   return {financialRow[4], financialRow[3]}
@@ -1233,19 +1231,32 @@ else
     local gate, stream, binding, group, consumer, reservation =
       KEYS[2], KEYS[3], ARGV[12], ARGV[13], ARGV[14], ARGV[17]
     local phase = redis.call('HGET',gate,'phase')
-    if (phase ~= 'open' and not ((op == 'observe' or retirement) and phase == 'closed'))
+    if (phase ~= 'open' and not ((op == 'observe' or op == 'compact' or retirement) and phase == 'closed'))
       or (op == 'retire_closed' and (phase ~= 'closed' or redis.call('HEXISTS',gate,'stopOwner') == 0))
       or redis.call('HGET',gate,'server') ~= server or redis.call('HGET',gate,'startupOwner') ~= owner
       or redis.call('HGET',gate,'graph') ~= graph or redis.call('HGET',gate,'readerSource') ~= binding
       or (not retirement and redis.call('HEXISTS',gate,'checkpointUnconfirmed') == 1)
-      or (op ~= 'observe' and not retirement and redis.call('HEXISTS',gate,'stopOwner') == 1) then return false end
-    if reservation ~= '' then
+      or (op ~= 'observe' and op ~= 'compact' and not retirement and redis.call('HEXISTS',gate,'stopOwner') == 1) then return false end
+    if op == 'compact' then
+      if redis.call('HEXISTS',gate,'referenceDelivery') == 1 or redis.call('HEXISTS',gate,'journalReservation') == 1
+        or redis.call('HEXISTS',gate,'journalReceipt') == 1 or (reservation ~= '' and redis.call('HGET',gate,'pending') ~= '0')
+        or #redis.call('XPENDING',stream,group,'-',entry,1) ~= 0 then return false end
+      local delivered = false
+      for _, metadata in ipairs(redis.call('XINFO','GROUPS',stream)) do
+        local groupInfo = {}
+        for i = 1, #metadata, 2 do groupInfo[metadata[i]] = metadata[i + 1] end
+        if groupInfo.name == group then delivered = entryAtMost(entry, groupInfo['last-delivered-id']) end
+      end
+      if not delivered then return false end
+    elseif reservation ~= '' then
       if redis.call('HGET',gate,'pending') ~= '1' or redis.call('HGET',gate,'journalReservation') ~= reservation
         or (not retirement and redis.call('HEXISTS',gate,'journalReceipt') == 1) then return false end
     elseif redis.call('HGET',gate,'referenceDelivery') ~= run .. ':' .. entry
       or redis.call('HGET',gate,'run:' .. run) ~= 'pending:' .. entry then return false end
-    local pending = redis.call('XPENDING',stream,group,entry,entry,1)
-    if #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or pending[1][4] ~= 1 then return false end
+    if op ~= 'compact' then
+      local pending = redis.call('XPENDING',stream,group,entry,entry,1)
+      if #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or pending[1][4] ~= 1 then return false end
+    end
     local source = redis.call('XRANGE',stream,entry,entry,'COUNT',1)
     if #source ~= 1 or source[1][1] ~= entry or not same(source[1][2], cjson.decode(ARGV[19])) then return false end
   elseif #KEYS ~= 1 then return false end
@@ -1258,97 +1269,120 @@ else
     return 1
   end
   local nextState = cjson.decode(after)
-  local candidate = nextState.actions[action]
-  if not candidate or not digest(candidate.accountKey) or candidate.accountKey ~= ARGV[18]
-    or nextState.revision ~= increment(expected) then return false end
-  for id, item in pairs(state.actions) do
-    if id ~= action and not same(item, nextState.actions[id]) then return false end
-  end
-  for id in pairs(nextState.actions) do if id ~= action and state.actions[id] == nil then return false end end
-  if op == 'prepare' then
-    if priorAction or candidate.phase ~= 'prepared' or candidate.source.runId ~= run or candidate.source.entry ~= entry
-      or candidate.source.userId ~= ARGV[20]
-      or candidate.source.owner ~= owner or candidate.source.server ~= server or candidate.source.graph ~= graph
-      or candidate.source.binding ~= ARGV[12] or candidate.source.stream ~= KEYS[3]
-      or candidate.source.group ~= ARGV[13] or candidate.source.consumer ~= ARGV[14]
-      or candidate.source.reservation ~= ARGV[17] or candidate.intent.action.actionId ~= action then return false end
-    if candidate.intent.operation == 'cancel' then
-      local target = candidate.target and state.actions[candidate.target.actionId]
-      if not target or target.phase ~= 'open' or target.target or not target.observation or
-        target.observation.orderId ~= candidate.target.orderId or target.accountKey ~= candidate.accountKey or
-        target.source.userId ~= ARGV[20] or not same(target.body, candidate.body) or
-        #candidate.intent.reservation.debits ~= 0 then return false end
-      for _, item in pairs(state.actions) do
-        if item.target and item.target.actionId == candidate.target.actionId and item.phase ~= 'retired' and
-          item.phase ~= 'settled' then return false end
-      end
-    elseif candidate.intent.operation == 'submit' and not candidate.target then
-    local debit = candidate.intent.reservation.debits[1]
-    local requested = resourceUnits(debit.quantity)
-    local gross = candidate.balance and resourceUnits(candidate.balance.gross)
-    local available = candidate.balance and resourceUnits(candidate.balance.available)
-    if not requested or not gross or not available or requested > available then return false end
-    local required = requested
+  if nextState.revision ~= increment(expected) then return false end
+  if op == 'compact' then
+    local oldAcks = state.acknowledged or {}
+    local nextAcks = nextState.acknowledged
+    if action ~= ARGV[21] or not nextAcks or nextAcks[action] ~= entry or
+      (oldAcks[action] and entryAtMost(entry, oldAcks[action])) then return false end
+    for scope, value in pairs(oldAcks) do
+      if scope ~= action and nextAcks[scope] ~= value then return false end
+    end
+    for scope in pairs(nextAcks) do if scope ~= action and oldAcks[scope] == nil then return false end end
+    local activeTargets = {}
     for _, item in pairs(state.actions) do
-      if item.accountKey == candidate.accountKey then
-        if item.source.userId ~= ARGV[20] or item.phase == 'prepared' or item.phase == 'attempted'
-          or item.phase == 'conflict' then return false end
-        local retained = item.intent.reservation.debits[1]
-        if item.phase ~= 'retired' and retained and retained.asset == debit.asset and
-            (item.phase ~= 'settled' or not item.observation or item.observation.filledQuantity ~= '0') then
-          local units = resourceUnits(item.settledDebit or retained.quantity)
-          if not units then return false end
-          required = addUnits(required, units)
-          if not required or required > gross then return false end
+      if item.target and item.phase ~= 'settled' and item.phase ~= 'retired' then activeTargets[item.target.actionId] = true end
+    end
+    local removed = 0
+    for id, item in pairs(state.actions) do
+      if nextState.actions[id] == nil then
+        if item.phase ~= 'settled' or not item.observation or item.observation.terminal ~= true
+          or item.observation.filledQuantity ~= '0' or item.intent.requestVersion ~= 2 or item.intent.reservation
+          or item.source.userId ~= ARGV[20] or item.source.replayScope ~= action or item.source.binding ~= ARGV[12]
+          or not entryAtMost(item.source.entry, entry) or activeTargets[id] then return false end
+        removed = removed + 1
+      elseif not same(item, nextState.actions[id]) then return false end
+    end
+    for id in pairs(nextState.actions) do if not state.actions[id] then return false end end
+    if removed == 0 or removed > 16 then return false end
+  else
+    if not same(nextState.acknowledged, state.acknowledged) then return false end
+    local candidate = nextState.actions[action]
+    if not candidate or not digest(candidate.accountKey) or candidate.accountKey ~= ARGV[18] then return false end
+    for id, item in pairs(state.actions) do
+      if id ~= action and not same(item, nextState.actions[id]) then return false end
+    end
+    for id in pairs(nextState.actions) do if id ~= action and state.actions[id] == nil then return false end end
+    if op == 'prepare' then
+      if priorAction or candidate.phase ~= 'prepared' or candidate.source.runId ~= run or candidate.source.entry ~= entry
+        or candidate.source.userId ~= ARGV[20]
+        or candidate.source.owner ~= owner or candidate.source.server ~= server or candidate.source.graph ~= graph
+        or candidate.source.binding ~= ARGV[12] or candidate.source.stream ~= KEYS[3]
+        or candidate.source.group ~= ARGV[13] or candidate.source.consumer ~= ARGV[14]
+        or candidate.source.reservation ~= ARGV[17] or candidate.intent.action.actionId ~= action then return false end
+      local acknowledged = state.acknowledged and state.acknowledged[ARGV[21]]
+      if not digest(ARGV[21]) or candidate.source.replayScope ~= ARGV[21] or
+        (acknowledged and entryAtMost(entry, acknowledged)) or
+        candidate.source.allocationPolicy ~= 'broker-managed-v1' or candidate.intent.requestVersion ~= 2 or
+        candidate.intent.reservation or candidate.balance or not digest(candidate.intent.fingerprint) then return false end
+      if candidate.intent.operation == 'cancel' then
+        local target = candidate.target and state.actions[candidate.target.actionId]
+        if not target or target.phase ~= 'open' or target.target or not target.observation or
+          target.observation.orderId ~= candidate.target.orderId or target.accountKey ~= candidate.accountKey or
+          target.source.userId ~= ARGV[20] or not same(target.body, candidate.body) then return false end
+        for _, item in pairs(state.actions) do
+          if item.target and item.target.actionId == candidate.target.actionId and item.phase ~= 'retired' and
+            item.phase ~= 'settled' then return false end
         end
+      elseif (candidate.intent.operation == 'submit' or candidate.intent.operation == 'close') and not candidate.target then
+        if candidate.intent.operation == 'close' and (candidate.body.client_order_id or
+          type(candidate.body.path) ~= 'string' or not candidate.body.path:match('^/v2/positions/[^/]+$')) then return false end
+        for _, item in pairs(state.actions) do
+          if item.accountKey == candidate.accountKey then
+            if item.source.userId ~= ARGV[20] or item.phase == 'prepared' or item.phase == 'attempted'
+              or item.phase == 'conflict' then return false end
+            if item.intent.reservation and #item.intent.reservation.debits > 0 and item.phase ~= 'retired' and
+              (item.phase ~= 'settled' or not item.observation or item.observation.filledQuantity ~= '0') then return false end
+          end
+        end
+      else return false end
+    elseif op == 'authorize' then
+      if not priorAction or priorAction.phase ~= 'prepared' or candidate.phase ~= 'attempted'
+        or priorAction.source.runId ~= run or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner
+        or priorAction.source.server ~= server or priorAction.source.allocationPolicy ~= 'broker-managed-v1'
+        or priorAction.intent.requestVersion ~= 2 or not candidate.attempt
+        or candidate.attempt.actionId ~= action or candidate.attempt.fingerprint ~= priorAction.intent.fingerprint
+        or candidate.attempt.owner.ownerId ~= owner or candidate.attempt.owner.fence ~= nextState.revision then return false end
+      candidate.phase = 'prepared'
+      candidate.attempt = nil
+      if not same(candidate, priorAction) then return false end
+    elseif retirement then
+      if not priorAction or priorAction.phase ~= 'prepared' or priorAction.attempt or priorAction.observation
+        or candidate.phase ~= 'retired' or priorAction.source.runId ~= run or priorAction.source.entry ~= entry
+        or priorAction.source.owner ~= owner or priorAction.source.server ~= server then return false end
+      candidate.phase = 'prepared'
+      if not same(candidate, priorAction) then return false end
+    elseif op == 'contradict' then
+      if not priorAction or (priorAction.phase ~= 'prepared' and priorAction.phase ~= 'retired')
+        or priorAction.attempt or priorAction.observation or candidate.phase ~= 'conflict' or not candidate.observation then return false end
+      candidate.phase = priorAction.phase
+      candidate.observation = nil
+      if not same(candidate, priorAction) then return false end
+    elseif op == 'observe' or op == 'recover' then
+      if not priorAction or (priorAction.phase ~= 'attempted' and priorAction.phase ~= 'open')
+        or (candidate.phase ~= 'open' and candidate.phase ~= 'settled')
+        or priorAction.accountKey ~= ARGV[18] or not candidate.observation
+        or candidate.observation.terminal ~= (candidate.phase == 'settled') then return false end
+      if priorAction.intent.operation == 'close' and not candidate.observation.providerClientOrderId then return false end
+      if priorAction.target then
+        local target = state.actions[priorAction.target.actionId]
+        if candidate.phase ~= 'settled' or not target or target.phase ~= 'settled' or
+          target.accountKey ~= priorAction.accountKey or target.source.userId ~= ARGV[20] or
+          candidate.observation.orderId ~= priorAction.target.orderId or not same(candidate.observation, target.observation)
+          or candidate.settledDebit then return false end
+      elseif candidate.phase == 'settled' and priorAction.intent.reservation and #priorAction.intent.reservation.debits > 0 then
+        local settled = resourceUnits(candidate.settledDebit)
+        local reserved = resourceUnits(priorAction.intent.reservation.debits[1].quantity)
+        local noFill = candidate.observation.filledQuantity == '0'
+        if not settled or not reserved or settled > reserved or (settled == resourceUnits('0')) ~= noFill then return false end
+      elseif candidate.settledDebit then return false
       end
-    end
-    if required > gross then return false end
+      candidate.phase = priorAction.phase
+      candidate.observation = priorAction.observation
+      candidate.settledDebit = priorAction.settledDebit
+      if not same(candidate, priorAction) then return false end
     else return false end
-  elseif op == 'authorize' then
-    if not priorAction or priorAction.phase ~= 'prepared' or candidate.phase ~= 'attempted'
-      or priorAction.source.runId ~= run or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner
-      or priorAction.source.server ~= server or not candidate.attempt
-      or candidate.attempt.actionId ~= action or candidate.attempt.fingerprint ~= priorAction.intent.fingerprint
-      or candidate.attempt.owner.ownerId ~= owner or candidate.attempt.owner.fence ~= nextState.revision then return false end
-    candidate.phase = 'prepared'
-    candidate.attempt = nil
-    if not same(candidate, priorAction) then return false end
-  elseif retirement then
-    if not priorAction or priorAction.phase ~= 'prepared' or priorAction.attempt or priorAction.observation
-      or candidate.phase ~= 'retired' or priorAction.source.runId ~= run or priorAction.source.entry ~= entry
-      or priorAction.source.owner ~= owner or priorAction.source.server ~= server then return false end
-    candidate.phase = 'prepared'
-    if not same(candidate, priorAction) then return false end
-  elseif op == 'contradict' then
-    if not priorAction or (priorAction.phase ~= 'prepared' and priorAction.phase ~= 'retired')
-      or priorAction.attempt or priorAction.observation or candidate.phase ~= 'conflict' or not candidate.observation then return false end
-    candidate.phase = priorAction.phase
-    candidate.observation = nil
-    if not same(candidate, priorAction) then return false end
-  elseif op == 'observe' or op == 'recover' then
-    if not priorAction or (priorAction.phase ~= 'attempted' and priorAction.phase ~= 'open')
-      or (candidate.phase ~= 'open' and candidate.phase ~= 'settled')
-      or priorAction.accountKey ~= ARGV[18] or not candidate.observation
-      or candidate.observation.terminal ~= (candidate.phase == 'settled') then return false end
-    if priorAction.target then
-      local target = state.actions[priorAction.target.actionId]
-      if candidate.phase ~= 'settled' or not target or target.phase ~= 'settled' or
-        target.accountKey ~= priorAction.accountKey or target.source.userId ~= ARGV[20] or
-        candidate.observation.orderId ~= priorAction.target.orderId or not same(candidate.observation, target.observation)
-        or candidate.settledDebit then return false end
-    elseif candidate.phase == 'settled' then
-      local settled = resourceUnits(candidate.settledDebit)
-      local reserved = resourceUnits(priorAction.intent.reservation.debits[1].quantity)
-      local noFill = candidate.observation.filledQuantity == '0'
-      if not settled or not reserved or settled > reserved or (settled == resourceUnits('0')) ~= noFill then return false end
-    elseif candidate.settledDebit then return false
-    end
-    candidate.phase = priorAction.phase
-    candidate.observation = priorAction.observation
-    candidate.settledDebit = priorAction.settledDebit
-    if not same(candidate, priorAction) then return false end
-  else return false end
+  end
 end
 local revision = op == 'initialize' and '1' or increment(expected)
 local time = string.format('%.0f',now)

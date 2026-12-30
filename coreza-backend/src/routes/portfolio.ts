@@ -27,7 +27,6 @@ const portfolioOperationSchema = z.enum([
   "sync_order_event",
   "reconcile_position",
   "reconcile_balances",
-  "cancel_order",
   "get_pending_orders",
   "get_portfolio",
   "get_position",

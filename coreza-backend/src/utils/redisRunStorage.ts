@@ -8,6 +8,8 @@
  * See the LICENSE file for details.
  */
 
+import { encodeReferenceCheckpointMarker, referenceCheckpointMarkerLua } from "./streamCheckpointMarker";
+import { parseRedisEntryId } from "../live/eventIdentity";
 import { streamHistoryRedisIdentity } from "./streamHistoryGate";
 import { RedisKeys } from "../infra/redisKeys";
 import { RedisOps } from "../infra/redisOps";
@@ -52,6 +54,7 @@ export async function createRunInRedis(
   managedStreaming = false,
   reporting = true,
   signal?: AbortSignal,
+  sourceEntryId?: string,
 ): Promise<boolean> {
 
   const runData: Record<string, string> = {
@@ -97,33 +100,38 @@ export async function createRunInRedis(
   }
 
   if (managedStreaming) {
-    if (!executionId || !snapshot || !validLiveGraphReference(snapshot)) return false;
+    const entry = parseRedisEntryId(sourceEntryId);
+    if (!executionId || !snapshot || !validLiveGraphReference(snapshot) || !entry) return false;
+    const delivery = encodeReferenceCheckpointMarker(runId, entry);
     // An untouched variable scope starts at revision zero.
     runData.variable_revision ??= "0";
     runData.history_activation_id = executionId;
     if (!reporting) runData.unlinked_history = "1";
     const admit = () => getRedisCache().eval(`
       local gate = KEYS[4]
-      local count = tonumber(redis.call('HGET', gate, 'pending'))
-      if not count or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1
+      local pending = redis.call('HGET', gate, 'pending')
+      if not pending or not string.match(pending, '^%d+$')
+        or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1
+        or redis.call('HEXISTS', gate, 'referenceDelivery') == 1
         or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
         or redis.call('HGET', gate, 'phase') ~= 'open' or redis.call('HGET', gate, 'graph') ~= ARGV[3] then return 0 end
       local listType = redis.call('TYPE', KEYS[2]).ok
       local setType = redis.call('TYPE', KEYS[3]).ok
       if (listType ~= 'list' and listType ~= 'none') or (setType ~= 'set' and setType ~= 'none')
-        or redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+        or redis.call('EXISTS', KEYS[1]) ~= 0 or redis.call('HEXISTS', gate, 'run:' .. ARGV[1]) == 1 then return 0 end
+      local count = tonumber(pending)
       if count >= 10000 or redis.call('LLEN', KEYS[2]) >= 10000 then return -1 end
       -- Record the obligation before the descriptor. A command error leaves
       -- the gate conservative and the caller cannot start execution.
-      redis.call('HSET', gate, 'run:' .. ARGV[1], 'pending')
-      redis.call('HINCRBY', gate, 'pending', 1)
-      redis.call('HSET', KEYS[1], unpack(ARGV, 4))
+      redis.call('HSET', gate, 'run:' .. ARGV[1], 'pending:' .. ARGV[4],
+        'referenceDelivery', ARGV[5], 'pending', count + 1)
+      redis.call('HSET', KEYS[1], unpack(ARGV, 6))
       redis.call('LPUSH', KEYS[2], ARGV[1])
       redis.call('SADD', KEYS[3], ARGV[2])
       return 1
     `, 4, RedisKeys.userRun(userId, runId), RedisKeys.userRunsPending(userId, true),
     RedisKeys.registryRunsPending(true), RedisKeys.streamHistoryGate(userId, workflowId, executionId),
-    runId, userId, `${snapshot.workflow_version_id}:${snapshot.source_workflow_revision}`, ...Object.entries(runData).flat());
+    runId, userId, `${snapshot.workflow_version_id}:${snapshot.source_workflow_revision}`, entry, delivery, ...Object.entries(runData).flat());
     let admitted = await admit();
     while (admitted === -1 && !signal?.aborted) {
       // Keep this event pending. Closing the gate wakes this loop without
@@ -205,7 +213,10 @@ export async function updateRunStatusInRedis(
     // Same round trip as the old terminal pipeline; never recreate an expired/missing ref hash.
     const reference = metadata.reference;
     if (!validLiveGraphReference(reference) || !metadata.workflowId || !metadata.executionId) return false;
+    const marker = metadata.checkpointUnconfirmedEntry === undefined ? ""
+      : encodeReferenceCheckpointMarker(runId, metadata.checkpointUnconfirmedEntry);
     written = await getRedisCache().eval(`
+      ${referenceCheckpointMarkerLua}
       if redis.call('HGET', KEYS[1], 'id') ~= ARGV[1]
         or redis.call('HGET', KEYS[1], 'initiated_by') ~= ARGV[2]
         or redis.call('HGET', KEYS[1], 'workflow_id') ~= ARGV[3]
@@ -220,14 +231,19 @@ export async function updateRunStatusInRedis(
       if managed then
         local gate = KEYS[2]
         local phase = redis.call('HGET', gate, 'phase')
+        local delivery = redis.call('HGET', gate, 'referenceDelivery')
+        local run, entry
+        if delivery then run, entry = decodeReferenceMarker(delivery) end
         if managed ~= ARGV[4] or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
           or redis.call('HGET', gate, 'graph') ~= ARGV[5] .. ':' .. ARGV[6]
           or (phase ~= 'open' and phase ~= 'closed')
-          or redis.call('HGET', gate, 'run:' .. ARGV[1]) ~= 'pending'
+          or run ~= ARGV[1] or redis.call('HGET', gate, 'run:' .. run) ~= 'pending:' .. entry
+          or redis.call('HEXISTS', gate, 'journalReservation') == 1
+          or redis.call('HEXISTS', gate, 'journalReceipt') == 1
           or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1 then return 0 end
         if ARGV[8] ~= '' then
-          -- Keep the gate obligation attached to this run after SQL publication.
-          redis.call('HSET', gate, 'checkpointUnconfirmed', ARGV[1] .. ':' .. ARGV[8])
+          if ARGV[8] ~= delivery then return 0 end
+          redis.call('HSET', gate, 'checkpointUnconfirmed', ARGV[8])
         end
       end
       if ARGV[9] ~= '1' then return 0 end
@@ -236,7 +252,7 @@ export async function updateRunStatusInRedis(
       return redis.call('EXPIRE', KEYS[1], ARGV[7])`, 2, runKey,
       RedisKeys.streamHistoryGate(userId, metadata.workflowId, metadata.executionId), runId, userId, metadata.workflowId,
       metadata.executionId, reference.workflow_version_id, reference.source_workflow_revision, String(RUN_TTL_SECONDS),
-      metadata.checkpointUnconfirmedEntry ?? "", encoded ? "1" : "0", ...Object.entries(updates).flat()) === 1;
+      marker, encoded ? "1" : "0", ...Object.entries(updates).flat()) === 1;
   } else if (updates.completed_at) {
     const results = await RedisOps.pipeline().hset(runKey, updates).expire(runKey, RUN_TTL_SECONDS).exec();
     written = results?.length === 2 && results.every(([error]) => !error) && results[1][1] === 1;

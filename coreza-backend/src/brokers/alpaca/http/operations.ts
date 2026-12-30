@@ -5,6 +5,8 @@ import { BrokerOperation } from "../../types";
 import { filterAlpacaRegularHours, fromAlpacaBar, parseAlpacaRawBar } from "../helpers";
 import { validateAlpacaCryptoSymbol } from "../cryptoOrderSymbol";
 import { parseTimeframe } from "../../../utils/timeframe";
+import { isCanonicalUuid } from "../../../live/eventIdentity";
+import { decimal } from "../../../portfolio/decimal";
 
 function validateBarsResponse(raw: any, input: any): void {
   if (!raw?.bars || typeof raw.bars !== 'object' || Array.isArray(raw.bars)) {
@@ -23,6 +25,53 @@ function validateBarsResponse(raw: any, input: any): void {
     }
     try { normalizeCandles(Array.isArray(value) ? value : [value]); }
     catch { throw Object.assign(new Error('Invalid bars in provider response'), { code: 'INVALID_OUTPUT' }); }
+  }
+}
+
+export const alpacaManagedOrderTypes = ["market", "limit", "stop", "stop_limit", "trailing_stop"] as const;
+export const normalizeAlpacaOrderSymbol = (value: unknown) => typeof value === "string" ? value.replace("/", "").toUpperCase() : "";
+export const isAlpacaClientOrderId = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,48}$/.test(value);
+
+const alpacaOrderStates = new Set([
+  "accepted", "accepted_for_bidding", "pending_new", "new", "partially_filled", "filled",
+  "done_for_day", "pending_cancel", "pending_replace", "canceled", "expired", "replaced",
+  "stopped", "suspended", "calculated", "held", "rejected",
+]);
+
+export function readAlpacaOrder(data: unknown): Record<string, unknown> {
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Alpaca order response unavailable");
+  const order = data as Record<string, unknown>;
+  if (!isCanonicalUuid(order.id) || typeof order.client_order_id !== "string" ||
+      typeof order.status !== "string" || !alpacaOrderStates.has(order.status)) {
+    throw new Error("Alpaca order identity or disposition unconfirmed");
+  }
+  return order;
+}
+
+export function validateAlpacaSubmission(data: unknown, _input: unknown, request: unknown) {
+  const order = readAlpacaOrder(data);
+  if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("Alpaca order request unavailable");
+  const body = request as Record<string, unknown>;
+  if (typeof body.client_order_id !== "string" || order.client_order_id !== body.client_order_id ||
+      !normalizeAlpacaOrderSymbol(body.symbol) || normalizeAlpacaOrderSymbol(order.symbol) !== normalizeAlpacaOrderSymbol(body.symbol) ||
+      order.side !== body.side ||
+      (order.type ?? order.order_type) !== body.type || order.time_in_force !== body.time_in_force ||
+      (body.extended_hours === true && order.extended_hours !== true)) {
+    throw new Error("Alpaca order acknowledgement does not match the submitted intent");
+  }
+  for (const field of ["qty", "notional", "limit_price", "stop_price", "trail_percent", "trail_price"]) {
+    const expected = body[field];
+    if (expected === undefined) continue;
+    const amount = order[field];
+    if (typeof expected !== "string" || (typeof amount !== "string" && typeof amount !== "number") ||
+        decimal(amount).compare(expected) !== 0) throw new Error("Alpaca order amounts do not match the submitted intent");
+  }
+  if (order.status === "rejected") {
+    const filled = order.filled_qty;
+    if ((typeof filled !== "string" && typeof filled !== "number") || decimal(filled).compare("0") !== 0) {
+      throw new Error("Alpaca rejection has unconfirmed fills");
+    }
+    return "confirmed_rejection" as const;
   }
 }
 
@@ -141,9 +190,22 @@ export const alpacaOperations: Record<string, BrokerOperation> = {
   get_order: {
     method: "get",
     path: (input: any) => {
+      if (input.client_order_id != null && input.client_order_id !== "") {
+        if (input.order_id || !isAlpacaClientOrderId(input.client_order_id) ||
+            (input.environment !== "paper" && input.environment !== "live")) {
+          throw new Error("Alpaca client order lookup requires one client order ID and an explicit paper or live environment");
+        }
+        return "/v2/orders:by_client_order_id";
+      }
       if (!input.order_id)
         throw new Error("order_id is required for get_order");
       return `/v2/orders/${encodeURIComponent(String(input.order_id))}`;
+    },
+    makeParams: input => input.client_order_id ? { client_order_id: input.client_order_id } : {},
+    validateResponse: (data, input) => {
+      if (input.client_order_id && readAlpacaOrder(data).client_order_id !== input.client_order_id) {
+        throw new Error("Alpaca client order lookup returned a different order");
+      }
     },
     transformResult: (raw: any, input: any) =>
       getAssetType(input) === "crypto"
@@ -358,6 +420,7 @@ export const alpacaOperations: Record<string, BrokerOperation> = {
   place_order: {
     method: "post",
     path: "/v2/orders",
+    validateResponse: validateAlpacaSubmission,
     makeBody: (input: any) => {
       const {
         symbol,

@@ -488,7 +488,6 @@
             "register_order_intent",
             "apply_order_update",
             "apply_execution",
-            "cancel_order",
             "sync_order_event"
           ]
         }
@@ -506,7 +505,6 @@
             "register_order_intent",
             "apply_order_update",
             "apply_execution",
-            "cancel_order",
             "sync_order_event"
           ]
         }
@@ -524,7 +522,6 @@
             "register_order_intent",
             "apply_order_update",
             "apply_execution",
-            "cancel_order",
             "sync_order_event"
           ]
         }
@@ -553,7 +550,6 @@
         "show": {
           "operation": [
             "apply_execution",
-            "cancel_order",
             "sync_order_event",
             "apply_order_update",
             "register_order_intent"
@@ -828,11 +824,6 @@
       }
     },
     "reconcile_balances": {
-      "show": {
-        "mode": ["broker"]
-      }
-    },
-    "cancel_order": {
       "show": {
         "mode": ["broker"]
       }

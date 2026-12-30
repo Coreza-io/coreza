@@ -1,4 +1,5 @@
 import { resultFailure, resultState, resultSuccess } from "../../contracts/nodeResult";
+import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../live/financialFence";
 import { HTTP_CREDENTIAL_REQUIRED, hasInlineHttpAuth } from "../../workflow/httpCredentialPolicy";
 import { HttpService, type HttpInput } from "../logic/http";
 import type { INodeExecutor, NodeInput, WorkflowNode } from "../types";
@@ -18,10 +19,15 @@ export class HttpRequestExecutor implements INodeExecutor {
     userId?: string;
     user_id?: string;
     abortSignal?: AbortSignal;
+    liveFinancialFence?: LiveFinancialFence;
     resolveNodeParameters?: (node: WorkflowNode, input: NodeInput) => NodeInput;
   }) {
     const values = context?.resolveNodeParameters?.(node, input) ?? { ...node.values, ...input };
     if (hasInlineHttpAuth({ name: "HttpRequest", values })) return resultFailure(HTTP_CREDENTIAL_REQUIRED);
+    if (context?.liveFinancialFence) {
+      return rejectUnverifiedFinancialEffect(context.liveFinancialFence, node.id,
+        "Managed streaming requires a registered adapter for external requests");
+    }
     return executeHttpRequest(values as HttpInput, context?.userId ?? context?.user_id, context?.abortSignal);
   }
 }

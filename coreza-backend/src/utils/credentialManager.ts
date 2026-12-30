@@ -35,6 +35,8 @@ export interface DecryptedCredential extends UserCredential {
   credentials: Record<string, any>;
 }
 
+export type CredentialVersion = Readonly<{ id: string; updatedAt: string }>;
+
 export interface CredentialPayload {
   service_type: string;
   name: string;
@@ -166,8 +168,9 @@ class CredentialManager {
     options?: {
       useCache?: boolean;
       lookupById?: boolean;
+      includeVersion?: boolean;
     },
-  ): Promise<{ credentials?: any; created_at?: string; error?: string }> {
+  ): Promise<{ credentials?: any; created_at?: string; version?: CredentialVersion; error?: string }> {
     try {
       let query = supabase
         .from("user_credentials")
@@ -182,11 +185,15 @@ class CredentialManager {
       if (error)
         return { error: "Failed to fetch credentials" };
       if (!data || data.length === 0) return { error: "Credentials not found" };
-      if (!credentialName && data.length > 1) {
+      if ((!credentialName || options?.includeVersion) && data.length > 1) {
         return { error: "Multiple credentials found; specify credentialName" };
       }
 
       const credential = data[0] as any;
+      const version = options?.includeVersion && typeof credential.id === "string" &&
+        typeof credential.updated_at === "string" && Number.isFinite(Date.parse(credential.updated_at))
+        ? { id: credential.id, updatedAt: credential.updated_at } : undefined;
+      if (options?.includeVersion && !version) return { error: "Credential version unavailable" };
       let credentials: any | null = null;
       // Frontend v2 format (separate bytea/base64 fields)
       credential.is_encrypted &&
@@ -207,7 +214,7 @@ class CredentialManager {
         const cache = CredentialCache.getInstance();
         await cache.set(userId, serviceType, credentialName, credentials);
       }
-      return { credentials, created_at: credential.created_at };
+      return { credentials, created_at: credential.created_at, ...(version && { version }) };
     } catch (error: any) {
       return { error: "Credential lookup failed" };
     }
@@ -283,6 +290,7 @@ class CredentialManager {
     credentialName: string,
     options?: {
       useCache?: boolean;
+      requireVersion?: boolean;
       onLookup?: (event: CredentialLookupEvent) => void;
     },
   ): Promise<{
@@ -292,9 +300,10 @@ class CredentialManager {
       token_json: Record<string, any>;
     } | null;
     created_at?: string;
+    version?: CredentialVersion;
   }> {
     try {
-      const useCache = options?.useCache ?? true;
+      const useCache = !options?.requireVersion && (options?.useCache ?? true);
 
       if (useCache) {
         const cache = CredentialCache.getInstance();
@@ -320,7 +329,7 @@ class CredentialManager {
         userId,
         serviceType,
         credentialName,
-        { useCache },
+        { useCache, includeVersion: options?.requireVersion },
       );
 
       if (options?.onLookup) reportCredentialLookup(options.onLookup, {
@@ -334,24 +343,24 @@ class CredentialManager {
         return { bot_token: null, credentials: null };
       }
 
-      if (!useCache) {
-        return {
-          bot_token: null,
-          credentials: { client_json: result.credentials, token_json: {} },
-          created_at: result.created_at,
-        };
-      }
-
       return {
         bot_token: null,
         credentials: { client_json: result.credentials, token_json: {} },
         created_at: result.created_at,
+        ...(result.version && { version: result.version }),
       };
     } catch (e: any) {
       throw new Error(
         "Failed to get credentials",
       );
     }
+  }
+
+  static async matchesCredentialVersion(userId: string, serviceType: string, name: string, version: CredentialVersion): Promise<boolean> {
+    const { data, error } = await supabase.from("user_credentials").select("id")
+      .eq("user_id", userId).eq("service_type", serviceType).eq("name", name)
+      .eq("id", version.id).eq("updated_at", version.updatedAt).maybeSingle();
+    return !error && Boolean(data);
   }
 
   // --------------------------------------

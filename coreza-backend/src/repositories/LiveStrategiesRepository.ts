@@ -427,17 +427,36 @@ export class LiveStrategiesRepository {
 
   // Derive the retained ordinary streaming activation from its immutable graph.
   // Match the SQL lifecycle guard; no new activation storage discriminator.
-  static async hasRetainedStreamGraph(userId: string, workflowId: string, executionId?: string): Promise<boolean> {
-    let query = db.from("live_strategies")
-      .select("id,workflow_versions!live_strategies_workflow_version_id_fkey!inner(id)")
+  private static retainedStreamGraphs(userId: string, workflowId: string) {
+    return db.from("live_strategies")
+      .select("id,execution_id,workflow_version_id,source_workflow_revision,workflow_versions!live_strategies_workflow_version_id_fkey!inner(source_workflow_revision)")
       .eq("user_id", userId).eq("workflow_id", workflowId).eq("mode", "live")
       .is("protected_live_source", null).is("history_cleared_at", null).eq("stream_history_drained", false)
       .eq("workflow_versions.workflow_id", workflowId)
       .contains("workflow_versions.nodes", JSON.stringify([{ node_type: "trigger", executionMode: "streaming" }]));
+  }
+
+  static async hasRetainedStreamGraph(userId: string, workflowId: string, executionId?: string): Promise<boolean> {
+    let query = this.retainedStreamGraphs(userId, workflowId);
     if (executionId) query = query.eq("id", executionId);
     const { data, error } = await query.limit(1);
     if (error) throw error;
     return Boolean(data?.length);
+  }
+
+  static async retainedStreamBinding(userId: string, workflowId: string) {
+    const { data, error } = await this.retainedStreamGraphs(userId, workflowId).limit(2);
+    if (error || !data) throw error ?? new Error("Retained streaming history unavailable");
+    if (!data.length) return { state: "absent" } as const;
+    const row = data[0];
+    if (data.length !== 1 || row.id !== row.execution_id || !row.workflow_version_id ||
+        !Number.isSafeInteger(row.source_workflow_revision) || row.source_workflow_revision < 0 ||
+        row.source_workflow_revision !== row.workflow_versions?.source_workflow_revision) {
+      return { state: "unavailable" } as const;
+    }
+    return { state: "bound", binding: {
+      activationId: row.id, versionId: row.workflow_version_id, revision: row.source_workflow_revision,
+    } } as const;
   }
 
   static async status(id: string): Promise<string | null> {

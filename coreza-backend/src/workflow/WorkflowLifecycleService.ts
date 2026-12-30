@@ -7,12 +7,16 @@ import { randomUUID } from "crypto";
 import logger from "../utils/logger";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { FillSyncWorker } from "../workers/FillSyncWorker";
-import { ordinaryLiveJournal } from "../live/history/LiveJournal";
+import { inspectOrdinaryJournalCheckpoint, ordinaryLiveJournal } from "../live/history/LiveJournal";
+import { assertManagedFinancialCapabilities } from "../live/managedFinancialCapabilities";
 import runSync from "../workers/RunSyncService";
-import { removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
+import { inspectStreamCheckpoint, removeDrainedStreamHistoryGate, streamHistoryGate } from "../utils/streamHistoryGate";
+import { journalReservation } from "../live/history/JournalHandoff";
+import { parseRedisEntryId } from "../live/eventIdentity";
 import { isBrokerPortfolioWorkflow } from "../reporting/liveWorkflowFilter";
 import { serializeNodeResults } from "../contracts/nodeResult";
 import { createError } from "../middleware/errorHandler";
+import { WorkflowRunnerManager } from "../services/workflowRunnerManager";
 import { BacktestLifecycleAdapter } from "../backtest";
 import { BacktestSessionManager } from "../backtest/session/BacktestSessionManager";
 import { SchedulerLifecycleAdapter } from "./SchedulerLifecycleAdapter";
@@ -22,6 +26,7 @@ import { WorkflowRunRepository } from "./WorkflowRunRepository";
 import { computeCron } from "./schedulePolicy";
 import { createNodeOutcomes, type WorkflowExecutionResult } from "../engine/types";
 import {
+  classifyTrigger,
   detectSingleTriggerOrThrow,
   type ClassifiedTrigger,
 } from "./triggerClassifier";
@@ -30,6 +35,7 @@ export interface ActivationResult {
   workflow: any;
   next_run_at: string | null;
   message: string;
+  streaming_status?: "starting" | "running";
 }
 
 export class WorkflowLifecycleService {
@@ -40,6 +46,82 @@ export class WorkflowLifecycleService {
     private scheduler: SchedulerLifecycleAdapter,
     private backtest: BacktestLifecycleAdapter,
   ) {}
+
+  async inspectCheckpointRecovery(userId: string, workflowId: string) {
+    const current: unknown = await this.workflowRepo.getOwnedWorkflow(
+      userId, workflowId, "active_execution_id,active_workflow_version_id,nodes",
+    );
+    if (!current || typeof current !== "object" || !("active_execution_id" in current)) {
+      return { status: "unavailable" };
+    }
+    if (current.active_execution_id === null) {
+      const local = inspectOrdinaryJournalCheckpoint(userId, workflowId);
+      if (local) return { status: "recovery_required", activationId: local.activationId, reason: local.kind,
+        entry: local.entry, runId: local.runId };
+      const retained = await LiveStrategiesRepository.retainedStreamBinding(userId, workflowId)
+        .catch(() => ({ state: "unavailable" } as const));
+      if (retained.state === "bound") {
+        const status = await this.inspectStreamingActivation(userId, workflowId, retained.binding);
+        return status.status === "recovery_required" ? status : { status: "unavailable", activationId: retained.binding.activationId };
+      }
+      return { status: retained.state === "absent" ? "stopped" : "unavailable" };
+    }
+    if (typeof current.active_execution_id !== "string" ||
+        !("active_workflow_version_id" in current) ||
+        (current.active_workflow_version_id !== null && typeof current.active_workflow_version_id !== "string")) {
+      return { status: "unavailable" };
+    }
+    const { workflow, binding } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, {
+      active_execution_id: current.active_execution_id,
+      active_workflow_version_id: current.active_workflow_version_id,
+      nodes: "nodes" in current ? current.nodes : undefined,
+    });
+    if (!binding || !Array.isArray(workflow.nodes) || detectSingleTriggerOrThrow(workflow.nodes).kind !== "streaming") {
+      return { status: "unavailable" };
+    }
+
+    return this.inspectStreamingActivation(userId, workflowId, binding);
+  }
+
+  private async inspectStreamingActivation(userId: string, workflowId: string,
+    { activationId, versionId, revision }: { activationId: string; versionId: string; revision: number }) {
+    const local = inspectOrdinaryJournalCheckpoint(userId, workflowId, activationId, versionId, revision);
+    if (local) {
+      return { status: "recovery_required", activationId, reason: local.kind, entry: local.entry, runId: local.runId };
+    }
+    const gate = await inspectStreamCheckpoint(userId, workflowId, activationId, `${versionId}:${revision}`)
+      .catch(() => ({ state: "unavailable" } as const));
+    const runner = WorkflowRunnerManager.getInstance();
+    const deliveryStatus = (reason: string, entry: string, runId: string) => {
+      if (reason === "awaiting_settlement") {
+        const status = runner.streamingStatus(userId, workflowId, activationId, entry);
+        if (status === "running" || status === "stopping") return { status, activationId };
+        // The observed delivery can settle while the inspection reply is in flight.
+        if (runner.streamingStatus(userId, workflowId, activationId) === "running") {
+          return { status: "unavailable", activationId };
+        }
+        reason = "delivery_unresolved";
+      }
+      return { status: "recovery_required", activationId, reason, entry, runId };
+    };
+    if (gate.state === "reference") {
+      return deliveryStatus(gate.reason, gate.marker.entry, gate.marker.runId);
+    }
+    if (gate.state === "journal") {
+      let value: unknown;
+      try { value = JSON.parse(gate.reservation); }
+      catch { return { status: "unavailable", activationId }; }
+      const parsed = journalReservation.safeParse(value);
+      if (!parsed.success || !parseRedisEntryId(parsed.data.entry)) return { status: "unavailable", activationId };
+      return deliveryStatus(gate.reason, parsed.data.entry, parsed.data.run);
+    }
+    const status = runner.streamingStatus(userId, workflowId, activationId);
+    if (status === "recovery_required") return { status, activationId };
+    if (gate.state === "unavailable") return { status: "unavailable", activationId };
+    if (gate.phase === "drained") return { status: "stopped", activationId };
+    if (gate.phase === "closed") return { status: status === "stopping" ? status : "unavailable", activationId };
+    return { status: gate.phase === "prepared" && status !== "starting" ? "unavailable" : status, activationId };
+  }
 
   async setActivationState(input: {
     userId: string;
@@ -53,8 +135,14 @@ export class WorkflowLifecycleService {
       "id,name,user_id,nodes,edges,node_clusters,revision,is_active,schedule_cron,active_execution_id,active_workflow_version_id,backtest_execution_history_enabled",
     )) as any;
 
+    if (input.isActive && inspectOrdinaryJournalCheckpoint(input.userId, workflow.id)) {
+      throw createError("Live journal delivery requires reconciliation before activation", 409);
+    }
     if (input.isActive && workflow.active_workflow_version_id && !workflow.is_active) {
       throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
+    }
+    if (input.isActive && !workflow.is_active && await LiveStrategiesRepository.hasRetainedStreamGraph(input.userId, workflow.id)) {
+      throw createError("Retained live history requires reconciliation before activation", 409);
     }
     if (input.isActive && !workflow.is_active && await this.runRepo.hasQueuedLiveHistory(input.userId, workflow.id, true)) {
       throw createError("Wait for the queued live activation to finish draining before restarting", 409);
@@ -68,6 +156,12 @@ export class WorkflowLifecycleService {
       throw createError(HTTP_CREDENTIAL_REQUIRED, 400);
     }
     const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
+    if (input.isActive && !workflow.is_active && trigger.kind === "streaming") {
+      if (assertManagedFinancialCapabilities(activation.nodes ?? [], activation.edges ?? [], trigger.node.id) === "required") {
+        const { verifyNativeFinancialTopology } = await import("../live/redis/nativeFinancialAuthority");
+        await verifyNativeFinancialTopology();
+      }
+    }
 
     const existingReportingStatus = workflow.active_execution_id ? await LiveStrategiesRepository.status(workflow.active_execution_id) : null;
     const reporting = workflow.is_active || !input.isActive
@@ -79,11 +173,12 @@ export class WorkflowLifecycleService {
     if (input.isActive && workflow.is_active && trigger.kind === "streaming") {
       const activeId = workflow.active_execution_id;
       if (!activeId || (input.executionId && input.executionId !== activeId)) throw createError("Workflow is already active", 409);
-      if (reporting && existingReportingStatus !== "running") {
-        throw createError("Streaming activation is starting or requires recovery", 409);
-      }
-      await streamHistoryGate(input.userId, workflow.id, activeId, "open", "", streamGraph);
-      return { workflow, next_run_at: null, message: "Streaming already active. Saved edits take effect after reactivation." };
+      if (!active?.binding) throw createError("Streaming activation status unavailable", 409);
+      const { status } = await this.inspectStreamingActivation(input.userId, workflow.id, active.binding);
+      if (status !== "running") throw createError(`Streaming activation status is ${status.replaceAll("_", " ")}`, 409);
+      if (reporting && existingReportingStatus !== "running") throw createError("Streaming reporting status is unavailable", 409);
+      return { workflow, next_run_at: null, streaming_status: status,
+        message: "Streaming already active. Saved edits take effect after reactivation." };
     }
     if (input.isActive && workflow.is_active && workflow.active_workflow_version_id) {
       if (input.executionId && input.executionId !== workflow.active_execution_id) throw createError("Workflow is already active", 409);
@@ -154,7 +249,12 @@ export class WorkflowLifecycleService {
         const confirmed = current.is_active && (!reporting || await LiveStrategiesRepository.status(claimedId) === "running");
         if (confirmed) {
           await streamHistoryGate(input.userId, workflow.id, claimedId, "open", startupToken, streamGraph);
-          return { workflow: current, next_run_at: null, message: "Streaming activated. Saved edits take effect after reactivation." };
+          const { status } = await this.inspectStreamingActivation(input.userId, workflow.id, binding);
+          if (status !== "running" && status !== "starting") {
+            throw createError(`Streaming activation status is ${status.replaceAll("_", " ")}`, 409);
+          }
+          return { workflow: current, next_run_at: null, streaming_status: status,
+            message: status === "starting" ? "Streaming is starting" : "Streaming activated. Saved edits take effect after reactivation." };
         }
         const token = startupToken;
         await streamHistoryGate(input.userId, workflow.id, claimedId, "abort", token, streamGraph);
@@ -378,6 +478,12 @@ export class WorkflowLifecycleService {
         : await this.workflowRepo.setActivationState(userId, workflow.id, true, cronToSave, executionId ?? null);
     if (trigger.kind === "streaming" && executionId) {
       await streamHistoryGate(userId, workflow.id, executionId, "open", startupToken, streamGraph);
+      const status = WorkflowRunnerManager.getInstance().streamingStatus(userId, workflow.id, executionId);
+      if (status !== "starting" && status !== "running") {
+        throw createError(`Streaming activation status is ${status.replaceAll("_", " ")}`, 409);
+      }
+      return { workflow: updated, next_run_at: nextRun, streaming_status: status,
+        message: status === "starting" ? "Streaming is starting" : message + ". Saved edits take effect after reactivation." };
     }
     message += ". Saved edits take effect after reactivation.";
     return {
@@ -500,6 +606,9 @@ export class WorkflowLifecycleService {
     if (!workflow.is_active && workflow.active_workflow_version_id) {
       throw createError("Queued live activation is starting or stopping; retry after it settles", 409);
     }
+    if (inspectOrdinaryJournalCheckpoint(userId, workflowId)) {
+      throw createError("Live journal delivery requires reconciliation before workflow deletion", 409);
+    }
     // Avoid destructive runner/subscription cleanup before the database rejects
     // a workflow with retained or unpublished reference history.
     if (await LiveStrategiesRepository.hasRetainedStreamGraph(userId, workflowId)) {
@@ -507,10 +616,13 @@ export class WorkflowLifecycleService {
     }
 
     let queuedActivation = Boolean(workflow.active_workflow_version_id);
+    let streamingWorkflow = (workflow.nodes ?? []).some((node: Parameters<typeof classifyTrigger>[0]) =>
+      classifyTrigger(node) === "streaming");
     let cleanupGraph = workflow.nodes;
     if (workflow.is_active) {
       const { workflow: activation, binding } = await LiveStrategiesRepository.getExecutionGraph(userId, workflowId, workflow);
       const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
+      streamingWorkflow ||= trigger.kind === "streaming";
       queuedActivation ||= trigger.kind === "scheduler" || trigger.kind === "webhook";
       if (queuedActivation) cleanupGraph = activation.nodes;
       if (workflow.active_execution_id && await LiveStrategiesRepository.status(workflow.active_execution_id) === "pending") {
@@ -523,11 +635,11 @@ export class WorkflowLifecycleService {
       }
     }
 
-    const queuedHistory = queuedActivation || await this.runRepo.hasQueuedLiveHistory(userId, workflowId);
+    const guardedCleanup = streamingWorkflow || queuedActivation || await this.runRepo.hasQueuedLiveHistory(userId, workflowId);
     // Once the queue cutoff has committed, delete through the database guard
     // before clearing shared Redis keys. A concurrent successor wins the
     // workflow row and causes the delete to fail without touching its keys.
-    if (queuedHistory) await this.workflowRepo.delete(userId, workflowId, true);
+    if (guardedCleanup) await this.workflowRepo.delete(userId, workflowId, true);
     await this.streaming.fullCleanup(
       userId,
       workflowId,
@@ -536,7 +648,7 @@ export class WorkflowLifecycleService {
       { skipSubscriptionCleanup: Boolean(workflow.is_active) },
     );
     await this.scheduler.unschedule(userId, workflowId);
-    if (!queuedHistory) await this.workflowRepo.delete(userId, workflowId);
+    if (!guardedCleanup) await this.workflowRepo.delete(userId, workflowId);
   }
 }
 

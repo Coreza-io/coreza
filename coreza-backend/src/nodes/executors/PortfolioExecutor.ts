@@ -29,6 +29,9 @@ import {
 } from "../../utils/portfolioHelpers";
 import { isOurOrder } from "../../utils/orderIdempotency";
 import { NodeExecutionContext } from "../../engine/types";
+import { rejectUnverifiedFinancialEffect } from "../../live/financialFence";
+import { portfolioCancellationUnavailable } from "../../live/managedFinancialCapabilities";
+import { isCanonicalUuid } from "../../live/eventIdentity";
 import { FillEventBus, FillStreamEvent } from "../../services/FillEventBus";
 import {
   SnapshotCache,
@@ -374,12 +377,34 @@ export class PortfolioExecutor implements INodeExecutor {
     if (context.isWarmingUp && !operation.startsWith("get_")) {
       return createErrorOutput("ORDER_DURING_WARMUP");
     }
+    if (operation === "cancel_order") {
+      if (context.liveFinancialFence) {
+        return rejectUnverifiedFinancialEffect(context.liveFinancialFence, context.nodeId, portfolioCancellationUnavailable);
+      }
+      return createErrorOutput(portfolioCancellationUnavailable);
+    }
+    if (operation === "register_order_intent" && context.liveFinancialFence?.failure) {
+      return rejectUnverifiedFinancialEffect(context.liveFinancialFence, context.nodeId,
+        `Managed streaming has no verified authority for portfolio.${operation}`);
+    }
     const currentActivationId = context.reportingExecutionId ?? context.executionId;
     if (operation === "sync_order_event" && (context.executionMode === "live" || context.reportingExecutionId) && params.broker) {
-      const owner = await OrderOwnerRegistry.findOwner(`${params.broker}_trading`, {
+      let owner = await OrderOwnerRegistry.findOwner(`${params.broker}_trading`, {
         orderId: params.orderId, clientOrderId: params.clientOrderId,
         algoId: params.algoId, clientAlgoId: params.clientAlgoId,
       });
+      if (!owner && params.broker === "alpaca" && isCanonicalUuid(params.orderId)) {
+        const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
+        const clientOrderId = typeof params.clientOrderId === "string" ? params.clientOrderId : undefined;
+        owner = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId, clientOrderId).catch(() => undefined) ?? null;
+        if (!owner && clientOrderId && /^cz-[a-f0-9]{40}$/.test(clientOrderId)) {
+          return createErrorOutput("Native Alpaca fill requires verified original order attribution");
+        }
+      }
+      if (owner?.accountId && (owner.userId !== userId || owner.workflowId !== context.workflowId ||
+          (params.environment && params.environment !== owner.environment))) {
+        return createErrorOutput("Native order belongs to a different workflow or broker environment");
+      }
       if (owner?.reportingExecutionId && owner.userId === userId && owner.workflowId === context.workflowId) {
         reportingOwner = owner;
         context = { ...context, reportingExecutionId: owner.reportingExecutionId };
@@ -550,56 +575,6 @@ export class PortfolioExecutor implements INodeExecutor {
         return this.brokerGetPosition(pm, symbols);
       case "get_trades":
         return this.brokerGetTrades(pm);
-      case "cancel_order": {
-        const cancelOrderId = params.broker_order_id;
-        if (!cancelOrderId) {
-          return createErrorOutput(
-              "broker_order_id (or fill_id) is required for cancel_order",
-            );
-        }
-
-        const openOrder = pm
-          .getOpenOrders()
-          .find(
-            (o) =>
-              o.orderId === cancelOrderId ||
-              (o.clientOrderId && o.clientOrderId === cancelOrderId),
-          );
-        const orderType = String(
-          openOrder?.orderType || params.orderType || "",
-        ).toUpperCase();
-        const isAlgoOrder = [
-          "STOP",
-          "STOP_MARKET",
-          "TAKE_PROFIT",
-          "TAKE_PROFIT_MARKET",
-          "TRAILING_STOP_MARKET",
-        ].includes(orderType);
-
-        if (this.supportsAlgoOrders(params.broker) && params.credential_id) {
-          await this.callBrokerOperation(
-            "cancel_order",
-            {
-              credential_id: params.credential_id,
-              environment: params.environment || "testnet",
-              marketType: params.marketType || "futures",
-              symbol: params.symbol || openOrder?.symbol,
-              order_id: cancelOrderId,
-              orderType,
-              isAlgo: params.isAlgo === true || isAlgoOrder,
-            },
-            "binance",
-            context,
-          );
-        }
-
-        const cancelResult = pm.cancelOrder(cancelOrderId);
-        return createSuccessOutput({
-            removed: cancelResult.removed,
-            cancelledOrder: cancelResult.order || null,
-            isAlgo: params.isAlgo === true || isAlgoOrder,
-          });
-      }
       case "get_open_algo_orders": {
         if (!this.supportsAlgoOrders(params.broker)) {
           return createErrorOutput(

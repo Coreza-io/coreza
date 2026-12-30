@@ -48,7 +48,7 @@ export type RuntimeOptions = {
 };
 
 type ExecutionContextExtras = Partial<
-  Pick<NodeExecutionContext, "multiBarContext" | "runId" | "isWarmingUp" | "variableEventId" | "liveTiming">
+  Pick<NodeExecutionContext, "multiBarContext" | "runId" | "isWarmingUp" | "variableEventId" | "liveTiming" | "liveFinancialFence">
 >;
 
 function withVariableInputs(result: NodeResult, inputs?: ResultMeta["variableInputs"]): NodeResult {
@@ -316,6 +316,12 @@ export abstract class BaseExecutionRuntime {
   }
 
   protected handleError(nodeId: string, error: unknown, meta?: IterMeta, startedAt?: number, variableInputs?: ResultMeta["variableInputs"]): void {
+    if (error instanceof NodeResultError && error.result.details?.code === "ORDER_STATUS_UNKNOWN") {
+      this.executionContextExtras.liveFinancialFence?.block({
+        code: "ORDER_STATUS_UNKNOWN", message: "Broker operation requires reconciliation",
+        nodeId, phase: "execute", retryable: false,
+      });
+    }
     const transportError = axios.isAxiosError(error);
     const errorMessage = transportError
       ? (this.options.abortSignal?.aborted || axios.isCancel(error) ? "Workflow cancelled by user" : "Provider request failed")

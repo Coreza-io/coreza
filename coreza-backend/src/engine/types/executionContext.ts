@@ -17,6 +17,7 @@ export interface MultiBarExecutionContext {
 
 export interface NodeExecutionContext {
   liveTiming?: import("../../utils/liveTiming").LiveExecutionTiming;
+  liveFinancialFence?: import("../../live/financialFence").LiveFinancialFence;
   variableEventId?: string;
   commitVariables?: (changes: readonly import("../../variables/contract").VariableChange[]) => void | Promise<void>;
   variables?: Readonly<Record<string, unknown>>;

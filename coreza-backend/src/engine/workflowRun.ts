@@ -53,6 +53,7 @@ export interface WorkflowRunOptions {
 
 interface ExecutionContextExtras {
   liveTiming?: LiveExecutionTiming;
+  liveFinancialFence?: import("../live/financialFence").LiveFinancialFence;
   variableEventId?: string;
   multiBarContext?: MultiBarExecutionContext;
   isWarmingUp?: boolean;
@@ -364,7 +365,7 @@ export class WorkflowRun {
     const tracksCheckpoint = onCheckpoint && this.plan.executionMode === "live" && !manager.localOnly;
     const changes = tracksCheckpoint ? manager.checkpointChanges : 0;
     const uncertainties = tracksCheckpoint ? manager.checkpointUncertainties : 0;
-    const startedDirty = tracksCheckpoint && manager.dirtyCount !== 0;
+    const startedDirty = tracksCheckpoint && (manager.dirtyCount !== 0 || manager.hasPendingInvalidations);
 
     try {
       await this.initialize();
@@ -404,7 +405,7 @@ export class WorkflowRun {
         let checkpoint: IndicatorCheckpoint = "not_applicable";
         if (tracksCheckpoint) {
           if (flush === "error" || flush === "pending" || manager.dirtyCount ||
-              manager.checkpointUncertainties !== uncertainties) {
+              manager.hasPendingInvalidations || manager.checkpointUncertainties !== uncertainties) {
             checkpoint = "unconfirmed";
           } else if (startedDirty || manager.checkpointChanges !== changes) {
             checkpoint = "confirmed";

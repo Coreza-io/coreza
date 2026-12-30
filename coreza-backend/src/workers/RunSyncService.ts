@@ -15,6 +15,7 @@ import { getRedisCache } from "../config/redis";
 import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
+import { decodeReferenceCheckpointMarker, referenceCheckpointMarkerLua } from "../utils/streamCheckpointMarker";
 import { streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
 import { validLiveGraphReference } from "../utils/redisRunStorage";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
@@ -812,6 +813,19 @@ export class RunSyncService {
       // SQL exact receipt first, then scoped conditional cleanup. The comparison
       // deliberately uses the enumerated key and fetched fields, not hash-provided keys.
       if (Date.now() >= deadline) return; // SQL-verified hashes can be retried after restart.
+      const heldRunByGate = new Map<string, string>();
+      if (streaming && verified.length) {
+        const gates = [...new Set(verified.map(run =>
+          RedisKeys.streamHistoryGate(run.userId, run.data.workflow_id, run.data.history_activation_id)))];
+        const inspect = redis.pipeline();
+        for (const gate of gates) inspect.hget(gate, "checkpointUnconfirmed");
+        const results = await inspect.exec();
+        for (const [index, gate] of gates.entries()) {
+          const [error, value] = results?.[index] ?? [];
+          const marker = !error && typeof value === "string" && decodeReferenceCheckpointMarker(value);
+          if (marker) heldRunByGate.set(gate, marker.runId);
+        }
+      }
       let cleanupBytes = 0;
       const cleanup = redis.pipeline();
       for (const run of verified) {
@@ -821,46 +835,79 @@ export class RunSyncService {
           ...(run.data.completed_at !== undefined ? [["completed_at", run.data.completed_at]] : []),
         ];
         const script = `
+          ${streaming ? referenceCheckpointMarkerLua : ""}
           local lt = redis.call('TYPE', KEYS[2]).ok
           local st = redis.call('TYPE', KEYS[3]).ok
           if (lt ~= 'list' and lt ~= 'none') or (st ~= 'set' and st ~= 'none') then return 0 end
-          if ARGV[3] == '1' and redis.call('HLEN', KEYS[1]) ~= (#ARGV - 3) / 2 then return 0 end
+          if ARGV[3] == '1' and redis.call('HLEN', KEYS[1]) ~= (#ARGV - 4) / 2 then return 0 end
           if ARGV[3] ~= '1' and (redis.call('HEXISTS', KEYS[1], 'workflow_version_id') == 1
             or redis.call('HEXISTS', KEYS[1], 'source_workflow_revision') == 1
             or redis.call('HEXISTS', KEYS[1], 'history_activation_id') == 1
             or redis.call('HEXISTS', KEYS[1], 'live_pack_entry') == 1
             or redis.call('HEXISTS', KEYS[1], 'unlinked_history') == 1) then return 0 end
-          for i = 4, #ARGV, 2 do
+          for i = 5, #ARGV, 2 do
             if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i+1] then return 0 end
           end
           local removed
-          if #KEYS == 4 then
+          if #KEYS == 5 then
             local pending = redis.call('HGET', KEYS[4], 'pending')
             local phase = redis.call('HGET', KEYS[4], 'phase')
             local graph = redis.call('HGET', KEYS[1], 'workflow_version_id') .. ':' .. redis.call('HGET', KEYS[1], 'source_workflow_revision')
+            local mark = redis.call('HGET', KEYS[4], 'checkpointUnconfirmed')
+            local delivery = redis.call('HGET', KEYS[4], 'referenceDelivery')
+            if delivery then
+              local run, entry = decodeReferenceMarker(delivery)
+              if not run or (mark and mark ~= delivery)
+                or redis.call('HGET', KEYS[4], 'run:' .. run) ~= 'pending:' .. entry then return -1 end
+              if run == ARGV[1] and not mark then return -3 end
+            end
+            local held
+            if mark then
+              local entry
+              held, entry = decodeReferenceMarker(mark)
+              if not held or held ~= ARGV[4]
+                or redis.call('HGET', KEYS[4], 'run:' .. held) ~= 'pending:' .. entry
+                or not redis.call('LPOS', KEYS[2], held)
+                or redis.call('TYPE', KEYS[5]).ok ~= 'hash' then return -1 end
+              local candidate = redis.call('HMGET', KEYS[5], 'id', 'initiated_by', 'workflow_id',
+                'execution_id', 'history_activation_id', 'workflow_version_id', 'source_workflow_revision')
+              if candidate[1] ~= held or candidate[2] ~= ARGV[2]
+                or candidate[3] ~= redis.call('HGET', KEYS[1], 'workflow_id')
+                or candidate[4] ~= redis.call('HGET', KEYS[1], 'execution_id')
+                or candidate[5] ~= candidate[4] or not candidate[6] or not candidate[7]
+                or candidate[6] .. ':' .. candidate[7] ~= graph then return -1 end
+            end
             if redis.call('HGET', KEYS[4], 'server') ~= ${streamHistoryRedisIdentity}
               or redis.call('HGET', KEYS[4], 'graph') ~= graph or (phase ~= 'open' and phase ~= 'closed')
-              or redis.call('HGET', KEYS[4], 'run:' .. ARGV[1]) ~= 'pending'
+              or not validPendingRun(redis.call('HGET', KEYS[4], 'run:' .. ARGV[1]))
+              or redis.call('HEXISTS', KEYS[4], 'journalReservation') == 1
+              or redis.call('HEXISTS', KEYS[4], 'journalReceipt') == 1
               or not pending or not string.match(pending, '^[1-9]%d*$') or tonumber(pending) > 10000
               or redis.call('HEXISTS', KEYS[4], 'startupOwner') ~= 1
-              or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending)
+              or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending) + (mark and 1 or 0)
+                + redis.call('HEXISTS', KEYS[4], 'readerSource') + (delivery and 1 or 0)
               or redis.call('SISMEMBER', KEYS[3], ARGV[2]) ~= 1 then return 0 end
+            if held == ARGV[1] then return -2 end
             removed = redis.call('LREM', KEYS[2], 0, ARGV[1])
             if removed == 0 then return 0 end
           end
           redis.call('DEL', KEYS[1])
           if not removed then removed = redis.call('LREM', KEYS[2], 0, ARGV[1]) end
           if redis.call('LLEN', KEYS[2]) == 0 then redis.call('SREM', KEYS[3], ARGV[2]) end
-          if #KEYS == 4 then
+          if #KEYS == 5 then
             redis.call('HINCRBY', KEYS[4], 'pending', -1)
             redis.call('HDEL', KEYS[4], 'run:' .. ARGV[1])
           end
           return removed + 1`;
-        const keys = streaming ? 4 : 3;
+        const gate = streaming
+          ? RedisKeys.streamHistoryGate(run.userId, run.data.workflow_id, run.data.history_activation_id) : undefined;
+        const heldRun = gate ? heldRunByGate.get(gate) : undefined;
+        // Declare the descriptor key up front and verify its marker again in Lua.
+        const keys = gate ? 5 : 3;
         const args = [RedisKeys.userRun(run.userId, run.runId),
           RedisKeys.userRunsPending(run.userId, streaming), registry,
-          ...(streaming ? [RedisKeys.streamHistoryGate(run.userId, run.data.workflow_id, run.data.history_activation_id)] : []),
-          run.runId, run.userId, run.reference ? "1" : "0",
+          ...(gate ? [gate, RedisKeys.userRun(run.userId, heldRun ?? run.runId)] : []),
+          run.runId, run.userId, run.reference ? "1" : "0", heldRun ?? "",
           ...fields.flat()];
         if (LIVE_TIMING_ENABLED) cleanupBytes += respBytes(["eval", script, String(keys), ...args]);
         cleanup.eval(script, keys, ...args);
@@ -878,7 +925,12 @@ export class RunSyncService {
             cleaned++;
             const userId = verified[i].userId;
             removedByUser.set(userId, (removedByUser.get(userId) ?? 0) + value - 1);
-          } else unresolved++;
+          } else {
+            unresolved++;
+            if (!error && value === -1) countLive(stage, "invalid_checkpoint_marker");
+            if (!error && value === -2) countLive(stage, "checkpoint_unconfirmed");
+            if (!error && value === -3) countLive(stage, "delivery_unsettled");
+          }
         }
         countHistory(streaming, "cleaned", cleaned);
         observeStage(`${stage}_cleanup`, cleanupStart, cleaned === verified.length ? "success" : "error");

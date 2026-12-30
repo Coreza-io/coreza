@@ -283,6 +283,39 @@ router.post("/:workflowId/runs/:runId/cancel", async (req, res, next) => {
   }
 });
 
+router.get("/:workflowId/checkpoint-recovery", async (req, res, next) => {
+  try {
+    const userId = requireUserId(req);
+    const { workflowId } = req.params;
+    const result = await lifecycleService.inspectCheckpointRecovery(userId, workflowId);
+    let financialActions;
+    if (result.status === "recovery_required" && "activationId" in result && "runId" in result &&
+        typeof result.activationId === "string" && typeof result.runId === "string") {
+      const { inspectNativeDeliveryOrders } = await import("../live/redis/nativeFinancialAuthority");
+      financialActions = await inspectNativeDeliveryOrders(userId, workflowId, result.activationId, result.runId).catch(() => undefined);
+    }
+    res.set("Cache-Control", "private, no-store").json({ ...result, ...(financialActions && { financialActions }) });
+  } catch (error) {
+    next(normalizeValidationError(error));
+  }
+});
+
+router.post("/:workflowId/checkpoint-recovery/retire-prepared", async (req, res, next) => {
+  try {
+    const userId = requireUserId(req);
+    const { workflowId } = req.params;
+    const { activationId, runId, clientOrderId } = z.object({
+      activationId: z.string().uuid(), runId: z.string().uuid(), clientOrderId: z.string().regex(/^cz-[a-f0-9]{40}$/),
+    }).strict().parse(req.body);
+    if (!await workflowRepo.getOwnedWorkflow(userId, workflowId, "id")) throw createError("Workflow not found", 404);
+    const { retireClosedNativePreparation } = await import("../live/redis/nativeFinancialAuthority");
+    const result = await retireClosedNativePreparation(userId, workflowId, activationId, runId, clientOrderId);
+    res.set("Cache-Control", "private, no-store").json(result);
+  } catch (error) {
+    next(normalizeValidationError(error));
+  }
+});
+
 router.put("/:workflowId/schedule", async (req, res, next) => {
   try {
     const userId = requireUserId(req);

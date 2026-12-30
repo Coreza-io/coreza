@@ -366,6 +366,20 @@ export function consumeIsolatedBrokerDispatch(authority: IsolatedRedisOwnershipA
   return isolatedOrderAuthorities.has(authority) ? authority.consumeDispatchPermit(permit) : Promise.resolve(rejected());
 }
 
+/** Both financial paths bind a permit to one in-memory handle. Losing the
+ * handle never permits retrying the retained potentially sent attempt. */
+export function issueBrokerDispatchPermit(attempt: DispatchPermit["attempt"]): DispatchPermit {
+  return freezeClaim({ attempt, token: randomUUID() as DispatchPermit["token"] });
+}
+
+export function burnBrokerDispatchPermit<T extends { permit: DispatchPermit }>(
+  issued: T | undefined, permit: DispatchPermit, clear: () => void,
+): T | undefined {
+  if (!issued || issued.permit !== permit) return undefined;
+  clear();
+  return issued;
+}
+
 export function executeIsolatedOutcomeEvent(authority: IsolatedRedisOwnershipAuthority, source: SourceBinding,
   fixture?: IsolatedPortfolioFixtureBarrier): Promise<OutcomeStepResult> {
   return isolatedOrderAuthorities.has(authority) ? authority.executeOutcomeEvent(source, fixture) : Promise.resolve(rejected());
@@ -2164,7 +2178,7 @@ class RedisOwnershipAuthority {
           throw new OwnershipUncertain("journal");
       }
       if (proof.kind === "outcome") this.noteVerifiedPortfolio(changed);
-      const permit: DispatchPermit = freezeClaim({ attempt, token: randomUUID() as DispatchPermit["token"] });
+      const permit = issueBrokerDispatchPermit(attempt);
       this.dispatch = { permit, effect, receipt: changed.receipt };
       return { kind: "dispatch", permit };
     }, rejected(), uncertain, ADMISSION_WORK_MS, phaseDeadline);
@@ -2174,11 +2188,10 @@ class RedisOwnershipAuthority {
   }
 
   async consumeDispatchPermit(permit: DispatchPermit, phaseDeadline?: number): Promise<DispatchConsumption> {
-    const issued = this.dispatch;
-    if (!issued || issued.permit !== permit) return rejected();
+    const issued = burnBrokerDispatchPermit(this.dispatch, permit, () => { this.dispatch = undefined; });
+    if (!issued) return rejected();
     const invalidate = this.captureFinancialInvalidation(issued.effect.binding.scope);
     // Burn before the queue can yield. No retained record can recreate this object.
-    this.dispatch = undefined;
     const result = await this.writer.run<DispatchConsumption>(async deadline => {
       const verified = await this.readFinancialState();
       const proof = await this.currentEffect(issued.effect);

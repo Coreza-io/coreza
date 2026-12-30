@@ -221,6 +221,270 @@ retained when that marker cannot be confirmed. Reconcile the exact activation an
 authorizing retirement or a fresh activation. Retention through a cache Redis
 restart and a supported operator resolution workflow still need qualification.
 
+### PR #1136 corrective follow-up
+
+The corrections use dev `d80f7a91` and build on the reviewed PR #1136
+commit `569406af`.
+
+- **A-R1.** Managed admissions bind run and source entry in the existing gate.
+  Cleanup verifies the marker, gate membership and retained descriptor against
+  the same owner, workflow, activation and graph. Earlier SQL-verified runs can
+  leave the same queue while the marked run remains pending. Malformed markers,
+  including markers from pre-correction draft writers that lack an independent
+  entry binding, keep cleanup fenced. Unmarked legacy pending entries remain
+  readable and cleanable. Retained terminal descriptors may be checked against
+  SQL again on subsequent sync passes.
+- **A-R2.** Per-key and scope invalidation intents remain pending until an
+  ordered Redis reply confirms them. Failed and malformed replies prevent
+  checkpoint confirmation. The manager tracks local operation order. It
+  relies on existing lifecycle ownership to prevent writes from another
+  process sharing the same scope. In the reviewed source, normal live flushes
+  and backtest teardown use the indicator manager. No ordinary live node call
+  to `invalidate` was found.
+- **A-R3.** Corrected the ACK fixtures to report a checkpoint and added
+  regression cases for missing, malformed, duplicate and rejected events,
+  deletion order, and canonical marker encoding. These tests have not been run.
+
+### Recovery and retirement gap
+
+Current journal manifests preserve a local reservation or an exact frame and
+receipt. Managed reference gates preserve the corresponding admitted run and
+entry while the cache survives. Neither history representation records an
+independently verified broker disposition with an authorization and revision
+that survive cache loss. Ordinary broker order intent and ownership lookups
+use cache entries. A terminal history row cannot establish that an unmatched
+broker order did not occur. Unlinked managed activations can also lack a
+reporting row, so reporting metadata alone cannot cover both normal routes.
+
+For A-R4, the proposed schema change is one private incident record per
+activation and source entry, backed by the existing Supabase database.
+Use the activation, graph, stream identity, source incarnation, entry and
+run or reservation as immutable identity. Store a revision, recovery owner,
+phase, history receipt, and bounded references to independently verified
+broker, checkpoint and source settlement evidence. Use compare-and-set
+transitions and preserve the evidence through retirement. Keep incident
+writes service-only. Owner inspection should return a scoped projection,
+with financial reconciliation and settlement gated by a separate authorized
+role and independently verified source facts. Use the existing lifecycle
+for cutoff, verified retirement and fresh activation. This is a proposal
+for review before any forward SQL change or retirement endpoint.
+
+On Windows and Linux, the signed-in workflow owner can inspect the
+current activation with `GET /workflows/{workflowId}/checkpoint-recovery`.
+The endpoint reports a bounded status and, when a matching marker is visible,
+the affected run and stream entry. For a journal, it can still report a
+locally retained checkpoint marker or unresolved reservation without waiting
+on cache Redis. It returns
+`unavailable` for missing or unverifiable scope evidence and
+`no_visible_checkpoint_marker` when the cache gate is readable but has no
+marker. Neither response authorizes ACK, replay or retirement. Keep the
+activation fenced and retain its source, history and broker evidence during
+reconciliation.
+
+No schema or settlement workflow is included here. Cache and source
+durability, authorized recovery, runtime fault qualification (A-R5), native
+dispatch (B/C), serialization measurement and optimization (D), checkpoint
+latency improvements (E), and release (F) remain pending. Per-event
+checkpoint confirmation remains required.
+
+### PR #1137 source follow-up
+
+| Item | Source status |
+|---|---|
+| R1 | Managed reader startup requires the prepared lifecycle owner and the recorded source route, Redis server/database, group and initial cursor. The lifecycle retains group creation and rotation. The reader can register its consumer only on that source with an empty PEL and can ACK only its exact pending entry. Lost reader connectivity fences the reader. |
+| R2 | A failed admitted ordinary journal delivery records an explicit local unresolved reservation before attempting the Redis marker. A committed frame and receipt keep their original meaning. Earlier verified history remains publishable while the unresolved reservation is retained. |
+| R3 | Journal pre-effect reservations and reference Redis admissions provide existing route-specific evidence. A durable incident record with revision-bound recovery ownership and independently verified order/effect disposition remains a dependent change. |
+| R4 | Exact settlement and retirement remain gated on that durable record, provider correlation, and verified source, state and history disposition. No recovery command can ACK or release the hold from this follow-up. |
+| R5 | Owner inspection, activation, deletion and Live history clearing respect a retained local incident even when the current link is absent. New activation also checks retained reporting history before claiming a replacement. Stop uses the existing cutoff and drain guards. A cross-process incident fence for unlinked reference runs remains dependent on R3. |
+| R6 | Source and durability boundaries recorded below. Runtime qualification remains outstanding. |
+
+Managed readers verify the lifecycle's reservation before registering,
+recheck the prepared owner afterward, and revalidate the source, cursor
+and consumer after the gate opens and before the first read. They also
+recheck connection continuity after admission and before running any nodes. A matching group name and an empty
+PEL cannot authorize a restart. In-flight activations from before the
+reader-source field existed need normal verified stop and fresh activation.
+The Redis gate adds the reader-source field to its existing hash, so deploy
+the matching lifecycle, runner and cleanup readers together at a verified
+quiescent boundary. Existing valid journal manifests remain readable.
+The new reservation tag retains the existing blocked flag on disk. No
+database migration is required for these source changes.
+
+The gate binds the separately connected source's observed server, database
+and cursor. Cache Redis command confirmation is separate from source Redis
+durability. The journal persists its reservation, exact FULL frame and
+unresolved markers under its existing volume guarantees. Losing the volume,
+the gate, a source group, or a cache incarnation does not establish a clean
+prior disposition. Arbitrary administrator mutation or same-incarnation
+group recreation outside the lifecycle is outside the source continuity
+guarantee. Cache/source restart, failover, disk fault behavior and ordinary
+broker correlation still require runtime qualification. Preserve the volume,
+source entries, queue descriptors, graph pins and independent broker evidence
+for reconciliation. No tests or runtime qualification were performed in
+this source pass.
+
+### PR #1137 ordinary recovery follow-up
+
+| Capability | Ordinary path and stored evidence | Remaining limit |
+|---|---|---|
+| Source and admission | `WorkflowRunner` uses the prepared reader binding, Redis incarnation, consumer ownership, and exact stream entry. Journal mode uses `eventIdentity.ts` and its local reservation. Reference mode keeps the original run ID and entry together in the managed Redis gate and queued run hash. | Reference run IDs are allocated at first admission. An erased reference descriptor cannot be treated as prior authorization or rebuilt from a broker lookup. |
+| Outcome and cleanup | `LiveJournal.record` commits the existing FULL frame, receipt, and recorded-delivery descriptor together. It retains that frame while settlement is unresolved, with separate packs for older outcomes. The ordinary runner clears the descriptor only after guarded XACK, the existing journal WAITAOF check, and confirmed cache gate settlement. The reference gate holds the exact run from admission through XACK and terminal-run settlement. `RunSyncService` retains that hash and queue entry while clearing eligible unrelated records. | Reference mode retains its existing source-ACK durability contract. There are no new per-event SQL writes in journal mode. |
+| Ordinary broker dispatch | The managed `WorkflowRunner` passes an event-local financial fence to `BrokerExecutor`. Financial operations fail before dispatch while ordinary provider authority is unavailable. Broker reads and existing fill reporting remain available. | The shared executor's place/close intent cache and owner links remain lookup evidence. Some operations lack a pre-dispatch provider ID, and modify/cancel bypass the place/close projection. |
+| Protected L1 dispatch and reconciliation | `protectedOutcomeWorkflow.ts` constructs an isolated engine/executor. `redisOwnershipAuthority.ts`, `orderIntentState.ts`, and `durableOwnershipWriter.ts` bind order identity, account ownership, funds reservation, and a witnessed one-use attempt. `orderRecovery.ts` verifies account-bound order and fill evidence under a recovery grant. | The currently wired protected dispatch is isolated. Ordinary paper and real-broker paths lack the required verified account/operation mapping and independent attempt witness. Wiring these paths and qualifying exact provider lookup, open orders, partial fills, and modify/cancel requires a separate decision. Ordinary recovery remains fenced when it cannot establish effect or source disposition. |
+| Lifecycle | Managed status checks the matching owner, graph, activation, gate and local reader. A retained journal or reporting graph can still identify an interrupted activation after its workflow link is missing. Journal finish, gate drain, and database lifecycle guards keep unresolved runs, receipts and graph pins. Workflow deletion uses the inactive-row guard before cleaning shared streaming keys. | Missing storage or ambiguous ownership reports unavailable. An unlinked reference activation with its workflow link and Redis evidence erased has no independent recovery index. |
+
+After a process crash with the journal volume intact, reopening validates the
+stored delivery against its reservation, receipt and FULL frame. A temporary
+Redis outage interrupts managed work when continuity or settlement cannot be
+verified. An intact Redis restart retains persisted records subject to its
+configured persistence; the changed incarnation still fences the old
+activation. Each case requires exact source and effect disposition before
+retirement. A missing PEL entry by itself cannot authorize settlement. This
+follow-up does not automatically replay, reconcile or reactivate an uncertain
+ordinary workflow.
+
+Drain and stop affected ordinary streaming activations before upgrading. Roll
+the runner, manager, journal, gate, and RunSync worker together. Older settled
+journals are readable. An older in-flight activation without the new
+descriptor has unknown disposition. Keep the original volume, cache
+descriptors, source entries, graph and broker evidence available for
+reconciliation. After complete volume or Redis data loss, freeze affected live
+execution until an operator verifies which workflows and effects were impacted.
+Independent incident storage, generalized recovery and retirement (R9/R10),
+ordinary protected L1 broker integration, and L8 qualification remain open.
+No tests, migrations, broker operations, or runtime qualification were
+performed for this follow-up.
+
+### PR #1137 broker safety follow-up
+
+| Adapter and environment | Source inventory | Managed ordinary streaming |
+|---|---|---|
+| Alpaca paper and live | Generic place sends `client_order_id`. Close and cancel (one or all) use separate DELETE endpoints. The adapter reads orders by native ID and can return IDs in responses. | Reads stay available. Place, close, and cancel require a native account enrollment and a verified attempt/lookup contract. |
+| Binance testnet and live | Generic place covers spot, futures and algo orders. Close Spot reads instrument/account data before sending its sell. Regular and algo cancellation use different endpoints. | Market/account reads and listen-key maintenance stay available. Place, close and cancel are blocked. |
+| Dhan configured account | Place, modify and cancel use distinct endpoints. Historical candles use read-only POSTs. | Reads stay available. All three order mutations are blocked. |
+| Schwab configured account | Place and cancel use an account hash and native order paths. Place can return the native order ID in Location. | Reads stay available. Place and cancel are blocked. |
+| Hyperliquid supported environments | The registered workflow broker operation uses only the candle/info read path. | Reads stay available. There is no registered workflow order adapter. |
+
+**R13.** The shared broker executor distinguishes preparation failures from
+errors after a mutating request starts. Lost replies, ambiguous provider
+failures and errors after a reply preserve the pending intent and owner links.
+Where available, the executor retains bounded client, native order and target
+IDs and returns `ORDER_STATUS_UNKNOWN`. Cache settlement compares the
+invocation's prior pending record and writes the terminal projection after
+its reverse link. The cache still expires and supplies neither an exclusive
+attempt claim nor durable broker authorization.
+
+**R14.** The standard queue and nested agent tools share the current
+delivery's fence. An uncertain result stays latched through error routing and
+later successes. The runner records its typed failure in the existing FULL
+outcome and leaves ACK and the next delivery fenced. Managed Loops execute
+locally and sequentially so BullMQ child jobs cannot lose that fence.
+The Portfolio executor routes provider calls through the broker executor,
+blocks unverified cancellation, and leaves fill synchronization in place.
+The generic HTTP executor permits GET and HEAD for managed streaming and
+rejects other methods because its targets have no verified financial
+contract. Fixed-provider communications remain separate. Arbitrary
+third-party endpoint semantics are outside the provider inventory.
+
+**R15 remains blocked.** `orderIntentState.ts` validates only synthetic,
+isolated enrollment. `redisOwnershipAuthority.ts` binds its one-use permit to
+that enrollment and retained attempt, and its consumer returns
+`synthetic_consumed`. `orderRecovery.ts` verifies isolated order and fill
+observations. The ordinary journal's event identity and the reference
+gate's admitted run are retained, but neither carries a native provider
+account enrollment, attempt witness or verified broker lookup. Native
+effect dispatch and reconciliation require that integration and qualification
+before enablement. The source changes add no tables, second ledgers or journal
+SQL writes. Broker behavior, retained-storage recovery and L8 remain
+runtime-unverified. No tests or broker operations were performed.
+
+### PR #1137 native integration follow-up
+
+- **R15-A and R14.** The ordinary lifecycle checks reachable broker nodes, Portfolio cancellation, and attached agent tools before claiming the activation or opening its source. It rechecks the pinned graph before source registration. A dynamic operation is resolved at the managed executor and checked before dispatch. A genuinely ambiguous result stays held through the existing journal or reference disposition. Generic HTTP still blocks non-read methods and redirects. Arbitrary third-party GET and HEAD endpoints carry no verified financial capability.
+- **R15-B and R15-D.** New managed reference runs derive identity from the registered startup owner, pinned activation and exact source entry through the existing event codec. Journal runs continue using their reserved identity. Reference runs already written keep their recorded IDs. Both modes retain existing checkpoint and ACK ordering. A source identity or history reservation supplies no native order authorization.
+- **R13 and R15-C.** [Alpaca’s client-order lookup](https://github.com/alpacahq/alpaca-py/blob/master/alpaca/trading/client.py) is available through the existing `get_order` adapter for an explicit paper or live environment. The executor uses the owner’s uncached credential version, reads the authenticated account, checks the exact returned client ID, and rechecks the credential version before returning. The read supplies observation evidence and does not settle a retained order. Alpaca place replies must match the original request, and a rejected response requires a confirmed zero fill. An unmatched reply remains unknown and cannot write new order-owner aliases. The legacy cache writes its pending projection after credential and request preparation and compares the exact projection before settlement. Conflicting reverse or owner aliases are preserved.
+
+| Native operation | Exact source dependency | Still required before dispatch |
+|---|---|---|
+| Alpaca paper/live place | `POST /v2/orders` supplies a client ID. `GET /v2/orders:by_client_order_id` reads it in the authenticated account. | Native financial enrollment, a durable one-use attempt, cash/quantity reservation and verified fill reconciliation. A lookup miss leaves the attempt unresolved. |
+| Alpaca single cancel | `DELETE /v2/orders/:id` identifies the target. `GET /v2/orders/:id` can read its status. | Bind the prior order, account, target and in-flight fills to the cancel attempt. The DELETE response alone does not establish terminal disposition. |
+| Alpaca close and bulk cancel | Close creates a new order without a request client-ID field. Bulk cancellation returns attempted targets after DELETE. | Approval of a recovery contract for a lost close reply and of a fixed before-dispatch target set or a verified provider equivalent for bulk cancellation. Symbol/size correlation and an empty order list leave ambiguity. |
+| Binance spot/futures/algo, Dhan place/modify/cancel, Schwab place/cancel | Existing operations use different account, market, client-ID and target-ID namespaces. Schwab place can return its ID only in the response Location. | Exact native account enrollment/reservations, route-specific attempt and observation proof, and partial-fill/replace reconciliation. |
+
+The current L1 transition in `ownershipTransitions.ts` requires the existing
+protected root, producer control and pending source entry in one atomic Redis
+operation. The ordinary reader uses a cache-side gate and may use a different
+market Redis server for the PEL. `redisOwnershipAuthority.ts` only consumes
+synthetic permits, and `orderIntentState.ts` grants a synthetic spot limit
+reservation. The ordinary reference run has no independent financial attempt
+witness. The smallest native extension must bind ordinary source ownership to
+the existing financial transition before permit issuance, require a retained
+attempt witness in both history modes, and extend the existing order/fill
+decoder to native observations. A same-target deployment for the first native
+stage versus an approved durable proof across split Redis routes is a scope
+decision. Native dispatch and settlement remain blocked. No partial provider
+rollout, tables, migrations, tests, Redis script execution, or broker traffic
+were included.
+
+### PR #1137 native execution on one Redis target
+
+Ordinary paper and live streaming can submit Alpaca DAY/GTC limit orders for whole shares of active US equities. A fixed order node validates the Redis target before the activation claim. The runner rechecks the pinned graph and the registered reader before creating its consumer. Dynamic Alpaca tools can use the authority when the target was verified. Read-only workflows can start without it. Native-order graphs require registered adapters for external requests.
+
+The attempt uses the existing financial root and one-use permit. The Redis transition compares the exact gate owner, pinned graph, journal reservation or reference run hold, and the exact unclaimed-again stream entry. The ledger holds the deterministic client order ID, account and environment, credential revision, request, reservation, and disposition. The worker confirms the order attempt in Redis AOF and commits the root digest to the original journal volume before consuming the permit. The adapter sends one request to the authenticated paper or live endpoint. An ambiguous reply permits an exact client-order lookup. A missing or mismatched result keeps the attempt and source held. The existing authenticated lookup can record a verified disposition, including cumulative fills, but cannot clear a source hold or ACK it. The runner still requires its event outcome and checkpoint confirmation before ACK, and native reference ACKs also wait for Redis AOF.
+
+| Operation | Behavior |
+|---|---|
+| Alpaca paper and live equity limit placement | Native path for cash-funded buys and eligible long sells. A verified open order keeps the account reserved until a later exact lookup records terminal disposition. Existing fill synchronization supplies portfolio updates. |
+| Alpaca single cancellation | Denied. It requires a separate attempt bound to the prior native order and verified final disposition, including fills that race the request. |
+| Alpaca close and bulk cancellation | Denied. Close lacks an input client order ID. Bulk cancellation lacks a verified set of targets before dispatch. |
+| Binance, Dhan and Schwab mutations and Portfolio cancellation | Denied. Each route needs a verified account, request and target identity, and recovery of the exact order, replacement or final fill state. |
+| Registered broker reads | Existing read paths remain available, including authenticated Alpaca recovery lookup. |
+
+The cache and market clients must resolve to the same Redis process and logical database. The primary must run Redis 7.4 or newer in standalone mode with healthy AOF and `noeviction`. Both history modes require the original provisioned live journal volume. For an authorized fresh installation, `LIVE_R15_BOOTSTRAP_REDIS_RUN_ID` binds one-time initialization to the exact Redis `run_id`. Remove it after initialization. The existing isolated financial state and native state are mutually exclusive on a target. A missing root, mismatched digest, or lost volume fences the native path. The volume holds a digest and revision, so it detects Redis loss but cannot reconstruct a missing attempt. Keep the original AOF and volume for recovery. The bounded root retains attempts without automatic compaction. Capacity exhaustion, missing evidence, and a left-over prepared record require operator recovery.
+
+R15 remains incomplete for the denied operations, prepared-attempt retirement, and automatic source settlement after recovery. The source implementation does not establish release qualification, partial-fill accounting parity, or crash/restart behavior. No database tables or migrations were added.
+
+### PR #1137 R15 review
+
+- **Activation and R14.** Fixed unsupported Alpaca order settings fail before admission. Managed streaming requires a registered adapter for external requests, including GET and HEAD. Existing registered broker reads and the manual HTTP entry point remain available.
+- **Order recovery.** Alpaca Get Order accepts a Client Order ID in the editor. After the provider returns matching order and fill evidence, recovery restores the order-owner aliases using the original retained run and activation. The attempt remains reserved if ownership projection or durable observation cannot be confirmed. Exact lookup can record the order disposition, while the checkpoint and source-ACK gates still govern delivery settlement.
+- **Implementation limits.** The native transition reuses the financial Redis key and one-use permit helpers with a mutually exclusive native schema. The isolated intent and recovery implementations have yet to be generalized to native accounts. Alpaca close and cancellations, other broker mutations, and Portfolio cancellation remain outside the implemented path. Prepared attempts, credential rotation, capacity exhaustion, and Redis and journal watermark mismatch still require a recovery procedure. Durable fill settlement and restart qualification remain open.
+
+### PR #1137 native live completion follow-up
+
+| Requirement | Implemented source and remaining limits |
+|---|---|
+| N1 — Independent orders | Known open orders use separate per-action reservations for USD or the exact sell symbol. Admission checks gross resources against local reservations and checks provider availability separately, so provider holds are considered once. Redis repeats the exact decimal comparison and commits against the exact predecessor. An insufficient or uncertain reservation keeps the event held. The executed portion of a terminal order remains reserved pending independent accounting proof. |
+| N2 — Retirement and attribution | Account and environment are retained on owner aliases, and an exact native receipt can restore an expired alias for the original owner and workflow. State size and action count are exported as `coreza_live_financial_root_bytes` and `coreza_live_financial_root_actions` with live timing enabled. Quota backpressure protects evidence. The existing fill store does not independently certify the exact native cumulative accounting and original source retirement required for safe compaction. The 256 KiB limit still applies. |
+| N3 — Recovery | Explicit lookup after credential rotation still requires the same authenticated account, mode, owner, and retained order identity. The checkpoint recovery endpoint lists financial actions for the original delivery. An authenticated workflow owner can retire an exact preparation once its original gate is closed, the original pending entry is verified, and the financial record proves no attempt was authorized. A contradictory provider observation freezes the account. Financial recovery leaves the original delivery held when its FULL outcome, checkpoint, or source ACK proof is missing. |
+| N4 — Retained-storage crash window | The original volume records a bounded versioned witness before Redis mutation. Recovery can confirm the exact predecessor or successor with a new AOF barrier, then atomically commit the local watermark and remove the witness. It sends no broker request and grants no permit. An unchanged predecessor does not authorize a new attempt on a recovered held delivery. A completed authorization remains potentially sent until exact lookup. Recovery cannot recreate an erased root, reopen an old source after a Redis incarnation change, or bypass checkpoint and ACK guards. |
+| N5 — Native provider coverage | Alpaca paper and live support regular-hours whole-share DAY/GTC equity limit orders and individual cancellation of retained native orders. Cancellation binds the exact target to its own durable attempt and requires exact terminal evidence, including cumulative fills. A DELETE response alone does not settle it. Existing market, fractional, crypto, stop, extended-hours, close, and bulk-cancel operations lack a verified reservation or recovery contract in this path. Binance, Dhan, and Schwab mutations still need route-specific contracts. |
+| N6/N7 — Concurrency and trusted reads | The common root and single journal witness still serialize writes and broker I/O. The new placement path no longer looks up every prior open order. Registered benign reads and manual HTTP remain available. Arbitrary managed HTTP remains fenced because it has no verified operation contract. |
+
+The existing close route does not accept a client order ID. A bounded deterministic order would need to be an explicit operation with its own contract. Quantity-based market placement has no enforceable maximum execution price in its current request. Bulk cancellation still needs a complete target set whose membership can be verified before sending effects. Keep runner, journal, gate, and RunSync upgrades quiescent while changing native financial record formats. The follow-up adds no tables, migrations, or journal-mode per-event SQL writes. Broker calls, accounting parity, restart, ACK, and sustained operation remain unverified.
+
+### PR #1137 simplified execution safety
+
+| Requirement | Source status |
+|---|---|
+| S1 — Allocation boundary | The ordinary runner explicitly supplies the broker-managed policy. Native placement uses authenticated account identity and the registered request without reading buying power, margin or available positions to calculate a reservation. The protected allocation path is separate. Existing native reservation records remain immutable and block conflicting placement or close until their obligations clear. |
+| S2 — Common authority | Both history modes retain the original event and source proof. Placements, single cancellation and close use the same prepared state, durable possible-dispatch witness and one-use permit. Reusing an action with a different request/account fails before dispatch. Separate known-open actions can coexist. An ambiguous overlapping action keeps its fence. |
+| S3 — Alpaca placement, cancel and close | Broker-managed paper and live placement uses the registered market, limit, stop, stop-limit and trailing-stop shapes, including fractional quantity and encoded crypto, short or extended-hours requests where the broker accepts them. Individual cancellation requires a retained exact target. Close uses the existing position DELETE with the original quantity, percentage or full-position request. It sends once and validates the direct receipt. A lost reply keeps the original delivery held with a local intent ID. No provider order ID is inferred. |
+| S3 — Remaining provider operations | Bulk Alpaca cancellation remains fenced because the registered collection DELETE cannot bind a complete set of before-dispatch targets. Binance spot, futures and algo routes still need separate authenticated account and order-ID contracts. Dhan has a correlation lookup in its SDK. Coreza's registered adapter still needs native account/receipt validation for that route and for modify/cancel. Schwab placement can lose its only order ID when the response Location is lost, and managed recovery lacks a verified exact-order route. These operations remain unavailable on managed streaming. |
+| S4 — Retirement and recovery | After verified source ACK and normal delivery settlement, the same financial root can retire up to 16 terminal, zero-fill broker-managed records for the original reader scope. Redis checks the acknowledgement boundary and outstanding targets before saving a replay fence. Records with fills or other obligations stay protected. Exact same-account lookup, prepared-order retirement and the bounded Redis/journal transition witness remain available. Automatic settlement of held original deliveries still requires a durable outcome, checkpoint and source proof. |
+| S5 — Concurrency and S6 — Delivery | Broker placement no longer needs account risk reads. Durable writes and broker effects still share the existing serialization boundary. Registered reads and manual/backtest execution keep their existing paths. No new tables, migrations or per-event journal SQL writes. Production qualification remains open. |
+
+For a normal order, the authenticated adapter submits once after both stores confirm the attempt. A matching open receipt can proceed through the existing outcome, checkpoint and ACK checks. A matching zero-fill rejection records the broker's rejection. A missing or mismatched receipt remains unknown, and a lookup miss grants no retry. Independent broker-managed orders can share an account. Retained Coreza allocations still restrict conflicting operations. After a retained-storage restart, the exact predecessor or successor can be confirmed without recreating a permit. Missing or unrelated evidence remains fenced.
+
+Zero-fill retirement does not eliminate the 256 KiB capacity limit for records with fills, unresolved obligations or many reader generations. The existing fill store does not independently prove terminal native accounting and exact source retirement. The draft keeps those records and preserves quota backpressure until that proof exists. Runtime order acceptance, partial fills, restart, ACK, retirement and sustained capacity have yet to be qualified.
+
+### PR #1137 simplified execution safety review
+
+- **Overlapping closes.** The native authority and the atomic Redis prepare transition keep a second close held while an earlier close on the same authenticated account and normalized symbol remains open. Independent placements and closes for other positions still use their existing guards. The close route accepts a single explicit position segment.
+- **Close receipt recovery.** A verified direct close receipt reaches the financial ledger before the owner-cache projection. If a later write fails, the result exposes verified broker identifiers when available and the delivery stays held. Exact authenticated lookup accepts all supported Alpaca client-order ID formats. A lost reply before verification still requires manual recovery.
+- **Broker cancellation and Portfolio sync.** Use the Broker node for cancellation. For a supported managed Alpaca order, the Broker node confirms the exact terminal disposition under the existing one-use permit. Route authenticated broker order updates to Portfolio `sync_order_event` to reconcile local order status and fills with the existing ownership and accounting checks. The Alpaca streaming template treats the broker quantity as cumulative. Saved graphs that call Portfolio `cancel_order` need to move that step to a Broker node.
+- **Draft blockers.** Bulk Alpaca cancellation, Binance, Dhan and Schwab mutations, retirement of records with fills, recovery of the original held source delivery, and runtime qualification remain open. The PR is stacked on earlier live-history work, including the Supabase baseline changes absent from the current `dev` tip. The review fixes add no schema changes.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

@@ -111,6 +111,15 @@ const historyAge = new client.Histogram({
 export const liveIndicatorDirtyKeys = new client.Histogram({ name: "coreza_live_indicator_dirty_keys", help: "Dirty keys at the start of each live indicator flush attempt", buckets: [0, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000] });
 export const liveStage = new client.Histogram({ name: "coreza_live_stage_seconds", help: "Local monotonic stage wall time; stages can be nested", buckets, labelNames: ["stage", "outcome"] });
 export const liveEvents = new client.Counter({ name: "coreza_live_events_total", help: "Observed live event dispositions; not proof of lossless provider delivery", labelNames: ["stage", "outcome"] });
+const nativeFinancialBytes = new client.Gauge({ name: "coreza_live_financial_root_bytes", help: "Most recently confirmed native financial state size" });
+const nativeFinancialActions = new client.Gauge({ name: "coreza_live_financial_root_actions", help: "Most recently confirmed native financial action count" });
+export function observeNativeFinancialRoot(bytes: number, actions: number): void {
+  if (!LIVE_TIMING_ENABLED) return;
+  try {
+    nativeFinancialBytes.set(bytes);
+    nativeFinancialActions.set(actions);
+  } catch { /* Observer isolation. */ }
+}
 const clockSamples = new client.Counter({ name: "coreza_live_clock_samples_total", help: "Cross-clock sample eligibility", labelNames: ["stage", "outcome"] });
 export const orderSubmitHttp = new client.Histogram({ name: "coreza_order_submit_http_seconds", help: "Each classified order submission HTTP attempt through response/error; excludes enrichment", buckets, labelNames: ["broker", "operation", "outcome"] });
 const brokerHttpLabels = ["broker", "operation", "environment", "role", "outcome"] as const;

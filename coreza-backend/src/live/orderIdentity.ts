@@ -78,14 +78,14 @@ export function isOrderDigest(value: unknown): value is Sha256Digest {
   return typeof value === "string" && value.length === 64 && !/[^0-9a-f]/.test(value);
 }
 
-/** The isolated harness uses bounded non-secret aliases and identifiers. */
+/** Durable order identities use bounded, non-secret aliases. */
 export function isOrderAlias(value: unknown): value is string {
   return typeof value === "string" && value.length <= 128 && /^[a-zA-Z0-9]/.test(value) && !/[^-a-zA-Z0-9_.:]/.test(value);
 }
 
 export function readOrderAccount(value: unknown): PhysicalBrokerAccount {
   if (!hasExactFields(value, ACCOUNT_FIELDS) || !isOrderAlias(value.broker) ||
-      !isOrderAlias(value.environment) || !isOrderAlias(value.accountId)) throw new TypeError("Invalid synthetic order account");
+      !isOrderAlias(value.environment) || !isOrderAlias(value.accountId)) throw new TypeError("Invalid order account");
   return { broker: value.broker, environment: value.environment, accountId: value.accountId };
 }
 
@@ -154,6 +154,6 @@ export function resolveOrderRequest(value: unknown): ResolvedOrder {
     timeInForce, request.feeCap,
   ]));
   return { request, fingerprint,
-    artifact: { kind: "inline", version: "synthetic-order-v1", byteLength: bytes.length, digest: orderDigest(bytes),
+    artifact: { kind: "inline", version: account.broker === "synthetic" ? "synthetic-order-v1" : "native-order-v1", byteLength: bytes.length, digest: orderDigest(bytes),
       base64: bytes.toString("base64") } };
 }

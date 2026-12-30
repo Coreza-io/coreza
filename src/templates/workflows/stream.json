@@ -285,13 +285,13 @@
       "values": {
         "cases": [
           {
-            "left": "{{ $('OnAlpacaStreamListener').json.data.type }}",
+            "left": "{{ $('AlpacaStreamListener').json.data.type }}",
             "right": "bar",
             "operator": "===",
             "outputName": "market"
           },
           {
-            "left": "{{ $('OnAlpacaStreamListener').json.data.type }}",
+            "left": "{{ $('AlpacaStreamListener').json.data.type }}",
             "right": "trade_updates",
             "dataType": "any",
             "operator": "===",
@@ -321,6 +321,7 @@
         "feeAsset": null,
         "feeAmount": "0",
         "filledQty": "{{ $('AlpacaStreamListener').json.data.order.cumulativeFilledQty }}",
+        "cumulativeFilledQty": true,
         "operation": "sync_order_event",
         "orderType": "{{ $('AlpacaStreamListener').json.data.order.orderType }}",
         "stopPrice": null,

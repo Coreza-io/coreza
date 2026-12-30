@@ -1,6 +1,6 @@
 import { archiveExportPage, exportState, journalDetail, recentDashboard } from "../live/history/JournalReads";
 import { catalog, resolveJournal } from "../live/history/JournalCatalog";
-import { journalPending } from "../live/history/LiveJournal";
+import { inspectOrdinaryJournalCheckpoint, journalPending } from "../live/history/LiveJournal";
 import { journalHistoryStatus, invalidateJournalReadCache } from "../backtest/session/history/HistoryReadService";
 import type { ArchiveActivation } from "../backtest/session/history/HistoryArchiveWorker";
 import { journalDb } from "../backtest/session/history/JournalDatabase";
@@ -439,6 +439,9 @@ export class WorkflowRunRepository {
     userId: string, workflowId: string, backtestRunId?: string, liveExecutionId?: string, singleBatch = false,
   ): Promise<{ deleted: number; hasMore: boolean }> {
     const db = supabase as any;
+    if (!backtestRunId && inspectOrdinaryJournalCheckpoint(userId, workflowId, liveExecutionId)) {
+      throw createError("Live journal delivery requires reconciliation before clearing history", 409);
+    }
     if (liveExecutionId) {
       const { data: activation, error } = await db.from("live_strategies").select("*")
         .eq("id", liveExecutionId).eq("mode", "live").eq("workflow_id", workflowId)

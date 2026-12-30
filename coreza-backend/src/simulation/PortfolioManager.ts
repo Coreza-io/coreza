@@ -2006,41 +2006,4 @@ export class PortfolioManager {
 
     this.updateEquity(baseCurrency);
   }
-
-  /**
-   * Cancel/remove a pending order by orderId (broker or client).
-   */
-  cancelOrder(orderId: string): { removed: boolean; order?: OrderState } {
-    // Try direct lookup by broker order ID
-    let order = this.orders.get(orderId);
-
-    // Fallback: try resolving via client order ID index
-    if (!order) {
-      const resolvedId = this.clientOrderIdIndex.get(orderId);
-      if (resolvedId) {
-        order = this.orders.get(resolvedId);
-      }
-    }
-
-    if (!order) {
-      console.log(
-        `[PortfolioManager] Cancel: no pending order found for ${orderId}`,
-      );
-      return { removed: false };
-    }
-
-    if (order.status === "canceled" || order.status === "filled") {
-      console.log(
-        `[PortfolioManager] Cancel: order ${orderId} already ${order.status}`,
-      );
-      return { removed: false, order };
-    }
-
-    order.status = "canceled";
-    order.updatedAt = new Date().toISOString();
-    console.log(
-      `[PortfolioManager] Cancelled order: ${orderId} (${order.side} ${order.origQty} ${order.symbol})`,
-    );
-    return { removed: true, order };
-  }
 }

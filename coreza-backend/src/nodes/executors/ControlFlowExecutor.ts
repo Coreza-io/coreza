@@ -282,8 +282,8 @@ export class ControlFlowExecutor implements INodeExecutor {
     const batchSize = Number(resolvedParams.batchSize) || 1;
     const continueOnError = !!resolvedParams.continueOnError;
     const isBacktest = context?.executionMode === "backtest";
-    // Historical loops share the current bar and its session-local state.
-    const parallel = !isBacktest && !!resolvedParams.parallel;
+    // Distributed child jobs cannot share the ordinary stream event's financial fence.
+    const parallel = !isBacktest && !context?.liveFinancialFence && !!resolvedParams.parallel;
     const throttleMs = isBacktest
       ? 0
       : Number(resolvedParams.throttleMs) || 200;

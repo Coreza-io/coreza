@@ -16,7 +16,7 @@ import { resolveStreamSourceId } from "./subscriptionPolicy";
 import { classifyTrigger, findStreamingDataNodes } from "./triggerClassifier";
 import { parseRedisEntryId } from "../live/eventIdentity";
 import { streamHistoryGate, streamHistoryRedisIdentity, STOP_RETIREMENT_FIELD } from "../utils/streamHistoryGate";
-import { retireUnexecutedMarketData } from "../utils/streamStopRetirement";
+import { retireStoppedJournalCheckpoint, retireUnexecutedMarketData } from "../utils/streamStopRetirement";
 import { assertManagedFinancialCapabilities } from "../live/managedFinancialCapabilities";
 import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
@@ -500,6 +500,11 @@ export class StreamingLifecycleAdapter {
       if (producer.status === "rejected") throw producer.reason;
       stage = "runner";
       if (runner.status === "rejected") throw runner.reason;
+      if (hasMarketStream && cutoff === "closed" && !beforeRegistration && route) {
+        stage = "indicator_checkpoint";
+        await retireStoppedJournalCheckpoint({ userId, workflowId, activationId, graph, stopToken, route });
+        await verifyOwner();
+      }
       stage = "unread_stream";
       const stream = RedisKeys.strategyStream(userId, workflowId);
       const client = hasMarketStream ? getMarketStreamRedis() : queue;

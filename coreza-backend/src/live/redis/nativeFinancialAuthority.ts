@@ -648,6 +648,33 @@ export function findRetainedNativeOrderOwner(userId: string, workflowId: string,
   });
 }
 
+// The stop path must not bootstrap a missing ledger or infer broker outcomes
+// from the workflow result. Keep the verified root stable while the exact
+// delivery is acknowledged; the caller also compares its bytes in Redis.
+export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSource, database: number,
+  action: (redis: Redis, root: string, anchor: string) => Promise<T>): Promise<T> {
+  return exclusive(async () => {
+    const [target, market] = await Promise.all([inspectTarget(getRedisCache()), inspectTarget(getMarketStreamRedis())]);
+    if (!targetsMatch(target, market) || target.server !== source.server || target.database !== database) throw unavailable();
+    return connection(target, async redis => {
+      const { snapshot, anchor } = await verifiedRoot(redis, target);
+      for (const order of Object.values(snapshot.ledger.actions)) {
+        const original = order.source;
+        if (original.userId !== source.userId || original.workflowId !== source.workflowId ||
+            original.activationId !== source.activationId ||
+            (original.runId !== source.runId && original.entry !== source.entry)) continue;
+        if (Object.entries(source).some(([key, value]) => key !== "allocationPolicy" &&
+            original[key as keyof OrdinaryFinancialSource] !== value)) throw unavailable();
+        if (order.phase === "retired" && !order.attempt) continue;
+        if ((order.phase !== "open" && order.phase !== "settled") ||
+            !order.attempt || !observationSchema.safeParse(order.observation).success ||
+            order.observation?.terminal !== (order.phase === "settled")) throw unavailable();
+      }
+      return action(redis, snapshot.raw, anchor);
+    });
+  });
+}
+
 export function inspectNativeDeliveryOrders(userId: string, workflowId: string, activationId: string, runId: string) {
   return exclusive(async () => {
     const target = await inspectTarget(getRedisCache());

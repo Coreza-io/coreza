@@ -31,6 +31,7 @@ type State = {
   scope: LiveScope; spool: string; fence: string; binding: string;
   nodes: number; edges: number; captured: string; confirmed: string; reclaimed: string; pending: Receipt[];
   checkpointUnconfirmed?: Reservation;
+  retiredCheckpoint?: { reservation: Reservation; receipt: Receipt };
   unresolvedReservation?: { kind: "delivery_unresolved"; reservation: Reservation };
   recordedDelivery?: { reservation: Reservation; receipt: Receipt; unresolved?: true };
   authorityConfirmed?: string; protectedSource?: string; reservation?: Reservation; closing: boolean; settled?: boolean; seal?: Seal; proof?: { key: string; last: string }; blocked?: boolean;
@@ -201,6 +202,17 @@ class LiveJournal {
             (recorded.unresolved !== undefined && (recorded.unresolved !== true || !s.blocked)) ||
             (checkpoint && !isDeepStrictEqual(checkpoint, recorded.reservation))) {
           throw new Error("Invalid recorded journal delivery");
+        }
+      }
+      const retired = s.retiredCheckpoint;
+      if (retired) {
+        const entry = parseRedisEntryId(retired.reservation.entry);
+        if (!entry || !ordinaryScope(s.scope) || s.protectedSource || s.blocked || s.reservation ||
+            s.checkpointUnconfirmed || s.recordedDelivery || s.unresolvedReservation ||
+            !isDeepStrictEqual(retired.reservation, this.reservationFor(s, entry, s.captured)) ||
+            !isDeepStrictEqual(retired.receipt, await this.receipt(retired.reservation.event)) ||
+            retired.receipt.sequence !== s.captured || BigInt(s.confirmed) < BigInt(s.captured)) {
+          throw new Error("Invalid retired indicator checkpoint");
         }
       }
       this.current = s;
@@ -419,7 +431,7 @@ class LiveJournal {
 
   async resume(generation: string) {
     const s = this.current;
-    if (!s || s.scope.generation !== generation || s.closing || s.settled || s.blocked) throw new Error("Journal resume denied");
+    if (!s || s.scope.generation !== generation || s.closing || s.settled || s.blocked || s.retiredCheckpoint) throw new Error("Journal resume denied");
     const remote = await resolveJournal(membership(s.scope));
     if (!remote || remote.generation !== generation || remote.epoch !== 0 || remote.cutoff !== null ||
         (remote.protectedSource ?? null) !== (s.protectedSource ?? null) ||
@@ -590,6 +602,60 @@ class LiveJournal {
       : !isDeepStrictEqual(state.unresolvedReservation, { kind: "delivery_unresolved", reservation }))) {
       throw new Error("Journal recovery delivery commit unconfirmed");
     }
+  }
+
+  // Stop-only recovery, on the original volume after a backend restart. The
+  // indicator state belongs to this activation; it must never be resumed.
+  async verifyCheckpointStop(owner: string, workflow: string, activation: string, graph: string) {
+    const s = this.current;
+    if (!s || this.ordinaryReader || !this.paused || this.busy || this.stopping || s.closing || s.settled ||
+        !ordinaryScope(s.scope) || s.protectedSource || s.reservation || s.unresolvedReservation ||
+        !isDeepStrictEqual(membership(s.scope), { owner, workflow, activation })) {
+      throw new Error("Original stopped journal is unavailable");
+    }
+    const pinned = s.scope.source.provenance.activation;
+    if (graph !== pinned.workflowVersionId + ":" + pinned.graphRevision) throw new Error("Journal graph changed");
+    const delivery = s.retiredCheckpoint ?? s.recordedDelivery;
+    if (!delivery || !isDeepStrictEqual(delivery.receipt, await this.receipt(delivery.reservation.event)) ||
+        delivery.reservation.sequence !== s.captured || BigInt(s.confirmed) < BigInt(s.captured)) {
+      throw new Error("Checkpoint stop requires a published execution receipt");
+    }
+    const { reservation, receipt } = delivery;
+    if (!s.retiredCheckpoint) {
+      if (!s.blocked || !isDeepStrictEqual(s.checkpointUnconfirmed, reservation) ||
+          !isDeepStrictEqual(s.pending.at(-1), receipt)) throw new Error("Checkpoint stop evidence changed");
+      const record = readLiveRecord(s.scope, receipt.sequence, await this.frame(receipt));
+      const result = record.result && JSON.parse(record.result.toString());
+      if (record.data.status !== "success" || record.data.entry !== reservation.entry ||
+          record.data.run !== reservation.run || !result || result.success !== true ||
+          !result.nodeResults || typeof result.nodeResults !== "object" || Array.isArray(result.nodeResults) ||
+          Object.values(result.nodeResults).some(node => !node || typeof node !== "object" ||
+            !("status" in node) || typeof node.status !== "string" || node.status === "error" || node.status === "cancelled")) {
+        throw new Error("Execution outcome requires reconciliation");
+      }
+    }
+    return { reservation, receipt, source: s.scope.source };
+  }
+
+  // Called only after the exact checkpoint delivery's ACK is durably witnessed.
+  // Keep a local retry witness even if the published frame is reclaimed.
+  async retireStoppedCheckpoint(reservation: Reservation, receipt: Receipt) {
+    await this.mutate(state => {
+      const retired = { reservation, receipt };
+      if (this.ordinaryReader || this.stopping || state.closing || state.settled ||
+          state.captured !== reservation.sequence || state.reservation || state.unresolvedReservation) {
+        throw new Error("Checkpoint stop journal changed");
+      }
+      if (isDeepStrictEqual(state.retiredCheckpoint, retired)) return {};
+      if (!state.blocked || !isDeepStrictEqual(state.checkpointUnconfirmed, reservation) ||
+          !isDeepStrictEqual(state.recordedDelivery?.reservation, reservation) ||
+          !isDeepStrictEqual(state.recordedDelivery?.receipt, receipt)) throw new Error("Checkpoint stop journal changed");
+      state.retiredCheckpoint = retired;
+      delete state.checkpointUnconfirmed;
+      delete state.recordedDelivery;
+      delete state.blocked;
+      return {};
+    });
   }
 
   // The bound ordinary runner calls this only after source ACK and gate settlement.

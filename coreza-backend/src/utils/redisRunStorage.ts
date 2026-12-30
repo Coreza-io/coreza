@@ -105,7 +105,8 @@ export async function createRunInRedis(
     const admit = () => getRedisCache().eval(`
       local gate = KEYS[4]
       local count = tonumber(redis.call('HGET', gate, 'pending'))
-      if not count or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
+      if not count or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1
+        or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
         or redis.call('HGET', gate, 'phase') ~= 'open' or redis.call('HGET', gate, 'graph') ~= ARGV[3] then return 0 end
       local listType = redis.call('TYPE', KEYS[2]).ok
       local setType = redis.call('TYPE', KEYS[3]).ok
@@ -165,6 +166,7 @@ export async function updateRunStatusInRedis(
   metadata?: {
     variableRevision?: string;
     measureLiveClock?: boolean;
+    checkpointUnconfirmedEntry?: string;
     reference?: LiveGraphReference;
     workflowId?: string;
     executionId?: string;
@@ -180,10 +182,17 @@ export async function updateRunStatusInRedis(
     if (metadata?.measureLiveClock) updates.completed_clock_verified = liveClocksHealthy() ? "1" : "0";
   }
 
+  let encoded = true;
   if (executionResult !== undefined) {
-    const normalized = normalizeRedisRunResultUpdate(executionResult);
-    if (normalized.result !== undefined) updates.result = stringifyWorkflowRunResult(normalized.result);
-    if (normalized.errorMessage) updates.error_message = normalized.errorMessage;
+    try {
+      const normalized = normalizeRedisRunResultUpdate(executionResult);
+      if (normalized.result !== undefined) updates.result = stringifyWorkflowRunResult(normalized.result);
+      if (normalized.errorMessage) updates.error_message = normalized.errorMessage;
+    } catch (error) {
+      if (!updates.completed_at || !metadata?.reference || !metadata.checkpointUnconfirmedEntry) throw error;
+      // Record the checkpoint obligation even if FULL could not be encoded.
+      encoded = false;
+    }
   }
 
   if (metadata?.variableRevision !== undefined) {
@@ -207,11 +216,27 @@ export async function updateRunStatusInRedis(
         or redis.call('HEXISTS', KEYS[1], 'edges') ~= 0 then return 0 end
       local status = redis.call('HGET', KEYS[1], 'status')
       if status ~= 'queued' and status ~= 'running' then return 0 end
-      redis.call('HSET', KEYS[1], unpack(ARGV, 8))
-      if redis.call('HEXISTS', KEYS[1], 'history_activation_id') == 1 then return 1 end
-      return redis.call('EXPIRE', KEYS[1], ARGV[7])`, 1, runKey, runId, userId, metadata.workflowId,
+      local managed = redis.call('HGET', KEYS[1], 'history_activation_id')
+      if managed then
+        local gate = KEYS[2]
+        local phase = redis.call('HGET', gate, 'phase')
+        if managed ~= ARGV[4] or redis.call('HGET', gate, 'server') ~= ${streamHistoryRedisIdentity}
+          or redis.call('HGET', gate, 'graph') ~= ARGV[5] .. ':' .. ARGV[6]
+          or (phase ~= 'open' and phase ~= 'closed')
+          or redis.call('HGET', gate, 'run:' .. ARGV[1]) ~= 'pending'
+          or redis.call('HEXISTS', gate, 'checkpointUnconfirmed') == 1 then return 0 end
+        if ARGV[8] ~= '' then
+          -- Keep the gate obligation attached to this run after SQL publication.
+          redis.call('HSET', gate, 'checkpointUnconfirmed', ARGV[1] .. ':' .. ARGV[8])
+        end
+      end
+      if ARGV[9] ~= '1' then return 0 end
+      redis.call('HSET', KEYS[1], unpack(ARGV, 10))
+      if managed then return 1 end
+      return redis.call('EXPIRE', KEYS[1], ARGV[7])`, 2, runKey,
+      RedisKeys.streamHistoryGate(userId, metadata.workflowId, metadata.executionId), runId, userId, metadata.workflowId,
       metadata.executionId, reference.workflow_version_id, reference.source_workflow_revision, String(RUN_TTL_SECONDS),
-      ...Object.entries(updates).flat()) === 1;
+      metadata.checkpointUnconfirmedEntry ?? "", encoded ? "1" : "0", ...Object.entries(updates).flat()) === 1;
   } else if (updates.completed_at) {
     const results = await RedisOps.pipeline().hset(runKey, updates).expire(runKey, RUN_TTL_SECONDS).exec();
     written = results?.length === 2 && results.every(([error]) => !error) && results[1][1] === 1;

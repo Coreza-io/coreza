@@ -605,9 +605,30 @@ class LiveJournal {
     }
   }
 
-  // Stop-only recovery, on the original volume after a backend restart. The
-  // indicator state belongs to this activation; it must never be resumed.
-  async verifyCheckpointStop(owner: string, workflow: string, activation: string, graph: string) {
+  // Only the original joined reader may hand off a recorded obligation.
+  // Admission remains paused; the stop adapter will independently prove the
+  // producer cutoff, native orders, and durable source acknowledgement.
+  async releaseOrdinaryReaderForStop(owner: string, workflow: string, activation: string,
+    generation: string, entry: string, stopToken: string, graph: string) {
+    const s = this.current;
+    const delivery = s?.recordedDelivery;
+    if (!s || !delivery || !this.paused || this.busy || this.stopping || s.closing || s.settled ||
+        !ordinaryScope(s.scope) || s.protectedSource || !s.blocked || s.reservation || s.unresolvedReservation ||
+        s.scope.generation !== generation || delivery.reservation.entry !== entry ||
+        (!delivery.unresolved && !isDeepStrictEqual(s.checkpointUnconfirmed, delivery.reservation)) ||
+        !isDeepStrictEqual(membership(s.scope), { owner, workflow, activation })) {
+      throw new Error("Stopped journal delivery handoff unavailable");
+    }
+    if (await streamHistoryGate(owner, workflow, activation, "verifyStop", stopToken, graph) !== "closed") {
+      throw new Error("Stopped journal delivery cutoff changed");
+    }
+    this.ordinaryReader = false;
+  }
+
+  // Stop-only recovery after a backend restart or an irreversible joined-reader
+  // handoff. The old activation's indicator state must never be resumed.
+  async verifyCheckpointStop(owner: string, workflow: string, activation: string, graph: string,
+    checkpoint = true) {
     const s = this.current;
     if (!s || this.ordinaryReader || !this.paused || this.busy || this.stopping || s.closing || s.settled ||
         !ordinaryScope(s.scope) || s.protectedSource || s.reservation || s.unresolvedReservation ||
@@ -623,7 +644,8 @@ class LiveJournal {
     }
     const { reservation, receipt } = delivery;
     if (!s.retiredCheckpoint) {
-      if (!s.blocked || !isDeepStrictEqual(s.checkpointUnconfirmed, reservation) ||
+      if (!s.blocked || (checkpoint ? !isDeepStrictEqual(s.checkpointUnconfirmed, reservation)
+          : !!s.checkpointUnconfirmed || s.recordedDelivery?.unresolved !== true) ||
           !isDeepStrictEqual(s.pending.at(-1), receipt)) throw new Error("Checkpoint stop evidence changed");
       const record = readLiveRecord(s.scope, receipt.sequence, await this.frame(receipt));
       const result = record.result && JSON.parse(record.result.toString());
@@ -651,7 +673,7 @@ class LiveJournal {
 
   // Called only after the exact checkpoint delivery's ACK is durably witnessed.
   // Keep a local retry witness even if the published frame is reclaimed.
-  async retireStoppedCheckpoint(reservation: Reservation, receipt: Receipt) {
+  async retireStoppedCheckpoint(reservation: Reservation, receipt: Receipt, checkpoint = true) {
     await this.mutate(state => {
       const retired = { reservation, receipt };
       if (this.ordinaryReader || this.stopping || state.closing || state.settled ||
@@ -659,7 +681,8 @@ class LiveJournal {
         throw new Error("Checkpoint stop journal changed");
       }
       if (isDeepStrictEqual(state.retiredCheckpoint, retired)) return {};
-      if (!state.blocked || !isDeepStrictEqual(state.checkpointUnconfirmed, reservation) ||
+      if (!state.blocked || (checkpoint ? !isDeepStrictEqual(state.checkpointUnconfirmed, reservation)
+          : !!state.checkpointUnconfirmed || state.recordedDelivery?.unresolved !== true) ||
           !isDeepStrictEqual(state.recordedDelivery?.reservation, reservation) ||
           !isDeepStrictEqual(state.recordedDelivery?.receipt, receipt)) throw new Error("Checkpoint stop journal changed");
       state.retiredCheckpoint = retired;

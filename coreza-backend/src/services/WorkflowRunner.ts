@@ -116,6 +116,8 @@ export class WorkflowRunner {
     cleaned?: boolean;
     disconnected?: boolean;
     confirmed?: boolean;
+    recoveryHandoff?: boolean;
+    handoffComplete?: boolean;
   };
   private stopOwner?: string;
   private activeMessage?: Promise<void>;
@@ -128,6 +130,7 @@ export class WorkflowRunner {
   private readonly onManagedSourceClosed = () => { this.sourceConnectionLost = true; };
   get runnerInstanceId(): string { return this.executionId; }
   get requiresRecovery(): boolean { return this.stopIncomplete || this.interrupted; }
+  get stopRecoveryHandedOff(): boolean { return this.stopProgress?.handoffComplete === true; }
 
   streamingStatus(userId: string, activationId: string, awaitingEntry?: string) {
     if (userId !== this.userId || activationId !== this.executionId) return "unavailable";
@@ -1171,7 +1174,23 @@ export class WorkflowRunner {
       for (const id of ids) this.deliveries.delete(id);
       console.info("[WorkflowRunner] Retired unexecuted market deliveries at stop", { workflowId: this.workflowId, activationId: this.executionId, retired });
     }
-    if (this.interrupted || this.deliveries.size) {
+    // The reader and active execution have joined. Release only a single
+    // recorded journal delivery to the adapter; it must still prove the
+    // producer stopped and settle financial/source obligations before drain.
+    if (!progress.recoveryHandoff && stopToken && this.interrupted && this.initialized &&
+        hasMarketStream && this.graphReference && this.managedSource && this.journalGeneration &&
+        this.deliveries.size === 1) {
+      const [entry, disposition] = [...this.deliveries][0];
+      if (disposition === "admitted") {
+        await this.verifyCutoff(stopToken);
+        this.verifyRoute();
+        await ordinaryLiveJournal().releaseOrdinaryReaderForStop(this.userId, this.workflowId, this.executionId,
+          this.journalGeneration, entry, stopToken,
+          `${this.graphReference.workflow_version_id}:${this.graphReference.source_workflow_revision}`);
+        progress.recoveryHandoff = true;
+      }
+    }
+    if ((this.interrupted || this.deliveries.size) && !progress.recoveryHandoff) {
       process.stderr.write(JSON.stringify({ activationId: this.executionId, workflowId: this.workflowId,
         stage: "reader", deliveries: [...this.deliveries], recoveryRequired: true }) + "\n");
       throw new Error("Live deliveries require reconciliation");
@@ -1208,6 +1227,15 @@ export class WorkflowRunner {
     }
     if (this.graphReference && this.initialized && !stopToken) {
       // Local process shutdown can release resources, but cannot attest a live cutoff.
+      this.stopIncomplete = true;
+      return;
+    }
+    if (progress.recoveryHandoff) {
+      // Do not claim a runner stop marker while the admitted delivery remains.
+      // The adapter will create it only after durable ACK and journal settlement.
+      if (!stopToken) throw new Error("Journal recovery handoff requires explicit stop");
+      await this.verifyCutoff(stopToken);
+      progress.handoffComplete = true;
       this.stopIncomplete = true;
       return;
     }

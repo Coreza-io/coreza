@@ -7,7 +7,7 @@ import { RedisKeys } from "../../infra/redisKeys";
 import { decimal } from "../../portfolio/decimal";
 import { createError } from "../../middleware/errorHandler";
 import { OrderOwnerRegistry, type OrderOwner } from "../../services/OrderOwnerRegistry";
-import { countLive, observeNativeFinancialRoot, observeNativeFinancialStorage } from "../../utils/liveTiming";
+import { countLive, observeNativeArchiveCandidates, observeNativeFinancialRoot, observeNativeFinancialStorage } from "../../utils/liveTiming";
 import { inspectNativeTarget as inspectTarget, nativeEnrollmentSchema, nativeProject, nativeTargetIdentity,
   type NativeEnrollment, type NativeFinancialTarget } from "./nativeFinancialProvisioning";
 import { readJournalHandoff } from "../history/JournalHandoff";
@@ -271,6 +271,7 @@ async function read(redis: Redis, target: Target, anchor: string): Promise<Snaps
   if (observedSchema !== null && observedSchema !== "3" && observedSchema !== "4") throw unavailable();
   const schema = observedSchema ?? "4";
   const reply: unknown = await ledgerCommand(redis, target, anchor, "read", undefined, "", "", undefined, "", "", schema);
+  if (reply === "archive_integrity") countLive("native_financial_integrity", "archive_manifest");
   if (!Array.isArray(reply) || reply.length !== 2 || typeof reply[0] !== "string" || typeof reply[1] !== "string") throw unavailable();
   const [revision, raw] = reply;
   if (revision === "0" && raw === "") return;
@@ -648,6 +649,7 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
       item.intent.requestVersion === 2 && !item.intent.reservation && item.phase === "settled" && item.observation?.terminal &&
       item.attempt && !activeTargets.has(id) && (!item.target || !actions[item.target.actionId] ||
         actions[item.target.actionId].phase === "settled"));
+    if (!prioritizeRun) observeNativeArchiveCandidates(candidates.length);
     if (!candidates.length) return;
     const offset = prioritizeRun ? 0 : compactionOffset % candidates.length;
     const selected = [...candidates.slice(offset), ...candidates.slice(0, offset)].slice(0, COMPACTION_BATCH);

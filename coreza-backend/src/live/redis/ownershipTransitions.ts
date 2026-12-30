@@ -1220,8 +1220,8 @@ for _, bucket in ipairs(buckets) do
   if manifest then
     if kind ~= 'hash' or type(manifest[bucket]) ~= 'number' or manifest[bucket] < 0 or
       redis.call('HLEN', key) ~= manifest[bucket] + 1 or redis.call('PTTL', key) ~= -1 or
-      redis.call('HGET', key, '@anchor') ~= anchor or redis.call('HPTTL', key, 'FIELDS', 1, '@anchor')[1] ~= -1 then return false end
-  elseif kind ~= 'none' then return false end
+      redis.call('HGET', key, '@anchor') ~= anchor or redis.call('HPTTL', key, 'FIELDS', 1, '@anchor')[1] ~= -1 then return 'archive_integrity' end
+  elseif kind ~= 'none' then return 'archive_integrity' end
 end
 local writes, initializeArchive = {}, false
 if op == 'migrate' or op == 'archive' or op == 'archive_conflict' then

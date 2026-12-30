@@ -43,7 +43,10 @@ async function maintain(signal: AbortSignal) {
     const delay = outcome === "settled" ? 30_000 : Math.min(600_000, (retry.get(item.id)?.delay ?? 15_000) * 2);
     const touched = Date.now();
     retry.set(item.id, { delay, due: touched + delay, touched });
-    countLive("native_financial_maintenance", outcome === "settled" || outcome === "open" ? outcome : "unconfirmed");
+    const disposition = outcome === "settled" || outcome === "open" ? outcome : "unconfirmed";
+    countLive("native_financial_maintenance", disposition);
+    observeLive(liveStage, { stage: "native_financial_reconciliation_lag", outcome: disposition },
+      Math.max(0, touched - Number(item.entry.split("-", 1)[0])) / 1000);
     if (outcome === "settled") await compactNativeFinancialArchive().catch(() => countLive("native_financial_retirement", "unconfirmed"));
   }
   observeLive(liveStage, { stage: "native_financial_maintenance", outcome: "complete" }, (performance.now() - started) / 1000);

@@ -117,6 +117,10 @@ const nativeFinancialPhase = new client.Gauge({ name: "coreza_live_financial_roo
 const nativeFinancialStorage = new client.Gauge({ name: "coreza_live_financial_storage_bytes", help: "Most recently observed native financial storage sizes", labelNames: ["kind"] });
 const nativeFinancialAge = new client.Gauge({ name: "coreza_live_financial_oldest_unresolved_seconds", help: "Age of the oldest unresolved source entry" });
 const nativeArchiveCount = new client.Gauge({ name: "coreza_live_financial_archive_actions", help: "Confirmed terminal archive action count" });
+const nativeArchiveCandidates = new client.Gauge({ name: "coreza_live_financial_archive_candidates", help: "Terminal hot-root actions awaiting settlement evidence or archive capacity" });
+export function observeNativeArchiveCandidates(count: number) {
+  if (LIVE_TIMING_ENABLED) nativeArchiveCandidates.set(count);
+}
 export function observeNativeFinancialRoot(bytes: number, actions: number, limit: number, phases: Record<string, number>,
   age: number, archived: number, archiveBytes: number): void {
   if (!LIVE_TIMING_ENABLED) return;

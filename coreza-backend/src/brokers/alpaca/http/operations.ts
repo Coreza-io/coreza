@@ -29,6 +29,8 @@ function validateBarsResponse(raw: any, input: any): void {
 }
 
 export const alpacaManagedOrderTypes = ["market", "limit", "stop", "stop_limit", "trailing_stop"] as const;
+export const normalizeAlpacaOrderSymbol = (value: unknown) => typeof value === "string" ? value.replace("/", "").toUpperCase() : "";
+export const isAlpacaClientOrderId = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,48}$/.test(value);
 
 const alpacaOrderStates = new Set([
   "accepted", "accepted_for_bidding", "pending_new", "new", "partially_filled", "filled",
@@ -50,9 +52,9 @@ export function validateAlpacaSubmission(data: unknown, _input: unknown, request
   const order = readAlpacaOrder(data);
   if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("Alpaca order request unavailable");
   const body = request as Record<string, unknown>;
-  const symbol = (value: unknown) => typeof value === "string" ? value.replace("/", "").toUpperCase() : "";
   if (typeof body.client_order_id !== "string" || order.client_order_id !== body.client_order_id ||
-      !symbol(body.symbol) || symbol(order.symbol) !== symbol(body.symbol) || order.side !== body.side ||
+      !normalizeAlpacaOrderSymbol(body.symbol) || normalizeAlpacaOrderSymbol(order.symbol) !== normalizeAlpacaOrderSymbol(body.symbol) ||
+      order.side !== body.side ||
       (order.type ?? order.order_type) !== body.type || order.time_in_force !== body.time_in_force ||
       (body.extended_hours === true && order.extended_hours !== true)) {
     throw new Error("Alpaca order acknowledgement does not match the submitted intent");
@@ -189,7 +191,7 @@ export const alpacaOperations: Record<string, BrokerOperation> = {
     method: "get",
     path: (input: any) => {
       if (input.client_order_id != null && input.client_order_id !== "") {
-        if (input.order_id || typeof input.client_order_id !== "string" || !/^[a-zA-Z0-9_.:-]{1,48}$/.test(input.client_order_id) ||
+        if (input.order_id || !isAlpacaClientOrderId(input.client_order_id) ||
             (input.environment !== "paper" && input.environment !== "live")) {
           throw new Error("Alpaca client order lookup requires one client order ID and an explicit paper or live environment");
         }

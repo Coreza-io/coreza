@@ -478,6 +478,12 @@ For a normal order, the authenticated adapter submits once after both stores con
 
 Zero-fill retirement does not eliminate the 256 KiB capacity limit for records with fills, unresolved obligations or many reader generations. The existing fill store does not independently prove terminal native accounting and exact source retirement. The draft keeps those records and preserves quota backpressure until that proof exists. Runtime order acceptance, partial fills, restart, ACK, retirement and sustained capacity have yet to be qualified.
 
+### PR #1137 simplified execution safety review
+
+- **Overlapping closes.** The native authority and the atomic Redis prepare transition keep a second close held while an earlier close on the same authenticated account and normalized symbol remains open. Independent placements and closes for other positions still use their existing guards. The close route accepts a single explicit position segment.
+- **Close receipt recovery.** A verified direct close receipt reaches the financial ledger before the owner-cache projection. If a later write fails, the result exposes verified broker identifiers when available and the delivery stays held. Exact authenticated lookup accepts all supported Alpaca client-order ID formats. A lost reply before verification still requires manual recovery.
+- **Draft blockers.** Bulk Alpaca cancellation, Binance, Dhan and Schwab mutations, retirement of records with fills, recovery of the original held source delivery, and runtime qualification remain open. The PR is stacked on earlier live-history work, including the Supabase baseline changes absent from the current `dev` tip. The review fixes add no schema changes.
+
 ## 10. Delivery checklist and definition of done
 
 - [ ] A0: Current source and failure-boundary inventory, controlled timing baseline; supported fault model.

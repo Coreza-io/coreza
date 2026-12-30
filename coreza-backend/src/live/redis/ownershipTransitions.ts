@@ -1326,11 +1326,15 @@ else
         end
       elseif (candidate.intent.operation == 'submit' or candidate.intent.operation == 'close') and not candidate.target then
         if candidate.intent.operation == 'close' and (candidate.body.client_order_id or
-          type(candidate.body.path) ~= 'string' or not candidate.body.path:match('^/v2/positions/[^/]+$')) then return false end
+          type(candidate.body.symbol) ~= 'string' or #candidate.body.symbol > 32 or
+          not candidate.body.symbol:match('^[A-Za-z0-9][A-Za-z0-9%.%-]*$') or
+          candidate.body.path ~= '/v2/positions/' .. candidate.body.symbol) then return false end
         for _, item in pairs(state.actions) do
           if item.accountKey == candidate.accountKey then
             if item.source.userId ~= ARGV[20] or item.phase == 'prepared' or item.phase == 'attempted'
               or item.phase == 'conflict' then return false end
+            if candidate.intent.operation == 'close' and item.intent.operation == 'close' and item.phase == 'open'
+              and item.body.symbol:gsub('/', '', 1):upper() == candidate.body.symbol:gsub('/', '', 1):upper() then return false end
             if item.intent.reservation and #item.intent.reservation.debits > 0 and item.phase ~= 'retired' and
               (item.phase ~= 'settled' or not item.observation or item.observation.filledQuantity ~= '0') then return false end
           end

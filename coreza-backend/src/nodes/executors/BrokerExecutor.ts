@@ -13,6 +13,7 @@ import { NodeResultError, resultSuccess, resultFailure } from "../../contracts/n
 
 import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
 import axios, { type AxiosResponse } from "axios";
+import { isAlpacaClientOrderId } from "../../brokers/alpaca/http/operations";
 import { performance } from "perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataService";
@@ -785,8 +786,7 @@ export class BrokerExecutor implements INodeExecutor {
         const environment: unknown = resolvedParams.environment;
         const clientId: unknown = resolvedParams.client_order_id;
         let nativeDisposition: string | undefined;
-        if ((environment === "paper" || environment === "live") &&
-            typeof clientId === "string" && (/^cz-[a-f0-9]{40}$/.test(clientId) || isCanonicalUuid(clientId))) {
+        if ((environment === "paper" || environment === "live") && isAlpacaClientOrderId(clientId)) {
           const [{ recoverNativeFinancialObservation }, { readManagedAlpacaObservation, readManagedAlpacaCloseObservation }] = await Promise.all([
             import("../../live/redis/nativeFinancialAuthority"), import("../../brokers/alpaca/managedOrder"),
           ]);

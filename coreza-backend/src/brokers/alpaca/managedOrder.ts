@@ -8,7 +8,7 @@ import { alpacaNativeRequest, type NativeAlpacaBody, type NativeAlpacaCloseReque
 import { decimal } from "../../portfolio/decimal";
 import CredentialManager from "../../utils/credentialManager";
 import { alpacaConfig } from "./http/config";
-import { readAlpacaOrder, validateAlpacaSubmission } from "./http/operations";
+import { isAlpacaClientOrderId, normalizeAlpacaOrderSymbol, readAlpacaOrder, validateAlpacaSubmission } from "./http/operations";
 import { alpacaTradingBaseUrl } from "./helpers";
 
 function record(value: unknown): Record<string, unknown> {
@@ -39,13 +39,11 @@ export function readManagedAlpacaObservation(data: unknown, body: NativeAlpacaBo
   return { orderId: raw.id, status: raw.status, filledQuantity, averagePrice, terminal: terminal.has(raw.status) };
 }
 
-const nativeSymbol = (symbol: unknown) => typeof symbol === "string" ? symbol.replace("/", "").toUpperCase() : "";
-
 export function readManagedAlpacaCloseObservation(data: unknown, original: NativeAlpacaCloseRequest): NativeAlpacaObservation {
   const raw = readAlpacaOrder(data);
   const qty = amount(raw.qty, false);
   const clientId = raw.client_order_id;
-  if (typeof clientId !== "string" || !/^[a-zA-Z0-9_.:-]{1,48}$/.test(clientId) ||
+  if (!isAlpacaClientOrderId(clientId) ||
       decimal(qty).compare(original.positionQuantity) > 0 ||
       (original.params.qty && decimal(qty).compare(original.params.qty) !== 0) ||
       (!original.params.qty && !original.params.percentage && decimal(qty).compare(original.positionQuantity) !== 0)) {
@@ -191,8 +189,8 @@ export async function executeManagedAlpacaClose(nodeId: string, input: Record<st
     const operation = alpacaConfig.operations.close_position;
     if (operation.method !== "delete" || typeof operation.path !== "function" || !operation.makeParams) throw new Error("Unexpected close route");
     const path = operation.path(input);
-    if (!/^\/v2\/positions\/[A-Za-z0-9.%-]{1,96}$/.test(path)) throw new Error("Unexpected close target");
-    const symbol = decodeURIComponent(path.slice("/v2/positions/".length));
+    const symbol = /^\/v2\/positions\/([A-Za-z0-9][A-Za-z0-9.-]{0,31})$/.exec(path)?.[1];
+    if (!symbol) throw new Error("Unexpected close target");
     const query = operation.makeParams(input);
     const params = {
       ...(query.qty !== undefined && { qty: amount(query.qty, false) }),
@@ -200,7 +198,7 @@ export async function executeManagedAlpacaClose(nodeId: string, input: Record<st
     };
     const { account, version, request, verifyCredential } = await managedAlpacaConnection(environment, credentialName, context);
     const position = record((await request.get<unknown>(path)).data);
-    if (nativeSymbol(position.symbol) !== nativeSymbol(symbol) || (position.side !== "long" && position.side !== "short") ||
+    if (normalizeAlpacaOrderSymbol(position.symbol) !== normalizeAlpacaOrderSymbol(symbol) || (position.side !== "long" && position.side !== "short") ||
         (typeof position.qty !== "number" && typeof position.qty !== "string")) throw new Error("Alpaca close position unverified");
     const positionQuantity = orderAmount(String(position.qty).replace(/^-/, ""));
     const result = await fence.native.close(nodeId, {
@@ -215,8 +213,11 @@ export async function executeManagedAlpacaClose(nodeId: string, input: Record<st
     if (result.kind === "unknown") {
       const message = "Alpaca close disposition requires manual reconciliation";
       fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
-      const data = result.localOnly ? { retainedIntentId: result.clientId } : { clientOrderId: result.clientId };
+      const data = result.localOnly ? { retainedIntentId: result.clientId } : { clientOrderId: result.clientId, orderId: result.orderId };
       return resultFailure(message, { data, details: { code: "ORDER_STATUS_UNKNOWN" } });
+    }
+    if (result.kind === "open-close") {
+      return rejectUnverifiedFinancialEffect(fence, nodeId, "An earlier Alpaca close for this position is still open");
     }
     if (result.kind === "legacy-reservation") {
       return rejectUnverifiedFinancialEffect(fence, nodeId, "A prior Coreza order reservation still requires reconciliation");

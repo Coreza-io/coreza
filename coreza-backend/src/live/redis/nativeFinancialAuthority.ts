@@ -1,6 +1,6 @@
 import type Redis from "ioredis";
 import { z } from "zod";
-import { alpacaManagedOrderTypes } from "../../brokers/alpaca/http/operations";
+import { alpacaManagedOrderTypes, isAlpacaClientOrderId, normalizeAlpacaOrderSymbol } from "../../brokers/alpaca/http/operations";
 import { createActivationRegistryConnection, getMarketStreamRedis, getRedisCache } from "../../config/redis";
 import { RedisKeys } from "../../infra/redisKeys";
 import { decimal } from "../../portfolio/decimal";
@@ -37,7 +37,7 @@ const isPlacement = (body: NativeRequest): body is NativeAlpacaBody => "client_o
 const observationSchema = z.object({
   orderId: z.string().uuid(), status: z.string().regex(/^[a-z_]{1,32}$/),
   filledQuantity: amount, averagePrice: amount.nullable(), terminal: z.boolean(),
-  providerClientOrderId: z.string().regex(/^[a-zA-Z0-9_.:-]{1,48}$/).optional(),
+  providerClientOrderId: z.string().refine(isAlpacaClientOrderId).optional(),
 }).strict();
 export type NativeAlpacaObservation = z.infer<typeof observationSchema>;
 type Account = Readonly<{ broker: "alpaca"; environment: "paper" | "live"; accountId: string }>;
@@ -95,8 +95,9 @@ type CloseAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredent
 };
 type NativeResult =
   | { kind: "legacy-reservation" }
-  | { kind: "unknown"; clientId: string; localOnly?: true }
+  | { kind: "unknown"; clientId: string; localOnly?: true; orderId?: string }
   | { kind: "known"; clientId: string; data: unknown; observation: NativeAlpacaObservation };
+type NativeCloseResult = NativeResult | { kind: "open-close" };
 
 const fingerprint = (raw: string, revision: string): Watermark => ({ revision, digest: orderDigest(raw) });
 const snapshotMark = (snapshot: Snapshot) => fingerprint(snapshot.raw, snapshot.ledger.revision);
@@ -527,7 +528,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
         }
       });
     },
-    close(nodeId: string, adapter: CloseAdapter): Promise<NativeResult> {
+    close(nodeId: string, adapter: CloseAdapter): Promise<NativeCloseResult> {
       const action = nextAction(nodeId);
       const intent = makeIntent(adapter.account, adapter.body, action);
       const actionId = action.actionId;
@@ -535,7 +536,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
       return exclusive(async () => {
         try {
           if (!active() || streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
-          const result = await connection<NativeResult>(target, async redis => {
+          const result = await connection<NativeCloseResult>(target, async redis => {
             const { snapshot, anchor } = await verifiedRoot(redis, target);
             const accountKey = orderAccountKey(adapter.account);
             const prior = snapshot.ledger.actions[actionId];
@@ -543,6 +544,9 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             if (prior) return { kind: "unknown", clientId, localOnly: true };
             const conflict = overlappingObligation(snapshot, accountKey, adapter);
             if (conflict) return conflict;
+            const symbol = normalizeAlpacaOrderSymbol(adapter.body.symbol);
+            if (Object.values(snapshot.ledger.actions).some(old => old.accountKey === accountKey && old.intent.operation === "close" &&
+                old.phase === "open" && normalizeAlpacaOrderSymbol(old.body.symbol) === symbol)) return { kind: "open-close" };
             if (!await adapter.verifyCredential() || !active()) throw unavailable();
             const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
               source, body: adapter.body, intent, phase: "prepared" };
@@ -551,21 +555,24 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               await change(redis, target, anchor, stored, "retire", actionId, { ...prepared, phase: "retired" }, proof);
               throw unavailable();
             }
+            let verifiedIdentity: { clientId: string; orderId: string } | undefined;
             try {
               const { confirmed, attempted } = await authorize(redis, anchor, stored, prepared, adapter.verifyCredential, active);
               const reply = await adapter.submit(adapter.body);
               const observation = observationSchema.parse(reply.observation);
               if (!observation.providerClientOrderId || !await adapter.verifyCredential()) return { kind: "unknown", clientId, localOnly: true };
+              verifiedIdentity = { clientId: observation.providerClientOrderId, orderId: observation.orderId };
               const observed = observedAction(attempted, observation);
-              await projectOrderOwner(observed, observation.orderId);
               await change(redis, target, anchor, confirmed, "observe", actionId, observed, proof);
+              await projectOrderOwner(observed, observation.orderId);
               return { kind: "known", clientId: observation.providerClientOrderId, data: reply.data, observation };
             } catch {
               // The venue generated the order ID. A lost reply cannot be matched safely or retried automatically.
+              if (verifiedIdentity) return { kind: "unknown", ...verifiedIdentity };
               return { kind: "unknown", clientId, localOnly: true };
             }
           });
-          if (result.kind === "unknown") blocked = true;
+          if (result.kind === "unknown" || result.kind === "open-close") blocked = true;
           return result;
         } catch (error) {
           blocked = true;
@@ -583,6 +590,10 @@ export function recoverNativeFinancialObservation(userId: string, account: Accou
   verifyClose: (body: NativeAlpacaCloseRequest) => NativeAlpacaObservation,
 ) {
   return exclusive(async () => {
+    let volume: ReturnType<typeof ordinaryLiveJournal>;
+    try { volume = ordinaryLiveJournal(); }
+    catch { return undefined; }
+    if (!await volume.nativeFinancialWatermark() && !await volume.nativeFinancialPending()) return undefined;
     const target = await inspectTarget(getRedisCache());
     return connection(target, async redis => {
       let { snapshot, anchor } = await verifiedRoot(redis, target);

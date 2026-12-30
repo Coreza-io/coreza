@@ -20,6 +20,8 @@ import cors from "cors";
 import helmet from "helmet";
 import { supabase } from "./config/supabase";
 import { startLiveJournal, stopLiveJournal, liveJournalStatus } from "./live/history/LiveJournal";
+import { nativeFinancialReadiness, probeNativeFinancialReadiness } from "./live/redis/nativeFinancialAuthority";
+import { startNativeFinancialMaintenance, stopNativeFinancialMaintenance } from "./live/redis/nativeFinancialMaintenance";
 import { startLiveJournalCleanup, stopLiveJournalCleanup } from "./live/history/JournalCleanup";
 import { liveHistoryShadowStatus } from "./live/history/LiveHistoryShadow";
 import { backtestHistoryReadiness, pauseBacktestHistoryArchive, startBacktestHistoryArchive, stopBacktestHistoryArchive } from "./backtest/session/history/HistoryArchiveWorker";
@@ -136,6 +138,7 @@ app.get("/health", async (req, res) => {
     backtestHistory: backtestHistoryReadiness(),
     liveHistory: liveHistoryShadowStatus(),
     liveJournal: liveJournalStatus(),
+    nativeFinancial: nativeFinancialReadiness(),
   });
 });
 
@@ -220,6 +223,7 @@ async function startServer() {
       await shutdownWorkflowQueue();
       await stopBacktestHistoryArchive();
       await stopLiveJournalCleanup();
+      await stopNativeFinancialMaintenance();
       await stopLiveJournal();
       if (!remainingMs()) forceShutdown();
       logger.info({ remainingMs: Math.round(remainingMs()) }, "Flushing sync workers and closing transports");
@@ -293,7 +297,11 @@ async function startServer() {
     if (shuttingDown) return;
     stopRecovery = workflowRecoveryService.startDirectBacktestRecovery();
     await startLiveJournalCleanup().catch(() => logger.error("Live journal cleanup unavailable."));
-    await startLiveJournal().catch(() => logger.error({ liveJournal: liveJournalStatus() }, "Live journal unavailable."));
+    await startLiveJournal().then(() => {
+      startNativeFinancialMaintenance();
+      void probeNativeFinancialReadiness();
+    })
+      .catch(() => logger.error({ liveJournal: liveJournalStatus() }, "Live journal unavailable."));
     await startBacktestHistoryArchive().catch(() => {
       logger.error(backtestHistoryReadiness(), "Backtest history initialization could not finish");
     });

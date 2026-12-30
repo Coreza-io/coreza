@@ -463,7 +463,8 @@ export class BrokerExecutor implements INodeExecutor {
 
       resolvedParams = config.normalizeInput?.(resolvedParams) ?? resolvedParams;
       const exactAlpacaLookup = broker === "alpaca" && operation === "get_order" &&
-        resolvedParams.client_order_id != null && resolvedParams.client_order_id !== "";
+        (isAlpacaClientOrderId(resolvedParams.client_order_id) || isCanonicalUuid(resolvedParams.order_id)) &&
+        (resolvedParams.environment === "paper" || resolvedParams.environment === "live");
       if (effectCapable) targetOrderId = safeOrderId(resolvedParams.order_id ?? resolvedParams.orderId);
 
       // Config-driven crypto symbol normalization
@@ -622,6 +623,7 @@ export class BrokerExecutor implements INodeExecutor {
       timing.mark("requestPreparation");
       let data: any;
       let lookupAccountId: string | undefined;
+      let lookupObservation: unknown;
       let confirmedRejection = false;
       fetchStart = performance.now();
 
@@ -730,6 +732,7 @@ export class BrokerExecutor implements INodeExecutor {
             timeout: 30000,
           });
 
+          if (exactAlpacaLookup) lookupObservation = response.data;
           const transformStarted = historical ? performance.now() : 0;
           if (effectCapable || exactAlpacaLookup) {
             confirmedRejection = op.validateResponse?.(response.data, resolvedParams, body) === "confirmed_rejection";
@@ -785,16 +788,19 @@ export class BrokerExecutor implements INodeExecutor {
       if (lookupAccountId && version) {
         const environment: unknown = resolvedParams.environment;
         const clientId: unknown = resolvedParams.client_order_id;
+        const orderId: unknown = resolvedParams.order_id;
+        const identity = isAlpacaClientOrderId(clientId) ? { clientOrderId: clientId }
+          : isCanonicalUuid(orderId) ? { orderId } : undefined;
         let nativeDisposition: string | undefined;
-        if ((environment === "paper" || environment === "live") && isAlpacaClientOrderId(clientId)) {
+        if ((environment === "paper" || environment === "live") && identity) {
           const [{ recoverNativeFinancialObservation }, { readManagedAlpacaObservation, readManagedAlpacaCloseObservation }] = await Promise.all([
             import("../../live/redis/nativeFinancialAuthority"), import("../../brokers/alpaca/managedOrder"),
           ]);
           nativeDisposition = await recoverNativeFinancialObservation(userId, {
             broker: "alpaca", environment, accountId: lookupAccountId,
-          }, clientId, body => readManagedAlpacaObservation(data, body),
+          }, identity, body => readManagedAlpacaObservation(lookupObservation, body),
           () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version),
-          body => readManagedAlpacaCloseObservation(data, body))
+          body => readManagedAlpacaCloseObservation(lookupObservation, body))
             .catch(() => "unconfirmed");
         }
         normalized.meta = { ...normalized.meta, orderLookup: {

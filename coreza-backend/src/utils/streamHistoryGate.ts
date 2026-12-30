@@ -1,3 +1,4 @@
+import type Redis from "ioredis";
 import { getRedisCache } from "../config/redis";
 import { createError } from "../middleware/errorHandler";
 import { decodeReferenceCheckpointMarker, referenceCheckpointMarkerLua } from "./streamCheckpointMarker";
@@ -17,6 +18,8 @@ export async function streamHistoryGate(
   graph = "",
   receipt = "",
   checkpointUnconfirmed = false,
+  redis?: Redis,
+  knownFinancialFailure = false,
 ): Promise<string> {
   const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
   const referenceProof = action === "referenceAck" || action === "referenceUnadmitted";
@@ -24,7 +27,8 @@ export async function streamHistoryGate(
   if (referenceProof && !delivery) throw createError("Invalid streaming delivery settlement", 409);
   const keys = delivery ? [gate, RedisKeys.userRun(userId, delivery.runId)] : [gate];
   // The runner's phase probe needs only the same atomic server and phase checks.
-  const evaluate = (verifyOnly: boolean) => action === "phase" ? getRedisCache().eval(`
+  const client = redis ?? getRedisCache();
+  const evaluate = (verifyOnly: boolean) => action === "phase" ? client.eval(`
     local server = ${streamHistoryRedisIdentity}
     if server and redis.call('HGET', KEYS[1], 'server') == server then
       local phase = redis.call('HGET', KEYS[1], 'phase')
@@ -32,7 +36,7 @@ export async function streamHistoryGate(
       return phase
     end
     return false
-  `, 1, gate) : getRedisCache().eval(`
+  `, 1, gate) : client.eval(`
     local key, action, token, graph = KEYS[1], ARGV[1], ARGV[2], ARGV[3]
     local server = ${streamHistoryRedisIdentity}
     if not server then return false end
@@ -96,9 +100,10 @@ export async function streamHistoryGate(
           or redis.call('HGET', data, 'workflow_id') ~= ARGV[8]
           or redis.call('HGET', data, 'execution_id') ~= ARGV[9]
           or redis.call('HGET', data, 'history_activation_id') ~= ARGV[9]
-          or redis.call('HGET', data, 'status') ~= 'success'
+          or redis.call('HGET', data, 'status') ~= (ARGV[10] == '1' and 'failed' or 'success')
           or redis.call('HEXISTS', data, 'completed_at') ~= 1
-          or redis.call('HEXISTS', data, 'result') ~= 1 then return false end
+          or redis.call('HEXISTS', data, 'result') ~= 1
+          or (ARGV[5] ~= '' and redis.sha1hex(redis.call('HGET', data, 'result')) ~= ARGV[5]) then return false end
         redis.call('HDEL', key, 'referenceDelivery')
       end
       return phase
@@ -200,7 +205,7 @@ export async function streamHistoryGate(
     end
     return false
   `, keys.length, ...keys, action, token, graph, verifyOnly ? "verify" : "", receipt, checkpointUnconfirmed ? "1" : "0",
-  userId, workflowId, activationId);
+  userId, workflowId, activationId, knownFinancialFailure ? "1" : "0");
   const result = await evaluate(action === "verifyStop").catch(error => {
     // The reply can be lost after acquiring stop ownership. Never adopt a different owner's cutoff.
     if (action === "close" || action === "abort" || action === "drained") return evaluate(true);

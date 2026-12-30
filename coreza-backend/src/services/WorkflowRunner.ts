@@ -12,6 +12,7 @@ import { deriveEventIdentity, parseRedisEntryId } from "../live/eventIdentity";
 import type { EventId, SourceBinding } from "../live/eventLedger";
 import type { NativeFinancialCapability } from "../live/managedFinancialCapabilities";
 import type { NativeFinancialTarget } from "../live/redis/nativeFinancialAuthority";
+import { hintNativeTradeUpdate } from "../live/redis/nativeFinancialMaintenance";
 import { createLiveFinancialFence } from "../live/financialFence";
 import { randomUUID } from "crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -588,6 +589,7 @@ export class WorkflowRunner {
       return;
     }
     const envelope = payload.envelope;
+    hintNativeTradeUpdate(this.userId, this.workflowId, envelope.data);
 
     // Reserve disk before atomically admitting the event on the activation gate.
     const journal = this.journalGeneration ? ordinaryLiveJournal() : undefined;
@@ -596,10 +598,10 @@ export class WorkflowRunner {
     let receipt = "";
     let committedReceipt: JournalReceipt | undefined;
     const graph = this.graphReference;
-    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved", checkpointUnconfirmed = false) => {
+    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved", checkpointUnconfirmed = false, redis?: Redis) => {
       if (!graph) throw new Error("Journal activation requires a pinned graph");
       return streamHistoryGate(this.userId, this.workflowId, this.executionId, action, reservation,
-        `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt, checkpointUnconfirmed);
+        `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt, checkpointUnconfirmed, redis);
     };
     const retainJournalDelivery = async (checkpointUnconfirmed = false) => {
       if (!journal || !graph || admission?.kind !== "reserved") return;
@@ -790,6 +792,7 @@ export class WorkflowRunner {
 
     let recorded = false;
     let needsReconciliation = false;
+    let knownFinancialFailure = false;
     let checkpointUnconfirmed = true;
     try {
       // Execute from downstream nodes only — trigger executors are skipped
@@ -820,8 +823,12 @@ export class WorkflowRunner {
 
       // A failed graph or a failed node does not prove that no broker effect occurred.
       if (graph || journal) {
-        needsReconciliation = !executionResult.success ||
-          Object.values(executionResult.nodeResults).some(node => node.status === "error" || node.status === "cancelled");
+        const failed = Object.entries(executionResult.nodeResults).filter(([, node]) => node.status === "error" || node.status === "cancelled");
+        const known = failed.length > 0 && failed.every(([id, node]) =>
+          node.status === "error" && financialFence.native?.isKnownFailure(id, node.details?.code));
+        knownFinancialFailure = !executionResult.success && executionResult.resultFinalized === true &&
+          executionResult.error?.code === "NODE_FAILED" && known;
+        needsReconciliation = (!executionResult.success && !knownFinancialFailure) || (failed.length > 0 && !known);
       }
       if (journal && admission && started) {
         const status = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
@@ -873,20 +880,26 @@ export class WorkflowRunner {
       if (journal && (admission?.kind !== "reserved" || !committedReceipt)) {
         throw new Error("Journal settlement requires the exact committed receipt");
       }
+      const referenceMarker = encodeReferenceCheckpointMarker(runId, messageId);
+      const financial = financialFence.native;
+      const settlement = await financial?.stageSettlement(receipt || referenceMarker);
       acknowledged = await this.ack(messageId, timing, runId);
       if (acknowledged && journal && admission?.kind === "reserved" && committedReceipt) {
-        await journalGate("journalAck");
-        await journal.settleOrdinaryDelivery(admission.reservation, committedReceipt);
+        if (financial && settlement) await financial.settleGate(redis => journalGate("journalAck", false, redis));
+        else await journalGate("journalAck");
+        await journal.settleOrdinaryDelivery(admission.reservation, committedReceipt, settlement);
       } else if (acknowledged && graph && !journal) {
-        await streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceAck",
-          encodeReferenceCheckpointMarker(runId, messageId), `${graph.workflow_version_id}:${graph.source_workflow_revision}`);
+        const settle = (redis?: Redis) => streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceAck",
+          referenceMarker, `${graph.workflow_version_id}:${graph.source_workflow_revision}`, settlement?.referenceDigest ?? "", false, redis, knownFinancialFailure);
+        if (financial && settlement) {
+          await financial.settleGate(settle);
+          await financial.confirmReferenceSettlement(settlement);
+        } else await settle();
       }
+      if (acknowledged && settlement) await financial?.compactSettled().catch(() => countLive("native_financial_retirement", "unconfirmed"));
     } catch {
       await retainJournalDelivery();
       this.recoveryRequired("Live delivery settlement unconfirmed", messageId, runId);
-    }
-    if (acknowledged) {
-      await financialFence.native?.compactAcknowledged().catch(() => countLive("native_financial_retirement", "unconfirmed"));
     }
     if (!acknowledged && timing) {
       timing.outcome = timing.outcome === "outcome_error" ? "outcome_and_ack_error" : "ack_error";

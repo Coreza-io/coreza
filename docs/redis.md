@@ -182,6 +182,29 @@ The focused qualification fixtures use `node --test setup/test/redis-qualificati
 
 [PR #1075 qualification record](plans/live-market-l1a-2-redis-qualification-record.md)
 
+## Native Alpaca financial ledger
+
+The native root uses the existing 256 KiB hot-state limit. On the first
+activation after upgrade, the original journal verifies and stages the
+schema 3 to schema 4 transition. Use the new writer with a schema 4 root.
+The archive hashes under `coreza:live:v1:native-financial-archive:*` retain
+terminal actions, scoped lookup indexes and replay fences. Keep them on the
+same standalone Redis database and original persistent AOF as the root.
+Allow the backend's hash and field-expiry inspection commands for these keys.
+Exclude the root and archive from cache clearing and eviction.
+
+Confirmed source settlement uses the original journal receipt or the exact
+reference run outcome, checkpoint, ACK and gate evidence. Actions with
+missing evidence stay active. The archive can grow as completed actions leave
+the hot root. Size Redis memory and AOF disk for sustained use, including
+rewrite headroom. `LIVE_R15_ROOT_HIGH_WATER_PERCENT` and
+`LIVE_R15_ROOT_LOW_WATER_PERCENT` default to 70 and 50.
+`LIVE_R15_ARCHIVE_MAX_BYTES` defaults to 1 GiB of logical archive fields
+and values. New admissions hold at 85% of this limit or of a configured
+Redis memory limit. Monitor the actual Redis memory and AOF gauges alongside
+the ledger metrics. Recovery from simultaneous loss or rollback of both
+stores requires independent evidence and operator reconciliation.
+
 ## Authorized migration and rollback
 
 1. Identify the exact Coreza process or container, effective endpoints, storage and clients. Preserve the original service and private settings. Inventory active workflows, broker orders, reservations, positions and fills, consumer groups, unread and pending IDs, BullMQ jobs, run history backlog, variable state and required TTLs. Exclude unrelated services.

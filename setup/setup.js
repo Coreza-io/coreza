@@ -81,7 +81,8 @@ class CorezaSetup {
       await verifier.verifyKeys();
       await this.verifyProjectEncryption(this.config.projectId, initialState);
       releaseLock.markPhase("work");
-      const environment = await this.prepareEnvironmentFiles();
+      const environment = await this.prepareEnvironmentFiles(!this.installation.state && initialState.public_objects === 0 &&
+        initialState.history_present === false && initialState.versions.length === 0);
       const { assertEnvUnchanged, parseEnv, publishPrivateEnv } = require("./backendEnv");
       const values = new Map(environment.files.map(([file, snapshot, contents]) => {
         assertEnvUnchanged(file, snapshot);
@@ -835,7 +836,7 @@ class CorezaSetup {
     throw new Error(failure);
   }
 
-  async prepareEnvironmentFiles() {
+  async prepareEnvironmentFiles(freshProject = false) {
     console.log("\n📝 Preparing environment files...");
 
     const frontendTemplate = `# === React App Config ===
@@ -884,7 +885,11 @@ VITE_INACTIVITY_TIMEOUT=600000
     const history = await provisionHistory(backendRoot, snapshot.values, this.config.projectId,
       label => this.ask(label), Boolean(this.ui || process.stdin.isTTY), { useDefaults: Boolean(this.ui) });
     const backendTemplate = fs.readFileSync(path.join(backendRoot, ".env.example"), "utf8");
-    const liveHistory = provisionLiveHistory(backendRoot, snapshot.values, this.config.projectId);
+    const liveHistory = await provisionLiveHistory(backendRoot, snapshot.values, this.config.projectId, {
+      fresh: freshProject, runtime: { ...snapshot.values, ...backendUpdates },
+      confirm: async label => this.ui ? await this.ui.ask(label, { kind: "confirm" }) === true
+        : Boolean(process.stdin.isTTY && /^yes$/i.test((await this.ask(`${label} Type yes to confirm: `)).trim())),
+    });
     const backendEnv = renderBackendEnv(snapshot, backendTemplate, { ...backendUpdates, ...history?.history, ...liveHistory }, Boolean(history));
 
     const streamRoot = path.join(backendRoot, "market-stream-service");

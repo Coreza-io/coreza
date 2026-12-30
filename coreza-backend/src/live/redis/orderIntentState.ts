@@ -18,6 +18,7 @@ import { decodeRecoveryBook, EMPTY_RECOVERY_BOOK, MAX_SETTLED_ORDERS, preparedAb
 
 // One domain per independently approved standalone target/DB, even across journals and epochs.
 export const FINANCIAL_ROOT = "coreza:live:v1:isolated-financial-domain";
+export const NATIVE_FINANCIAL_INITIAL = '{"revision":"1","actions":{},"archive":{"records":0,"indexes":0,"fences":0,"bytes":0,"commitment":""}}';
 export const FINANCIAL_LIMIT = 256 * 1024;
 export const FINANCIAL_RECOVERY_RESERVE = 16 * 1024;
 export const MAX_FINANCIAL_ACTIONS = 12;

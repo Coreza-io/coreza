@@ -12,6 +12,7 @@ export const RedisKeys = {
   liveEphemeralActivation: (owner: string, workflow: string, activation: string): string =>
     `coreza:ephemeral-vars:v1:${owner}:${workflow}:${activation}`,
   editorVariables: (identity: string): string => `coreza:editor-vars:v1:${identity}`,
+  nativeFinancialArchive: (bucket: "records" | "indexes" | "fences") => `coreza:live:v1:native-financial-archive:${bucket}`,
   // ── User scope ──
   userRun: (userId: string, runId: string): string =>
     `run:userId:${userId}:runId:${runId}`,

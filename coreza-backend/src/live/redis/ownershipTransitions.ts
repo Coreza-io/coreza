@@ -4,7 +4,7 @@ import {
 } from "./admissionClaim";
 import { MAX_CHECKPOINT_BYTES } from "./inlineRecords";
 import { inlineRecordByteLimit } from "./recordBytes";
-import { FINANCIAL_LIMIT, FINANCIAL_RECOVERY_RESERVE, INITIAL_FINANCIAL_STATE, INITIAL_RECOVERY_STATE,
+import { FINANCIAL_LIMIT, FINANCIAL_RECOVERY_RESERVE, INITIAL_FINANCIAL_STATE, INITIAL_RECOVERY_STATE, NATIVE_FINANCIAL_INITIAL,
   MAX_FINANCIAL_ACTIONS } from "./orderIntentState";
 import { MAX_RECOVERY_EVENTS, MAX_RECOVERY_GRANTS, MAX_SETTLED_ORDERS, RECOVERY_LEASE_MS } from "./orderRecovery";
 import { EMPTY_OUTCOME_LEDGER, EMPTY_OUTCOME_STATE, OUTCOME_CHECKPOINT_LIMIT, OUTCOME_COMPLETION_RESERVE,
@@ -1135,7 +1135,7 @@ local function digest(value)
 end
 local function usedBytes(stateLength, revisionLength, timeLength)
   -- Reserve six decimal digits for the usedBytes value itself.
-  local used = #financial + 6 + 1 + 64 + stateLength + revisionLength + timeLength
+  local used = #financial + 6 + 1 + 64 + stateLength + revisionLength + (financialSchema == '4' and 16 or timeLength)
   for _, field in ipairs(financialFields) do used = used + #field end
   return used
 end
@@ -1155,7 +1155,7 @@ local function hasRecoveryCapacity(state, action)
 end
 local function loadFinancial()
   if not financialQuota or financialQuota < 1 or financialQuota > ${FINANCIAL_LIMIT} or not digest(anchor)
-      or ${native ? "financialSchema ~= '3'" : "(financialSchema ~= '1' and financialSchema ~= '2')"} then return false end
+      or ${native ? "(financialSchema ~= '3' and financialSchema ~= '4')" : "(financialSchema ~= '1' and financialSchema ~= '2')"} then return false end
   local kind = redis.call('TYPE', financial).ok
   if kind == 'none' then return nil end
   if kind ~= 'hash' or redis.call('PTTL', financial) ~= -1 or redis.call('HLEN', financial) ~= 6 then return false end
@@ -1207,13 +1207,141 @@ local function entryAtMost(left, right)
 end
 local op, expected, before, after, action = ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8]
 local server = string.match(redis.call('INFO','server'), 'run_id:(%w+)')
-if #ARGV ~= 22 or not server or server ~= ARGV[9] then return false end
+if #ARGV ~= 24 or not server or server ~= ARGV[9] or (#KEYS ~= 4 and #KEYS ~= 6) then return false end
+local keyCount = #KEYS - 3
+local buckets = {'records', 'indexes', 'fences'}
+local archiveKeys = {records = KEYS[keyCount + 1], indexes = KEYS[keyCount + 2], fences = KEYS[keyCount + 3]}
+local state = financialRow and cjson.decode(financialRow[3])
+local manifest = state and state.archive
+if (financialSchema == '3' and manifest) or (financialSchema == '4' and state and not manifest) then return false end
+for _, bucket in ipairs(buckets) do
+  local key = archiveKeys[bucket]
+  local kind = redis.call('TYPE', key).ok
+  if manifest then
+    if kind ~= 'hash' or type(manifest[bucket]) ~= 'number' or manifest[bucket] < 0 or
+      redis.call('HLEN', key) ~= manifest[bucket] + 1 or redis.call('PTTL', key) ~= -1 or
+      redis.call('HGET', key, '@anchor') ~= anchor or redis.call('HPTTL', key, 'FIELDS', 1, '@anchor')[1] ~= -1 then return false end
+  elseif kind ~= 'none' then return false end
+end
+local writes, initializeArchive = {}, false
+if op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
+  if keyCount ~= 1 or not state or financialRow[4] ~= expected or financialRow[3] ~= before or not digest(ARGV[22]) then return false end
+  local nextState = cjson.decode(after)
+  local nextManifest = nextState.archive
+  if nextState.revision ~= increment(expected) or not nextManifest or nextManifest.commitment ~= ARGV[22] or nextState.acknowledged then return false end
+  local baseline = manifest or {records = 0, indexes = 0, fences = 0, bytes = 0}
+  local batch = cjson.decode(ARGV[23])
+  if type(batch) ~= 'table' or #ARGV[23] > 524288 then return false end
+  local expectedWrites, delivery = {}, {}
+  local function expect(bucket, field, previous, value)
+    local name = bucket .. '/' .. field
+    if expectedWrites[name] then return false end
+    expectedWrites[name] = {previous or cjson.null, value}
+    return true
+  end
+  if op == 'migrate' then
+    if financialSchema ~= '3' or keyCount ~= 1 or not same(state.actions, nextState.actions) then return false end
+    for scope, entry in pairs(state.acknowledged or {}) do
+      if not digest(scope) or not entryId(entry) or not expect('fences', scope, nil, entry) then return false end
+    end
+    initializeArchive = true
+  elseif op == 'archive' then
+    if financialSchema ~= '4' or type(batch.retired) ~= 'table' or #batch.retired < 1 or #batch.retired > 16 then return false end
+    local removed = {}
+    for _, row in ipairs(batch.retired) do
+      local id, raw = row[1], row[2]
+      local item = state.actions[id]
+      if not digest(id) or not item or removed[id] or nextState.actions[id] or type(raw) ~= 'string' or #raw > 32768 then return false end
+      local record = cjson.decode(raw)
+      local proof = record.settlement
+      if record.version ~= 1 or not digest(record.digest) or not same(record.action, item) or
+        item.intent.action.actionId ~= id or item.intent.requestVersion ~= 2 or item.intent.reservation or not item.attempt or
+        item.phase ~= 'settled' or not item.observation or item.observation.terminal ~= true or
+        not proof or proof.version ~= 1 or proof.state ~= 'confirmed' or not same(proof.source, item.source) or
+        proof.mode ~= (item.source.reservation == '' and 'reference' or 'journal') or
+        not digest(proof.digest) or type(proof.receipt) ~= 'string' then return false end
+      local receipt = cjson.decode(proof.receipt)
+      if proof.mode == 'journal' then
+        local reservation = cjson.decode(item.source.reservation)
+        if receipt.run ~= item.source.runId or receipt.event ~= reservation.event or receipt.binding ~= reservation.binding or
+          receipt.sequence ~= reservation.sequence or not digest(receipt.hash) then return false end
+      elseif receipt.marker ~= item.source.runId .. ':' .. item.source.entry or
+        (receipt.status ~= 'success' and receipt.status ~= 'failed') or type(receipt.digest) ~= 'string' or
+        #receipt.digest ~= 40 or receipt.digest:find('[^a-f0-9]') then return false end
+      if not expect('records', id, nil, raw) then return false end
+      local source = item.source
+      if not item.target then
+        local clientId = item.body.client_order_id or item.observation.providerClientOrderId
+        local orderId = item.observation.orderId
+        if type(clientId) ~= 'string' or type(orderId) ~= 'string' or not digest(item.accountKey) or
+          not expect('indexes', 'client:' .. source.userId .. ':' .. item.accountKey .. ':' .. clientId, nil, id) or
+          not expect('indexes', 'order:' .. source.userId .. ':' .. item.accountKey .. ':' .. orderId, nil, id) or
+          not expect('indexes', 'owner:' .. source.userId .. ':' .. source.workflowId .. ':' .. orderId, nil, id) then return false end
+      elseif state.actions[item.target.actionId] and state.actions[item.target.actionId].phase ~= 'settled' then return false end
+      local field = 'delivery:' .. source.userId .. ':' .. source.workflowId .. ':' .. source.activationId .. ':' .. source.runId
+      local ids = delivery[field] or {}
+      ids[#ids + 1] = id
+      delivery[field] = ids
+      removed[id] = true
+    end
+    for id, item in pairs(state.actions) do
+      if item.target and removed[item.target.actionId] and item.phase ~= 'settled' and item.phase ~= 'retired' then return false end
+      if not removed[id] and not same(item, nextState.actions[id]) then return false end
+    end
+    for id in pairs(nextState.actions) do if not state.actions[id] then return false end end
+    for field, ids in pairs(delivery) do
+      local previous = redis.call('HGET', archiveKeys.indexes, field)
+      local all = previous and cjson.decode(previous) or {}
+      for _, id in ipairs(ids) do all[#all + 1] = id end
+      if #all > 256 or not expect('indexes', field, previous, cjson.encode(all)) then return false end
+    end
+  else
+    if financialSchema ~= '4' or not same(state.actions, nextState.actions) or not digest(action) or
+      not digest(ARGV[18]) or #batch.writes ~= 2 then return false end
+    local original = redis.call('HGET', archiveKeys.records, action)
+    local correction = batch.writes[1][4]
+    if not original or type(correction) ~= 'string' or #correction > 1024 then return false end
+    local record, observation = cjson.decode(original), cjson.decode(correction)
+    if record.action.accountKey ~= ARGV[18] or record.action.source.userId ~= ARGV[20] or
+      record.action.observation.orderId ~= observation.orderId then return false end
+    local accountField = 'conflict:' .. ARGV[18]
+    local previous = redis.call('HGET', archiveKeys.fences, accountField)
+    local correctionField = batch.writes[1][2]
+    local prefix = 'conflict:' .. action .. ':'
+    if type(correctionField) ~= 'string' or correctionField:sub(1, #prefix) ~= prefix or
+      not digest(correctionField:sub(#prefix + 1)) or not expect('indexes', correctionField, nil, correction) or
+      not expect('fences', accountField, previous, action) then return false end
+  end
+  local counts = {records = baseline.records, indexes = baseline.indexes, fences = baseline.fences}
+  local bytes = baseline.bytes
+  for _, write in ipairs(batch.writes) do
+    local bucket, field, previous, value = unpack(write)
+    if not archiveKeys[bucket] or type(field) ~= 'string' or type(value) ~= 'string' or field == '@anchor' then return false end
+    local key = archiveKeys[bucket]
+    local name = bucket .. '/' .. field
+    if not same(expectedWrites[name], {previous, value}) then return false end
+    expectedWrites[name] = nil
+    local stored = redis.call('HGET', key, field)
+    if previous == cjson.null then
+      if stored then return false end
+      counts[bucket] = counts[bucket] + 1
+      bytes = bytes + #field
+    elseif stored ~= previous or redis.call('HPTTL', key, 'FIELDS', 1, field)[1] ~= -1 then return false end
+    bytes = bytes + #value - (stored and #stored or 0)
+    writes[#writes + 1] = {key, field, value}
+  end
+  if next(expectedWrites) or nextManifest.records ~= counts.records or nextManifest.indexes ~= counts.indexes or
+    nextManifest.fences ~= counts.fences or nextManifest.bytes ~= bytes then return false end
+  financialSchema = '4'
+elseif op == 'initialize' and financialSchema == '4' then
+  initializeArchive = true
+end
 if op == 'read' then
   if not financialRow then return {'0', ''} end
   return {financialRow[4], financialRow[3]}
 end
 if op == 'reaffirm' then
-  if #KEYS ~= 1 or not financialRow or financialRow[4] ~= expected or financialRow[3] ~= before then return false end
+  if keyCount ~= 1 or not financialRow or financialRow[4] ~= expected or financialRow[3] ~= before then return false end
   local time = string.format('%.0f', now)
   local size = usedBytes(#before, #expected, #time)
   if size > financialQuota then return false end
@@ -1221,82 +1349,49 @@ if op == 'reaffirm' then
   return 1
 end
 if op == 'initialize' then
-  if financialRow or expected ~= '0' or before ~= '' or after ~= '{"revision":"1","actions":{}}' then return false end
-else
+  if keyCount ~= 1 or financialSchema ~= '4' or financialRow or expected ~= '0' or before ~= '' or
+    after ~= '${NATIVE_FINANCIAL_INITIAL}' then return false end
+elseif op ~= 'migrate' and op ~= 'archive' and op ~= 'archive_conflict' then
   if not financialRow or financialRow[4] ~= expected or financialRow[3] ~= before or not digest(action) then return false end
   local owner, graph, run, entry = ARGV[10], ARGV[11], ARGV[16], ARGV[15]
   local retirement = op == 'retire' or op == 'retire_closed'
-  if op ~= 'recover' and op ~= 'contradict' then
-    if #KEYS ~= 3 or not entryId(entry) then return false end
+  if op ~= 'recover' and op ~= 'contradict' and op ~= 'correct_conflict' then
+    if keyCount ~= 3 or not entryId(entry) then return false end
     local gate, stream, binding, group, consumer, reservation =
       KEYS[2], KEYS[3], ARGV[12], ARGV[13], ARGV[14], ARGV[17]
     local phase = redis.call('HGET',gate,'phase')
-    if (phase ~= 'open' and not ((op == 'observe' or op == 'compact' or retirement) and phase == 'closed'))
+    if (phase ~= 'open' and not ((op == 'observe' or retirement) and phase == 'closed'))
       or (op == 'retire_closed' and (phase ~= 'closed' or redis.call('HEXISTS',gate,'stopOwner') == 0))
       or redis.call('HGET',gate,'server') ~= server or redis.call('HGET',gate,'startupOwner') ~= owner
       or redis.call('HGET',gate,'graph') ~= graph or redis.call('HGET',gate,'readerSource') ~= binding
       or (not retirement and redis.call('HEXISTS',gate,'checkpointUnconfirmed') == 1)
-      or (op ~= 'observe' and op ~= 'compact' and not retirement and redis.call('HEXISTS',gate,'stopOwner') == 1) then return false end
-    if op == 'compact' then
-      if redis.call('HEXISTS',gate,'referenceDelivery') == 1 or redis.call('HEXISTS',gate,'journalReservation') == 1
-        or redis.call('HEXISTS',gate,'journalReceipt') == 1 or (reservation ~= '' and redis.call('HGET',gate,'pending') ~= '0')
-        or #redis.call('XPENDING',stream,group,'-',entry,1) ~= 0 then return false end
-      local delivered = false
-      for _, metadata in ipairs(redis.call('XINFO','GROUPS',stream)) do
-        local groupInfo = {}
-        for i = 1, #metadata, 2 do groupInfo[metadata[i]] = metadata[i + 1] end
-        if groupInfo.name == group then delivered = entryAtMost(entry, groupInfo['last-delivered-id']) end
-      end
-      if not delivered then return false end
-    elseif reservation ~= '' then
+      or (op ~= 'observe' and not retirement and redis.call('HEXISTS',gate,'stopOwner') == 1) then return false end
+    if reservation ~= '' then
       if redis.call('HGET',gate,'pending') ~= '1' or redis.call('HGET',gate,'journalReservation') ~= reservation
         or (not retirement and redis.call('HEXISTS',gate,'journalReceipt') == 1) then return false end
     elseif redis.call('HGET',gate,'referenceDelivery') ~= run .. ':' .. entry
       or redis.call('HGET',gate,'run:' .. run) ~= 'pending:' .. entry then return false end
-    if op ~= 'compact' then
+    do
       local pending = redis.call('XPENDING',stream,group,entry,entry,1)
       if #pending ~= 1 or pending[1][1] ~= entry or pending[1][2] ~= consumer or pending[1][4] ~= 1 then return false end
     end
     local source = redis.call('XRANGE',stream,entry,entry,'COUNT',1)
     if #source ~= 1 or source[1][1] ~= entry or not same(source[1][2], cjson.decode(ARGV[19])) then return false end
-  elseif #KEYS ~= 1 then return false end
+  elseif keyCount ~= 1 then return false end
   local state = cjson.decode(before)
   local priorAction = state.actions[action]
   if priorAction and priorAction.source.userId ~= ARGV[20] then return false end
   if op == 'check' then
     if not priorAction or priorAction.phase ~= 'attempted' or priorAction.source.runId ~= run
-      or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner or priorAction.source.server ~= server then return false end
+      or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner or priorAction.source.server ~= server
+      or (manifest and (redis.call('HEXISTS', archiveKeys.records, action) == 1 or
+        redis.call('HEXISTS', archiveKeys.fences, 'conflict:' .. priorAction.accountKey) == 1)) then return false end
     return 1
   end
   local nextState = cjson.decode(after)
   if nextState.revision ~= increment(expected) then return false end
-  if op == 'compact' then
-    local oldAcks = state.acknowledged or {}
-    local nextAcks = nextState.acknowledged
-    if action ~= ARGV[21] or not nextAcks or nextAcks[action] ~= entry or
-      (oldAcks[action] and entryAtMost(entry, oldAcks[action])) then return false end
-    for scope, value in pairs(oldAcks) do
-      if scope ~= action and nextAcks[scope] ~= value then return false end
-    end
-    for scope in pairs(nextAcks) do if scope ~= action and oldAcks[scope] == nil then return false end end
-    local activeTargets = {}
-    for _, item in pairs(state.actions) do
-      if item.target and item.phase ~= 'settled' and item.phase ~= 'retired' then activeTargets[item.target.actionId] = true end
-    end
-    local removed = 0
-    for id, item in pairs(state.actions) do
-      if nextState.actions[id] == nil then
-        if item.phase ~= 'settled' or not item.observation or item.observation.terminal ~= true
-          or item.observation.filledQuantity ~= '0' or item.intent.requestVersion ~= 2 or item.intent.reservation
-          or item.source.userId ~= ARGV[20] or item.source.replayScope ~= action or item.source.binding ~= ARGV[12]
-          or not entryAtMost(item.source.entry, entry) or activeTargets[id] then return false end
-        removed = removed + 1
-      elseif not same(item, nextState.actions[id]) then return false end
-    end
-    for id in pairs(nextState.actions) do if not state.actions[id] then return false end end
-    if removed == 0 or removed > 16 then return false end
-  else
-    if not same(nextState.acknowledged, state.acknowledged) then return false end
+  do
+    if not same(nextState.acknowledged, state.acknowledged) or not same(nextState.archive, state.archive) then return false end
     local candidate = nextState.actions[action]
     if not candidate or not digest(candidate.accountKey) or candidate.accountKey ~= ARGV[18] then return false end
     for id, item in pairs(state.actions) do
@@ -1311,6 +1406,11 @@ else
         or candidate.source.group ~= ARGV[13] or candidate.source.consumer ~= ARGV[14]
         or candidate.source.reservation ~= ARGV[17] or candidate.intent.action.actionId ~= action then return false end
       local acknowledged = state.acknowledged and state.acknowledged[ARGV[21]]
+      if manifest then
+        if redis.call('HEXISTS', archiveKeys.records, action) == 1 or
+          redis.call('HEXISTS', archiveKeys.fences, 'conflict:' .. candidate.accountKey) == 1 then return false end
+        acknowledged = redis.call('HGET', archiveKeys.fences, ARGV[21])
+      end
       if not digest(ARGV[21]) or candidate.source.replayScope ~= ARGV[21] or
         (acknowledged and entryAtMost(entry, acknowledged)) or
         candidate.source.allocationPolicy ~= 'broker-managed-v1' or candidate.intent.requestVersion ~= 2 or
@@ -1347,6 +1447,15 @@ else
         or priorAction.intent.requestVersion ~= 2 or not candidate.attempt
         or candidate.attempt.actionId ~= action or candidate.attempt.fingerprint ~= priorAction.intent.fingerprint
         or candidate.attempt.owner.ownerId ~= owner or candidate.attempt.owner.fence ~= nextState.revision then return false end
+      if manifest and (redis.call('HEXISTS', archiveKeys.records, action) == 1 or
+        redis.call('HEXISTS', archiveKeys.fences, 'conflict:' .. candidate.accountKey) == 1) then return false end
+      if candidate.intent.operation == 'close' then
+        for id, item in pairs(state.actions) do
+          if id ~= action and item.accountKey == candidate.accountKey and item.intent.operation == 'close'
+            and (item.phase == 'prepared' or item.phase == 'attempted' or item.phase == 'open' or item.phase == 'conflict')
+            and item.body.symbol:gsub('/', '', 1):upper() == candidate.body.symbol:gsub('/', '', 1):upper() then return false end
+        end
+      end
       candidate.phase = 'prepared'
       candidate.attempt = nil
       if not same(candidate, priorAction) then return false end
@@ -1362,12 +1471,26 @@ else
       candidate.phase = priorAction.phase
       candidate.observation = nil
       if not same(candidate, priorAction) then return false end
+    elseif op == 'correct_conflict' then
+      if not priorAction or (priorAction.phase ~= 'open' and priorAction.phase ~= 'settled') or not priorAction.observation or
+        candidate.phase ~= 'conflict' or not candidate.correction or
+        candidate.correction.orderId ~= priorAction.observation.orderId or
+        candidate.correction.providerClientOrderId ~= priorAction.observation.providerClientOrderId then return false end
+      candidate.phase = priorAction.phase
+      candidate.correction = nil
+      if not same(candidate, priorAction) then return false end
     elseif op == 'observe' or op == 'recover' then
       if not priorAction or (priorAction.phase ~= 'attempted' and priorAction.phase ~= 'open')
         or (candidate.phase ~= 'open' and candidate.phase ~= 'settled')
         or priorAction.accountKey ~= ARGV[18] or not candidate.observation
         or candidate.observation.terminal ~= (candidate.phase == 'settled') then return false end
       if priorAction.intent.operation == 'close' and not candidate.observation.providerClientOrderId then return false end
+      if priorAction.observation then
+        local previous, observed = priorAction.observation, candidate.observation
+        local oldFill, newFill = resourceUnits(previous.filledQuantity), resourceUnits(observed.filledQuantity)
+        if previous.orderId ~= observed.orderId or previous.providerClientOrderId ~= observed.providerClientOrderId or
+          not oldFill or not newFill or newFill < oldFill then return false end
+      end
       if priorAction.target then
         local target = state.actions[priorAction.target.actionId]
         if candidate.phase ~= 'settled' or not target or target.phase ~= 'settled' or
@@ -1391,7 +1514,17 @@ end
 local revision = op == 'initialize' and '1' or increment(expected)
 local time = string.format('%.0f',now)
 local size = usedBytes(#after,#revision,#time)
-if size > financialQuota then return false end
+if op == 'prepare' then
+  local unresolved = 0
+  for _, item in pairs(cjson.decode(after).actions) do
+    if item.phase ~= 'settled' and item.phase ~= 'retired' then unresolved = unresolved + 1 end
+  end
+  if size > financialQuota - 4096 - unresolved * 768 then return false end
+elseif size > financialQuota then return false end
+if initializeArchive then
+  for _, bucket in ipairs(buckets) do redis.call('HSET', archiveKeys[bucket], '@anchor', anchor) end
+end
+for _, write in ipairs(writes) do redis.call('HSET', unpack(write)) end
 redis.call('HSET',financial,'schema',financialSchema,'anchor',anchor,'state',after,
   'revision',revision,'clockMs',time,'usedBytes',tostring(size))
 return 1

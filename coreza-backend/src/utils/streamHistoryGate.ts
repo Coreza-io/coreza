@@ -1,12 +1,15 @@
+import type Redis from "ioredis";
 import { getRedisCache } from "../config/redis";
 import { createError } from "../middleware/errorHandler";
 import { decodeReferenceCheckpointMarker, referenceCheckpointMarkerLua } from "./streamCheckpointMarker";
 import { RedisKeys } from "../infra/redisKeys";
+import { journalReservation } from "../live/history/JournalHandoff";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
 // A closed-gate retirement proof must be cleared before the gate can drain.
 export const STOP_RETIREMENT_FIELD = "stopRetirement";
 type Action = "readerSource" | "referenceUnadmitted" | "journalUnadmitted" | "referenceAck" | "referenceCheckpointUnconfirmed" | "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
+export type NativeSettlementStamp = { run: string; digest: string; owner: string; binding: string };
 
 export async function streamHistoryGate(
   userId: string,
@@ -17,14 +20,26 @@ export async function streamHistoryGate(
   graph = "",
   receipt = "",
   checkpointUnconfirmed = false,
+  redis?: Redis,
+  knownFinancialFailure = false,
+  financial?: NativeSettlementStamp,
 ): Promise<string> {
   const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
   const referenceProof = action === "referenceAck" || action === "referenceUnadmitted";
   const delivery = referenceProof ? decodeReferenceCheckpointMarker(token) : undefined;
   if (referenceProof && !delivery) throw createError("Invalid streaming delivery settlement", 409);
   const keys = delivery ? [gate, RedisKeys.userRun(userId, delivery.runId)] : [gate];
+  if (financial) {
+    const run = action === "referenceAck" ? delivery?.runId
+      : action === "journalAck" ? journalReservation.parse(JSON.parse(token)).run : undefined;
+    if (!redis || run !== financial.run || !/^[a-f0-9]{64}$/.test(financial.digest)) {
+      throw createError("Invalid financial delivery settlement", 409);
+    }
+    keys.push(RedisKeys.nativeFinancialSettlement(financial.run));
+  }
   // The runner's phase probe needs only the same atomic server and phase checks.
-  const evaluate = (verifyOnly: boolean) => action === "phase" ? getRedisCache().eval(`
+  const client = redis ?? getRedisCache();
+  const evaluate = (verifyOnly: boolean) => action === "phase" ? client.eval(`
     local server = ${streamHistoryRedisIdentity}
     if server and redis.call('HGET', KEYS[1], 'server') == server then
       local phase = redis.call('HGET', KEYS[1], 'phase')
@@ -32,7 +47,7 @@ export async function streamHistoryGate(
       return phase
     end
     return false
-  `, 1, gate) : getRedisCache().eval(`
+  `, 1, gate) : client.eval(`
     local key, action, token, graph = KEYS[1], ARGV[1], ARGV[2], ARGV[3]
     local server = ${streamHistoryRedisIdentity}
     if not server then return false end
@@ -49,6 +64,12 @@ export async function streamHistoryGate(
     if redis.call('HGET', key, 'server') ~= server then return false end
     local phase = redis.call('HGET', key, 'phase')
     if action ~= 'unlock' and (graph == '' or redis.call('HGET', key, 'graph') ~= graph) then return false end
+    ${financial ? `
+    local settlementKey = KEYS[#KEYS]
+    if redis.call('EXISTS', settlementKey) ~= 0 or redis.call('HGET', key, 'startupOwner') ~= ARGV[12]
+      or redis.call('HGET', key, 'readerSource') ~= ARGV[13]
+      or not redis.acl_check_cmd('SET', settlementKey, ARGV[11]) then return false end
+    ` : ""}
     ${action === "journalUnadmitted" || action === "referenceUnadmitted" ? `
     -- A closed gate cannot admit new events. Confirm that the exact reader's
     -- attempted admission left no obligation before allowing local retirement.
@@ -96,10 +117,12 @@ export async function streamHistoryGate(
           or redis.call('HGET', data, 'workflow_id') ~= ARGV[8]
           or redis.call('HGET', data, 'execution_id') ~= ARGV[9]
           or redis.call('HGET', data, 'history_activation_id') ~= ARGV[9]
-          or redis.call('HGET', data, 'status') ~= 'success'
+          or redis.call('HGET', data, 'status') ~= (ARGV[10] == '1' and 'failed' or 'success')
           or redis.call('HEXISTS', data, 'completed_at') ~= 1
-          or redis.call('HEXISTS', data, 'result') ~= 1 then return false end
+          or redis.call('HEXISTS', data, 'result') ~= 1
+          or (ARGV[5] ~= '' and redis.sha1hex(redis.call('HGET', data, 'result')) ~= ARGV[5]) then return false end
         redis.call('HDEL', key, 'referenceDelivery')
+        ${financial ? "redis.call('SET', settlementKey, ARGV[11])" : ""}
       end
       return phase
     end
@@ -145,6 +168,7 @@ export async function streamHistoryGate(
         if saved ~= ARGV[5] or redis.call('HEXISTS', key, 'checkpointUnconfirmed') == 1 then return false end
         redis.call('HDEL', key, 'journalReservation', 'journalReceipt')
         redis.call('HSET', key, 'pending', '0')
+        ${financial ? "redis.call('SET', settlementKey, ARGV[11])" : ""}
       end
       return phase
     end
@@ -200,7 +224,8 @@ export async function streamHistoryGate(
     end
     return false
   `, keys.length, ...keys, action, token, graph, verifyOnly ? "verify" : "", receipt, checkpointUnconfirmed ? "1" : "0",
-  userId, workflowId, activationId);
+  userId, workflowId, activationId, knownFinancialFailure ? "1" : "0", financial?.digest ?? "",
+  financial?.owner ?? "", financial?.binding ?? "");
   const result = await evaluate(action === "verifyStop").catch(error => {
     // The reply can be lost after acquiring stop ownership. Never adopt a different owner's cutoff.
     if (action === "close" || action === "abort" || action === "drained") return evaluate(true);

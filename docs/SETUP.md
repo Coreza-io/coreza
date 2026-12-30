@@ -400,6 +400,30 @@ and apply any required schema updates. Restart the backend and check
 See the [journal runbook](plans/live-market-l5-journal-replay.md) for restart and
 stop behavior.
 
+#### First-time Alpaca R15 enrollment
+
+On a verified unused project with a newly provisioned original spool, Setup
+records eligibility for native financial state on the configured Redis target.
+The first eligible Alpaca paper or live activation initializes that state
+automatically. Check `nativeFinancial` in `/health` for the last readiness
+result. Remove `LIVE_R15_BOOTSTRAP_REDIS_RUN_ID` from old environment files.
+The backend ignores it.
+
+For a verified pre-R15 installation, stop the backend and all live workflows
+and rerun Setup interactively. Confirm first-time enrollment only when
+independent records establish that the original spool is intact and R15 never
+initialized or dispatched an order. Setup checks the original spool, journal
+and configured Redis for conflicting evidence. An ambiguous upgrade requires
+manual reconciliation. Keep the original AOF and spool when restarting,
+moving a host, or restoring from backup. A missing root with a prior local
+watermark requires recovery using the retained stores.
+
+Windows, WSL, Linux and container deployments use the same persistent journal
+and matching cache and market Redis database. For a custom deployment, use
+Setup against that original spool and its effective Redis endpoint, with the
+backend stopped and the spool mounted at its configured path.
+
+
 Setup applies [the PostgreSQL live pack retirement migration](../supabase/legacy/20261230100000_remove_live_postgres_packs.sql)
 only when upgrading older projects that still need it. It permanently deletes archived
 run history backed by `live_history_members` and `live_history_packs`, including

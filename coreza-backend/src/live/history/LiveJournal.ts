@@ -18,8 +18,14 @@ import { streamHistoryGate } from "../../utils/streamHistoryGate";
 import { openVolume, type Changes, type Volume } from "./JournalVolume";
 import { createError } from "../../middleware/errorHandler";
 import { isNodeResult } from "../../contracts/nodeResult";
+import { NATIVE_ENROLLMENT, NATIVE_PENDING, NATIVE_WATERMARK, type NativeEnrollment } from "../redis/nativeFinancialProvisioning";
 
 export class JournalAdmissionUnavailable extends Error {}
+export type NativeDeliveryCommit = Readonly<{ run: string; staged: Buffer; confirmed: Buffer; referenceDigest?: string }>;
+const nativeDeliveryKey = (run: string) => {
+  if (!isCanonicalUuid(run)) throw new Error("Invalid financial delivery identity");
+  return `native-delivery-${run}`;
+};
 
 type Receipt = JournalReceipt;
 type InlineFull = Extract<Checkpoint["state"], { kind: "inline" }>;
@@ -71,22 +77,48 @@ class LiveJournal {
 
   // The volume records a single in-flight Redis transition alongside the root watermark.
   nativeFinancialWatermark() {
-    return this.volume.get("native-financial-root");
+    return this.volume.get(NATIVE_WATERMARK);
   }
 
   nativeFinancialPending() {
-    return this.volume.get("native-financial-pending");
+    return this.volume.get(NATIVE_PENDING);
   }
 
-  stageNativeFinancialTransition(value: Buffer) {
-    return this.volume.commit({ "native-financial-pending": value });
+  nativeFinancialEnrollment() { return this.volume.get(NATIVE_ENROLLMENT); }
+
+  nativeArchivePending() { return this.volume.get("native-financial-archive-pending"); }
+  stageNativeFinancialTransition(value: Buffer, archive?: Buffer) {
+    return this.volume.commit({ [NATIVE_PENDING]: value, ...(archive && { "native-financial-archive-pending": archive }) });
   }
 
-  confirmNativeFinancialWatermark(value: Buffer) {
-    return this.volume.commit({ "native-financial-root": value, "native-financial-pending": null });
+  confirmNativeFinancialWatermark(value: Buffer, enrollment?: NativeEnrollment, retiredRuns: string[] = []) {
+    return this.volume.commit({ [NATIVE_WATERMARK]: value, [NATIVE_PENDING]: null, "native-financial-archive-pending": null,
+      ...Object.fromEntries(retiredRuns.map(run => [nativeDeliveryKey(run), null])),
+      ...(enrollment && { [NATIVE_ENROLLMENT]: json(enrollment) }) });
   }
 
   nativeFinancialAnchor() { return this.volume.spool; }
+  nativeDeliveryEvidence(run: string) { return this.volume.get(nativeDeliveryKey(run)); }
+
+  async stageNativeDelivery(evidence: NativeDeliveryCommit) {
+    const key = nativeDeliveryKey(evidence.run);
+    const previous = await this.volume.get(key);
+    if (previous && !previous.equals(evidence.staged)) throw new Error("Financial delivery proof already exists");
+    if (!previous) await this.volume.commit({ [key]: evidence.staged });
+  }
+
+  private async nativeDeliveryConfirmation(evidence?: NativeDeliveryCommit): Promise<Changes> {
+    if (!evidence) return {};
+    const key = nativeDeliveryKey(evidence.run);
+    const previous = await this.volume.get(key);
+    if (previous?.equals(evidence.confirmed)) return {};
+    if (!previous?.equals(evidence.staged)) throw new Error("Financial delivery proof changed");
+    return { [key]: evidence.confirmed };
+  }
+
+  async confirmNativeReferenceDelivery(evidence: NativeDeliveryCommit) {
+    await this.volume.commit(await this.nativeDeliveryConfirmation(evidence));
+  }
 
   nativeSourceBinding(reservation: Reservation): SourceBinding {
     const state = this.current;
@@ -694,14 +726,25 @@ class LiveJournal {
   }
 
   // The bound ordinary runner calls this only after source ACK and gate settlement.
-  async settleOrdinaryDelivery(reservation: Reservation, receipt: Receipt): Promise<void> {
+  nativeRecordedDelivery() {
+    const state = this.current;
+    if (this.ordinaryReader || !state || state.protectedSource || state.checkpointUnconfirmed || !ordinaryScope(state.scope)) return;
+    return state.recordedDelivery;
+  }
+
+  async settleOrdinaryDelivery(reservation: Reservation, receipt: Receipt, financial?: NativeDeliveryCommit, recovering = false): Promise<void> {
+    if (financial && financial.run !== reservation.run) throw new Error("Financial delivery run changed");
+    const evidence = await this.nativeDeliveryConfirmation(financial);
     await this.mutate(state => {
-      if (state.blocked || state.closing || state.captured !== reservation.sequence ||
-          !isDeepStrictEqual(state.recordedDelivery, { reservation, receipt })) {
+      const recorded = state.recordedDelivery;
+      if ((recovering && (!financial || this.ordinaryReader || state.checkpointUnconfirmed || state.unresolvedReservation)) ||
+          (state.blocked && !(recovering && recorded?.unresolved)) || state.closing || state.captured !== reservation.sequence ||
+          !isDeepStrictEqual(recorded?.reservation, reservation) || !isDeepStrictEqual(recorded?.receipt, receipt)) {
         throw new Error("Journal delivery settlement changed");
       }
       delete state.recordedDelivery;
-      return {};
+      if (recovering) delete state.blocked;
+      return evidence;
     });
   }
 

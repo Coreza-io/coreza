@@ -7,6 +7,7 @@ import { checkWindowsHistoryDirectory, checkWindowsHistoryParent } from "../../i
 import { isCanonicalUuid } from "../eventIdentity";
 import { MiB, sha256 } from "./LiveHistoryCodec";
 import type { JournalStore } from "./JournalVolumeWorker";
+import { NATIVE_ENROLLMENT, type NativeEnrollment } from "../redis/nativeFinancialProvisioning";
 
 export type Changes = Record<string, Buffer | null>;
 type Store = {
@@ -101,7 +102,7 @@ async function linuxStore(dir: string, spool: string, create: boolean): Promise<
   } catch (error) { await close(); throw error; }
 }
 
-export async function openVolume(directory: string, spool: string, create = false) {
+export async function openVolume(directory: string, spool: string, create = false, enrollment?: NativeEnrollment) {
   if (!isAbsolute(directory) || resolve(directory) !== directory || !isCanonicalUuid(spool)) throw new Error("Invalid live volume");
   let store: Store;
   if (process.platform === "win32") {
@@ -134,7 +135,8 @@ export async function openVolume(directory: string, spool: string, create = fals
   }
   try {
     const identity = "live-journal/v1:" + spool;
-    if (create) await store.commit({ identity: Buffer.from(identity) });
+    if (create) await store.commit({ identity: Buffer.from(identity),
+      ...(enrollment && { [NATIVE_ENROLLMENT]: Buffer.from(JSON.stringify(enrollment)) }) });
     if ((await store.get("identity"))?.toString() !== identity) throw new Error("Live volume mismatch");
   } catch (error) { await store.close(); throw error; }
 

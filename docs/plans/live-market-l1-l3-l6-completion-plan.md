@@ -440,7 +440,7 @@ The attempt uses the existing financial root and one-use permit. The Redis trans
 | Binance, Dhan and Schwab mutations and Portfolio cancellation | Denied. Each route needs a verified account, request and target identity, and recovery of the exact order, replacement or final fill state. |
 | Registered broker reads | Existing read paths remain available, including authenticated Alpaca recovery lookup. |
 
-The cache and market clients must resolve to the same Redis process and logical database. The primary must run Redis 7.4 or newer in standalone mode with healthy AOF and `noeviction`. Both history modes require the original provisioned live journal volume. For an authorized fresh installation, `LIVE_R15_BOOTSTRAP_REDIS_RUN_ID` binds one-time initialization to the exact Redis `run_id`. Remove it after initialization. The existing isolated financial state and native state are mutually exclusive on a target. A missing root, mismatched digest, or lost volume fences the native path. The volume holds a digest and revision, so it detects Redis loss but cannot reconstruct a missing attempt. Keep the original AOF and volume for recovery. The bounded root retains attempts without automatic compaction. Capacity exhaustion, missing evidence, and a left-over prepared record require operator recovery.
+The cache and market clients must resolve to the same Redis process and logical database. The primary must run Redis 7.4 or newer in standalone mode with healthy AOF and `noeviction`. Both history modes require the original provisioned live journal volume. For installations covered by the implementation at this point in the roadmap, initialization used `LIVE_R15_BOOTSTRAP_REDIS_RUN_ID`. The later enrollment section records the replacement. The existing isolated financial state and native state are mutually exclusive on a target. A missing root, mismatched digest, or lost volume fences the native path. The volume holds a digest and revision, so it detects Redis loss but cannot reconstruct a missing attempt. Keep the original AOF and volume for recovery. The bounded root retains attempts without automatic compaction. Capacity exhaustion, missing evidence, and a left-over prepared record require operator recovery.
 
 R15 remains incomplete for the denied operations, prepared-attempt retirement, and automatic source settlement after recovery. The source implementation does not establish release qualification, partial-fill accounting parity, or crash/restart behavior. No database tables or migrations were added.
 
@@ -501,3 +501,29 @@ Zero-fill retirement does not eliminate the 256 KiB capacity limit for records w
 - [ ] F: Full relevant parity, fault, security, platform and performance evidence, L5 integration and operator qualification; separately authorized scoped paper rollout; production release decision deferred until all applicable gates pass.
 
 Definition of done: ordinary live execution cannot continue or ACK a required unconfirmed indicator checkpoint merely because workflow computation returned success; eligible protected paper activation uses actual qualified native broker submission and recoverable evidence instead of simulated submission, with no blind duplicate effects; supported graph/state and exact FULL history survive restart/retirement with applicable guards; L3 improvements produce measurable benefit without history/financial semantic drift; L6 advanced checkpointing is qualified or consciously deferred. Every claim must identify actual executed evidence and remaining limitations. Do not mark L1/L3/L6/L8 production-complete solely because source changes merge into dev.
+
+
+### Native enrollment, lifecycle reconciliation and terminal archive
+
+Setup binds first-time enrollment to the original journal and verifies the
+configured Redis target. The first eligible activation initializes with the
+existing staged watermark and local AOF confirmation. Legacy installations
+require retained matching evidence or explicit pre-R15 adoption. Use the
+read-only readiness snapshot in `/health` and the [Setup procedure](../SETUP.md).
+
+Ordinary Alpaca reconciliation uses exact authenticated Get Order by broker
+or client ID. A still-open prior close produces a no-dispatch result.
+Terminal reconciliation permits a fresh position read and normal one-use
+authorization for an independent action. Existing trade updates prioritize
+scoped lookups and backend maintenance handles orders with no update.
+Portfolio continues to own fill and allocation accounting.
+
+Native schema 4 archives externally verified terminal actions in bounded
+batches only when the exact original source ACK, checkpoint and history
+settlement are confirmed. Durable indexes support replay fencing, exact
+lookup, delivery inspection and owner repair. The migration preserves old
+scope fences and pending actions. Existing actions without exact retained
+settlement proof, unresolved obligations, and allocation-backed records
+remain in the hot root. The archive consumes Redis and AOF capacity.
+Paper, crash/restart, partial-fill parity and sustained-capacity qualification
+remain pending before live rollout.

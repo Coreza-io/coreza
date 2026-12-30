@@ -113,11 +113,35 @@ export const liveStage = new client.Histogram({ name: "coreza_live_stage_seconds
 export const liveEvents = new client.Counter({ name: "coreza_live_events_total", help: "Observed live event dispositions; not proof of lossless provider delivery", labelNames: ["stage", "outcome"] });
 const nativeFinancialBytes = new client.Gauge({ name: "coreza_live_financial_root_bytes", help: "Most recently confirmed native financial state size" });
 const nativeFinancialActions = new client.Gauge({ name: "coreza_live_financial_root_actions", help: "Most recently confirmed native financial action count" });
-export function observeNativeFinancialRoot(bytes: number, actions: number): void {
+const nativeFinancialPhase = new client.Gauge({ name: "coreza_live_financial_root_phase_actions", help: "Confirmed native action count by phase", labelNames: ["phase"] });
+const nativeFinancialStorage = new client.Gauge({ name: "coreza_live_financial_storage_bytes", help: "Most recently observed native financial storage sizes", labelNames: ["kind"] });
+const nativeFinancialAge = new client.Gauge({ name: "coreza_live_financial_oldest_unresolved_seconds", help: "Age of the oldest unresolved source entry" });
+const nativeArchiveCount = new client.Gauge({ name: "coreza_live_financial_archive_actions", help: "Confirmed terminal archive action count" });
+const nativeArchiveCandidates = new client.Gauge({ name: "coreza_live_financial_archive_candidates", help: "Terminal hot-root actions awaiting settlement evidence or archive capacity" });
+export function observeNativeArchiveCandidates(count: number) {
+  if (LIVE_TIMING_ENABLED) nativeArchiveCandidates.set(count);
+}
+export function observeNativeFinancialRoot(bytes: number, actions: number, limit: number, phases: Record<string, number>,
+  age: number, archived: number, archiveBytes: number): void {
   if (!LIVE_TIMING_ENABLED) return;
   try {
     nativeFinancialBytes.set(bytes);
     nativeFinancialActions.set(actions);
+    for (const [phase, count] of Object.entries(phases)) nativeFinancialPhase.set({ phase }, count);
+    nativeFinancialStorage.set({ kind: "root_limit" }, limit);
+    nativeFinancialStorage.set({ kind: "root_headroom" }, limit - bytes);
+    nativeFinancialStorage.set({ kind: "archive" }, archiveBytes);
+    nativeFinancialAge.set(age);
+    nativeArchiveCount.set(archived);
+  } catch { /* Observer isolation. */ }
+}
+export function observeNativeFinancialStorage(used: number, limit: number, aof: number, archiveLimit: number) {
+  if (!LIVE_TIMING_ENABLED) return;
+  try {
+    nativeFinancialStorage.set({ kind: "redis_memory" }, used);
+    nativeFinancialStorage.set({ kind: "redis_maxmemory" }, limit);
+    nativeFinancialStorage.set({ kind: "redis_aof" }, aof);
+    nativeFinancialStorage.set({ kind: "archive_limit" }, archiveLimit);
   } catch { /* Observer isolation. */ }
 }
 const clockSamples = new client.Counter({ name: "coreza_live_clock_samples_total", help: "Cross-clock sample eligibility", labelNames: ["stage", "outcome"] });

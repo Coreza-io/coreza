@@ -169,6 +169,7 @@ class CredentialManager {
       useCache?: boolean;
       lookupById?: boolean;
       includeVersion?: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<{ credentials?: any; created_at?: string; version?: CredentialVersion; error?: string }> {
     try {
@@ -181,7 +182,7 @@ class CredentialManager {
 
       if (credentialName) query = query.eq(options?.lookupById ? "id" : "name", credentialName);
 
-      const { data, error } = await query;
+      const { data, error } = await (options?.signal ? query.abortSignal(options.signal) : query);
       if (error)
         return { error: "Failed to fetch credentials" };
       if (!data || data.length === 0) return { error: "Credentials not found" };
@@ -356,10 +357,12 @@ class CredentialManager {
     }
   }
 
-  static async matchesCredentialVersion(userId: string, serviceType: string, name: string, version: CredentialVersion): Promise<boolean> {
-    const { data, error } = await supabase.from("user_credentials").select("id")
-      .eq("user_id", userId).eq("service_type", serviceType).eq("name", name)
-      .eq("id", version.id).eq("updated_at", version.updatedAt).maybeSingle();
+  static async matchesCredentialVersion(userId: string, serviceType: string, name: string | undefined, version: CredentialVersion, signal?: AbortSignal): Promise<boolean> {
+    const query = supabase.from("user_credentials").select("id")
+      .eq("user_id", userId).eq("service_type", serviceType)
+      .eq("id", version.id).eq("updated_at", version.updatedAt);
+    const selected = name === undefined ? query : query.eq("name", name);
+    const { data, error } = await (signal ? selected.abortSignal(signal) : selected).maybeSingle();
     return !error && Boolean(data);
   }
 

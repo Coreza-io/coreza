@@ -52,7 +52,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
         ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14]
       if ${streamHistoryRedisIdentity} ~= server or redis.call('TYPE', stream).ok ~= 'stream' or
          redis.call('TYPE', gate).ok ~= 'hash' or redis.call('HGET', root, 'state') ~= ARGV[15] or
-         redis.call('HGET', root, 'anchor') ~= ARGV[16] or redis.call('HGET', root, 'schema') ~= '3' or
+         redis.call('HGET', root, 'anchor') ~= ARGV[16] or (redis.call('HGET', root, 'schema') ~= '3' and redis.call('HGET', root, 'schema') ~= '4') or
          token == '' or redis.call('HGET', gate, 'server') ~= server or
          redis.call('HGET', gate, 'phase') ~= 'closed' or redis.call('HGET', gate, 'stopOwner') ~= token or
          redis.call('HGET', gate, 'graph') ~= graph or redis.call('HGET', gate, 'startupOwner') ~= owner or

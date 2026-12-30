@@ -206,6 +206,9 @@ export const alpacaOperations: Record<string, BrokerOperation> = {
       if (input.client_order_id && readAlpacaOrder(data).client_order_id !== input.client_order_id) {
         throw new Error("Alpaca client order lookup returned a different order");
       }
+      if (input.order_id && readAlpacaOrder(data).id !== input.order_id) {
+        throw new Error("Alpaca order lookup returned a different order");
+      }
     },
     transformResult: (raw: any, input: any) =>
       getAssetType(input) === "crypto"

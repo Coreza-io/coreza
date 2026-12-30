@@ -103,7 +103,7 @@ function preflight(backendRoot, history, option, script = "provision-backtest-hi
     windowsHide: true,
     encoding: "utf8",
   });
-  if (child.status === 0) return;
+  if (child.status === 0) return child.stdout.trim();
   let detail;
   try { detail = JSON.parse(child.stderr); } catch { /* Only surface typed errors from the preflight. */ }
   throw new Error(
@@ -114,10 +114,11 @@ function preflight(backendRoot, history, option, script = "provision-backtest-hi
 }
 
 // Provision or verify storage for ordinary live history.
-function provisionLiveHistory(backendRoot, existing, project) {
+async function provisionLiveHistory(backendRoot, existing, project, { fresh, runtime, confirm }) {
   const keys = ["LIVE_HISTORY_SPOOL_DIR", "LIVE_HISTORY_SPOOL_ID"];
   const file = path.join(backendRoot, ".live-history-provisioning.json");
   let record = readRecord(file);
+  const original = record?.state === "complete";
   const hasSpoolSettings = keys.some(key => Object.hasOwn(existing, key) || process.env[key] !== undefined);
   if (!record) {
     if (hasSpoolSettings) throw new Error("Restore the original live history provisioning record.");
@@ -128,19 +129,42 @@ function provisionLiveHistory(backendRoot, existing, project) {
         || isWithin(directory, path.dirname(backendRoot)) || isWithin(directory, os.tmpdir())) {
       throw new Error("Choose a new private persistent live journal directory outside temporary files and the checkout.");
     }
-    record = { version: 1, project, platform: process.platform, directory, spoolId, state: "pending" };
+    record = { version: 1, project, platform: process.platform, directory, spoolId, state: "reserved", fresh };
     saveRecord(file, record, true);
   }
   const values = { LIVE_HISTORY_SPOOL_DIR: record.directory, LIVE_HISTORY_SPOOL_ID: record.spoolId };
   if (record.project !== project || record.version !== 1 || record.platform !== process.platform ||
-      !["pending", "complete"].includes(record.state) || keys.some(k => Object.hasOwn(existing, k) && existing[k] !== values[k]) ||
+      !["reserved", "pending", "complete"].includes(record.state) || keys.some(k => Object.hasOwn(existing, k) && existing[k] !== values[k]) ||
       (process.env.COREZA_SETUP_LIVE_HISTORY_DIR && process.env.COREZA_SETUP_LIVE_HISTORY_DIR !== record.directory)) {
     throw new Error("Live journal volume identity changed.");
   }
   assertHistoryOverrides(values, keys);
-  const create = record.state === "pending" && !fs.existsSync(record.directory);
-  preflight(backendRoot, values, create ? "--create" : "--existing", "provision-live-history.ts");
+  const redis = Object.fromEntries(Object.entries({ ...runtime, ...process.env }).filter(([key]) => key.startsWith("REDIS_")));
+  const environment = { ...values, ...redis, SUPABASE_PROJECT_ID: project };
+  const create = record.state === "reserved";
+  const freshCreate = create && record.fresh === true && fresh;
+  if (create) {
+    if (fs.existsSync(record.directory)) throw new Error("The reserved live journal directory already exists. Verify the original volume.");
+    if (freshCreate) preflight(backendRoot, environment, "--check-fresh", "provision-live-history.ts");
+    // Once creation may have started, an absent directory is ambiguous.
+    record = { ...record, state: "pending" };
+    saveRecord(file, record, false);
+  }
+  const status = preflight(backendRoot, environment, create ? freshCreate ? "--create-fresh" : "--create" : "--existing", "provision-live-history.ts");
   if (record.state === "pending") saveRecord(file, { ...record, state: "complete" }, false);
+  if (status === "unclassified" && original && !create) {
+    let target = "the configured Redis target";
+    try {
+      const url = new URL((redis.REDIS_CACHE_URL || redis.REDIS_URL).trim().split(/\s/)[0]);
+      const database = /^\/([0-9]+)$/.exec(url.pathname)?.[1];
+      target = `${url.hostname}:${url.port || 6379}${database === undefined ? "" : `, database ${database}`}`;
+    } catch { /* Keep endpoints with unknown formatting redacted. */ }
+    if (await confirm(`First-time R15 enrollment for journal ${record.spoolId} at ${target}. Confirm all workflows are stopped and independent records show this is the original journal, R15 was never initialized, and no order or financial evidence was lost.`)) {
+      preflight(backendRoot, environment, "--adopt-pre-r15", "provision-live-history.ts");
+      return values;
+    }
+  }
+  if (status) console.warn("R15 enrollment requires verified first-time Setup enrollment or recovery of the original financial state.");
   return values;
 }
 

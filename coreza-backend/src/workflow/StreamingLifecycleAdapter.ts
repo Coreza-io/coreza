@@ -15,7 +15,7 @@ import { SubscriptionService } from "../services/SubscriptionService";
 import { resolveStreamSourceId } from "./subscriptionPolicy";
 import { classifyTrigger, findStreamingDataNodes } from "./triggerClassifier";
 import { parseRedisEntryId } from "../live/eventIdentity";
-import { streamHistoryGate, streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
+import { streamHistoryGate, streamHistoryRedisIdentity, STOP_RETIREMENT_FIELD } from "../utils/streamHistoryGate";
 import { retireUnexecutedMarketData } from "../utils/streamStopRetirement";
 import { assertManagedFinancialCapabilities } from "../live/managedFinancialCapabilities";
 import { RedisKeys } from "../infra/redisKeys";
@@ -487,7 +487,7 @@ export class StreamingLifecycleAdapter {
           if (Date.now() >= deadline) throw new Error("Streaming producer is still stopping");
           await new Promise(resolve => setTimeout(resolve, 100));
         }
-        if (Date.now() >= deadline) throw new Error("Producer retirement timed out");
+        // A positive removal proof wins even if the final Redis read was slow.
       };
       // Issue the retirement request before joining the blocking read. Keep the
       // cutoff owner until both branches settle, even if one fails immediately.
@@ -516,14 +516,19 @@ export class StreamingLifecycleAdapter {
         return dedicatedStopped(key, name, ARGV[2] .. owner) and 1 or 0
       `, 1, stream, target, `consumer-${workflowId}-`, beforeRegistration ? "setup" : "stop");
       let stopped = await inspectStopped();
-      if (stopped === -1 && hasMarketStream && cutoff === "closed" && !beforeRegistration && route) {
-        // Both stop requests have settled. An unread market-only tail is not
-        // admitted work, but the helper must independently prove both stop markers.
-        await verifyOwner();
-        const retired = await retireUnexecutedMarketData(client, { userId, workflowId, activationId, graph, stopToken, route });
-        logger.info({ workflowId, activationId, retired }, "Retired unread market events at streaming cutoff");
-        await verifyOwner();
-        stopped = await inspectStopped();
+      if (hasMarketStream && cutoff === "closed" && !beforeRegistration && route) {
+        const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
+        const hasReceipt = () => getRedisCache().hexists(gate, STOP_RETIREMENT_FIELD);
+        // Bound work per stop request, not the total number of late market
+        // events. A retry can continue from the last fsynced cursor.
+        for (let batch = 0; batch < 16 && (stopped === -1 || await hasReceipt() === 1); batch++) {
+          await verifyOwner();
+          const retired = await retireUnexecutedMarketData(client, { userId, workflowId, activationId, graph, stopToken, route });
+          if (retired > 0) logger.info({ workflowId, activationId, retired }, "Confirmed market event retirement at streaming cutoff");
+          await verifyOwner();
+          stopped = await inspectStopped();
+        }
+        if (await hasReceipt() === 1) throw new Error("Stream retirement durability requires confirmation");
       }
       if (stopped === -1) throw new Error("Stream cursor or pending deliveries require reconciliation");
       stage = "stop_proof";

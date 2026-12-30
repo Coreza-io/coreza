@@ -14,6 +14,7 @@ import { encodeLiveRecord, MAX_FRAME, MiB, readLiveRecord, scopeDigest, sequence
 import { catalog, membership, objectKey, resolveJournal, type Registration } from "./JournalCatalog";
 import { getMarketStreamRedis, hasMarketStream } from "../../config/redis";
 import { RedisKeys } from "../../infra/redisKeys";
+import { streamHistoryGate } from "../../utils/streamHistoryGate";
 import { openVolume, type Changes, type Volume } from "./JournalVolume";
 import { createError } from "../../middleware/errorHandler";
 
@@ -526,6 +527,30 @@ class LiveJournal {
       if (ordinaryScope(s.scope) && !s.protectedSource && !(error instanceof JournalAdmissionUnavailable)) this.paused = true;
       throw error;
     } finally { done(); this.busy = false; }
+  }
+
+  // Only the original reader, before execution, can release its exact
+  // capacity reservation when the irreversible activation cutoff proves that
+  // no journal admission took place. No run or receipt is manufactured.
+  async releaseOrdinaryUnadmitted(reservation: Reservation, startupToken: string, readerBinding: string): Promise<void> {
+    const s = this.current;
+    const eligible = (state: State) => ordinaryScope(state.scope) && !state.protectedSource &&
+      !state.closing && !state.blocked && !state.recordedDelivery && !state.checkpointUnconfirmed &&
+      !state.unresolvedReservation && isDeepStrictEqual(state.reservation, reservation);
+    if (!s || !this.ordinaryReader || this.busy || this.stopping || !eligible(s)) {
+      throw new Error("Ordinary journal reservation cannot be released");
+    }
+    const a = s.scope.source.provenance.activation;
+    await streamHistoryGate(a.tenantId, a.workflowId, a.reportingActivationId, "journalUnadmitted", startupToken,
+      `${a.workflowVersionId}:${a.graphRevision}`, readerBinding);
+    if (await this.receipt(reservation.event)) throw new Error("Journal event already recorded");
+    await this.mutate(state => {
+      if (this.busy || this.stopping || !eligible(state) || state.binding !== s.binding) {
+        throw new Error("Ordinary journal reservation moved");
+      }
+      delete state.reservation;
+      return {};
+    });
   }
 
   async markOrdinaryDeliveryUnresolved(owner: string, workflow: string, activation: string,

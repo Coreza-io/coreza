@@ -625,8 +625,24 @@ export class WorkflowRunner {
         if (await this.managedDelivery(messageId) !== 1) {
           this.recoveryRequired("Live journal delivery ownership changed", messageId);
         }
-        if (this.stopRequested || await journalGate("journalAdmit") !== "open") {
-          this.recoveryRequired("Live journal cutoff raced admission", messageId);
+        const releaseAtCutoff = async () => {
+          if (admission?.kind !== "reserved" || !this.startupToken || !this.readerRegistration) {
+            throw new Error("Live journal cutoff proof unavailable");
+          }
+          await journal.releaseOrdinaryUnadmitted(admission.reservation, this.startupToken, this.readerRegistration);
+        };
+        if (this.stopRequested) {
+          await releaseAtCutoff();
+          return;
+        }
+        try {
+          await journalGate("journalAdmit");
+        } catch (error) {
+          // Closing the gate may win while the local reservation is being
+          // written. Release only on positive no-admission proof; uncertainty
+          // still follows the original reconciliation path.
+          await releaseAtCutoff().catch(() => { throw error; });
+          return;
         }
         this.deliveries.set(messageId, "admitted");
       } catch (error) {
@@ -682,10 +698,17 @@ export class WorkflowRunner {
         if (created && this.shadow) rememberShadowRun(this.shadow, runId, messageId);
         // A failed admission response is not positive proof that no descriptor exists.
         if (previous && created) this.deliveries.set(messageId, "admitted");
-        if (!created && this.graphReference) {
-          if (this.abortController.signal.aborted) return;
+        if (!created && graph) {
           const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
-          if (phase === "closed" || phase === "drained") return;
+          if (phase === "closed" && previous === "unadmitted" && this.startupToken) {
+            // A negative result alone is ambiguous (for example a duplicate
+            // descriptor). Prove absence of the exact run under the closed gate.
+            await streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceUnadmitted",
+              encodeReferenceCheckpointMarker(runId, messageId), `${graph.workflow_version_id}:${graph.source_workflow_revision}`, this.startupToken);
+            this.deliveries.set(messageId, "unadmitted");
+            return;
+          }
+          if (this.abortController.signal.aborted || phase === "closed" || phase === "drained") return;
           throw new Error("Streaming history admission could not be confirmed");
         }
         admissionOutcome = created ? "success" : "command_error";

@@ -17,6 +17,7 @@ import { RedisKeys } from "../../infra/redisKeys";
 import { streamHistoryGate } from "../../utils/streamHistoryGate";
 import { openVolume, type Changes, type Volume } from "./JournalVolume";
 import { createError } from "../../middleware/errorHandler";
+import { isNodeResult } from "../../contracts/nodeResult";
 
 export class JournalAdmissionUnavailable extends Error {}
 
@@ -626,11 +627,22 @@ class LiveJournal {
           !isDeepStrictEqual(s.pending.at(-1), receipt)) throw new Error("Checkpoint stop evidence changed");
       const record = readLiveRecord(s.scope, receipt.sequence, await this.frame(receipt));
       const result = record.result && JSON.parse(record.result.toString());
-      if (record.data.status !== "success" || record.data.entry !== reservation.entry ||
-          record.data.run !== reservation.run || !result || result.success !== true ||
-          !result.nodeResults || typeof result.nodeResults !== "object" || Array.isArray(result.nodeResults) ||
-          Object.values(result.nodeResults).some(node => !node || typeof node !== "object" ||
-            !("status" in node) || typeof node.status !== "string" || node.status === "error" || node.status === "cancelled")) {
+      const status = result?.success === true ? "success" : result?.success === false
+        ? result.error?.code === "CANCELLED" ? "cancelled" : "failed" : undefined;
+      // A stopped activation will not resume indicator state or replay this
+      // delivery. Its immutable terminal result need not have succeeded.
+      if (record.data.status !== status || record.data.entry !== reservation.entry ||
+          record.data.run !== reservation.run || !result || !result.nodeResults ||
+          typeof result.nodeResults !== "object" || Array.isArray(result.nodeResults)) {
+        throw new Error("Execution outcome requires reconciliation");
+      }
+      // Do not infer safety from a failed node or absent action. Explicitly
+      // unknown broker outcomes stay held, including cross-delivery uncertainty.
+      // The stop caller must independently verify the original native ledger
+      // and every retained action before acknowledging the source entry.
+      if (result.error?.code === "ORDER_STATUS_UNKNOWN" ||
+          Object.values(result.nodeResults).some(node => !isNodeResult(node) ||
+            node.details?.code === "ORDER_STATUS_UNKNOWN")) {
         throw new Error("Execution outcome requires reconciliation");
       }
     }

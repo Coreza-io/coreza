@@ -1,9 +1,10 @@
 import type Redis from "ioredis";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { alpacaManagedOrderTypes, isAlpacaClientOrderId, normalizeAlpacaOrderSymbol } from "../../brokers/alpaca/http/operations";
 import { createActivationRegistryConnection, getMarketStreamRedis, getRedisCache, getRedisQueue } from "../../config/redis";
 import { RedisKeys } from "../../infra/redisKeys";
+import type { NativeSettlementStamp } from "../../utils/streamHistoryGate";
 import { decimal } from "../../portfolio/decimal";
 import { createError } from "../../middleware/errorHandler";
 import { OrderOwnerRegistry, type OrderOwner } from "../../services/OrderOwnerRegistry";
@@ -22,6 +23,7 @@ import { burnBrokerDispatchPermit, issueBrokerDispatchPermit } from "./redisOwne
 
 const LEGACY_INITIAL = '{"revision":"1","actions":{}}';
 const INITIAL = NATIVE_FINANCIAL_INITIAL;
+const settlementWriter = randomUUID();
 const ROOT_METADATA_BYTES = Buffer.byteLength(FINANCIAL_ROOT) + 1 + 64 + 16 + 6 +
   ["schema", "anchor", "state", "revision", "clockMs", "usedBytes"].reduce((sum, field) => sum + field.length, 0);
 const ATTEMPT_RESERVE = 4096;
@@ -36,7 +38,7 @@ const configuredArchiveLimit = Number(process.env.LIVE_R15_ARCHIVE_MAX_BYTES);
 const archiveLimit = Number.isSafeInteger(configuredArchiveLimit) && configuredArchiveLimit >= FINANCIAL_LIMIT
   ? configuredArchiveLimit : 1024 * 1024 * 1024;
 let rootUnderPressure = false;
-let storage: { sampleAt: number; used: number; limit: number; aof: number } | undefined;
+let storage: { server: string; sampleAt: number; used: number; limit: number; aof: number } | undefined;
 const amount = z.string().max(72);
 const positiveAmount = amount.transform(value => orderAmount(value));
 export const alpacaNativeRequest = z.object({
@@ -101,7 +103,7 @@ type ArchiveBatch = z.infer<typeof archiveBatchSchema>;
 type Ledger = { revision: string; actions: Record<string, NativeAction>; acknowledged?: Record<string, string>; archive?: ArchiveManifest };
 type Snapshot = { raw: string; ledger: Ledger; schema: "3" | "4" };
 type SourceProof = { source: OrdinaryFinancialSource; fields: string };
-type DeliverySettlement = { version: 1; state: "staged" | "confirmed"; source: OrdinaryFinancialSource;
+type DeliverySettlement = { version: 1; state: "staged" | "confirmed"; writer?: string; source: OrdinaryFinancialSource;
   mode: "journal" | "reference"; receipt: string; digest: string };
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const watermarkSchema = z.object({ revision: z.string().regex(/^(0|[1-9][0-9]{0,19})$/), digest: digestSchema }).strict();
@@ -175,12 +177,14 @@ function reportRoot(snapshot: Snapshot) {
   rootUnderPressure = bytes >= FINANCIAL_LIMIT * (rootUnderPressure ? hotLow : hotHigh);
 }
 
-async function checkArchiveHeadroom(redis: Redis, ledger: Ledger) {
+async function checkArchiveHeadroom(redis: Redis, target: Target, ledger: Ledger) {
   if (!ledger.archive) return;
-  if (!storage || Date.now() - storage.sampleAt > 15_000) {
+  if (!storage || storage.server !== target.server || Date.now() - storage.sampleAt > 15_000) {
     const info = await redis.info();
-    const metric = (field: string) => Number(new RegExp(`^${field}:(\d+)\r?$`, "m").exec(info)?.[1] ?? 0);
-    storage = { sampleAt: Date.now(), used: metric("used_memory"), limit: metric("maxmemory"), aof: metric("aof_current_size") };
+    const metric = (field: string) => Number(new RegExp("^" + field + ":(\\d+)\\r?$", "m").exec(info)?.[1]);
+    const used = metric("used_memory"), limit = metric("maxmemory"), aof = metric("aof_current_size");
+    if (![used, limit, aof].every(Number.isSafeInteger)) throw new NativeFinancialCapacityError();
+    storage = { server: target.server, sampleAt: Date.now(), used, limit, aof };
     observeNativeFinancialStorage(storage.used, storage.limit, storage.aof, archiveLimit);
   }
   if (ledger.archive.bytes >= archiveLimit * 0.85 || (storage.limit > 0 && storage.used >= storage.limit * 0.85)) {
@@ -206,14 +210,17 @@ function checkRetainedAction(prior: NativeAction | undefined, intent: NativeInte
   if (prior.phase === "prepared" || prior.phase === "retired") throw unavailable();
 }
 
+function sameAveragePrice(previous: NativeAlpacaObservation, observed: NativeAlpacaObservation) {
+  return previous.averagePrice === observed.averagePrice ||
+    (previous.averagePrice !== null && observed.averagePrice !== null &&
+      decimal(previous.averagePrice).compare(observed.averagePrice) === 0);
+}
+
 function sameObservation(previous: NativeAlpacaObservation | undefined, observed: NativeAlpacaObservation) {
   return previous !== undefined && previous.orderId === observed.orderId &&
     previous.providerClientOrderId === observed.providerClientOrderId &&
     previous.status === observed.status && previous.terminal === observed.terminal &&
-    decimal(previous.filledQuantity).compare(observed.filledQuantity) === 0 &&
-    (previous.averagePrice === observed.averagePrice ||
-      (previous.averagePrice !== null && observed.averagePrice !== null &&
-        decimal(previous.averagePrice).compare(observed.averagePrice) === 0));
+    decimal(previous.filledQuantity).compare(observed.filledQuantity) === 0 && sameAveragePrice(previous, observed);
 }
 
 function observedAction(action: NativeAction, observation: NativeAlpacaObservation): NativeAction {
@@ -343,6 +350,8 @@ async function verifiedRoot(redis: Redis, target: Target, bootstrap = false, rea
   let snapshot = await read(redis, target, anchor);
   if (pending) {
     if (pending.anchor !== anchor || pending.database !== target.database ||
+        (pending.enrollment && (pending.operation !== "initialize" || enrollment?.phase !== "eligible" ||
+          pending.enrollment !== orderDigest(JSON.stringify(enrollment)))) ||
         (pending.before ? !mark || !sameMark(pending.before, mark) : mark !== undefined) ||
         BigInt(pending.after.revision) !== BigInt(pending.before?.revision ?? "0") + 1n) throw unavailable();
     if (readOnly) throw new NativeReadinessError(pending.operation === "initialize"
@@ -509,6 +518,10 @@ const archiveIndex = {
   delivery: (user: string, workflow: string, activation: string, run: string) => `delivery:${user}:${workflow}:${activation}:${run}`,
 };
 
+function archivedCloseScope(accountKey: string, symbol: string) {
+  return "close:" + accountKey + ":" + normalizeAlpacaOrderSymbol(symbol);
+}
+
 function deliveryIndex(source: OrdinaryFinancialSource) {
   return archiveIndex.delivery(source.userId, source.workflowId, source.activationId, source.runId);
 }
@@ -627,11 +640,37 @@ async function archivedByIndex(redis: Redis, index: string) {
   return action;
 }
 
-function settledEvidence(evidence: DeliverySettlement, item: NativeAction) {
-  return evidence?.version === 1 && evidence.state === "confirmed" &&
+function matchesSettlement(evidence: DeliverySettlement, item: NativeAction) {
+  return evidence?.version === 1 &&
     evidence.mode === (item.source.reservation ? "journal" : "reference") &&
     typeof evidence.receipt === "string" && evidence.digest === orderDigest(evidence.receipt) &&
     JSON.stringify(evidence.source) === JSON.stringify(item.source);
+}
+
+function settledEvidence(evidence: DeliverySettlement, item: NativeAction) {
+  return evidence?.state === "confirmed" && matchesSettlement(evidence, item);
+}
+
+function deliveryCommit(settlement: DeliverySettlement): NativeDeliveryCommit {
+  return { run: settlement.source.runId, staged: Buffer.from(JSON.stringify({ ...settlement, state: "staged" })),
+    confirmed: Buffer.from(JSON.stringify({ ...settlement, state: "confirmed" })) };
+}
+
+async function reaffirmSettlement(redis: Redis, evidence: NativeDeliveryCommit) {
+  const key = RedisKeys.nativeFinancialSettlement(evidence.run);
+  const digest = orderDigest(evidence.staged.toString());
+  const result: unknown = await redis.eval(`
+    local saved = redis.call('GET', KEYS[1])
+    if not saved then return 0 end
+    if saved ~= ARGV[1] or redis.call('PTTL', KEYS[1]) ~= -1 then return -1 end
+    redis.call('SET', KEYS[1], saved)
+    return 1
+  `, 1, key, digest);
+  if (result === 0) return false;
+  if (result !== 1) throw unavailable();
+  await sync(redis);
+  if (await redis.get(key) !== digest) throw unavailable();
+  return true;
 }
 
 let compactionOffset = 0;
@@ -644,6 +683,20 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
     if (!snapshot.ledger.archive) return;
     const actions = { ...snapshot.ledger.actions };
     const all = Object.entries(actions);
+    const recorded = prioritizeRun ? undefined : volume.nativeRecordedDelivery();
+    if (recorded) {
+      const saved = await volume.nativeDeliveryEvidence(recorded.reservation.run);
+      const proof = saved && saved.length <= 8192 ? JSON.parse(saved.toString()) as DeliverySettlement : undefined;
+      if (proof?.state === "staged" && proof.writer && proof.writer !== settlementWriter && proof.mode === "journal" &&
+          proof.receipt === JSON.stringify(recorded.receipt) && proof.source.reservation === JSON.stringify(recorded.reservation) &&
+          all.some(([, action]) => matchesSettlement(proof, action))) {
+        const evidence = deliveryCommit(proof);
+        if (await reaffirmSettlement(redis, evidence)) {
+          await volume.settleOrdinaryDelivery(recorded.reservation, recorded.receipt, evidence, true);
+          countLive("native_financial_retirement", "journal_settlement_recovered");
+        }
+      }
+    }
     const activeTargets = new Set(all.filter(([, item]) => unresolved(item) && item.target).map(([, item]) => item.target?.actionId));
     const candidates = all.filter(([id, item]) => (!prioritizeRun || item.source.runId === prioritizeRun) &&
       item.intent.requestVersion === 2 && !item.intent.reservation && item.phase === "settled" && item.observation?.terminal &&
@@ -658,6 +711,7 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
     const deliveries = new Map<string, string[]>();
     const proofByRun = new Map<string, DeliverySettlement>();
     const indexFields = new Set<string>();
+    const closeScopes = new Set<string>();
     let batchBytes = 0;
     for (const [id, item] of selected) {
       const run = item.source.runId;
@@ -667,15 +721,25 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
           countLive("native_financial_retirement", "missing_evidence");
           continue;
         }
-        proofByRun.set(run, JSON.parse(saved.toString()) as DeliverySettlement);
+        const proof = JSON.parse(saved.toString()) as DeliverySettlement;
+        if (proof?.state === "staged" && proof.writer && proof.writer !== settlementWriter && proof.mode === "reference" &&
+            matchesSettlement(proof, item)) {
+          const evidence = deliveryCommit(proof);
+          if (await reaffirmSettlement(redis, evidence)) {
+            await volume.confirmNativeReferenceDelivery(evidence);
+            proof.state = "confirmed";
+            countLive("native_financial_retirement", "reference_settlement_recovered");
+          }
+        }
+        proofByRun.set(run, proof);
       }
-      const settlement = proofByRun.get(run)!;
-      if (!settledEvidence(settlement, item)) continue;
+      const settlement = proofByRun.get(run);
+      if (!settlement || !settledEvidence(settlement, item)) continue;
       const indexes = orderIndexes(item);
-      if (indexes.some(field => indexFields.has(field))) throw unavailable();
-      for (const field of indexes) {
-        if (await archiveField(redis, "indexes", field) !== null) throw unavailable();
-        indexFields.add(field);
+      const occupied = await Promise.all(indexes.map(field => archiveField(redis, "indexes", field)));
+      if (indexes.some(field => indexFields.has(field)) || occupied.some(value => value !== null)) {
+        countLive("native_financial_retirement", "index_conflict");
+        continue;
       }
       const record = { version: 1, action: item, settlement };
       const raw = JSON.stringify({ ...record, digest: orderDigest(JSON.stringify(record)) });
@@ -683,6 +747,8 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
       if (bytes > 32768) continue;
       if (batchBytes + 2 * bytes > 448 * 1024) break;
       batchBytes += 2 * bytes;
+      for (const field of indexes) indexFields.add(field);
+      if (item.intent.operation === "close") closeScopes.add(archivedCloseScope(item.accountKey, item.body.symbol));
       batch.retired.push([id, raw]);
       batch.writes.push(["records", id, null, raw], ...indexes.map((field): ArchiveBatch["writes"][number] => ["indexes", field, null, id]));
       const field = deliveryIndex(item.source);
@@ -697,8 +763,24 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
       const combined = deliveryIds.parse([...(previous ? deliveryIds.parse(JSON.parse(previous)) : []), ...ids]);
       batch.writes.push(["indexes", field, previous, JSON.stringify(combined)]);
     }
+    const nextRevision = (BigInt(snapshot.ledger.revision) + 1n).toString();
+    for (const scope of closeScopes) {
+      batch.writes.push(["indexes", scope, await archiveField(redis, "indexes", scope), nextRevision]);
+    }
     const remainingRuns = new Set(Object.values(actions).map(item => item.source.runId));
     batch.completedRuns = [...proofByRun.keys()].filter(run => !remainingRuns.has(run));
+    for (const run of batch.completedRuns) {
+      const settlement = proofByRun.get(run);
+      if (!settlement?.writer) continue;
+      const { staged } = deliveryCommit(settlement);
+      const deleted: unknown = await redis.eval(`
+        local saved = redis.call('GET', KEYS[1])
+        if not saved then return 0 end
+        if saved ~= ARGV[1] or redis.call('PTTL', KEYS[1]) ~= -1 then return -1 end
+        return redis.call('DEL', KEYS[1])
+      `, 1, RedisKeys.nativeFinancialSettlement(run), orderDigest(staged.toString()));
+      if (deleted !== 0 && deleted !== 1) throw unavailable();
+    }
     await archiveCommit(redis, verifiedTarget, anchor, snapshot, "archive", batch, actions);
     countLive("native_financial_retirement", "archived");
   }));
@@ -771,17 +853,22 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           referenceDigest = createHash("sha1").update(result).digest("hex");
           receipt = JSON.stringify({ marker: receipt, status, digest: referenceDigest });
         }
-        const settlement: DeliverySettlement = { version: 1, source, state: "staged", mode: source.reservation ? "journal" : "reference",
-          receipt, digest: orderDigest(receipt) };
-        const evidence = { run: source.runId, staged: Buffer.from(JSON.stringify(settlement)),
-          confirmed: Buffer.from(JSON.stringify({ ...settlement, state: "confirmed" })), referenceDigest };
+        const settlement: DeliverySettlement = { version: 1, source, state: "staged", writer: settlementWriter,
+          mode: source.reservation ? "journal" : "reference", receipt, digest: orderDigest(receipt) };
+        const evidence = { ...deliveryCommit(settlement), referenceDigest };
         if (evidence.staged.length > 8192) throw unavailable();
         await ordinaryLiveJournal().stageNativeDelivery(evidence);
         return evidence;
       }));
     },
-    async settleGate(settle: (redis: Redis) => Promise<string>) {
-      await connection(target, async redis => { await settle(redis); await sync(redis); });
+    async settleGate(evidence: NativeDeliveryCommit, settle: (redis: Redis, stamp: NativeSettlementStamp) => Promise<string>) {
+      if (evidence.run !== source.runId) throw unavailable();
+      const stamp = { run: source.runId, digest: orderDigest(evidence.staged.toString()), owner: source.owner, binding: source.binding };
+      await connection(target, async redis => {
+        await settle(redis, stamp);
+        await sync(redis);
+        if (await redis.get(RedisKeys.nativeFinancialSettlement(stamp.run)) !== stamp.digest) throw unavailable();
+      });
     },
     compactSettled() { return compactNativeFinancialArchive(target, source.runId); },
     async confirmReferenceSettlement(evidence: NativeDeliveryCommit) {
@@ -808,7 +895,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               const conflict = overlappingObligation(snapshot, accountKey, adapter);
               if (conflict) return conflict;
               if (!await adapter.verifyCredential() || !active()) throw unavailable();
-              await checkArchiveHeadroom(redis, snapshot.ledger);
+              await checkArchiveHeadroom(redis, target, snapshot.ledger);
               const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
                 source, body, intent, phase: "prepared" };
               await projectOrderOwner(prepared);
@@ -885,7 +972,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               return { kind: "known", clientId, ...initial };
             }
             if (placement.phase !== "open" || !active()) throw unavailable();
-            await checkArchiveHeadroom(redis, snapshot.ledger);
+            await checkArchiveHeadroom(redis, target, snapshot.ledger);
             const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential, source, body,
               intent, phase: "prepared",
               target: { actionId: targetActionId, orderId } };
@@ -924,8 +1011,9 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
       const samePosition = (old: NativeAction) => old.accountKey === accountKey && old.intent.operation === "close" &&
         normalizeAlpacaOrderSymbol(old.body.symbol) === symbol;
       const samePositionClose = (old: NativeAction) => samePosition(old) && old.phase === "open";
-      const positionWitness = ({ ledger }: Snapshot) => orderDigest(JSON.stringify([
-        ledger.archive?.commitment, Object.values(ledger.actions).filter(samePosition),
+      const positionWitness = async (redis: Redis, { ledger }: Snapshot) => orderDigest(JSON.stringify([
+        ledger.archive ? await archiveField(redis, "indexes", archivedCloseScope(accountKey, symbol)) : null,
+        Object.values(ledger.actions).filter(samePosition),
       ]));
       const unknown = { kind: "unknown", clientId, localOnly: true } as const;
       try {
@@ -976,7 +1064,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           }
         }
         const positionVersion = await exclusive(() => connection(target, async redis =>
-          positionWitness((await verifiedRoot(redis, target)).snapshot)));
+          positionWitness(redis, (await verifiedRoot(redis, target)).snapshot)));
         const body = await adapter.position(Boolean(retained));
         if (!body) return { kind: "no-position" };
         const intent = makeIntent(adapter.account, body, action);
@@ -989,9 +1077,9 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           if (conflict) return conflict;
           // A different close could have been accepted while the position was read.
           if (Object.values(snapshot.ledger.actions).some(samePositionClose)) return { kind: "open-close" };
-          if (positionWitness(snapshot) !== positionVersion) return { kind: "position-changed" };
+          if (await positionWitness(redis, snapshot) !== positionVersion) return { kind: "position-changed" };
           if (!await adapter.verifyCredential() || !active()) throw unavailable();
-          await checkArchiveHeadroom(redis, snapshot.ledger);
+          await checkArchiveHeadroom(redis, target, snapshot.ledger);
           const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
             source, body, intent, phase: "prepared" };
           const stored = await change(redis, target, anchor, snapshot, "prepare", actionId, prepared, proof);
@@ -1072,9 +1160,10 @@ export function recoverNativeFinancialObservation(userId: string, account: Accou
             old.observation.providerClientOrderId !== observation.providerClientOrderId))) throw unavailable();
       const previous = old.observation;
       const fillChange = previous ? decimal(observation.filledQuantity).compare(previous.filledQuantity) : 0;
-      if (!observation.terminal && (fillChange < 0 || (old.phase === "settled" && fillChange === 0))) return old.phase;
+      const priceCorrection = previous && fillChange === 0 && !sameAveragePrice(previous, observation);
+      if (!observation.terminal && old.phase === "settled" && fillChange === 0 && !priceCorrection) return old.phase;
       const unchanged = sameObservation(previous, observation);
-      if (fillChange < 0 || (old.phase === "settled" && !unchanged)) {
+      if (fillChange < 0 || priceCorrection || (old.phase === "settled" && !unchanged)) {
         if (archived) {
           await recordArchivedConflict(redis, target, anchor, snapshot, old, observation);
           return "conflict";

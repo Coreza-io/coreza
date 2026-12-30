@@ -191,11 +191,16 @@ The archive hashes under `coreza:live:v1:native-financial-archive:*` retain
 terminal actions, scoped lookup indexes and replay fences. Keep them on the
 same standalone Redis database and original persistent AOF as the root.
 Allow the backend's hash and field-expiry inspection commands for these keys.
-Exclude the root and archive from cache clearing and eviction.
+Native settlement stamps under `coreza:live:v1:native-financial-settlement:*`
+also require `SET`, `GET`, `PTTL` and `DEL`. Exclude all of these keys from
+cache clearing and eviction.
 
 Confirmed source settlement uses the original journal receipt or the exact
-reference run outcome, checkpoint, ACK and gate evidence. Actions with
-missing evidence stay active. The archive can grow as completed actions leave
+reference run outcome, checkpoint, ACK and gate evidence. The gate writes
+the exact settlement stamp after the durable ACK. On restart, Coreza can
+finish an interrupted local confirmation from the matching stamp. The
+stamp is removed when the final action for the delivery is archived. Actions
+with missing evidence stay active. The archive can grow as completed actions leave
 the hot root. Size Redis memory and AOF disk for sustained use, including
 rewrite headroom. `LIVE_R15_ROOT_HIGH_WATER_PERCENT` and
 `LIVE_R15_ROOT_LOW_WATER_PERCENT` default to 70 and 50.

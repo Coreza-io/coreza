@@ -1,4 +1,6 @@
 import Redis from "ioredis";
+import { lstat, readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { openVolume } from "../src/live/history/JournalVolume";
 import { RedisKeys } from "../src/infra/redisKeys";
 import { FINANCIAL_ROOT } from "../src/live/redis/orderIntentState";
@@ -6,6 +8,17 @@ import { inspectNativeTarget, NATIVE_ENROLLMENT, NATIVE_PENDING, NATIVE_WATERMAR
   nativeTargetIdentity, type NativeEnrollment } from "../src/live/redis/nativeFinancialProvisioning";
 
 const { openRedis, streamConfigured } = require("../market-stream-service/redis-market.cjs");
+
+async function verifyProvisioningRecord(directory: string, spool: string, stage: "reserved" | "pending" | "complete") {
+  const path = resolve(__dirname, "../.live-history-provisioning.json");
+  const metadata = await lstat(path);
+  if (!metadata.isFile() || metadata.size > 4096 || (process.getuid &&
+      ((metadata.mode & 0o077) !== 0 || metadata.uid !== process.getuid()))) throw new Error("Unsafe Setup provisioning record");
+  const record = JSON.parse(await readFile(path, "utf8"));
+  if (record?.version !== 1 || record.state !== stage || record.project !== nativeProject() ||
+      record.platform !== process.platform || record.directory !== directory || record.spoolId !== spool ||
+      (stage !== "complete" && record.fresh !== true)) throw new Error("Setup provisioning record does not match the original journal");
+}
 
 async function enrollment(spool: string, origin: "fresh" | "legacy-confirmed"): Promise<NativeEnrollment | undefined> {
   let cache: Redis | undefined;
@@ -49,8 +62,14 @@ async function enrollment(spool: string, origin: "fresh" | "legacy-confirmed"): 
 async function provision() {
   const { LIVE_HISTORY_SPOOL_DIR: directory, LIVE_HISTORY_SPOOL_ID: spool } = process.env;
   if (!directory || !spool) throw new Error("The original live journal directory and UUID are required.");
+  if (process.argv.includes("--check-fresh")) {
+    await verifyProvisioningRecord(directory, spool, "reserved");
+    await enrollment(spool, "fresh");
+    return;
+  }
   const fresh = process.argv.includes("--create-fresh");
   const adopt = process.argv.includes("--adopt-pre-r15");
+  if (fresh || adopt) await verifyProvisioningRecord(directory, spool, fresh ? "pending" : "complete");
   const eligible = fresh ? await enrollment(spool, "fresh") : undefined;
   const volume = await openVolume(directory, spool, fresh || process.argv.includes("--create"), eligible);
   try {

@@ -27,6 +27,9 @@ export function readManagedAlpacaObservation(data: unknown, body: NativeAlpacaBo
       (raw.legs != null && (!Array.isArray(raw.legs) || raw.legs.length !== 0))) {
     throw new Error("Unconfirmed Alpaca receipt");
   }
+  if (terminal.has(raw.status) && [raw.replaced_by, raw.replaces].some(value => value != null && value !== "")) {
+    throw new Error("Alpaca replacement requires exact order reconciliation");
+  }
   const filledQuantity = amount(raw.filled_qty);
   const filled = decimal(filledQuantity);
   const hasFill = filled.compare("0") > 0;

@@ -111,6 +111,7 @@ class LiveJournal {
     if (!evidence) return {};
     const key = nativeDeliveryKey(evidence.run);
     const previous = await this.volume.get(key);
+    if (previous?.equals(evidence.confirmed)) return {};
     if (!previous?.equals(evidence.staged)) throw new Error("Financial delivery proof changed");
     return { [key]: evidence.confirmed };
   }
@@ -725,15 +726,24 @@ class LiveJournal {
   }
 
   // The bound ordinary runner calls this only after source ACK and gate settlement.
-  async settleOrdinaryDelivery(reservation: Reservation, receipt: Receipt, financial?: NativeDeliveryCommit): Promise<void> {
+  nativeRecordedDelivery() {
+    const state = this.current;
+    if (this.ordinaryReader || !state || state.protectedSource || state.checkpointUnconfirmed || !ordinaryScope(state.scope)) return;
+    return state.recordedDelivery;
+  }
+
+  async settleOrdinaryDelivery(reservation: Reservation, receipt: Receipt, financial?: NativeDeliveryCommit, recovering = false): Promise<void> {
     if (financial && financial.run !== reservation.run) throw new Error("Financial delivery run changed");
     const evidence = await this.nativeDeliveryConfirmation(financial);
     await this.mutate(state => {
-      if (state.blocked || state.closing || state.captured !== reservation.sequence ||
-          !isDeepStrictEqual(state.recordedDelivery, { reservation, receipt })) {
+      const recorded = state.recordedDelivery;
+      if ((recovering && (!financial || this.ordinaryReader || state.checkpointUnconfirmed || state.unresolvedReservation)) ||
+          (state.blocked && !(recovering && recorded?.unresolved)) || state.closing || state.captured !== reservation.sequence ||
+          !isDeepStrictEqual(recorded?.reservation, reservation) || !isDeepStrictEqual(recorded?.receipt, receipt)) {
         throw new Error("Journal delivery settlement changed");
       }
       delete state.recordedDelivery;
+      if (recovering) delete state.blocked;
       return evidence;
     });
   }

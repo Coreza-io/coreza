@@ -1247,7 +1247,7 @@ if op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
     initializeArchive = true
   elseif op == 'archive' then
     if financialSchema ~= '4' or type(batch.retired) ~= 'table' or #batch.retired < 1 or #batch.retired > 16 then return false end
-    local removed = {}
+    local removed, closeScopes = {}, {}
     for _, row in ipairs(batch.retired) do
       local id, raw = row[1], row[2]
       local item = state.actions[id]
@@ -1278,6 +1278,9 @@ if op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
           not expect('indexes', 'order:' .. source.userId .. ':' .. item.accountKey .. ':' .. orderId, nil, id) or
           not expect('indexes', 'owner:' .. source.userId .. ':' .. source.workflowId .. ':' .. orderId, nil, id) then return false end
       elseif state.actions[item.target.actionId] and state.actions[item.target.actionId].phase ~= 'settled' then return false end
+      if item.intent.operation == 'close' then
+        closeScopes['close:' .. item.accountKey .. ':' .. item.body.symbol:gsub('/', '', 1):upper()] = true
+      end
       local field = 'delivery:' .. source.userId .. ':' .. source.workflowId .. ':' .. source.activationId .. ':' .. source.runId
       local ids = delivery[field] or {}
       ids[#ids + 1] = id
@@ -1289,6 +1292,11 @@ if op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
       if not removed[id] and not same(item, nextState.actions[id]) then return false end
     end
     for id in pairs(nextState.actions) do if not state.actions[id] then return false end end
+    for field in pairs(closeScopes) do
+      local previous = redis.call('HGET', archiveKeys.indexes, field)
+      if previous and (not positive(previous, 20) or #previous > #expected or (#previous == #expected and previous > expected)) then return false end
+      if not expect('indexes', field, previous, nextState.revision) then return false end
+    end
     for field, ids in pairs(delivery) do
       local previous = redis.call('HGET', archiveKeys.indexes, field)
       local all = previous and cjson.decode(previous) or {}

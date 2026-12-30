@@ -32,7 +32,7 @@ import {
 import { WorkflowExecutionResult } from "../engine/types";
 import { encodeReferenceCheckpointMarker } from "../utils/streamCheckpointMarker";
 import type { JournalReceipt } from "../live/history/JournalHandoff";
-import { streamHistoryGate, streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
+import { streamHistoryGate, streamHistoryRedisIdentity, type NativeSettlementStamp } from "../utils/streamHistoryGate";
 import { retireUnexecutedMarketData } from "../utils/streamStopRetirement";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { RedisKeys } from "../infra/redisKeys";
@@ -598,10 +598,10 @@ export class WorkflowRunner {
     let receipt = "";
     let committedReceipt: JournalReceipt | undefined;
     const graph = this.graphReference;
-    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved", checkpointUnconfirmed = false, redis?: Redis) => {
+    const journalGate = (action: "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved", checkpointUnconfirmed = false, redis?: Redis, stamp?: NativeSettlementStamp) => {
       if (!graph) throw new Error("Journal activation requires a pinned graph");
       return streamHistoryGate(this.userId, this.workflowId, this.executionId, action, reservation,
-        `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt, checkpointUnconfirmed, redis);
+        `${graph.workflow_version_id}:${graph.source_workflow_revision}`, receipt, checkpointUnconfirmed, redis, false, stamp);
     };
     const retainJournalDelivery = async (checkpointUnconfirmed = false) => {
       if (!journal || !graph || admission?.kind !== "reserved") return;
@@ -885,14 +885,14 @@ export class WorkflowRunner {
       const settlement = await financial?.stageSettlement(receipt || referenceMarker);
       acknowledged = await this.ack(messageId, timing, runId);
       if (acknowledged && journal && admission?.kind === "reserved" && committedReceipt) {
-        if (financial && settlement) await financial.settleGate(redis => journalGate("journalAck", false, redis));
+        if (financial && settlement) await financial.settleGate(settlement, (redis, stamp) => journalGate("journalAck", false, redis, stamp));
         else await journalGate("journalAck");
         await journal.settleOrdinaryDelivery(admission.reservation, committedReceipt, settlement);
       } else if (acknowledged && graph && !journal) {
-        const settle = (redis?: Redis) => streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceAck",
-          referenceMarker, `${graph.workflow_version_id}:${graph.source_workflow_revision}`, settlement?.referenceDigest ?? "", false, redis, knownFinancialFailure);
+        const settle = (redis?: Redis, stamp?: NativeSettlementStamp) => streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceAck",
+          referenceMarker, `${graph.workflow_version_id}:${graph.source_workflow_revision}`, settlement?.referenceDigest ?? "", false, redis, knownFinancialFailure, stamp);
         if (financial && settlement) {
-          await financial.settleGate(settle);
+          await financial.settleGate(settlement, settle);
           await financial.confirmReferenceSettlement(settlement);
         } else await settle();
       }

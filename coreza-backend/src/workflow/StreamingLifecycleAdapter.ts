@@ -15,7 +15,8 @@ import { SubscriptionService } from "../services/SubscriptionService";
 import { resolveStreamSourceId } from "./subscriptionPolicy";
 import { classifyTrigger, findStreamingDataNodes } from "./triggerClassifier";
 import { parseRedisEntryId } from "../live/eventIdentity";
-import { streamHistoryGate, streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
+import { streamHistoryGate, streamHistoryRedisIdentity, STOP_RETIREMENT_FIELD } from "../utils/streamHistoryGate";
+import { retireUnexecutedMarketData } from "../utils/streamStopRetirement";
 import { assertManagedFinancialCapabilities } from "../live/managedFinancialCapabilities";
 import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
@@ -486,7 +487,7 @@ export class StreamingLifecycleAdapter {
           if (Date.now() >= deadline) throw new Error("Streaming producer is still stopping");
           await new Promise(resolve => setTimeout(resolve, 100));
         }
-        if (Date.now() >= deadline) throw new Error("Producer retirement timed out");
+        // A positive removal proof wins even if the final Redis read was slow.
       };
       // Issue the retirement request before joining the blocking read. Keep the
       // cutoff owner until both branches settle, even if one fails immediately.
@@ -495,11 +496,15 @@ export class StreamingLifecycleAdapter {
         drained || beforeRegistration ? Promise.resolve() : jobQueue.stopWorkflowRunner(workflowId, activationId, stopToken),
       ]);
       await verifyOwner();
+      stage = "producer";
+      if (producer.status === "rejected") throw producer.reason;
+      stage = "runner";
+      if (runner.status === "rejected") throw runner.reason;
       stage = "unread_stream";
       const stream = RedisKeys.strategyStream(userId, workflowId);
       const client = hasMarketStream ? getMarketStreamRedis() : queue;
       const target = hasMarketStream ? "strategy-group:" + activationId : "strategy-group";
-      const stopped = await client.eval(`${streamCursor}
+      const inspectStopped = () => client.eval(`${streamCursor}
         local key, target = KEYS[1], ARGV[1]
         local untouched = ARGV[3] == 'setup'
         if untouched and redis.call('EXISTS', key) == 0 then return 1 end
@@ -510,11 +515,22 @@ export class StreamingLifecycleAdapter {
         if not owner or (not untouched and name ~= target) then return -1 end
         return dedicatedStopped(key, name, ARGV[2] .. owner) and 1 or 0
       `, 1, stream, target, `consumer-${workflowId}-`, beforeRegistration ? "setup" : "stop");
+      let stopped = await inspectStopped();
+      if (hasMarketStream && cutoff === "closed" && !beforeRegistration && route) {
+        const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
+        const hasReceipt = () => getRedisCache().hexists(gate, STOP_RETIREMENT_FIELD);
+        // Bound work per stop request, not the total number of late market
+        // events. A retry can continue from the last fsynced cursor.
+        for (let batch = 0; batch < 16 && (stopped === -1 || await hasReceipt() === 1); batch++) {
+          await verifyOwner();
+          const retired = await retireUnexecutedMarketData(client, { userId, workflowId, activationId, graph, stopToken, route });
+          if (retired > 0) logger.info({ workflowId, activationId, retired }, "Confirmed market event retirement at streaming cutoff");
+          await verifyOwner();
+          stopped = await inspectStopped();
+        }
+        if (await hasReceipt() === 1) throw new Error("Stream retirement durability requires confirmation");
+      }
       if (stopped === -1) throw new Error("Stream cursor or pending deliveries require reconciliation");
-      stage = "producer";
-      if (producer.status === "rejected") throw producer.reason;
-      stage = "runner";
-      if (runner.status === "rejected") throw runner.reason;
       stage = "stop_proof";
       if (stopped !== 1) throw new Error("Stream stop unverified");
       if (!hasMarketStream && !beforeRegistration) {
@@ -536,7 +552,9 @@ export class StreamingLifecycleAdapter {
       if (before !== await serverId()) throw new Error("Streaming producer continuity changed");
       await verifyOwner();
     } catch {
-      throw Object.assign(createError("Streaming stop incomplete. Reconcile before reactivation.", 409), {
+      // Expose the actual blocked phase without leaking connection or broker details.
+      logger.warn({ workflowId, activationId, stage }, "Streaming stop incomplete");
+      throw Object.assign(createError(`Streaming stop incomplete (${stage}). Reconcile before reactivation.`, 409), {
         details: { activation_id: activationId, stage },
       });
     }

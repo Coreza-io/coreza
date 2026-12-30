@@ -32,6 +32,7 @@ import { WorkflowExecutionResult } from "../engine/types";
 import { encodeReferenceCheckpointMarker } from "../utils/streamCheckpointMarker";
 import type { JournalReceipt } from "../live/history/JournalHandoff";
 import { streamHistoryGate, streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
+import { retireUnexecutedMarketData } from "../utils/streamStopRetirement";
 import { REDIS_CHANNELS } from "../config/redisChannels";
 import { RedisKeys } from "../infra/redisKeys";
 import { liveClocksHealthy } from "../utils/liveClockHealth";
@@ -103,7 +104,7 @@ export class WorkflowRunner {
   private readerTask?: Promise<void>;
   private stopRequested = false;
   private readAttempted = false;
-  // One read at a time. Only a positive ACK removes an ID, including during stop.
+  // One read at a time. Remove IDs only after durable execution ACK or proven unadmitted stop retirement.
   private readonly deliveries = new Map<string, "unadmitted" | "unknown" | "admitted">();
   private stopProgress?: {
     eligible: boolean;
@@ -624,8 +625,24 @@ export class WorkflowRunner {
         if (await this.managedDelivery(messageId) !== 1) {
           this.recoveryRequired("Live journal delivery ownership changed", messageId);
         }
-        if (this.stopRequested || await journalGate("journalAdmit") !== "open") {
-          this.recoveryRequired("Live journal cutoff raced admission", messageId);
+        const releaseAtCutoff = async () => {
+          if (admission?.kind !== "reserved" || !this.startupToken || !this.readerRegistration) {
+            throw new Error("Live journal cutoff proof unavailable");
+          }
+          await journal.releaseOrdinaryUnadmitted(admission.reservation, this.startupToken, this.readerRegistration);
+        };
+        if (this.stopRequested) {
+          await releaseAtCutoff();
+          return;
+        }
+        try {
+          await journalGate("journalAdmit");
+        } catch (error) {
+          // Closing the gate may win while the local reservation is being
+          // written. Release only on positive no-admission proof; uncertainty
+          // still follows the original reconciliation path.
+          await releaseAtCutoff().catch(() => { throw error; });
+          return;
         }
         this.deliveries.set(messageId, "admitted");
       } catch (error) {
@@ -679,11 +696,19 @@ export class WorkflowRunner {
           messageId,
         );
         if (created && this.shadow) rememberShadowRun(this.shadow, runId, messageId);
-        if (previous) this.deliveries.set(messageId, created ? "admitted" : previous);
-        if (!created && this.graphReference) {
-          if (this.abortController.signal.aborted) return;
+        // A failed admission response is not positive proof that no descriptor exists.
+        if (previous && created) this.deliveries.set(messageId, "admitted");
+        if (!created && graph) {
           const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
-          if (phase === "closed" || phase === "drained") return;
+          if (phase === "closed" && previous === "unadmitted" && this.startupToken) {
+            // A negative result alone is ambiguous (for example a duplicate
+            // descriptor). Prove absence of the exact run under the closed gate.
+            await streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceUnadmitted",
+              encodeReferenceCheckpointMarker(runId, messageId), `${graph.workflow_version_id}:${graph.source_workflow_revision}`, this.startupToken);
+            this.deliveries.set(messageId, "unadmitted");
+            return;
+          }
+          if (this.abortController.signal.aborted || phase === "closed" || phase === "drained") return;
           throw new Error("Streaming history admission could not be confirmed");
         }
         admissionOutcome = created ? "success" : "command_error";
@@ -1127,6 +1152,24 @@ export class WorkflowRunner {
       this.abortController.abort();
       if (this.readerTask) await this.joinTask(this.readerTask, POLL_BLOCK_MS + 1000);
       progress.joined = true;
+    }
+    if (!this.interrupted && this.deliveries.size && stopToken && progress.eligible && hasMarketStream &&
+        this.graphReference && this.managedSource && this.readerRegistration &&
+        [...this.deliveries.values()].every(status => status === "unadmitted")) {
+      await this.verifyCutoff(stopToken);
+      this.verifyRoute();
+      if (this.journalAuthority) await this.confirmJournalSource();
+      const ids = [...this.deliveries.keys()];
+      const retired = await retireUnexecutedMarketData(this.streamRedisClient, {
+        userId: this.userId, workflowId: this.workflowId, activationId: this.executionId,
+        graph: `${this.graphReference.workflow_version_id}:${this.graphReference.source_workflow_revision}`,
+        stopToken, route: this.managedSource.route, pending: { ids, binding: this.readerRegistration },
+      });
+      this.verifyRoute();
+      await this.verifyCutoff(stopToken);
+      if (this.journalAuthority) await this.confirmJournalSource();
+      for (const id of ids) this.deliveries.delete(id);
+      console.info("[WorkflowRunner] Retired unexecuted market deliveries at stop", { workflowId: this.workflowId, activationId: this.executionId, retired });
     }
     if (this.interrupted || this.deliveries.size) {
       process.stderr.write(JSON.stringify({ activationId: this.executionId, workflowId: this.workflowId,

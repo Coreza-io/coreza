@@ -4,7 +4,9 @@ import { decodeReferenceCheckpointMarker, referenceCheckpointMarkerLua } from ".
 import { RedisKeys } from "../infra/redisKeys";
 
 export const streamHistoryRedisIdentity = "string.match(redis.call('INFO', 'server'), 'run_id:(%w+)')";
-type Action = "readerSource" | "referenceAck" | "referenceCheckpointUnconfirmed" | "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
+// A closed-gate retirement proof must be cleared before the gate can drain.
+export const STOP_RETIREMENT_FIELD = "stopRetirement";
+type Action = "readerSource" | "referenceUnadmitted" | "journalUnadmitted" | "referenceAck" | "referenceCheckpointUnconfirmed" | "journalAdmit" | "journalRecord" | "journalAck" | "journalCheckpointUnconfirmed" | "journalDeliveryUnresolved" | "prepare" | "reserve" | "register" | "open" | "phase" | "verifyStop" | "close" | "abort" | "drained" | "unlock";
 
 export async function streamHistoryGate(
   userId: string,
@@ -17,8 +19,9 @@ export async function streamHistoryGate(
   checkpointUnconfirmed = false,
 ): Promise<string> {
   const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
-  const delivery = action === "referenceAck" ? decodeReferenceCheckpointMarker(token) : undefined;
-  if (action === "referenceAck" && !delivery) throw createError("Invalid streaming delivery settlement", 409);
+  const referenceProof = action === "referenceAck" || action === "referenceUnadmitted";
+  const delivery = referenceProof ? decodeReferenceCheckpointMarker(token) : undefined;
+  if (referenceProof && !delivery) throw createError("Invalid streaming delivery settlement", 409);
   const keys = delivery ? [gate, RedisKeys.userRun(userId, delivery.runId)] : [gate];
   // The runner's phase probe needs only the same atomic server and phase checks.
   const evaluate = (verifyOnly: boolean) => action === "phase" ? getRedisCache().eval(`
@@ -46,6 +49,31 @@ export async function streamHistoryGate(
     if redis.call('HGET', key, 'server') ~= server then return false end
     local phase = redis.call('HGET', key, 'phase')
     if action ~= 'unlock' and (graph == '' or redis.call('HGET', key, 'graph') ~= graph) then return false end
+    ${action === "journalUnadmitted" || action === "referenceUnadmitted" ? `
+    -- A closed gate cannot admit new events. Confirm that the exact reader's
+    -- attempted admission left no obligation before allowing local retirement.
+    if action == 'journalUnadmitted' or action == 'referenceUnadmitted' then
+      if phase ~= 'closed' or redis.call('HEXISTS', key, 'beforeRegistration') == 1
+        or not redis.call('HGET', key, 'readerSource')
+        or redis.call('HEXISTS', key, 'journalReservation') == 1
+        or redis.call('HEXISTS', key, 'journalReceipt') == 1
+        or redis.call('HEXISTS', key, 'referenceDelivery') == 1
+        or redis.call('HEXISTS', key, 'checkpointUnconfirmed') == 1
+        or redis.call('HEXISTS', key, '${STOP_RETIREMENT_FIELD}') == 1 then return false end
+      if action == 'journalUnadmitted' then
+        if token == '' or redis.call('HGET', key, 'startupOwner') ~= token
+          or redis.call('HGET', key, 'readerSource') ~= ARGV[5]
+          or redis.call('HGET', key, 'pending') ~= '0' then return false end
+        return phase
+      end
+      ${action === "referenceUnadmitted" ? `${referenceCheckpointMarkerLua}
+      local run, entry = decodeReferenceMarker(token)
+      if not run or ARGV[5] == '' or redis.call('HGET', key, 'startupOwner') ~= ARGV[5]
+        or redis.call('HEXISTS', key, 'run:' .. run) == 1 or redis.call('EXISTS', KEYS[2]) ~= 0 then return false end
+      return phase
+      ` : "return false"}
+    end
+    ` : ""}
     ${action === "referenceCheckpointUnconfirmed" || action === "referenceAck" ? `${referenceCheckpointMarkerLua}
     if action == 'referenceCheckpointUnconfirmed' or action == 'referenceAck' then
       local run, entry = decodeReferenceMarker(token)

@@ -16,7 +16,7 @@ import { supabase } from "../config/supabase";
 import logger from "../utils/logger";
 import { RedisKeys } from "../infra/redisKeys";
 import { decodeReferenceCheckpointMarker, referenceCheckpointMarkerLua } from "../utils/streamCheckpointMarker";
-import { streamHistoryRedisIdentity } from "../utils/streamHistoryGate";
+import { streamHistoryRedisIdentity, STOP_RETIREMENT_FIELD } from "../utils/streamHistoryGate";
 import { validLiveGraphReference } from "../utils/redisRunStorage";
 import { LiveStrategiesRepository } from "../repositories/LiveStrategiesRepository";
 import { WorkflowRunRepository } from "../workflow/WorkflowRunRepository";
@@ -886,6 +886,7 @@ export class RunSyncService {
               or redis.call('HEXISTS', KEYS[4], 'startupOwner') ~= 1
               or redis.call('HLEN', KEYS[4]) ~= 5 + redis.call('HEXISTS', KEYS[4], 'stopOwner') + tonumber(pending) + (mark and 1 or 0)
                 + redis.call('HEXISTS', KEYS[4], 'readerSource') + (delivery and 1 or 0)
+                + (phase == 'closed' and redis.call('HEXISTS', KEYS[4], '${STOP_RETIREMENT_FIELD}') or 0)
               or redis.call('SISMEMBER', KEYS[3], ARGV[2]) ~= 1 then return 0 end
             if held == ARGV[1] then return -2 end
             removed = redis.call('LREM', KEYS[2], 0, ARGV[1])

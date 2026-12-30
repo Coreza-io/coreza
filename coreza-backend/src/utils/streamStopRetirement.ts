@@ -19,22 +19,23 @@ interface StopRetirement {
 
 const MAX_STOP_ENTRIES = 128;
 
-// Recover only an already published, checkpoint-blocked delivery on explicit
-// deactivation after restart. Never execute the old event or its indicator state.
+// Recover only an already published, blocked delivery at an explicit closed
+// cutoff. Never execute the old event or restore its indicator state.
 export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Promise<void> {
   const { userId, workflowId, activationId, graph, stopToken, route } = stop;
   const gate = RedisKeys.streamHistoryGate(userId, workflowId, activationId);
   const cache = getRedisCache();
   const [marker, reader, owner, admitted, published] = await cache.hmget(gate,
     "checkpointUnconfirmed", "readerSource", "startupOwner", "journalReservation", "journalReceipt");
-  if (!marker || marker !== admitted || !published) return;
+  if (!marker || !admitted || !published || (marker !== admitted && marker !== "delivery:" + admitted)) return;
+  const checkpoint = marker === admitted;
   const { ordinaryLiveJournal } = await import("../live/history/LiveJournal");
   const journal = ordinaryLiveJournal();
-  const { reservation, receipt, source } = await journal.verifyCheckpointStop(userId, workflowId, activationId, graph);
+  const { reservation, receipt, source } = await journal.verifyCheckpointStop(userId, workflowId, activationId, graph, checkpoint);
   const exact = JSON.stringify(reservation), record = JSON.stringify(receipt);
   const stream = RedisKeys.strategyStream(userId, workflowId);
   const group = "strategy-group:" + activationId, consumer = "consumer-" + workflowId + "-" + activationId;
-  if (marker !== exact || published !== record || !reader || !owner || source.provenance.streamKey !== stream ||
+  if (admitted !== exact || published !== record || !reader || !owner || source.provenance.streamKey !== stream ||
       source.provenance.consumerGroup !== group || route !== marketStreamRoute()) {
     throw new Error("Checkpoint stop source changed");
   }
@@ -58,7 +59,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
          redis.call('HGET', gate, 'readerSource') ~= reader or redis.call('HGET', gate, 'pending') ~= '1' or
          redis.call('HGET', gate, 'journalReservation') ~= reservation or
          redis.call('HGET', gate, 'journalReceipt') ~= receipt or
-         redis.call('HGET', gate, 'checkpointUnconfirmed') ~= reservation or
+         redis.call('HGET', gate, 'checkpointUnconfirmed') ~= ARGV[17] or
          redis.call('HEXISTS', gate, 'beforeRegistration') == 1 or
          redis.call('HEXISTS', gate, 'referenceDelivery') == 1 or
          redis.call('HEXISTS', gate, '${STOP_RETIREMENT_FIELD}') == 1 then return 0 end
@@ -112,7 +113,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
       if pending == 1 and redis.call('XACK', stream, group, entry) ~= 1 then return 0 end
       return 1
     `, 3, stream, gate, FINANCIAL_ROOT, source.authority.epoch, String(source.authority.database), graph, stopToken,
-      route, group, consumer, owner, reader, exact, record, reservation.entry, nonce, finish ? "finish" : "ack", root, anchor);
+      route, group, consumer, owner, reader, exact, record, reservation.entry, nonce, finish ? "finish" : "ack", root, anchor, marker);
     const durable = async () => {
       const result = await redis.call("WAITAOF", 1, 0, 2500);
       if (!Array.isArray(result) || result[0] !== 1 || route !== marketStreamRoute()) {
@@ -121,7 +122,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
     };
     if (await evaluate(false) !== 1) throw new Error("Checkpoint stop delivery is unverified");
     await durable();
-    await journal.retireStoppedCheckpoint(reservation, receipt);
+    await journal.retireStoppedCheckpoint(reservation, receipt, checkpoint);
     if (await evaluate(true) !== 1) throw new Error("Checkpoint stop settlement changed");
     await durable();
   });

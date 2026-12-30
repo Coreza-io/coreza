@@ -422,7 +422,10 @@ export class WorkflowRunnerManager {
         throw new Error("Streaming runner ownership changed");
       }
       await runner.stop(stopToken);
-      if (this.runners.get(workflowId) === runner && !runner.requiresRecovery) this.runners.delete(workflowId);
+      // An explicit joined-reader handoff releases local resources, not the
+      // activation. The adapter still owns durable stream/journal settlement.
+      if (this.runners.get(workflowId) === runner &&
+          (!runner.requiresRecovery || (stopToken && runner.stopRecoveryHandedOff))) this.runners.delete(workflowId);
     });
   }
 

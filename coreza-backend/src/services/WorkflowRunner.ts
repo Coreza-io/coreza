@@ -1185,7 +1185,7 @@ export class WorkflowRunner {
       await this.verifyCutoff(stopToken);
       if (this.journalAuthority) await this.confirmJournalSource();
       for (const id of ids) this.deliveries.delete(id);
-      console.info("[WorkflowRunner] Retired unexecuted market deliveries at stop", { workflowId: this.workflowId, activationId: this.executionId, retired });
+      console.info("[WorkflowRunner] Retired unexecuted stream deliveries at stop", { workflowId: this.workflowId, activationId: this.executionId, retired });
     }
     // The reader and active execution have joined. Release only a single
     // recorded journal delivery to the adapter; it must still prove the

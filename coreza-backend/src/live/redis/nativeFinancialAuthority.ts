@@ -674,7 +674,8 @@ async function reaffirmSettlement(redis: Redis, evidence: NativeDeliveryCommit) 
 }
 
 let compactionOffset = 0;
-export async function compactNativeFinancialArchive(target?: Target, prioritizeRun?: string) {
+export async function compactNativeFinancialArchive(target?: Target, prioritizeRun?: string,
+  stoppedActivation?: Pick<OrdinaryFinancialSource, "userId" | "workflowId" | "activationId">) {
   const volume = ordinaryLiveJournal();
   if (!await volume.nativeFinancialWatermark()) return;
   const verifiedTarget = target ?? await redisTarget();
@@ -683,7 +684,7 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
     if (!snapshot.ledger.archive) return;
     const actions = { ...snapshot.ledger.actions };
     const all = Object.entries(actions);
-    const recorded = prioritizeRun ? undefined : volume.nativeRecordedDelivery();
+    const recorded = prioritizeRun || stoppedActivation ? undefined : volume.nativeRecordedDelivery();
     if (recorded) {
       const saved = await volume.nativeDeliveryEvidence(recorded.reservation.run);
       const proof = saved && saved.length <= 8192 ? JSON.parse(saved.toString()) as DeliverySettlement : undefined;
@@ -699,14 +700,16 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
     }
     const activeTargets = new Set(all.filter(([, item]) => unresolved(item) && item.target).map(([, item]) => item.target?.actionId));
     const candidates = all.filter(([id, item]) => (!prioritizeRun || item.source.runId === prioritizeRun) &&
+       (!stoppedActivation || (item.source.userId === stoppedActivation.userId &&
+         item.source.workflowId === stoppedActivation.workflowId && item.source.activationId === stoppedActivation.activationId)) &&
       item.intent.requestVersion === 2 && !item.intent.reservation && item.phase === "settled" && item.observation?.terminal &&
       item.attempt && !activeTargets.has(id) && (!item.target || !actions[item.target.actionId] ||
         actions[item.target.actionId].phase === "settled"));
-    if (!prioritizeRun) observeNativeArchiveCandidates(candidates.length);
+    if (!prioritizeRun && !stoppedActivation) observeNativeArchiveCandidates(candidates.length);
     if (!candidates.length) return;
-    const offset = prioritizeRun ? 0 : compactionOffset % candidates.length;
+    const offset = prioritizeRun || stoppedActivation ? 0 : compactionOffset % candidates.length;
     const selected = [...candidates.slice(offset), ...candidates.slice(0, offset)].slice(0, COMPACTION_BATCH);
-    if (!prioritizeRun) compactionOffset = offset + selected.length;
+    if (!prioritizeRun && !stoppedActivation) compactionOffset = offset + selected.length;
     const batch: ArchiveBatch = { retired: [], writes: [], completedRuns: [] };
     const deliveries = new Map<string, string[]>();
     const proofByRun = new Map<string, DeliverySettlement>();
@@ -783,7 +786,16 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
     }
     await archiveCommit(redis, verifiedTarget, anchor, snapshot, "archive", batch, actions);
     countLive("native_financial_retirement", "archived");
+    return batch.retired.length;
   }));
+}
+
+// Only the explicit stop path calls this after the old activation is drained.
+// Reuse the existing durable compaction protocol; do not erase broker evidence.
+export async function compactStoppedNativeFinancialActivation(userId: string, workflowId: string, activationId: string) {
+  for (let batch = 0; batch < 16; batch++) {
+    if (!await compactNativeFinancialArchive(undefined, undefined, { userId, workflowId, activationId })) break;
+  }
 }
 
 export type NativeFinancialDelivery = ReturnType<typeof nativeFinancialDelivery>;
@@ -1250,11 +1262,15 @@ export function findRetainedNativeOrderOwner(userId: string, workflowId: string,
 // from the workflow result. Keep the verified root stable while the exact
 // delivery is acknowledged; the caller also compares its bytes in Redis.
 export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSource, database: number,
-  action: (redis: Redis, root: string, anchor: string) => Promise<T>): Promise<T> {
+  action: (redis: Redis, root: string, anchor: string) => Promise<T>, nonFinancial = false): Promise<T> {
   return exclusive(async () => {
     const [target, market] = await Promise.all([inspectTarget(getRedisCache()), inspectTarget(getMarketStreamRedis(getRedisQueue))]);
     if (!targetsMatch(target, market) || target.server !== source.server || target.database !== database) throw unavailable();
     return connection(target, async redis => {
+      // A verified non-financial graph may never have enrolled an R15 ledger.
+      // Never bootstrap or excuse a missing root on a volume with a watermark.
+      if (nonFinancial && !await ordinaryLiveJournal().nativeFinancialWatermark() &&
+          await redis.exists(FINANCIAL_ROOT) === 0) return action(redis, "", "");
       const { snapshot, anchor } = await verifiedRoot(redis, target);
       for (const order of Object.values(snapshot.ledger.actions)) {
         const original = order.source;

@@ -45,7 +45,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
   await withVerifiedNativeCheckpointStop({
     userId, workflowId, activationId, graph, owner, server: source.authority.epoch, binding: reader,
     stream, group, consumer, entry: reservation.entry, runId: reservation.run, reservation: exact,
-  }, source.authority.database, async (redis, root, anchor) => {
+  }, source.authority.database, record, async (redis, root, anchor, financial) => {
     const nonce = randomUUID();
     const evaluate = (finish: boolean) => redis.eval(`
       local stream, gate, root = KEYS[1], KEYS[2], KEYS[3]
@@ -75,7 +75,8 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
       if #groups ~= 1 then return 0 end
       local g = {}
       for i = 1, #groups[1], 2 do g[groups[1][i]] = groups[1][i+1] end
-      if g.name ~= group or g['last-delivered-id'] ~= entry then return 0 end
+      local cursor = g['last-delivered-id']
+      if g.name ~= group or not cursor or #redis.call('XRANGE', stream, cursor, cursor, 'COUNT', 1) ~= 1 then return 0 end
       -- The immutable published result and independently verified financial
       -- obligations establish stop eligibility, not the event or failed node type.
       local rows = redis.call('XRANGE', stream, entry, entry, 'COUNT', 1)
@@ -93,22 +94,44 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
       end
       if not original or not producer then return 0 end
       local prior = redis.call('HGET', gate, 'checkpointStop')
+      local proof = nonce .. ':' .. cursor
       local pending = redis.call('XPENDING', stream, group)[1]
       if mode == 'finish' then
-        if pending ~= 0 or prior ~= nonce then return 0 end
+        if pending ~= 0 or prior ~= proof then return 0 end
         redis.call('XGROUP', 'CREATECONSUMER', stream, group, 'coreza:runner-stopped')
         redis.call('HSET', gate, 'pending', '0')
         redis.call('HDEL', gate, 'checkpointStop', 'checkpointUnconfirmed', 'journalReservation', 'journalReceipt')
         return 1
       end
-      if pending == 1 and not runner then
-        local pel = redis.call('XPENDING', stream, group, entry, entry, 1)
-        if #pel ~= 1 or pel[1][1] ~= entry or pel[1][2] ~= consumer or pel[1][4] ~= 1 then return 0 end
+      local ack, siblings, admitted = {}, {}, false
+      if pending > 0 and pending <= ${MAX_STOP_ENTRIES} and not runner then
+        -- The closed gate and published local journal prove exactly one
+        -- admission. Other entries in the original batch must be unadmitted.
+        local pel = redis.call('XPENDING', stream, group, '-', '+', ${MAX_STOP_ENTRIES})
+        if #pel ~= pending then return 0 end
+        for _, item in ipairs(pel) do
+          local id = item[1]
+          if item[2] ~= consumer or item[4] ~= 1 or
+             #redis.call('XRANGE', stream, id, id, 'COUNT', 1) ~= 1 then return 0 end
+          ack[#ack + 1] = id
+          if id == entry then admitted = true else siblings[id] = true end
+        end
+        if not admitted then return 0 end
+        if ARGV[16] ~= '' then
+          local ledger = cjson.decode(ARGV[15])
+          for _, order in pairs(ledger.actions) do
+            if order.source.stream == stream and order.source.group == group and siblings[order.source.entry] then return 0 end
+          end
+        end
       elseif pending ~= 0 or not prior then return 0 end
-      -- The marker is written before ACK and retained until the local journal
-      -- settles; refreshing it lets WAITAOF confirm a lost ACK reply on retry.
-      redis.call('HSET', gate, 'checkpointStop', nonce)
-      if pending == 1 and redis.call('XACK', stream, group, entry) ~= 1 then return 0 end
+      -- Bind retries to the original group cursor. An older, single-entry
+      -- checkpoint marker from the previous stop implementation is also valid.
+      if prior and string.match(prior, '^[a-f0-9%-]+:(%d+%-%d+)$') ~= cursor and
+         not (cursor == entry and string.match(prior, '^[a-f0-9%-]+$')) then return 0 end
+      -- Record stop abandonment, not a successful execution. All raw source
+      -- rows remain available under the existing retention policy.
+      redis.call('HSET', gate, 'checkpointStop', proof)
+      if pending > 0 and redis.call('XACK', stream, group, unpack(ack)) ~= pending then return 0 end
       return 1
     `, 3, stream, gate, FINANCIAL_ROOT, source.authority.epoch, String(source.authority.database), graph, stopToken,
       route, group, consumer, owner, reader, exact, record, reservation.entry, nonce, finish ? "finish" : "ack", root, anchor, marker);
@@ -120,7 +143,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
     };
     if (await evaluate(false) !== 1) throw new Error("Checkpoint stop delivery is unverified");
     await durable();
-    await journal.retireStoppedCheckpoint(reservation, receipt, checkpoint);
+    await journal.retireStoppedCheckpoint(reservation, receipt, checkpoint, financial);
     if (await evaluate(true) !== 1) throw new Error("Checkpoint stop settlement changed");
     await durable();
   }, stop.nonFinancial === true);

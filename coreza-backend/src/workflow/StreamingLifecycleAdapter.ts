@@ -552,7 +552,9 @@ export class StreamingLifecycleAdapter {
       const redis = getRedisCache();
       await redis.srem(REDIS_CHANNELS.activeStreamingWorkflows(userId), workflowId);
       await redis.del(REDIS_CHANNELS.workflowStreamFilter(userId, workflowId));
-      await FillSyncWorker.flushWorkflow(userId, workflowId, activationId);
+      await FillSyncWorker.flushWorkflow(userId, workflowId, activationId).catch(() => {
+        logger.warn({ workflowId, activationId }, "Stopped activation reporting flush deferred");
+      });
       // Keep scoped order owners until their existing TTL so late fills retain identity.
       await this.cleanupWorkflowListeners(userId, workflowId);
       if (before !== await serverId()) throw new Error("Streaming producer continuity changed");

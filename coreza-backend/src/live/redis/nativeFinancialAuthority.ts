@@ -1239,7 +1239,8 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
 }
 
 /** Cache alias expiry does not remove an owner recorded with an exact native receipt. */
-export function findRetainedNativeOrderOwner(userId: string, workflowId: string, orderId: string, clientOrderId?: string) {
+export function findRetainedNativeOrderOwner(userId: string, workflowId: string, orderId: string, clientOrderId?: string,
+  terminal?: { activationId: string; cumulativeQuantity: string }) {
   return exclusive(async () => {
     const target = await inspectTarget(getRedisCache());
     return connection(target, async redis => {
@@ -1252,6 +1253,10 @@ export function findRetainedNativeOrderOwner(userId: string, workflowId: string,
       if (archived && matches.length) throw unavailable();
       const order = matches[0] ?? archived;
       if (!order || (clientOrderId && providerClientId(order) !== clientOrderId)) return undefined;
+      if (terminal && (order.source.activationId !== terminal.activationId || order.phase !== "settled" ||
+          !order.observation?.terminal || decimal(terminal.cumulativeQuantity).compare(0) < 0 ||
+          decimal(terminal.cumulativeQuantity).compare(order.observation.filledQuantity) > 0 ||
+          (snapshot.ledger.archive && await archiveField(redis, "fences", "conflict:" + order.accountKey) !== null))) return undefined;
       await projectOrderOwner(order, orderId).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
       return retainedOwner(order);
     });
@@ -1261,8 +1266,8 @@ export function findRetainedNativeOrderOwner(userId: string, workflowId: string,
 // The stop path must not bootstrap a missing ledger or infer broker outcomes
 // from the workflow result. Keep the verified root stable while the exact
 // delivery is acknowledged; the caller also compares its bytes in Redis.
-export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSource, database: number,
-  action: (redis: Redis, root: string, anchor: string) => Promise<T>, nonFinancial = false): Promise<T> {
+export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSource, database: number, receipt: string,
+  action: (redis: Redis, root: string, anchor: string, financial?: NativeDeliveryCommit) => Promise<T>, nonFinancial = false): Promise<T> {
   return exclusive(async () => {
     const [target, market] = await Promise.all([inspectTarget(getRedisCache()), inspectTarget(getMarketStreamRedis(getRedisQueue))]);
     if (!targetsMatch(target, market) || target.server !== source.server || target.database !== database) throw unavailable();
@@ -1272,6 +1277,7 @@ export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSou
       if (nonFinancial && !await ordinaryLiveJournal().nativeFinancialWatermark() &&
           await redis.exists(FINANCIAL_ROOT) === 0) return action(redis, "", "");
       const { snapshot, anchor } = await verifiedRoot(redis, target);
+      let deliveryOrder: NativeAction | undefined;
       for (const order of Object.values(snapshot.ledger.actions)) {
         const original = order.source;
         if (original.userId !== source.userId || original.workflowId !== source.workflowId ||
@@ -1283,8 +1289,43 @@ export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSou
         if ((order.phase !== "open" && order.phase !== "settled") ||
             !order.attempt || !observationSchema.safeParse(order.observation).success ||
             order.observation?.terminal !== (order.phase === "settled")) throw unavailable();
+        if (deliveryOrder && JSON.stringify(deliveryOrder.source) !== JSON.stringify(original)) throw unavailable();
+        deliveryOrder = order;
       }
-      return action(redis, snapshot.raw, anchor);
+      // Even a failed graph can have verified broker effects. Stop ACK must
+      // confirm the same delivery evidence as normal ACK, otherwise its
+      // terminal actions would remain permanently in the hot ledger.
+      let financial: NativeDeliveryCommit | undefined;
+      if (deliveryOrder) {
+        const volume = ordinaryLiveJournal();
+        const saved = await volume.nativeDeliveryEvidence(source.runId);
+        const proof: DeliverySettlement = saved ? JSON.parse(saved.toString()) : {
+          version: 1, state: "staged", writer: settlementWriter, source: deliveryOrder.source,
+          mode: "journal", receipt, digest: orderDigest(receipt),
+        };
+        if (!matchesSettlement(proof, deliveryOrder) || proof.receipt !== receipt ||
+            (proof.state !== "staged" && proof.state !== "confirmed")) throw unavailable();
+        financial = deliveryCommit(proof);
+        if (financial.staged.length > 8192) throw unavailable();
+        if (!saved) await volume.stageNativeDelivery(financial);
+      }
+      return action(redis, snapshot.raw, anchor, financial);
+    });
+  });
+}
+
+// The local Portfolio can lag the broker ledger. Missing/unverified evidence
+// must retain the late-fill instance rather than falsely declaring it clear.
+export async function stoppedNativeActivationHasOutstandingOrders(userId: string, workflowId: string, activationId: string) {
+  const volume = ordinaryLiveJournal();
+  if (!await volume.nativeFinancialWatermark()) return true;
+  return exclusive(async () => {
+    const target = await inspectTarget(getRedisCache());
+    return connection(target, async redis => {
+      const { snapshot } = await verifiedRoot(redis, target);
+      return Object.values(snapshot.ledger.actions).some(item =>
+        item.source.userId === userId && item.source.workflowId === workflowId &&
+        item.source.activationId === activationId && (unresolved(item) || hasRetainedAllocation(item)));
     });
   });
 }

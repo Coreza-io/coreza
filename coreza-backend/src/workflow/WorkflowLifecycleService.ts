@@ -542,20 +542,35 @@ export class WorkflowLifecycleService {
         const journal = await LiveStrategiesRepository.ordinaryJournalGeneration(userId, workflow.id, activationId);
         if (journal) await ordinaryLiveJournal().finishOrdinary(userId, workflow.id, activationId, journal);
         if (initialPhase !== "drained") {
-          await runSync.syncPendingRuns(Date.now() + 2_000);
+          await runSync.syncPendingRuns(Date.now() + 2_000).catch(() => {
+            logger.warn({ workflowId: workflow.id, activationId }, "Streaming history sync deferred");
+          });
+          // The exact activation gate, not the global sync worker, is the
+          // authoritative check that no execution history is still pending.
           await streamHistoryGate(userId, workflow.id, activationId, "drained", token, streamGraph);
         }
-        if (reportingId) {
-          await FillSyncWorker.flushWorkflow(userId, workflow.id, reportingId);
-        }
+        const reportingFlushed = !reportingId || await FillSyncWorker.flushWorkflow(userId, workflow.id, reportingId)
+          .then(() => true, () => {
+            logger.warn({ workflowId: workflow.id, activationId }, "Stopped activation reporting flush deferred");
+            return false;
+          });
         const updated = await LiveStrategiesRepository.finishStreamingStop(userId, workflow.id, activationId, streamGraph);
         // Cleanup must not turn a confirmed stop into a failed user request.
         const portfolio = PortfolioManager.existingInstance(userId, activationId);
-        if (portfolio && !portfolio.getOpenOrders().length && !portfolio.getOpenAlgoOrders().length) {
-          PortfolioManager.removeInstance(userId, activationId);
-        } else if (portfolio) {
-          // Late fills still need the prior activation's cumulative totals.
+        if (portfolio) {
           PortfolioManager.retireInstance(userId, activationId);
+          // Check both views before releasing cumulative fill data. In
+          // particular, an accepted Alpaca order may not be in Portfolio yet.
+          if (reportingFlushed && !portfolio.getOpenOrders().length && !portfolio.getOpenAlgoOrders().length) {
+            void (async () => {
+              const { stoppedNativeActivationHasOutstandingOrders } = await import("../live/redis/nativeFinancialAuthority");
+              if ((nonFinancial || !await stoppedNativeActivationHasOutstandingOrders(userId, workflow.id, activationId)) &&
+                  PortfolioManager.existingInstance(userId, activationId) === portfolio &&
+                  !portfolio.getOpenOrders().length && !portfolio.getOpenAlgoOrders().length) {
+                PortfolioManager.removeInstance(userId, activationId);
+              }
+            })().catch(() => logger.warn({ workflowId: workflow.id, activationId }, "Stopped activation Portfolio retained for reconciliation"));
+          }
         }
         if (reportingId) LiveStrategiesRepository.markDirty(reportingId);
         await this.streaming.clearStoppedRuntime(userId, workflow.id, activationId).catch(() => {

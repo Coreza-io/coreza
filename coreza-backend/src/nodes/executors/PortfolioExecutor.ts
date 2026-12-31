@@ -1,5 +1,5 @@
 import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepository";
-import { OrderOwnerRegistry, OrderOwner } from "../../services/OrderOwnerRegistry";
+import { nativeOwnerIdentity, OrderOwnerRegistry, type OrderOwner } from "../../services/OrderOwnerRegistry";
 import { reportingTradeId } from "../../reporting/persistence";
 import { NodeResultError, resultFailure } from "../../contracts/nodeResult";
 import type { EventClaim } from "../../live/eventLedger";
@@ -401,7 +401,7 @@ export class PortfolioExecutor implements INodeExecutor {
           return createErrorOutput("Native Alpaca fill requires verified original order attribution");
         }
       }
-      if (owner?.accountId && (owner.userId !== userId || owner.workflowId !== context.workflowId ||
+      if (owner && nativeOwnerIdentity(owner) && (owner.userId !== userId || owner.workflowId !== context.workflowId ||
           (params.environment && params.environment !== owner.environment))) {
         return createErrorOutput("Native order belongs to a different workflow or broker environment");
       }
@@ -426,14 +426,16 @@ export class PortfolioExecutor implements INodeExecutor {
         // A deliberately stopped activation may have released its Portfolio.
         // Do not turn a covered, terminal old order update into a failure of
         // the new activation. This is a skip, not an accounting confirmation.
-        if (params.broker === "alpaca" && reportingOwner?.accountId && isCanonicalUuid(params.orderId) &&
+        const ownerIdentity = nativeOwnerIdentity(reportingOwner);
+        if (params.broker === "alpaca" && reportingOwner && ownerIdentity && isCanonicalUuid(params.orderId) &&
             (typeof params.filledQty === "string" || typeof params.filledQty === "number")) {
           const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
           const terminal = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId,
             typeof params.clientOrderId === "string" ? params.clientOrderId : undefined,
             { activationId: executionId, cumulativeQuantity: String(params.filledQty) }).catch(() => undefined);
-          if (terminal?.reportingExecutionId === executionId && terminal.accountId === reportingOwner.accountId &&
-              terminal.environment === reportingOwner.environment &&
+          if (terminal?.reportingExecutionId === executionId && nativeOwnerIdentity(terminal) === ownerIdentity &&
+              terminal.environment === reportingOwner.environment && terminal.nativeClientOrderId === reportingOwner.nativeClientOrderId &&
+              terminal.nodeId === reportingOwner.nodeId && terminal.runId === reportingOwner.runId &&
               await LiveStrategiesRepository.isStreamingActivationDrained(userId, context.workflowId, executionId).catch(() => false)) {
             return createSuccessOutput({ skipped: true, reason: "previous_activation_stopped", executionId });
           }

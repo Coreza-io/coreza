@@ -2,6 +2,7 @@ import axios, { type AxiosResponse } from "axios";
 import { resultFailure, resultState, resultSuccess } from "../../contracts/nodeResult";
 import type { NodeExecutionContext } from "../../engine/types";
 import { isCanonicalUuid } from "../../live/eventIdentity";
+import { nativeCredentialScope } from "../../live/nativeCredentialScope";
 import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../live/financialFence";
 import { orderAmount } from "../../live/orderIdentity";
 import { alpacaNativeRequest, NativeFinancialCapacityError, listNativeReconciliationCandidates, recoverNativeFinancialObservation, type NativeAlpacaBody, type NativeAlpacaCloseRequest, type NativeAlpacaObservation } from "../../live/redis/nativeFinancialAuthority";
@@ -80,10 +81,7 @@ async function managedAlpacaConnection(environment: "paper" | "live", credential
   const headers = await alpacaConfig.makeAuthHeaders(credentials.client_json);
   const request = axios.create({ baseURL: base, headers, maxRedirects: 0, timeout: 10000, signal: context.abortSignal });
   const http = timing?.http ?? unmeasuredHttp;
-  const { data } = await http("account_balance", () => request.get<unknown>("/v2/account"));
-  const raw = record(data);
-  if (!isCanonicalUuid(raw.id)) throw new Error("Authenticated Alpaca account identity is unavailable");
-  const account = { broker: "alpaca", environment, accountId: raw.id } as const;
+  const account = nativeCredentialScope(context.userId, version.id, environment);
   return { account, version, request, verifyCredential, http };
 }
 
@@ -103,7 +101,8 @@ async function exactAlpacaOrder(request: ReturnType<typeof axios.create>, enviro
 export async function reconcileRetainedAlpacaOrder(
   candidate: Awaited<ReturnType<typeof listNativeReconciliationCandidates>>[number], signal: AbortSignal,
 ) {
-  const { userId, account, orderId, credential } = candidate;
+  const { account, orderId, credential, workflowId } = candidate;
+  const { userId } = account;
   const { credentials, version } = await CredentialManager.getDecryptedCredentials(userId, "alpaca", credential.id,
     { lookupById: true, includeVersion: true, useCache: false, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
   if (!credentials || version?.id !== credential.id || version.updatedAt !== credential.updatedAt || signal.aborted) {
@@ -111,15 +110,12 @@ export async function reconcileRetainedAlpacaOrder(
   }
   const headers = await alpacaConfig.makeAuthHeaders(credentials);
   const request = axios.create({ baseURL: alpacaTradingBaseUrl(account.environment), headers, maxRedirects: 0, timeout: 5000, signal });
-  const order = await measureLiveStage("native_financial_reconciliation_rest", async () => {
-    const { data } = await request.get<unknown>("/v2/account");
-    if (record(data).id !== account.accountId) throw new Error("Retained Alpaca account did not match");
-    return exactAlpacaOrder(request, account.environment, orderId);
-  }, undefined, signal);
-  return recoverNativeFinancialObservation(userId, account, { orderId }, body => readManagedAlpacaObservation(order, body),
+  const order = await measureLiveStage("native_financial_reconciliation_rest",
+    () => exactAlpacaOrder(request, account.environment, orderId), undefined, signal);
+  return recoverNativeFinancialObservation(account, { orderId }, body => readManagedAlpacaObservation(order, body),
     () => CredentialManager.matchesCredentialVersion(userId, "alpaca", undefined, credential,
       AbortSignal.any([signal, AbortSignal.timeout(5000)])),
-    body => readManagedAlpacaCloseObservation(order, body), credential, candidate.observation);
+    body => readManagedAlpacaCloseObservation(order, body), credential, candidate.observation, workflowId);
 }
 
 export async function executeManagedAlpacaOrder(

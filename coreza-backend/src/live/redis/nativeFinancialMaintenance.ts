@@ -30,11 +30,13 @@ async function maintain(signal: AbortSignal) {
   const keys = new Set(pending.map(({ userId, orderId }) => `${userId}:${orderId}`));
   const prioritized = candidates.filter(item => keys.has(`${item.userId}:${item.orderId}`));
   const hinted = new Set(prioritized.map(item => item.id));
-  const accounts = new Set<string>();
+  // Credential aliases may reconcile independently. Candidate selection still
+  // uses the retained version and the authenticated exact order lookup.
+  const scopes = new Set<string>();
   for (const item of [...prioritized, ...candidates.filter(item => !hinted.has(item.id))]) {
-    if (signal.aborted || accounts.size >= 4) break;
-    if (accounts.has(item.accountKey) || (retry.get(item.id)?.due ?? 0) > now) continue;
-    accounts.add(item.accountKey);
+    if (signal.aborted || scopes.size >= 4) break;
+    if (scopes.has(item.accountKey) || (retry.get(item.id)?.due ?? 0) > now) continue;
+    scopes.add(item.accountKey);
     const outcome = await reconcileRetainedAlpacaOrder(item, signal).catch(() => "unconfirmed");
     const delay = outcome === "settled" ? 30_000 : Math.min(600_000, (retry.get(item.id)?.delay ?? 15_000) * 2);
     const touched = Date.now();

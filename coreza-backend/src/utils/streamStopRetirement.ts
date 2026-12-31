@@ -52,12 +52,13 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
       local server, db, graph, token, route, group, consumer, owner, reader, reservation, receipt, entry, nonce, mode =
         ARGV[1], tonumber(ARGV[2]), ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9],
         ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14]
+      local schema = ARGV[16] ~= '' and redis.call('HGET', root, 'schema')
       if ${streamHistoryRedisIdentity} ~= server or redis.call('TYPE', stream).ok ~= 'stream' or
          redis.call('TYPE', gate).ok ~= 'hash' or
          (ARGV[16] == '' and redis.call('EXISTS', root) ~= 0) or
          (ARGV[16] ~= '' and (redis.call('HGET', root, 'state') ~= ARGV[15] or
           redis.call('HGET', root, 'anchor') ~= ARGV[16] or
-          (redis.call('HGET', root, 'schema') ~= '3' and redis.call('HGET', root, 'schema') ~= '4'))) or
+          (schema ~= '3' and schema ~= '4' and schema ~= '5'))) or
          token == '' or redis.call('HGET', gate, 'server') ~= server or
          redis.call('HGET', gate, 'phase') ~= 'closed' or redis.call('HGET', gate, 'stopOwner') ~= token or
          redis.call('HGET', gate, 'graph') ~= graph or redis.call('HGET', gate, 'startupOwner') ~= owner or

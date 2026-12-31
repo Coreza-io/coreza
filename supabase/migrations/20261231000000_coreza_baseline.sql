@@ -5482,4 +5482,27 @@ SET LOCAL search_path TO DEFAULT;
 SET LOCAL check_function_bodies TO DEFAULT;
 NOTIFY pgrst, 'reload schema';
 
+-- coreza:upgrade 20261231125501
+-- Credential version checks compare the saved row ID and exact updated_at.
+-- Advance from the stored version even if the clock repeats or moves backward.
+CREATE OR REPLACE FUNCTION public.user_credentials_set_updated_at()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  NEW.updated_at := pg_catalog.clock_timestamp();
+  IF TG_OP = 'UPDATE' THEN
+    IF pg_catalog.isfinite(OLD.updated_at) THEN
+      NEW.updated_at := greatest(NEW.updated_at, OLD.updated_at + interval '1 microsecond');
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER update_user_credentials_updated_at
+BEFORE INSERT OR UPDATE ON public.user_credentials
+FOR EACH ROW EXECUTE FUNCTION public.user_credentials_set_updated_at();
+
 COMMIT;

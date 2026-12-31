@@ -23,7 +23,7 @@ export class OrderSubmissionUnknownError extends Error {
   }
 }
 
-export type BrokerHttpRole = "instrument_metadata" | "account_balance" | "order_submit" | "reconciliation" | "other";
+export type BrokerHttpRole = "instrument_metadata" | "account_balance" | "position" | "order_submit" | "reconciliation" | "other";
 
 export interface BrokerOperationExecuteContext {
   input: any;

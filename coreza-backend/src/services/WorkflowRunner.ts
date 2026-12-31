@@ -40,7 +40,7 @@ import { liveClocksHealthy } from "../utils/liveClockHealth";
 import {
   LIVE_TIMING_ENABLED, timingNow, liveEventKind, liveProvider, observeStage, observeLive, observeEpoch,
   countLive, liveStage, liveQueueDelay, liveExecution, liveRunnerCycle, liveReceiptToDecision,
-  liveStreamToRead, liveRunnerByOrderPath, sampleLiveTrace, markLiveTrace,
+  liveStreamToRead, liveRunnerByOrderPath, sampleLiveTrace, markLiveTrace, measureLiveStage, liveTimingFailure,
   type LiveTimingEnvelope, type LiveExecutionTiming,
 } from "../utils/liveTiming";
 
@@ -54,6 +54,9 @@ const AUTOCLAIM_IDLE_MS = 60_000; // 60s idle threshold for reclaiming
 const POLL_BLOCK_MS = 5_000;
 const POLL_BATCH_SIZE = 10;
 const TRANSIENT_BACKOFF_MS = 1_000;
+
+const sourceDurabilityOutcome = (reply: unknown) => Array.isArray(reply) && reply[0] === 1 ? "success"
+  : Array.isArray(reply) && reply[0] === 0 ? "timeout" : "error";
 
 interface StreamEventEnvelope {
   _timing?: LiveTimingEnvelope;
@@ -361,10 +364,14 @@ export class WorkflowRunner {
     this.verifyRoute();
   }
 
-  private async waitForJournalSource() {
-    const reply = await this.streamRedisClient.call("WAITAOF", 1, 0, 1000);
+  private async waitForJournalSource(stage?: "admission" | "ack") {
+    const waitForDurability = () => this.streamRedisClient.call("WAITAOF", 1, 0, 1000);
+    const signal = this.abortController.signal;
+    const reply = stage ? await measureLiveStage(`runner_${stage}_source_waitaof`, waitForDurability, sourceDurabilityOutcome, signal)
+      : await waitForDurability();
     if (!Array.isArray(reply) || reply[0] !== 1) this.recoveryRequired("Live journal source durability is unconfirmed");
-    await this.confirmJournalSource();
+    if (stage) await measureLiveStage(`runner_${stage}_source_identity`, () => this.confirmJournalSource(), undefined, signal);
+    else await this.confirmJournalSource();
   }
 
   // Local route continuity only. Full producer gap/admission fencing is L1A-3.
@@ -589,6 +596,7 @@ export class WorkflowRunner {
       return;
     }
     const envelope = payload.envelope;
+    const signal = this.abortController.signal;
     hintNativeTradeUpdate(this.userId, this.workflowId, envelope.data);
 
     // Reserve disk before atomically admitting the event on the activation gate.
@@ -613,12 +621,16 @@ export class WorkflowRunner {
     if (journal && this.journalGeneration) {
       for (;;) {
         if (this.stopRequested || this.abortController.signal.aborted) return;
-        const phase = await streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase");
+        const phase = await measureLiveStage("runner_activation_gate_check",
+          () => streamHistoryGate(this.userId, this.workflowId, this.executionId, "phase"),
+          phase => phase === "open" ? "success" : phase === "closed" || phase === "drained" ? "cancelled" : "unavailable", signal);
         if (phase !== "open") return;
         try {
           admission = await journal.reserve(this.journalGeneration, messageId);
           break;
         } catch (error) {
+          if (LIVE_TIMING_ENABLED) countLive("runner_journal_reserve", error instanceof JournalAdmissionUnavailable
+            ? "unavailable" : liveTimingFailure(error, signal));
           if (!(error instanceof JournalAdmissionUnavailable)) throw error;
           await wait(250);
         }
@@ -626,8 +638,9 @@ export class WorkflowRunner {
       if (admission?.kind !== "reserved") this.recoveryRequired("Live journal event already executed", messageId);
       reservation = JSON.stringify(admission.reservation);
       try {
-        await this.waitForJournalSource();
-        if (await this.managedDelivery(messageId) !== 1) {
+        await this.waitForJournalSource("admission");
+        if (await measureLiveStage("runner_admission_delivery_owner", () => this.managedDelivery(messageId),
+          reply => reply === 1 ? "success" : "unconfirmed", signal) !== 1) {
           this.recoveryRequired("Live journal delivery ownership changed", messageId);
         }
         const releaseAtCutoff = async () => {
@@ -640,9 +653,13 @@ export class WorkflowRunner {
           await releaseAtCutoff();
           return;
         }
+        const gateStarted = timingNow();
         try {
           await journalGate("journalAdmit");
+          observeStage("runner_journal_gate_admit", gateStarted);
         } catch (error) {
+          if (LIVE_TIMING_ENABLED) observeStage("runner_journal_gate_admit", gateStarted,
+            this.stopRequested ? "cancelled" : liveTimingFailure(error, signal));
           // Closing the gate may win while the local reservation is being
           // written. Release only on positive no-admission proof; uncertainty
           // still follows the original reconciliation path.
@@ -735,22 +752,25 @@ export class WorkflowRunner {
 
     // Each admitted delivery owns this fence through graph execution and settlement.
     const financialFence = createLiveFinancialFence(await (async () => {
-      if (!this.nativeTarget || !graph || !this.readerRegistration || !this.startupToken) return;
-      const local = admission?.kind === "reserved" ? admission.reservation : undefined;
-      const binding = local ? journal?.nativeSourceBinding(local) : referenceBinding;
-      const event = local ? local.event as EventId : referenceEvent;
-      if (!binding || !event) this.recoveryRequired("Native financial delivery binding unavailable", messageId, runId);
-      const { nativeFinancialDelivery } = await import("../live/redis/nativeFinancialAuthority");
-      return nativeFinancialDelivery(this.nativeTarget, {
-        userId: this.userId, workflowId: this.workflowId, activationId: this.executionId,
-        graph: `${graph.workflow_version_id}:${graph.source_workflow_revision}`, owner: this.startupToken,
-        server: this.nativeTarget.server, binding: this.readerRegistration, stream: this.streamKey,
-        group: this.group, consumer: this.consumerName, entry: messageId, runId, reservation,
-        // Ordinary runners do not receive the protected portfolio's allocation authority.
-        allocationPolicy: "broker-managed-v1",
-      }, binding, event, fields, () => !this.stopRequested && !this.interrupted && !this.sourceConnectionLost &&
-        !this.abortController.signal.aborted && this.generation === marketGeneration() &&
-        this.activeEntry === messageId && this.deliveries.get(messageId) === "admitted");
+      const { nativeTarget, readerRegistration, startupToken } = this;
+      if (!nativeTarget || !graph || !readerRegistration || !startupToken) return;
+      return measureLiveStage("runner_financial_delivery_binding", async () => {
+        const local = admission?.kind === "reserved" ? admission.reservation : undefined;
+        const binding = local ? journal?.nativeSourceBinding(local) : referenceBinding;
+        const event = local ? local.event as EventId : referenceEvent;
+        if (!binding || !event) this.recoveryRequired("Native financial delivery binding unavailable", messageId, runId);
+        const { nativeFinancialDelivery } = await import("../live/redis/nativeFinancialAuthority");
+        return nativeFinancialDelivery(nativeTarget, {
+          userId: this.userId, workflowId: this.workflowId, activationId: this.executionId,
+          graph: `${graph.workflow_version_id}:${graph.source_workflow_revision}`, owner: startupToken,
+          server: nativeTarget.server, binding: readerRegistration, stream: this.streamKey,
+          group: this.group, consumer: this.consumerName, entry: messageId, runId, reservation,
+          // Ordinary runners do not receive the protected portfolio's allocation authority.
+          allocationPolicy: "broker-managed-v1",
+        }, binding, event, fields, () => !this.stopRequested && !this.interrupted && !this.sourceConnectionLost &&
+          !signal.aborted && this.generation === marketGeneration() &&
+          this.activeEntry === messageId && this.deliveries.get(messageId) === "admitted");
+      }, undefined, signal);
     })());
     // Phase 4: Execute workflow — skip trigger, start from downstream
     if (timing) {
@@ -779,7 +799,8 @@ export class WorkflowRunner {
       // Admission can wait on storage. Recheck connection continuity before any node can submit effects.
       this.verifyRoute(messageId);
       if (graph && !journal) {
-        if (await this.managedDelivery(messageId) !== 1) {
+        if (await measureLiveStage("runner_admission_delivery_owner", () => this.managedDelivery(messageId),
+          reply => reply === 1 ? "success" : "unconfirmed", signal) !== 1) {
           this.recoveryRequired("Live delivery ownership changed", messageId, runId);
         }
         this.verifyRoute(messageId);
@@ -832,15 +853,16 @@ export class WorkflowRunner {
       }
       if (journal && admission && started) {
         const status = executionResult.success ? "success" : executionResult.error?.code === "CANCELLED" ? "cancelled" : "failed";
-        committedReceipt = await journal.record(admission, {
+        const accepted = admission;
+        committedReceipt = await measureLiveStage("runner_journal_receipt", () => journal.record(accepted, {
           entry: messageId, status, started_at: started, completed_at: new Date().toISOString(),
           node_count: this.serializedSnapshot.node_count!, edge_count: this.serializedSnapshot.edge_count!,
           variable_revision: this.engine.variableRevision ?? "0",
           error_message: executionResult.error?.message?.slice(0, 4096) ?? null,
           result: Buffer.from(stringifyWorkflowRunResult(executionResult)),
-        }, checkpointUnconfirmed);
+        }, checkpointUnconfirmed), undefined, signal);
         receipt = JSON.stringify(committedReceipt);
-        await journalGate("journalRecord", checkpointUnconfirmed);
+        await measureLiveStage("runner_journal_record_gate", () => journalGate("journalRecord", checkpointUnconfirmed), undefined, signal);
         recorded = true;
       } else {
         const checkpointEntry = checkpointUnconfirmed ? messageId : undefined;
@@ -882,12 +904,18 @@ export class WorkflowRunner {
       }
       const referenceMarker = encodeReferenceCheckpointMarker(runId, messageId);
       const financial = financialFence.native;
-      const settlement = await financial?.stageSettlement(receipt || referenceMarker);
+      const settlement = await (financial && measureLiveStage("runner_financial_settlement_stage",
+        () => financial.stageSettlement(receipt || referenceMarker), evidence => evidence ? "success" : "no_effect", signal));
       acknowledged = await this.ack(messageId, timing, runId);
       if (acknowledged && journal && admission?.kind === "reserved" && committedReceipt) {
-        if (financial && settlement) await financial.settleGate(settlement, (redis, stamp) => journalGate("journalAck", false, redis, stamp));
-        else await journalGate("journalAck");
-        await journal.settleOrdinaryDelivery(admission.reservation, committedReceipt, settlement);
+        await measureLiveStage("runner_journal_ack_gate", async () => {
+          if (financial && settlement) await financial.settleGate(settlement, (redis, stamp) => journalGate("journalAck", false, redis, stamp));
+          else await journalGate("journalAck");
+        }, undefined, signal);
+        const { reservation } = admission;
+        const recordedReceipt = committedReceipt;
+        await measureLiveStage("runner_journal_settlement",
+          () => journal.settleOrdinaryDelivery(reservation, recordedReceipt, settlement), undefined, signal);
       } else if (acknowledged && graph && !journal) {
         const settle = (redis?: Redis, stamp?: NativeSettlementStamp) => streamHistoryGate(this.userId, this.workflowId, this.executionId, "referenceAck",
           referenceMarker, `${graph.workflow_version_id}:${graph.source_workflow_revision}`, settlement?.referenceDigest ?? "", false, redis, knownFinancialFailure, stamp);
@@ -1080,19 +1108,24 @@ export class WorkflowRunner {
 
   private async ack(messageId: string, timing?: LiveExecutionTiming, runId?: string): Promise<boolean> {
     const startedAt = timingNow();
+    const signal = this.abortController.signal;
     let outcome: "success" | "missing" | "error" = "error";
     try {
       this.verifyRoute(messageId);
-      if (this.journalAuthority) await this.confirmJournalSource();
+      if (this.journalAuthority) await measureLiveStage("runner_ack_source_precheck", () => this.confirmJournalSource(), undefined, signal);
       const acknowledged = this.graphReference || this.journalAuthority
-        ? await this.managedDelivery(messageId, true)
+        ? await measureLiveStage("runner_ack_delivery_owner", () => this.managedDelivery(messageId, true),
+          reply => typeof reply !== "number" ? "error" : reply > 0 ? "success" : "missing", signal)
         : await this.streamRedisClient.xack(this.streamKey, this.group, messageId);
       if (typeof acknowledged !== "number") throw new Error("Malformed acknowledgement");
-      if (acknowledged > 0 && this.journalAuthority) await this.waitForJournalSource();
+      if (acknowledged > 0 && this.journalAuthority) await this.waitForJournalSource("ack");
       else if (acknowledged > 0 && this.nativeTarget) {
-        const durable = await this.streamRedisClient.call("WAITAOF", 1, 0, 1000);
-        if (!Array.isArray(durable) || durable[0] !== 1 ||
-            (await this.streamRedisClient.info("server")).match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1] !== this.nativeTarget.server) {
+        const durable = await measureLiveStage("runner_ack_source_waitaof", () => this.streamRedisClient.call("WAITAOF", 1, 0, 1000),
+          sourceDurabilityOutcome, signal);
+        const expectedServer = this.nativeTarget.server;
+        if (!Array.isArray(durable) || durable[0] !== 1 || !await measureLiveStage("runner_ack_source_identity",
+          async () => (await this.streamRedisClient.info("server")).match(/^run_id:([a-f0-9]{40})\r?$/m)?.[1] === expectedServer,
+          matches => matches ? "success" : "unconfirmed", signal)) {
           throw new Error("Native financial acknowledgement durability is unconfirmed");
         }
       }

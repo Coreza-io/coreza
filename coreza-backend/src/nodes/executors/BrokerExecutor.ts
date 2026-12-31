@@ -822,7 +822,7 @@ export class BrokerExecutor implements INodeExecutor {
           const phase = await recoverNativeFinancialObservation(scope, identity,
             body => readManagedAlpacaObservation(lookupObservation, body),
             () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version),
-            body => readManagedAlpacaCloseObservation(lookupObservation, body), version, undefined, context?.workflowId)
+            body => readManagedAlpacaCloseObservation(lookupObservation, body), version, { workflowId: context?.workflowId })
             .catch(() => undefined);
           if (phase) {
             nativeDisposition = phase;

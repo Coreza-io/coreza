@@ -1223,29 +1223,26 @@ for _, bucket in ipairs(buckets) do
       redis.call('HGET', key, '@anchor') ~= anchor or redis.call('HPTTL', key, 'FIELDS', 1, '@anchor')[1] ~= -1 then return 'archive_integrity' end
   elseif kind ~= 'none' then return 'archive_integrity' end
 end
-local function credentialFence(item)
-  local scope, source, credential = item.account, item.source, item.credential
-  if not scope or scope.broker ~= 'alpaca' or (scope.environment ~= 'paper' and scope.environment ~= 'live') or
-    not source or type(source.userId) ~= 'string' or #source.userId ~= 36 or source.userId:find('[^0-9a-f%-]') or
-    not credential or type(credential.id) ~= 'string' or #credential.id ~= 36 or credential.id:find('[^0-9a-f%-]') then return nil end
-  return 'credential-conflict:' .. scope.environment .. ':' .. source.userId .. ':' .. credential.id
-end
 local function credentialAction(item)
-  local scope = item.account
-  return credentialFence(item) and scope.kind == 'credential-v1' and scope.accountId == nil and
-    scope.userId == item.source.userId and scope.credentialId == item.credential.id and
-    type(item.credential.updatedAt) == 'string' and #item.credential.updatedAt > 0 and item.intent.requestVersion == 3
+  local scope, source, credential = item.account, item.source, item.credential
+  return scope and scope.kind == 'credential-v1' and scope.accountId == nil and scope.broker == 'alpaca' and
+    (scope.environment == 'paper' or scope.environment == 'live') and
+    source and type(source.userId) == 'string' and #source.userId == 36 and not source.userId:find('[^0-9a-f%-]') and
+    credential and type(credential.id) == 'string' and #credential.id == 36 and not credential.id:find('[^0-9a-f%-]') and
+    scope.userId == source.userId and scope.credentialId == credential.id and
+    type(credential.updatedAt) == 'string' and #credential.updatedAt > 0 and item.intent.requestVersion == 3
 end
-local function held(item)
-  local field = credentialFence(item)
-  return not field or redis.call('HEXISTS', archiveKeys.fences, 'conflict:' .. item.accountKey) == 1 or
-    redis.call('HEXISTS', archiveKeys.fences, field) == 1
+local function archivedAction(id)
+  return redis.call('HEXISTS', archiveKeys.records, id) == 1 or
+    redis.call('HEXISTS', archiveKeys.fences, 'action-conflict:' .. id) == 1
 end
-local function blocksCredential(item, candidate)
-  return item.phase ~= 'retired' and item.phase ~= 'settled' and
-    item.account.environment == candidate.account.environment and item.source.userId == candidate.source.userId and
-    item.credential.id == candidate.credential.id and (item.phase == 'conflict' or
-      item.accountKey ~= candidate.accountKey or not same(item.credential, candidate.credential))
+local function openCancelTarget(candidate, actions)
+  local target = candidate.target and actions[candidate.target.actionId]
+  return target and target.phase == 'open' and not target.target and target.observation and
+    target.observation.orderId == candidate.target.orderId and target.accountKey == candidate.accountKey and
+    target.source.userId == candidate.source.userId and same(target.account, candidate.account) and
+    same(target.credential, candidate.credential) and same(target.body, candidate.body) and
+    not archivedAction(candidate.target.actionId)
 end
 local writes, initializeArchive = {}, false
 if op == 'credential_cutover' then
@@ -1285,7 +1282,7 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
     initializeArchive = true
   elseif op == 'archive' then
     if financialSchema == '3' or type(batch.retired) ~= 'table' or #batch.retired < 1 or #batch.retired > 16 then return false end
-    local removed, closeScopes = {}, {}
+    local removed = {}
     for _, row in ipairs(batch.retired) do
       local id, raw = row[1], row[2]
       local item = state.actions[id]
@@ -1318,9 +1315,6 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
           not expect('indexes', 'order:' .. source.userId .. ':' .. item.accountKey .. ':' .. orderId, nil, id) or
           not expect('indexes', 'owner:' .. source.userId .. ':' .. source.workflowId .. ':' .. orderId, nil, id) then return false end
       elseif state.actions[item.target.actionId] and state.actions[item.target.actionId].phase ~= 'settled' then return false end
-      if item.intent.operation == 'close' then
-        closeScopes['close:' .. item.accountKey .. ':' .. item.body.symbol:gsub('/', '', 1):upper()] = true
-      end
       local field = 'delivery:' .. source.userId .. ':' .. source.workflowId .. ':' .. source.activationId .. ':' .. source.runId
       local ids = delivery[field] or {}
       ids[#ids + 1] = id
@@ -1332,11 +1326,6 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
       if not removed[id] and not same(item, nextState.actions[id]) then return false end
     end
     for id in pairs(nextState.actions) do if not state.actions[id] then return false end end
-    for field in pairs(closeScopes) do
-      local previous = redis.call('HGET', archiveKeys.indexes, field)
-      if previous and (not positive(previous, 20) or #previous > #expected or (#previous == #expected and previous > expected)) then return false end
-      if not expect('indexes', field, previous, nextState.revision) then return false end
-    end
     for field, ids in pairs(delivery) do
       local previous = redis.call('HGET', archiveKeys.indexes, field)
       local all = previous and cjson.decode(previous) or {}
@@ -1345,25 +1334,25 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
     end
   else
     if financialSchema == '3' or not same(state.actions, nextState.actions) or not digest(action) or
-      not digest(ARGV[18]) or (#batch.writes ~= 2 and #batch.writes ~= 3) then return false end
+      not digest(ARGV[18]) or #batch.writes ~= 2 then return false end
     local original = redis.call('HGET', archiveKeys.records, action)
     local correction = batch.writes[1][4]
     if not original or type(correction) ~= 'string' or #correction > 1024 then return false end
     local record, observation = cjson.decode(original), cjson.decode(correction)
     if record.action.accountKey ~= ARGV[18] or record.action.source.userId ~= ARGV[20] or
-      record.action.observation.orderId ~= observation.orderId then return false end
-    local accountField = 'conflict:' .. ARGV[18]
-    local previous = redis.call('HGET', archiveKeys.fences, accountField)
+      record.action.observation.orderId ~= observation.orderId or
+      record.action.observation.providerClientOrderId ~= observation.providerClientOrderId then return false end
+    local fenceField = financialSchema == '5' and 'action-conflict:' .. action or 'conflict:' .. ARGV[18]
+    local previous = redis.call('HGET', archiveKeys.fences, fenceField)
+    if financialSchema == '5' and previous and previous ~= action then return false end
     local correctionField = batch.writes[1][2]
     local prefix = 'conflict:' .. action .. ':'
     if type(correctionField) ~= 'string' or correctionField:sub(1, #prefix) ~= prefix or
-      not digest(correctionField:sub(#prefix + 1)) or not expect('indexes', correctionField, nil, correction) or
-      not expect('fences', accountField, previous, action) then return false end
-    if financialSchema == '5' and not record.action.account.kind then
-      local field = credentialFence(record.action)
-      if not field or #batch.writes ~= 3 or
-        not expect('fences', field, redis.call('HGET', archiveKeys.fences, field), action) then return false end
-    elseif #batch.writes ~= 2 then return false end
+      not digest(correctionField:sub(#prefix + 1)) then return false end
+    local saved = redis.call('HGET', archiveKeys.indexes, correctionField)
+    if saved and (financialSchema ~= '5' or saved ~= correction) then return false end
+    if not expect('indexes', correctionField, saved, correction) or
+      not expect('fences', fenceField, previous, action) then return false end
   end
   local counts = {records = baseline.records, indexes = baseline.indexes, fences = baseline.fences}
   local bytes = baseline.bytes
@@ -1434,11 +1423,19 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
   local state = cjson.decode(before)
   local priorAction = state.actions[action]
   if priorAction and priorAction.source.userId ~= ARGV[20] then return false end
+  local function sameDelivery(item)
+    return item.intent.action.actionId == action and item.source.userId == ARGV[20] and item.source.runId == run and
+      item.source.entry == entry and item.source.owner == owner and item.source.server == server and item.source.graph == graph and
+      item.source.binding == ARGV[12] and item.source.stream == KEYS[3] and item.source.group == ARGV[13] and
+      item.source.consumer == ARGV[14] and item.source.reservation == ARGV[17]
+  end
   if op == 'check' then
-    if financialSchema ~= '5' or not priorAction or not credentialAction(priorAction) or priorAction.phase ~= 'attempted' or priorAction.source.runId ~= run
-      or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner or priorAction.source.server ~= server
-      or (manifest and (redis.call('HEXISTS', archiveKeys.records, action) == 1 or
-        held(priorAction))) then return false end
+    if financialSchema ~= '5' or not priorAction or not credentialAction(priorAction) or priorAction.phase ~= 'attempted' or
+      not sameDelivery(priorAction) or not priorAction.attempt or not digest(priorAction.attempt.attemptId) or
+      priorAction.attempt.actionId ~= action or priorAction.attempt.fingerprint ~= priorAction.intent.fingerprint or
+      priorAction.attempt.owner.ownerId ~= owner or priorAction.attempt.owner.fence ~= expected or
+      (priorAction.intent.operation == 'cancel' and not openCancelTarget(priorAction, state.actions)) or
+      archivedAction(action) then return false end
     return 1
   end
   local nextState = cjson.decode(after)
@@ -1450,20 +1447,13 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
     if op == 'prepare' and (financialSchema ~= '5' or not credentialAction(candidate)) then return false end
     for id, item in pairs(state.actions) do
       if id ~= action and not same(item, nextState.actions[id]) then return false end
-      if op == 'prepare' and blocksCredential(item, candidate) then return false end
     end
     for id in pairs(nextState.actions) do if id ~= action and state.actions[id] == nil then return false end end
     if op == 'prepare' then
-      if priorAction or candidate.phase ~= 'prepared' or candidate.source.runId ~= run or candidate.source.entry ~= entry
-        or candidate.source.userId ~= ARGV[20]
-        or candidate.source.owner ~= owner or candidate.source.server ~= server or candidate.source.graph ~= graph
-        or candidate.source.binding ~= ARGV[12] or candidate.source.stream ~= KEYS[3]
-        or candidate.source.group ~= ARGV[13] or candidate.source.consumer ~= ARGV[14]
-        or candidate.source.reservation ~= ARGV[17] or candidate.intent.action.actionId ~= action then return false end
+      if priorAction or candidate.phase ~= 'prepared' or not sameDelivery(candidate) then return false end
       local acknowledged = state.acknowledged and state.acknowledged[ARGV[21]]
       if manifest then
-        if redis.call('HEXISTS', archiveKeys.records, action) == 1 or
-          held(candidate) then return false end
+        if archivedAction(action) then return false end
         acknowledged = redis.call('HGET', archiveKeys.fences, ARGV[21])
       end
       if not digest(ARGV[21]) or candidate.source.replayScope ~= ARGV[21] or
@@ -1471,11 +1461,7 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
         candidate.source.allocationPolicy ~= 'broker-managed-v1' or
         candidate.intent.reservation or candidate.balance or not digest(candidate.intent.fingerprint) then return false end
       if candidate.intent.operation == 'cancel' then
-        local target = candidate.target and state.actions[candidate.target.actionId]
-        if not target or target.phase ~= 'open' or target.target or not target.observation or
-          target.observation.orderId ~= candidate.target.orderId or target.accountKey ~= candidate.accountKey or
-          target.source.userId ~= ARGV[20] or not same(target.account, candidate.account) or
-          not same(target.credential, candidate.credential) or not same(target.body, candidate.body) then return false end
+        if not openCancelTarget(candidate, state.actions) then return false end
         for _, item in pairs(state.actions) do
           if item.target and item.target.actionId == candidate.target.actionId and item.phase ~= 'retired' and
             item.phase ~= 'settled' then return false end
@@ -1485,34 +1471,16 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
           type(candidate.body.symbol) ~= 'string' or #candidate.body.symbol > 32 or
           not candidate.body.symbol:match('^[A-Za-z0-9][A-Za-z0-9%.%-]*$') or
           candidate.body.path ~= '/v2/positions/' .. candidate.body.symbol) then return false end
-        for _, item in pairs(state.actions) do
-          if item.accountKey == candidate.accountKey then
-            if item.source.userId ~= ARGV[20] or item.phase == 'prepared' or item.phase == 'attempted'
-              or item.phase == 'conflict' then return false end
-            if candidate.intent.operation == 'close' and item.intent.operation == 'close' and item.phase == 'open'
-              and item.body.symbol:gsub('/', '', 1):upper() == candidate.body.symbol:gsub('/', '', 1):upper() then return false end
-            if item.intent.reservation and #item.intent.reservation.debits > 0 and item.phase ~= 'retired' and
-              (item.phase ~= 'settled' or not item.observation or item.observation.filledQuantity ~= '0') then return false end
-          end
-        end
       else return false end
     elseif op == 'authorize' then
       if financialSchema ~= '5' or not priorAction or not credentialAction(priorAction) or
         priorAction.phase ~= 'prepared' or candidate.phase ~= 'attempted'
-        or priorAction.source.runId ~= run or priorAction.source.entry ~= entry or priorAction.source.owner ~= owner
-        or priorAction.source.server ~= server or priorAction.source.allocationPolicy ~= 'broker-managed-v1'
-        or not candidate.attempt
+        or not sameDelivery(priorAction) or priorAction.source.allocationPolicy ~= 'broker-managed-v1'
+        or not candidate.attempt or not digest(candidate.attempt.attemptId)
         or candidate.attempt.actionId ~= action or candidate.attempt.fingerprint ~= priorAction.intent.fingerprint
-        or candidate.attempt.owner.ownerId ~= owner or candidate.attempt.owner.fence ~= nextState.revision then return false end
-      if manifest and (redis.call('HEXISTS', archiveKeys.records, action) == 1 or
-        held(candidate)) then return false end
-      if candidate.intent.operation == 'close' then
-        for id, item in pairs(state.actions) do
-          if id ~= action and item.accountKey == candidate.accountKey and item.intent.operation == 'close'
-            and (item.phase == 'prepared' or item.phase == 'attempted' or item.phase == 'open' or item.phase == 'conflict')
-            and item.body.symbol:gsub('/', '', 1):upper() == candidate.body.symbol:gsub('/', '', 1):upper() then return false end
-        end
-      end
+        or candidate.attempt.owner.ownerId ~= owner or candidate.attempt.owner.fence ~= nextState.revision
+        or (priorAction.intent.operation == 'cancel' and not openCancelTarget(priorAction, state.actions))
+        or archivedAction(action) then return false end
       candidate.phase = 'prepared'
       candidate.attempt = nil
       if not same(candidate, priorAction) then return false end

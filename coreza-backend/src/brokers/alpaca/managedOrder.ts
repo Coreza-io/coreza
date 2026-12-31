@@ -85,15 +85,20 @@ async function managedAlpacaConnection(environment: "paper" | "live", credential
   return { account, version, request, verifyCredential, http };
 }
 
-async function exactAlpacaOrder(request: ReturnType<typeof axios.create>, environment: "paper" | "live", orderId: string,
+async function exactAlpacaOrder(request: ReturnType<typeof axios.create>, environment: "paper" | "live",
+  { orderId, clientOrderId }: { orderId?: string; clientOrderId?: string },
   http = unmeasuredHttp) {
-  if (!isCanonicalUuid(orderId)) throw new Error("Alpaca order ID is invalid");
+  if (orderId === undefined ? !isAlpacaClientOrderId(clientOrderId) : !isCanonicalUuid(orderId) || clientOrderId !== undefined) {
+    throw new Error("Alpaca order identity is invalid");
+  }
   const lookup = alpacaConfig.operations.get_order;
-  const input = { environment, order_id: orderId };
+  const input = orderId === undefined ? { environment, client_order_id: clientOrderId } : { environment, order_id: orderId };
   if (lookup.method !== "get" || typeof lookup.path !== "function") throw new Error("Alpaca lookup unavailable");
   const path = lookup.path(input);
-  if (path !== `/v2/orders/${encodeURIComponent(orderId)}`) throw new Error("Alpaca lookup route changed");
-  const { data } = await http("reconciliation", () => request.get<unknown>(path));
+  const expectedPath = orderId === undefined ? "/v2/orders:by_client_order_id" : `/v2/orders/${encodeURIComponent(orderId)}`;
+  if (path !== expectedPath) throw new Error("Alpaca lookup route changed");
+  const params = orderId === undefined ? lookup.makeParams?.(input) : undefined;
+  const { data } = await http("reconciliation", () => request.get<unknown>(path, { params }));
   lookup.validateResponse?.(data, input);
   return data;
 }
@@ -101,7 +106,7 @@ async function exactAlpacaOrder(request: ReturnType<typeof axios.create>, enviro
 export async function reconcileRetainedAlpacaOrder(
   candidate: Awaited<ReturnType<typeof listNativeReconciliationCandidates>>[number], signal: AbortSignal,
 ) {
-  const { account, orderId, credential, workflowId } = candidate;
+  const { account, identity, credential, workflowId } = candidate;
   const { userId } = account;
   const { credentials, version } = await CredentialManager.getDecryptedCredentials(userId, "alpaca", credential.id,
     { lookupById: true, includeVersion: true, useCache: false, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
@@ -111,11 +116,12 @@ export async function reconcileRetainedAlpacaOrder(
   const headers = await alpacaConfig.makeAuthHeaders(credentials);
   const request = axios.create({ baseURL: alpacaTradingBaseUrl(account.environment), headers, maxRedirects: 0, timeout: 5000, signal });
   const order = await measureLiveStage("native_financial_reconciliation_rest",
-    () => exactAlpacaOrder(request, account.environment, orderId), undefined, signal);
-  return recoverNativeFinancialObservation(account, { orderId }, body => readManagedAlpacaObservation(order, body),
+    () => exactAlpacaOrder(request, account.environment, identity), undefined, signal);
+  return recoverNativeFinancialObservation(account, identity, body => readManagedAlpacaObservation(order, body),
     () => CredentialManager.matchesCredentialVersion(userId, "alpaca", undefined, credential,
       AbortSignal.any([signal, AbortSignal.timeout(5000)])),
-    body => readManagedAlpacaCloseObservation(order, body), credential, candidate.observation, workflowId);
+    body => readManagedAlpacaCloseObservation(order, body), credential,
+    { observation: candidate.observation, workflowId, actionId: candidate.id });
 }
 
 export async function executeManagedAlpacaOrder(
@@ -148,19 +154,8 @@ export async function executeManagedAlpacaOrder(
         dispatchEntered = true;
         return validate((await http("order_submit", () => request.post<unknown>(path, body))).data, body);
       },
-      lookup: async body => {
-        const lookup = alpacaConfig.operations.get_order;
-        const lookupParams = { environment, client_order_id: body.client_order_id };
-        if (lookup.method !== "get" || typeof lookup.path !== "function") throw new Error("Alpaca lookup unavailable");
-        const path = lookup.path(lookupParams);
-        if (path !== "/v2/orders:by_client_order_id") throw new Error("Alpaca lookup route changed");
-        const params = lookup.makeParams?.(lookupParams);
-        return validate((await http("reconciliation", () => request.get<unknown>(path, { params }))).data, body);
-      },
+      lookup: async body => validate(await exactAlpacaOrder(request, environment, { clientOrderId: body.client_order_id }, http), body),
     });
-    if (result.kind === "legacy-reservation") {
-      return rejectUnverifiedFinancialEffect(fence, nodeId, "A prior Coreza order reservation still requires reconciliation");
-    }
     if (result.kind === "unknown") {
       const message = "Alpaca order disposition requires reconciliation";
       fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
@@ -221,14 +216,11 @@ export async function executeManagedAlpacaCancel(nodeId: string, input: Record<s
       return resultState("skipped", { submitted: false, reason: "CANCEL_TARGET_TERMINAL", orderId,
         orderStatus: result.observation.status }, { details: { code: "CANCEL_TARGET_TERMINAL", recoverable: false } });
     }
-    if (result.kind === "known") {
-      if (result.observation.status === "canceled") return resultSuccess(result.data);
-      fence.native.markKnownFailure(nodeId, "ORDER_CANCEL_NOT_APPLIED");
-      return resultFailure("Alpaca order reached a terminal state without cancellation", {
-        data: result.data, details: { code: "ORDER_CANCEL_NOT_APPLIED", recoverable: false },
-      });
-    }
-    return rejectUnverifiedFinancialEffect(fence, nodeId, "Alpaca cancellation could not be authorized");
+    if (result.observation.status === "canceled") return resultSuccess(result.data);
+    fence.native.markKnownFailure(nodeId, "ORDER_CANCEL_NOT_APPLIED");
+    return resultFailure("Alpaca order reached a terminal state without cancellation", {
+      data: result.data, details: { code: "ORDER_CANCEL_NOT_APPLIED", recoverable: false },
+    });
   } catch (error) {
     if (error instanceof NativeFinancialCapacityError) return rejectUnverifiedFinancialEffect(fence, nodeId, error.message);
     return rejectUnverifiedFinancialEffect(fence, nodeId, "Alpaca cancellation requires an exact retained order in the authenticated account");
@@ -256,8 +248,8 @@ export async function executeManagedAlpacaClose(nodeId: string, input: Record<st
     const { account, version, request, verifyCredential, http } = await managedAlpacaConnection(environment, credentialName, context, timing);
     const result = await fence.native.close(nodeId, {
       account, credential: version, verifyCredential, intentSelected: timing?.intentSelected,
-      request: { symbol, path, params },
-      position: async reconciled => {
+      request: { path, params },
+      position: async () => {
         const reply = await http("position", () => request.get<unknown>(path, { validateStatus: status => status === 200 || status === 404 }));
         const position = record(reply.data);
         if (reply.status === 404 && position.code === 40410000) return undefined;
@@ -266,12 +258,9 @@ export async function executeManagedAlpacaClose(nodeId: string, input: Record<st
             (typeof position.qty !== "number" && typeof position.qty !== "string")) throw new Error("Alpaca close position unverified");
         const positionQuantity = orderAmount(String(position.qty).replace(/^-/, ""), true);
         if (positionQuantity === "0") return undefined;
-        const requested = reconciled && params.qty && decimal(params.qty).compare(positionQuantity) > 0
-          ? { ...params, qty: positionQuantity } : params;
-        return { symbol, path, params: requested, positionQuantity, side: position.side === "long" ? "sell" : "buy",
-          ...(requested !== params && { requestedQty: params.qty }) };
+        return { symbol, path, params, positionQuantity, side: position.side === "long" ? "sell" : "buy" };
       },
-      lookup: orderId => exactAlpacaOrder(request, environment, orderId, http),
+      lookup: orderId => exactAlpacaOrder(request, environment, { orderId }, http),
       validate: readManagedAlpacaCloseObservation,
       transform: data => operation.transformResult ? operation.transformResult(data, input) : data,
       submit: async original => {
@@ -286,13 +275,9 @@ export async function executeManagedAlpacaClose(nodeId: string, input: Record<st
       const data = result.localOnly ? { retainedIntentId: result.clientId } : { clientOrderId: result.clientId, orderId: result.orderId };
       return resultFailure(message, { data, details: { code: "ORDER_STATUS_UNKNOWN" } });
     }
-    if (result.kind === "open-close" || result.kind === "no-position" || result.kind === "position-changed") {
-      const reason = result.kind === "open-close" ? "CLOSE_IN_PROGRESS"
-        : result.kind === "position-changed" ? "CLOSE_POSITION_CHANGED" : "NO_POSITION";
+    if (result.kind === "no-position") {
+      const reason = "NO_POSITION";
       return resultState("skipped", { submitted: false, reason }, { details: { code: reason, recoverable: false } });
-    }
-    if (result.kind === "legacy-reservation") {
-      return rejectUnverifiedFinancialEffect(fence, nodeId, "A prior Coreza order reservation still requires reconciliation");
     }
     if (result.observation.status === "rejected") {
       fence.native.markKnownFailure(nodeId, "ORDER_REJECTED");

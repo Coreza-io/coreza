@@ -562,7 +562,7 @@ export class PortfolioExecutor implements INodeExecutor {
       case "register_order_intent":
         return this.brokerRegisterOrderIntent(pm, params);
       case "sync_order_event":
-        return this.brokerSyncOrderEvent(pm, params, context, Boolean(reportingOwner));
+        return this.brokerSyncOrderEvent(pm, params, context, reportingOwner);
       case "get_portfolio":
         return this.brokerGetAll(pm, baseCurrency);
       case "get_cash":
@@ -1191,7 +1191,7 @@ export class PortfolioExecutor implements INodeExecutor {
     pm: PortfolioManager,
     params: any,
     context?: NodeExecutionContext,
-    verifiedReportingOwner = false,
+    reportingOwner: OrderOwner | null = null,
   ): Promise<NodeResult> {
     // Algo lifecycle (Binance ALGO_UPDATE) — single upserted row in live_fills via
     // the existing FillEventBus path (algo_id set). Algo events carry no fill
@@ -1265,19 +1265,21 @@ export class PortfolioExecutor implements INodeExecutor {
         throw new Error("Missing orderId and algoId for sync_order_event");
       }
 
-      const { ours } = await this.brokerEnsureOwnedOrder(
-        context?.userId ?? "system",
-        context?.workflowId ?? "manual",
-        normalizedBrokerId,
-        clientOrderId,
-      );
-      if (!ours && !verifiedReportingOwner) {
-        return createSuccessOutput({
+      if (!nativeOwnerIdentity(reportingOwner)) {
+        const { ours } = await this.brokerEnsureOwnedOrder(
+          context?.userId ?? "system",
+          context?.workflowId ?? "manual",
+          normalizedBrokerId,
+          clientOrderId,
+        );
+        if (!ours && !reportingOwner) {
+          return createSuccessOutput({
             skipped: true,
             reason: "unknown_order",
             normalizedBrokerId,
             clientOrderId,
           });
+        }
       }
 
       if (/future|margin|option/i.test(String(params.broker) + String(params.marketType ?? ""))) throw new Error("Portfolio fill accounting requires a supported cash/spot instrument model");

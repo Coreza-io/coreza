@@ -104,10 +104,11 @@ interface OrderRequestTiming {
 }
 
 const disabledTradeTiming = {
-  configure: (_broker: string, _operation: string) => {},
+  configure: (_broker: string, _operation: string, _managedEnvironment?: unknown) => {},
   setHost: (_host: string) => {},
   mark: (_phase: string) => {},
   wrap: (client: typeof axios, _role?: BrokerHttpRole) => client,
+  http: undefined,
   source: (_name: string, _source: unknown) => {},
   orderDecision: () => {},
   orderIntentCached: () => {},
@@ -116,7 +117,7 @@ const disabledTradeTiming = {
 };
 
 // Keep timing local to one invocation; never log request bodies, credentials or responses.
-function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, historical?: HistoricalFetchMetrics) {
+function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, historical?: HistoricalFetchMetrics, managed = false) {
   if (!enabled && !historical) return disabledTradeTiming;
   const started = performance.now();
   const measure = enabled && LIVE_TIMING_ENABLED;
@@ -126,7 +127,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
   const phasesMs: Record<string, number> = {};
   const sources: Record<string, unknown> = {};
   const credentialLookups: CredentialLookupEvent[] = [];
-  let phase = "setup";
+  let phase = managed ? "managed_broker_operation" : "setup";
   let phaseStarted = started;
   let httpMs = 0;
   let httpRequestCount = 0;
@@ -136,8 +137,9 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
   let firstRequest: OrderRequestTiming | undefined;
   let preSubmitMs: number | undefined;
   const preparationRequests: Array<{ role: BrokerHttpRole; outcome: string; elapsedMs: number }> = [];
+  const pathLabel: { path?: "managed_live" } = managed ? { path: "managed_live" } : {};
   const recordRequest = (role: BrokerHttpRole, outcome: string, elapsedMs: number) => {
-    const labels = { broker: metricBroker, operation: metricOperation, environment, role, outcome };
+    const labels = { broker: metricBroker, operation: metricOperation, environment, role, outcome, ...pathLabel };
     observeLive(orderHttpByRole, labels, elapsedMs / 1000);
     countOrderHttp(labels);
   };
@@ -151,9 +153,9 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     phase = next;
     phaseStarted = now;
   };
-  const observe = async (invoke: () => any, method: string, taggedRole?: BrokerHttpRole) => {
-    const submission = measure && phase === "brokerOperation" &&
-      (taggedRole ? taggedRole === "order_submit" : SUBMISSION_HTTP_METHODS.has(method.toLowerCase()));
+  const observe = async <T>(invoke: () => Promise<AxiosResponse<T>>, method: string, taggedRole?: BrokerHttpRole) => {
+    const submission = measure && (managed ? taggedRole === "order_submit" : phase === "brokerOperation" &&
+      (taggedRole ? taggedRole === "order_submit" : SUBMISSION_HTTP_METHODS.has(method.toLowerCase())));
     const role = taggedRole ?? (submission ? "order_submit" : "other");
     const firstSubmission = submission && !!liveTiming && !liveTiming.submitted;
     if (firstSubmission && liveTiming) {
@@ -209,13 +211,13 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       }
       if (measure) {
         // Keep histogram and counter updates out of the measured preparation path.
-        if (preSubmitMs === undefined && preparationRequests.length < 8) {
+        if (!managed && preSubmitMs === undefined && preparationRequests.length < 8) {
           preparationRequests.push({ role, outcome, elapsedMs });
         } else {
           recordRequest(role, outcome, elapsedMs);
         }
         if (preSubmit !== undefined) {
-          observeLive(orderPreSubmit, { broker: metricBroker, operation: metricOperation, environment }, preSubmit / 1000);
+          observeLive(orderPreSubmit, { broker: metricBroker, operation: metricOperation, environment, ...pathLabel }, preSubmit / 1000);
         }
       }
       // Observe after capturing the request interval so collector work is not HTTP latency.
@@ -223,19 +225,21 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
         observeLive(liveSignalToSubmit, { event_kind: liveTiming.eventKind, outcome: "submitted" }, (begin - liveTiming.executionStartedAt) / 1000);
         observeEpoch(liveReceiptToSubmit, "receipt_to_submit", liveTiming.ingress?.barEligibleAt ?? liveTiming.ingress?.gatewayReceivedAt, submissionEpoch, liveTiming.eventKind, "submitted", submissionClockVerified && liveTiming.ingress?.clockVerified === true);
       }
-      if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome }, elapsedMs / 1000);
+      if (submission) observeLive(orderSubmitHttp, { broker: metricBroker, operation: metricOperation, outcome, ...pathLabel }, elapsedMs / 1000);
     }
   };
   const wrap = (client: typeof axios, role?: BrokerHttpRole) =>
     wrapBrokerRequests(client, (invoke, method) => observe(invoke, method, role));
   return {
-    configure: (broker: string, operation: string) => {
+    configure: (broker: string, operation: string, managedEnvironment?: unknown) => {
       metricBroker = ["alpaca", "binance", "dhan", "hyperliquid", "schwab"].includes(broker) ? broker : "other";
-      metricOperation = operation === "close_position" ? "close_position" : "place_order";
+      metricOperation = operation === "close_position" || (managed && operation === "cancel_order") ? operation : "place_order";
+      if (managedEnvironment === "paper" || managedEnvironment === "live") environment = managedEnvironment;
     },
     setHost: (host: string) => { if (measure) environment = brokerEnvironment(host); },
     mark,
     wrap,
+    http: <T>(role: BrokerHttpRole, invoke: () => Promise<AxiosResponse<T>>) => observe(invoke, "", role),
     orderDecision: () => {
       if (measure && liveTiming) decision = { at: performance.now(), epoch: Date.now(), clockVerified: liveClocksHealthy() };
     },
@@ -253,7 +257,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
       if (!enabled) return;
       if (measure) {
         for (const { role, outcome, elapsedMs } of preparationRequests) recordRequest(role, outcome, elapsedMs);
-        countLive("order", fields.status);
+        countLive(managed ? (metricOperation === "cancel_order" ? "managed_cancel" : "managed_order") : "order", fields.status);
       }
       if (measure && liveTiming) {
         if (decision) {
@@ -338,7 +342,9 @@ export class BrokerExecutor implements INodeExecutor {
     if (liveTiming) liveTiming.orderRequested = true;
     const historical: HistoricalFetchMetrics | undefined = node.values?.operation === "get_candle"
       ? context?.historicalFetch : undefined;
-    const timing = createBrokerTiming(orderOperation && (LOG || LIVE_TIMING_ENABLED), liveTiming, historical);
+    let timing = createBrokerTiming(orderOperation && (LOG || LIVE_TIMING_ENABLED), liveTiming, historical);
+    let managedOrder = false;
+    let managedExecutionStarted = false;
     let timingStatus = "error";
     const startTime = Date.now();
     let idempotencyKey: string | null = null;
@@ -429,6 +435,11 @@ export class BrokerExecutor implements INodeExecutor {
       if (fence && effectCapable) {
         if (!fence.failure && fence.native && supportsNativeBrokerOperation(broker, operation)) {
           const params = dynamic ?? (context?.resolveNodeParameters ? context.resolveNodeParameters(node, input) : { ...saved, ...input });
+          managedOrder = true;
+          const managedLiveTiming: LiveExecutionTiming | undefined = LIVE_TIMING_ENABLED ? context?.liveTiming : undefined;
+          if (managedLiveTiming) managedLiveTiming.orderRequested = true;
+          timing = createBrokerTiming(LIVE_TIMING_ENABLED, managedLiveTiming, undefined, true);
+          timing.configure(broker, operation, params.environment);
           const credential = params.credential_id ?? credential_id;
           if (typeof credential !== "string" || !credential.trim()) {
             return rejectUnverifiedFinancialEffect(fence, node.id, "Native Alpaca requires a saved credential");
@@ -436,7 +447,14 @@ export class BrokerExecutor implements INodeExecutor {
           const { executeManagedAlpacaCancel, executeManagedAlpacaClose, executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
           const execute = operation === "cancel_order" ? executeManagedAlpacaCancel
             : operation === "close_position" ? executeManagedAlpacaClose : executeManagedAlpacaOrder;
-          return execute(node.id, params, credential, context, fence);
+          managedExecutionStarted = true;
+          const result = await execute(node.id, params, credential, context, fence, timing.http && {
+            http: timing.http, intentSelected: timing.orderDecision,
+          });
+          timingStatus = result.details?.code === "ORDER_STATUS_UNKNOWN" ? "unknown"
+            : result.details?.code === "ORDER_REJECTED" ? "rejected"
+            : result.status === "success" || result.status === "skipped" ? result.status : "error";
+          return result;
         }
         return rejectUnverifiedFinancialEffect(fence, node.id, brokerAuthorityUnavailable(broker, operation));
       }
@@ -828,6 +846,10 @@ export class BrokerExecutor implements INodeExecutor {
       timingStatus = confirmedRejection ? "rejected" : "success";
       return normalized;
     } catch (error) {
+      if (managedExecutionStarted) {
+        if (fence?.failure?.code === "ORDER_STATUS_UNKNOWN" || error instanceof OrderSubmissionUnknownError) timingStatus = "unknown";
+        throw error;
+      }
       if (dispatched || error instanceof OrderSubmissionUnknownError) {
         timingStatus = "unknown";
         const result = unknownOrder(error instanceof OrderSubmissionUnknownError ? error.clientOrderId : undefined);
@@ -891,7 +913,7 @@ export class BrokerExecutor implements INodeExecutor {
       };
       return normalized;
     } finally {
-      if (historical || (orderOperation && (LOG || LIVE_TIMING_ENABLED))) timing.finish({
+      if (historical || ((orderOperation || managedOrder) && (LOG || LIVE_TIMING_ENABLED))) timing.finish({
         workflowId,
         nodeId: node.id,
         runId: context?.runId ?? context?.executionId,

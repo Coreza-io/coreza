@@ -27,6 +27,8 @@ import { OrderOwnerRegistry } from "./OrderOwnerRegistry";
 import { TickBarAggregator } from "./TickBarAggregator";
 
 const ORDER_UPDATE_DELAY_MS = 5000; // ms between order lifecycle events
+const ORDER_OWNER_RETRIES_MS = [200, 400, 600];
+const ALPACA_OWNER_RETRIES_MS = [10, 50, ...ORDER_OWNER_RETRIES_MS];
 const TRADING_LIFECYCLE_EVENT_TYPES = new Set([
   "algo_update",
   "trade_updates",
@@ -125,6 +127,7 @@ export class MarketDataSubscriber {
     | null = null;
   private registrationChanges = new Map<string, Promise<void>>();
   private deliveryQueues = new Map<string, Promise<void>>();
+  private pendingAlpacaOwnerLookups = 0;
   private tickAggregator = new TickBarAggregator();
   private aggregationSweep: NodeJS.Timeout | null = null;
 
@@ -935,13 +938,42 @@ export class MarketDataSubscriber {
     console.log(`🟡 [SUBSCRIBER] redisSub.status: ${sub.status}`);
   }
 
-  private async findTradingEventOwner(
-    event: CorezaMarketEvent,
-  ): Promise<any | null> {
-    return OrderOwnerRegistry.findOwner(
-      `${event.source}_trading`,
-      OrderOwnerRegistry.deriveCandidateIds(event),
-    );
+  private async findTradingEventOwner(event: CorezaMarketEvent) {
+    // The native Alpaca gateway publishes trade_updates in one ordering domain.
+    // Overlapping lookups keep the original schedule so an early match cannot jump a pending event.
+    const nativeAlpaca = event.source === "alpaca" && event._orderingDomain === "alpaca_trading:trade_updates";
+    const earlyRetries = nativeAlpaca && this.pendingAlpacaOwnerLookups === 0;
+    if (nativeAlpaca) this.pendingAlpacaOwnerLookups++;
+    const started = earlyRetries ? performance.now() : timingNow();
+    const retries = earlyRetries ? ALPACA_OWNER_RETRIES_MS : ORDER_OWNER_RETRIES_MS;
+    let outcome = "redis_error";
+    try {
+      const ids = OrderOwnerRegistry.deriveCandidateIds(event);
+      for (let attempt = 0; attempt <= retries.length; attempt++) {
+        const owner = await OrderOwnerRegistry.findOwner(`${event.source}_trading`, ids);
+        if (attempt === 0) countLive("order_owner_lookup", owner?.workflowId ? "initial_hit" : "initial_miss");
+        if (owner?.workflowId) {
+          outcome = attempt === 0 ? "initial_hit" : "retried_match";
+          return owner;
+        }
+        if (attempt === retries.length) break;
+        const waitingSince = earlyRetries ? performance.now() : timingNow();
+        const elapsed = waitingSince - started;
+        // Skip missed interim slots, but always give the final lookup its opportunity.
+        while (earlyRetries && attempt + 1 < retries.length && elapsed >= retries[attempt + 1]) attempt++;
+        const delay = earlyRetries ? retries[attempt] - elapsed : ORDER_OWNER_RETRIES_MS[0];
+        if (delay > 0) {
+          await new Promise(resolve => setTimeout(resolve, Math.ceil(delay)));
+          observeStage("order_owner_retry_delay", waitingSince);
+        }
+      }
+      outcome = "exhausted";
+      return null;
+    } finally {
+      if (nativeAlpaca) this.pendingAlpacaOwnerLookups--;
+      if (outcome !== "initial_hit") countLive("order_owner_lookup", outcome);
+      observeStage("order_owner_lookup", started, outcome);
+    }
   }
 
   private broadcastAccountEvent(event: CorezaMarketEvent): void {
@@ -974,18 +1006,7 @@ export class MarketDataSubscriber {
       return;
     }
 
-    let owner: any | null = null;
-    const MAX_RETRIES = 3;
-    const RETRY_DELAY_MS = 200;
-
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
-      owner = await this.findTradingEventOwner(event);
-      if (owner?.workflowId) break;
-      if (attempt < MAX_RETRIES) {
-        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
-      }
-    }
-
+    const owner = await this.findTradingEventOwner(event);
     if (!owner?.workflowId) {
       logger.warn(
         {

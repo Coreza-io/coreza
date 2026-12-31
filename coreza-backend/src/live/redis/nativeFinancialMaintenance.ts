@@ -1,7 +1,7 @@
 import { reconcileRetainedAlpacaOrder } from "../../brokers/alpaca/managedOrder";
-import { countLive, observeLive, liveStage } from "../../utils/liveTiming";
+import { countLive, measureLiveStage, observeLive, liveStage } from "../../utils/liveTiming";
 import { isCanonicalUuid } from "../eventIdentity";
-import { compactNativeFinancialArchive, listNativeReconciliationCandidates, nativeFinancialUnderPressure, type NativeReconciliationHint } from "./nativeFinancialAuthority";
+import { listNativeReconciliationCandidates, sweepNativeFinancialArchive, type NativeReconciliationHint } from "./nativeFinancialAuthority";
 
 const hints = new Map<string, NativeReconciliationHint>();
 const retry = new Map<string, { due: number; delay: number; touched: number }>();
@@ -21,14 +21,10 @@ export function hintNativeTradeUpdate(userId: string, workflowId: string, data: 
 }
 
 async function maintain(signal: AbortSignal) {
-  const started = performance.now();
-  await compactNativeFinancialArchive().catch(() => countLive("native_financial_retirement", "unconfirmed"));
-  if (nativeFinancialUnderPressure()) {
-    await compactNativeFinancialArchive().catch(() => countLive("native_financial_retirement", "unconfirmed"));
-  }
+  await sweepNativeFinancialArchive();
   const pending = [...hints.values()].slice(0, 8);
   for (const { userId, orderId } of pending) hints.delete(`${userId}:${orderId}`);
-  const candidates = await listNativeReconciliationCandidates(pending);
+  const candidates = await measureLiveStage("native_financial_reconciliation_candidates", () => listNativeReconciliationCandidates(pending));
   const now = Date.now();
   for (const [id, timing] of retry) if (now - timing.touched > 20 * 60_000) retry.delete(id);
   const keys = new Set(pending.map(({ userId, orderId }) => `${userId}:${orderId}`));
@@ -47,16 +43,16 @@ async function maintain(signal: AbortSignal) {
     countLive("native_financial_maintenance", disposition);
     observeLive(liveStage, { stage: "native_financial_reconciliation_lag", outcome: disposition },
       Math.max(0, touched - Number(item.entry.split("-", 1)[0])) / 1000);
-    if (outcome === "settled") await compactNativeFinancialArchive().catch(() => countLive("native_financial_retirement", "unconfirmed"));
   }
-  observeLive(liveStage, { stage: "native_financial_maintenance", outcome: "complete" }, (performance.now() - started) / 1000);
 }
 
 export function startNativeFinancialMaintenance() {
   if (timer) return;
   const active = controller = new AbortController();
   timer = setInterval(() => {
-    if (!tick) tick = maintain(active.signal).catch(() => countLive("native_financial_maintenance", "unavailable"))
+    if (!tick) tick = measureLiveStage("native_financial_maintenance", () => maintain(active.signal),
+      () => active.signal.aborted ? "cancelled" : "complete", active.signal)
+      .catch(() => countLive("native_financial_maintenance", "unavailable"))
       .finally(() => { tick = undefined; });
   }, 15_000);
   timer.unref();

@@ -90,8 +90,8 @@ export const liveRunnerCycle = histogram("coreza_live_runner_cycle_seconds", "Pe
 export const liveReceiptToDecision = histogram("coreza_live_receipt_to_decision_seconds", "Approximate Coreza receipt (bar eligibility for aggregated bars) to engine completion");
 export const liveReceiptToSubmit = histogram("coreza_live_receipt_to_submit_seconds", "Approximate Coreza receipt (bar eligibility for aggregated bars) to first submission request");
 export const liveSignalToSubmit = histogram("coreza_live_signal_to_submit_seconds", "Execution start to first submission request; nested within execution");
-export const liveOrderDecision = histogram("coreza_live_receipt_to_order_decision_seconds", "Approximate gateway receipt (bar eligibility for aggregated bars) to selection of an order intent cache write");
-export const liveOrderDecisionToSubmit = histogram("coreza_live_order_decision_to_submit_seconds", "Selection of an order intent cache write to the first submission request within each broker invocation");
+export const liveOrderDecision = histogram("coreza_live_receipt_to_order_decision_seconds", "Approximate gateway receipt (bar eligibility for aggregated bars) to order intent selection");
+export const liveOrderDecisionToSubmit = histogram("coreza_live_order_decision_to_submit_seconds", "Order intent selection to the first submission request within each broker invocation");
 export const liveStreamToRead = new client.Histogram({ name: "coreza_live_stream_to_read_seconds", help: "Approximate Redis stream append to runner read or reclaim; requires verified clocks", buckets: queueAgeBuckets, labelNames: ["event_kind", "outcome"] });
 export const liveRunnerByOrderPath = new client.Histogram({ name: "coreza_live_runner_by_order_path_seconds", help: "Runner cycle grouped by observed broker order path", buckets, labelNames: ["provider", "event_kind", "engine", "order_path", "outcome"] });
 const liveHistoryPublishDelay = new client.Histogram({ name: "coreza_live_history_publish_delay_seconds", help: "Approximate Redis run completion to successful SQL upsert response; requires verified clocks", buckets: queueAgeBuckets });
@@ -118,8 +118,13 @@ const nativeFinancialStorage = new client.Gauge({ name: "coreza_live_financial_s
 const nativeFinancialAge = new client.Gauge({ name: "coreza_live_financial_oldest_unresolved_seconds", help: "Age of the oldest unresolved source entry" });
 const nativeArchiveCount = new client.Gauge({ name: "coreza_live_financial_archive_actions", help: "Confirmed terminal archive action count" });
 const nativeArchiveCandidates = new client.Gauge({ name: "coreza_live_financial_archive_candidates", help: "Terminal hot-root actions awaiting settlement evidence or archive capacity" });
-export function observeNativeArchiveCandidates(count: number) {
-  if (LIVE_TIMING_ENABLED) nativeArchiveCandidates.set(count);
+const nativeArchiveCandidateAge = new client.Gauge({ name: "coreza_live_financial_archive_oldest_candidate_seconds", help: "Age of the oldest terminal hot-root archive candidate by source entry" });
+export function observeNativeArchiveCandidates(count: number, oldestSeconds: number) {
+  if (!LIVE_TIMING_ENABLED) return;
+  try {
+    nativeArchiveCandidates.set(count);
+    nativeArchiveCandidateAge.set(oldestSeconds);
+  } catch { /* Observer isolation. */ }
 }
 export function observeNativeFinancialRoot(bytes: number, actions: number, limit: number, phases: Record<string, number>,
   age: number, archived: number, archiveBytes: number): void {
@@ -145,11 +150,11 @@ export function observeNativeFinancialStorage(used: number, limit: number, aof: 
   } catch { /* Observer isolation. */ }
 }
 const clockSamples = new client.Counter({ name: "coreza_live_clock_samples_total", help: "Cross-clock sample eligibility", labelNames: ["stage", "outcome"] });
-export const orderSubmitHttp = new client.Histogram({ name: "coreza_order_submit_http_seconds", help: "Each classified order submission HTTP attempt through response/error; excludes enrichment", buckets, labelNames: ["broker", "operation", "outcome"] });
-const brokerHttpLabels = ["broker", "operation", "environment", "role", "outcome"] as const;
+export const orderSubmitHttp = new client.Histogram({ name: "coreza_order_submit_http_seconds", help: "Each classified order submission HTTP attempt through response/error; excludes enrichment", buckets, labelNames: ["broker", "operation", "outcome", "path"] });
+const brokerHttpLabels = ["broker", "operation", "environment", "role", "outcome", "path"] as const;
 export const orderHttpByRole = new client.Histogram({ name: "coreza_order_http_role_seconds", help: "Order HTTP request duration by bounded request role", buckets, labelNames: brokerHttpLabels });
 const orderHttpRequests = new client.Counter({ name: "coreza_order_http_requests_total", help: "Settled order HTTP requests by bounded request role", labelNames: brokerHttpLabels });
-export const orderPreSubmit = new client.Histogram({ name: "coreza_order_pre_submit_seconds", help: "Time in brokerOperation before the first submission attempt per invocation", buckets, labelNames: ["broker", "operation", "environment"] });
+export const orderPreSubmit = new client.Histogram({ name: "coreza_order_pre_submit_seconds", help: "Time in brokerOperation before the first submission attempt per invocation", buckets, labelNames: ["broker", "operation", "environment", "path"] });
 export const orderStage = new client.Histogram({ name: "coreza_order_stage_seconds", help: "Exclusive broker preparation/post-response phases; HTTP samples are nested", buckets, labelNames: ["stage", "outcome"] });
 
 export const timingNow = () => LIVE_TIMING_ENABLED ? performance.now() : 0;
@@ -161,13 +166,43 @@ export function countLive(stage: string, outcome: string): void {
   if (!LIVE_TIMING_ENABLED) return;
   try { liveEvents.inc({ stage, outcome }); } catch { /* Observer isolation. */ }
 }
-export function countOrderHttp(labels: Record<(typeof brokerHttpLabels)[number], string>): void {
+export function countOrderHttp(labels: Omit<Record<(typeof brokerHttpLabels)[number], string>, "path"> & { path?: "managed_live" }): void {
   if (!LIVE_TIMING_ENABLED) return;
   try { orderHttpRequests.inc(labels); } catch { /* Observer isolation. */ }
 }
 export function observeStage(stage: string, startedAt: number, outcome = "success"): void {
   if (!LIVE_TIMING_ENABLED) return;
   observeLive(liveStage, { stage, outcome }, (timingNow() - startedAt) / 1000);
+}
+export function liveTimingFailure(error: unknown, signal?: AbortSignal): "error" | "timeout" | "cancelled" {
+  try {
+    if (error instanceof Error) {
+      const code = "code" in error ? error.code : undefined;
+      if (error.name === "TimeoutError" || error.message === "Command timed out" || code === "ETIMEDOUT" || code === "ECONNABORTED") return "timeout";
+      if (error.name === "AbortError" || code === "ERR_CANCELED") return "cancelled";
+    }
+  } catch { /* Observer isolation. */ }
+  return signal?.aborted ? "cancelled" : "error";
+}
+
+export function measureLiveStage<T>(stage: string, action: () => Promise<T>, classify?: (result: T) => string, signal?: AbortSignal): Promise<T> {
+  if (!LIVE_TIMING_ENABLED) return action();
+  return (async () => {
+    const started = timingNow();
+    let outcome = "success";
+    try {
+      const result = await action();
+      if (classify) {
+        try { outcome = classify(result); } catch { /* Observer isolation. */ }
+      }
+      return result;
+    } catch (error) {
+      outcome = liveTimingFailure(error, signal);
+      throw error;
+    } finally {
+      observeStage(stage, started, outcome);
+    }
+  })();
 }
 export function observeEpoch(metric: client.Histogram<string>, stage: string, from: unknown, to: number, eventKind: LiveEventKind, outcome = "success", timestampsVerified = true): void {
   observeCrossClock(metric, stage, from, to, { event_kind: eventKind, outcome }, timestampsVerified);

@@ -8,7 +8,8 @@ import type { NativeSettlementStamp } from "../../utils/streamHistoryGate";
 import { decimal } from "../../portfolio/decimal";
 import { createError } from "../../middleware/errorHandler";
 import { OrderOwnerRegistry, type OrderOwner } from "../../services/OrderOwnerRegistry";
-import { countLive, observeNativeArchiveCandidates, observeNativeFinancialRoot, observeNativeFinancialStorage } from "../../utils/liveTiming";
+import { LIVE_TIMING_ENABLED, countLive, measureLiveStage, observeNativeArchiveCandidates, observeNativeFinancialRoot,
+  observeNativeFinancialStorage, observeStage, timingNow } from "../../utils/liveTiming";
 import { inspectNativeTarget as inspectTarget, nativeEnrollmentSchema, nativeProject, nativeTargetIdentity,
   type NativeEnrollment, type NativeFinancialTarget } from "./nativeFinancialProvisioning";
 import { readJournalHandoff } from "../history/JournalHandoff";
@@ -123,15 +124,16 @@ export type { NativeFinancialTarget } from "./nativeFinancialProvisioning";
 type Target = NativeFinancialTarget;
 type OrderAdapter = {
   account: Account; credential: CredentialVersion; body: Omit<NativeAlpacaBody, "client_order_id">;
+  intentSelected?: () => void;
   verifyCredential: () => Promise<boolean>;
   submit: (body: NativeAlpacaBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
   lookup: (body: NativeAlpacaBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
-type CancelAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredential"> & {
+type CancelAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredential" | "intentSelected"> & {
   cancel: (orderId: string) => Promise<void>;
   lookup: (body: NativeRequest) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
-type CloseAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredential"> & {
+type CloseAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredential" | "intentSelected"> & {
   request: Pick<NativeAlpacaCloseRequest, "symbol" | "path" | "params">;
   position: (reconciled: boolean) => Promise<NativeAlpacaCloseRequest | undefined>;
   lookup: (orderId: string) => Promise<unknown>;
@@ -236,8 +238,13 @@ function observedAction(action: NativeAction, observation: NativeAlpacaObservati
 
 
 let tail = Promise.resolve();
-function exclusive<T>(action: () => Promise<T>): Promise<T> {
-  const next = tail.then(action);
+type NativeLockOperation = "submit" | "close" | "cancel" | "reconcile" | "archive" | "owner_lookup" | "settle" | "other";
+function exclusive<T>(operation: NativeLockOperation, action: () => Promise<T>): Promise<T> {
+  const queuedAt = timingNow();
+  const next = tail.then(LIVE_TIMING_ENABLED ? () => {
+    observeStage(`native_financial_lock_wait_${operation}`, queuedAt, "started");
+    return measureLiveStage(`native_financial_lock_hold_${operation}`, action);
+  } : action);
   tail = next.then(() => {}, () => {});
   return next;
 }
@@ -416,7 +423,7 @@ export async function verifyNativeFinancialTopology(bootstrap = true, readOnly =
   try {
     const [cache, market] = await Promise.all([inspectTarget(getRedisCache()), inspectTarget(getMarketStreamRedis(getRedisQueue))]);
     if (!targetsMatch(cache, market)) throw new NativeReadinessError("R15_REDIS_TOPOLOGY_MISMATCH");
-    await exclusive(() => connection(cache, async redis => {
+    await exclusive("other", () => connection(cache, async redis => {
       redisVerified = true;
       await verifiedRoot(redis, cache, bootstrap, readOnly);
     }));
@@ -469,8 +476,9 @@ function change(redis: Redis, target: Target, anchor: string, before: Snapshot, 
     actions: { ...before.ledger.actions, [id]: action } };
   const open = op === "prepare" ? Object.values(ledger.actions).filter(unresolved).length : 0;
   const ceiling = op === "prepare" ? FINANCIAL_LIMIT - ATTEMPT_RESERVE - open * OBSERVATION_RESERVE : FINANCIAL_LIMIT;
-  return commitLedger(redis, target, anchor, before, ledger,
+  const commit = () => commitLedger(redis, target, anchor, before, ledger,
     { operation: op, actionId: id, attemptId: action.attempt?.attemptId ?? null, phase: action.phase }, ceiling, proof, action.accountKey, recoveryUser);
+  return op === "prepare" || op === "observe" ? measureLiveStage(`native_financial_${op}`, commit) : commit();
 }
 
 function makeIntent(account: Account, body: NativeRequest, action: ReturnType<typeof deriveOrderAction>, targetOrderId?: string): NativeIntent {
@@ -674,30 +682,97 @@ async function reaffirmSettlement(redis: Redis, evidence: NativeDeliveryCommit) 
 }
 
 let compactionOffset = 0;
-export async function compactNativeFinancialArchive(target?: Target, prioritizeRun?: string,
+type EvidenceRetry = { delay: number; checkedAt: number };
+type ArchiveSweep = { checked: Map<string, EvidenceRetry>; recoveredCheck?: EvidenceRetry; pressure: boolean };
+const proofRetries = new Map<string, EvidenceRetry>();
+let proofRetryAnchor: string | undefined;
+
+type CompactionProof = { outcome: "missing_evidence" | "oversized_evidence" | "invalid_evidence" } |
+  { outcome: "staged_evidence" | "confirmed_evidence"; proof: DeliverySettlement };
+
+function readCompactionProof(run: string, saved: Buffer | undefined): CompactionProof {
+  if (!saved) return { outcome: "missing_evidence" };
+  if (saved.length > 8192) return { outcome: "oversized_evidence" };
+  try {
+    const proof = JSON.parse(saved.toString()) as DeliverySettlement;
+    if (proof?.version === 1 && proof.source?.runId === run &&
+        proof.mode === (proof.source.reservation ? "journal" : "reference") &&
+        (proof.writer === undefined || typeof proof.writer === "string") &&
+        (proof.state === "staged" || proof.state === "confirmed") &&
+        typeof proof.receipt === "string" && proof.digest === orderDigest(proof.receipt)) {
+      return { outcome: proof.state === "staged" ? "staged_evidence" : "confirmed_evidence", proof };
+    }
+  } catch { /* Retain the action when the evidence cannot be decoded. */ }
+  return { outcome: "invalid_evidence" };
+}
+
+export function compactNativeFinancialArchive(target?: Target, prioritizeRun?: string,
   stoppedActivation?: Pick<OrdinaryFinancialSource, "userId" | "workflowId" | "activationId">) {
+  const compact = () => compactArchive(target, prioritizeRun, stoppedActivation);
+  return prioritizeRun ? measureLiveStage("native_financial_targeted_compaction", compact) : compact();
+}
+
+async function compactArchive(target?: Target, prioritizeRun?: string,
+  stoppedActivation?: Pick<OrdinaryFinancialSource, "userId" | "workflowId" | "activationId">, sweep?: ArchiveSweep) {
+  if (prioritizeRun) proofRetries.delete(prioritizeRun);
   const volume = ordinaryLiveJournal();
   if (!await volume.nativeFinancialWatermark()) return;
   const verifiedTarget = target ?? await redisTarget();
-  return exclusive(() => connection(verifiedTarget, async redis => {
-    const { snapshot, anchor } = await verifiedRoot(redis, verifiedTarget);
+  return exclusive("archive", () => connection(verifiedTarget, async redis => {
+    const { snapshot, anchor } = await measureLiveStage("native_financial_archive_verify", () => verifiedRoot(redis, verifiedTarget));
     if (!snapshot.ledger.archive) return;
+    if (proofRetryAnchor !== anchor) {
+      proofRetries.clear();
+      proofRetryAnchor = anchor;
+    }
+    if (prioritizeRun) proofRetries.delete(prioritizeRun);
+    if (sweep) {
+      const now = performance.now();
+      for (const [run, retry] of proofRetries) if (now - retry.checkedAt > 600_000) proofRetries.delete(run);
+    }
+    const proofByRun = new Map<string, CompactionProof>();
+    const checkedThisSweep = (run: string, retry: EvidenceRetry | undefined) => retry && sweep?.checked.get(run) === retry;
+    const readProof = async (run: string) => {
+      const cached = proofByRun.get(run);
+      if (cached) return cached;
+      const result = readCompactionProof(run, await volume.nativeDeliveryEvidence(run));
+      countLive("native_financial_retirement", result.outcome);
+      const previous = proofRetries.get(run);
+      proofRetries.delete(run);
+      if (sweep && result.outcome !== "confirmed_evidence") {
+        const backoff = result.outcome === "missing_evidence" || result.outcome === "staged_evidence";
+        const retry = { checkedAt: performance.now(), delay: backoff ? Math.min(300_000, (previous?.delay || 15_000) * 2) : 0 };
+        if (proofRetries.size >= 256) {
+          for (const oldest of proofRetries.keys()) { proofRetries.delete(oldest); break; }
+        }
+        proofRetries.set(run, retry);
+        sweep.checked.set(run, retry);
+      }
+      proofByRun.set(run, result);
+      return result;
+    };
     const actions = { ...snapshot.ledger.actions };
     const all = Object.entries(actions);
     const recorded = prioritizeRun || stoppedActivation ? undefined : volume.nativeRecordedDelivery();
-    if (recorded) {
-      const saved = await volume.nativeDeliveryEvidence(recorded.reservation.run);
-      const proof = saved && saved.length <= 8192 ? JSON.parse(saved.toString()) as DeliverySettlement : undefined;
+    const recordedRetry = recorded && proofRetries.get(recorded.reservation.run);
+    if (recorded && (!recordedRetry || sweep?.recoveredCheck !== recordedRetry)) {
+      const run = recorded.reservation.run;
+      const saved = await readProof(run);
+      const proof = "proof" in saved ? saved.proof : undefined;
       if (proof?.state === "staged" && proof.writer && proof.writer !== settlementWriter && proof.mode === "journal" &&
           proof.receipt === JSON.stringify(recorded.receipt) && proof.source.reservation === JSON.stringify(recorded.reservation) &&
           all.some(([, action]) => matchesSettlement(proof, action))) {
         const evidence = deliveryCommit(proof);
         if (await reaffirmSettlement(redis, evidence)) {
           await volume.settleOrdinaryDelivery(recorded.reservation, recorded.receipt, evidence, true);
+          proof.state = "confirmed";
+          proofRetries.delete(run);
           countLive("native_financial_retirement", "journal_settlement_recovered");
         }
       }
+      if (sweep) sweep.recoveredCheck = proofRetries.get(run);
     }
+    const scanStarted = timingNow();
     const activeTargets = new Set(all.filter(([, item]) => unresolved(item) && item.target).map(([, item]) => item.target?.actionId));
     const candidates = all.filter(([id, item]) => (!prioritizeRun || item.source.runId === prioritizeRun) &&
        (!stoppedActivation || (item.source.userId === stoppedActivation.userId &&
@@ -705,38 +780,48 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
       item.intent.requestVersion === 2 && !item.intent.reservation && item.phase === "settled" && item.observation?.terminal &&
       item.attempt && !activeTargets.has(id) && (!item.target || !actions[item.target.actionId] ||
         actions[item.target.actionId].phase === "settled"));
-    if (!prioritizeRun && !stoppedActivation) observeNativeArchiveCandidates(candidates.length);
+    observeStage("native_financial_archive_scan", scanStarted);
+    if (LIVE_TIMING_ENABLED && !prioritizeRun && !stoppedActivation) {
+      const now = Date.now();
+      const oldest = candidates.reduce((time, [, item]) => Math.min(time, Number(item.source.entry.split("-", 1)[0])), now);
+      observeNativeArchiveCandidates(candidates.length, (now - oldest) / 1000);
+    }
     if (!candidates.length) return;
     const offset = prioritizeRun || stoppedActivation ? 0 : compactionOffset % candidates.length;
     const selected = [...candidates.slice(offset), ...candidates.slice(0, offset)].slice(0, COMPACTION_BATCH);
     if (!prioritizeRun && !stoppedActivation) compactionOffset = offset + selected.length;
     const batch: ArchiveBatch = { retired: [], writes: [], completedRuns: [] };
     const deliveries = new Map<string, string[]>();
-    const proofByRun = new Map<string, DeliverySettlement>();
+    const evaluatedRuns = new Set<string>();
+    const retiredRuns = new Set<string>();
     const indexFields = new Set<string>();
     const closeScopes = new Set<string>();
     let batchBytes = 0;
     for (const [id, item] of selected) {
       const run = item.source.runId;
-      if (!proofByRun.has(run)) {
-        const saved = await volume.nativeDeliveryEvidence(run);
-        if (!saved || saved.length > 8192) {
-          countLive("native_financial_retirement", "missing_evidence");
+      if (!evaluatedRuns.has(run)) {
+        evaluatedRuns.add(run);
+        const retry = sweep && proofRetries.get(run);
+        if (!proofByRun.has(run) && retry && (checkedThisSweep(run, retry) ||
+            (!sweep?.pressure && performance.now() - retry.checkedAt < retry.delay))) {
+          countLive("native_financial_retirement", "evidence_deferred");
           continue;
         }
-        const proof = JSON.parse(saved.toString()) as DeliverySettlement;
+        const saved = await readProof(run);
+        const proof = "proof" in saved ? saved.proof : undefined;
         if (proof?.state === "staged" && proof.writer && proof.writer !== settlementWriter && proof.mode === "reference" &&
             matchesSettlement(proof, item)) {
           const evidence = deliveryCommit(proof);
           if (await reaffirmSettlement(redis, evidence)) {
             await volume.confirmNativeReferenceDelivery(evidence);
             proof.state = "confirmed";
+            proofRetries.delete(run);
             countLive("native_financial_retirement", "reference_settlement_recovered");
           }
         }
-        proofByRun.set(run, proof);
       }
-      const settlement = proofByRun.get(run);
+      const saved = proofByRun.get(run);
+      const settlement = saved && "proof" in saved ? saved.proof : undefined;
       if (!settlement || !settledEvidence(settlement, item)) continue;
       const indexes = orderIndexes(item);
       const occupied = await Promise.all(indexes.map(field => archiveField(redis, "indexes", field)));
@@ -758,6 +843,7 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
       const ids = deliveries.get(field) ?? [];
       ids.push(id);
       deliveries.set(field, ids);
+      retiredRuns.add(run);
       delete actions[id];
     }
     if (!batch.retired.length) return;
@@ -771,10 +857,11 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
       batch.writes.push(["indexes", scope, await archiveField(redis, "indexes", scope), nextRevision]);
     }
     const remainingRuns = new Set(Object.values(actions).map(item => item.source.runId));
-    batch.completedRuns = [...proofByRun.keys()].filter(run => !remainingRuns.has(run));
+    batch.completedRuns = [...retiredRuns].filter(run => !remainingRuns.has(run));
     for (const run of batch.completedRuns) {
-      const settlement = proofByRun.get(run);
-      if (!settlement?.writer) continue;
+      const saved = proofByRun.get(run);
+      if (!saved || !("proof" in saved) || !saved.proof.writer) continue;
+      const settlement = saved.proof;
       const { staged } = deliveryCommit(settlement);
       const deleted: unknown = await redis.eval(`
         local saved = redis.call('GET', KEYS[1])
@@ -788,6 +875,17 @@ export async function compactNativeFinancialArchive(target?: Target, prioritizeR
     countLive("native_financial_retirement", "archived");
     return batch.retired.length;
   }));
+}
+
+export async function sweepNativeFinancialArchive() {
+  const sweep: ArchiveSweep = { checked: new Map(), pressure: false };
+  await compactArchive(undefined, undefined, undefined, sweep)
+    .catch(() => countLive("native_financial_retirement", "unconfirmed"));
+  if (nativeFinancialUnderPressure()) {
+    sweep.pressure = true;
+    await compactArchive(undefined, undefined, undefined, sweep)
+      .catch(() => countLive("native_financial_retirement", "unconfirmed"));
+  }
 }
 
 // Only the explicit stop path calls this after the old activation is drained.
@@ -815,6 +913,9 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
     const ordinal = ordinals.get(nodeId) ?? 0;
     ordinals.set(nodeId, ordinal + 1);
     return deriveOrderAction(eventId, { nodeId, invocationPath: [{ nodeId, ordinal }], effectSlot: 0 });
+  };
+  const intentSelected = (adapter: Pick<OrderAdapter, "intentSelected">) => {
+    try { adapter.intentSelected?.(); } catch { /* Observer isolation. */ }
   };
   async function authorize(redis: Redis, anchor: string, snapshot: Snapshot, prepared: NativeAction,
     verifyCredential: () => Promise<boolean>, valid: () => boolean) {
@@ -852,7 +953,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
     isKnownFailure(nodeId: string, code: unknown) { return code !== undefined && knownFailures.get(nodeId) === code; },
     async stageSettlement(receipt: string): Promise<NativeDeliveryCommit | undefined> {
       if (!ordinals.size || blocked) return;
-      return exclusive(() => connection(target, async redis => {
+      return exclusive("settle", () => connection(target, async redis => {
         const { snapshot } = await verifiedRoot(redis, target);
         if (!Object.values(snapshot.ledger.actions).some(item => item.source.runId === source.runId &&
             item.source.replayScope === source.replayScope)) return;
@@ -870,6 +971,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
         const evidence = { ...deliveryCommit(settlement), referenceDigest };
         if (evidence.staged.length > 8192) throw unavailable();
         await ordinaryLiveJournal().stageNativeDelivery(evidence);
+        proofRetries.delete(source.runId);
         return evidence;
       }));
     },
@@ -885,11 +987,12 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
     compactSettled() { return compactNativeFinancialArchive(target, source.runId); },
     async confirmReferenceSettlement(evidence: NativeDeliveryCommit) {
       await ordinaryLiveJournal().confirmNativeReferenceDelivery(evidence);
+      proofRetries.delete(evidence.run);
     },
     submit(nodeId: string, adapter: OrderAdapter): Promise<NativeResult> {
       const action = nextAction(nodeId);
       const clientId = "cz-" + action.actionId.slice(0, 40);
-      return exclusive(async () => {
+      return exclusive("submit", async () => {
         try {
           if (blocked || !live()) throw unavailable();
           const result = await connection<NativeResult>(target, async redis => {
@@ -908,6 +1011,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               if (conflict) return conflict;
               if (!await adapter.verifyCredential() || !active()) throw unavailable();
               await checkArchiveHeadroom(redis, target, snapshot.ledger);
+              intentSelected(adapter);
               const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
                 source, body, intent, phase: "prepared" };
               await projectOrderOwner(prepared);
@@ -917,7 +1021,8 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
                 throw unavailable();
               }
               possible = true;
-              const { confirmed, attempted } = await authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active);
+              const { confirmed, attempted } = await measureLiveStage("native_financial_authorize", () =>
+                authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active));
               const reply = await adapter.submit(body).catch(() => adapter.lookup(body)).catch(() => undefined);
               if (!reply || !await adapter.verifyCredential()) return { kind: "unknown", clientId };
               const observation = observationSchema.parse(reply.observation);
@@ -939,7 +1044,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
     },
     cancel(nodeId: string, orderId: string, adapter: CancelAdapter): Promise<NativeCancelResult> {
       const action = nextAction(nodeId);
-      return exclusive(async () => {
+      return exclusive("cancel", async () => {
         try {
           if (!active() || streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
           const result = await connection<NativeCancelResult>(target, async redis => {
@@ -985,6 +1090,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             }
             if (placement.phase !== "open" || !active()) throw unavailable();
             await checkArchiveHeadroom(redis, target, snapshot.ledger);
+            intentSelected(adapter);
             const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential, source, body,
               intent, phase: "prepared",
               target: { actionId: targetActionId, orderId } };
@@ -994,7 +1100,8 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               throw unavailable();
             }
             try {
-              const { confirmed, attempted } = await authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active);
+              const { confirmed, attempted } = await measureLiveStage("native_financial_authorize", () =>
+                authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active));
               await adapter.cancel(orderId).catch(() => undefined);
               const reply = await readTarget();
               if (!reply.observation.terminal) return { kind: "unknown", clientId };
@@ -1030,7 +1137,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
       const unknown = { kind: "unknown", clientId, localOnly: true } as const;
       try {
         if (!active() || streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
-        const previous = await exclusive(() => connection(target, async redis => {
+        const previous = await exclusive("close", () => connection(target, async redis => {
           const { snapshot } = await verifiedRoot(redis, target);
           const prior = snapshot.ledger.actions[actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, actionId));
           if (prior && (prior.source.userId !== source.userId || prior.accountKey !== accountKey || prior.intent.operation !== "close" || isPlacement(prior.body) ||
@@ -1075,12 +1182,12 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             return { kind: "open-close" };
           }
         }
-        const positionVersion = await exclusive(() => connection(target, async redis =>
+        const positionVersion = await exclusive("close", () => connection(target, async redis =>
           positionWitness(redis, (await verifiedRoot(redis, target)).snapshot)));
         const body = await adapter.position(Boolean(retained));
         if (!body) return { kind: "no-position" };
         const intent = makeIntent(adapter.account, body, action);
-        const result = await exclusive(() => connection<NativeCloseResult>(target, async redis => {
+        const result = await exclusive("close", () => connection<NativeCloseResult>(target, async redis => {
           const { snapshot, anchor } = await verifiedRoot(redis, target);
           const prior = snapshot.ledger.actions[actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, actionId));
           checkRetainedAction(prior, intent, accountKey);
@@ -1092,6 +1199,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           if (await positionWitness(redis, snapshot) !== positionVersion) return { kind: "position-changed" };
           if (!await adapter.verifyCredential() || !active()) throw unavailable();
           await checkArchiveHeadroom(redis, target, snapshot.ledger);
+          intentSelected(adapter);
           const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
             source, body, intent, phase: "prepared" };
           const stored = await change(redis, target, anchor, snapshot, "prepare", actionId, prepared, proof);
@@ -1101,7 +1209,8 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           }
           let verifiedIdentity: { clientId: string; orderId: string } | undefined;
           try {
-            const { confirmed, attempted } = await authorize(redis, anchor, stored, prepared, adapter.verifyCredential, active);
+            const { confirmed, attempted } = await measureLiveStage("native_financial_authorize", () =>
+              authorize(redis, anchor, stored, prepared, adapter.verifyCredential, active));
             const reply = await adapter.submit(body);
             const observation = observationSchema.parse(reply.observation);
             if (!observation.providerClientOrderId || !await adapter.verifyCredential()) return { kind: "unknown", clientId, localOnly: true };
@@ -1135,7 +1244,7 @@ export function recoverNativeFinancialObservation(userId: string, account: Accou
   expectedObservation?: NativeAlpacaObservation,
 ) {
   let terminalRun: string | undefined;
-  return exclusive(async () => {
+  return exclusive("reconcile", async () => {
     let volume: ReturnType<typeof ordinaryLiveJournal>;
     try { volume = ordinaryLiveJournal(); }
     catch { return undefined; }
@@ -1214,7 +1323,7 @@ export type NativeReconciliationHint = { userId: string; workflowId: string; ord
 export async function listNativeReconciliationCandidates(hints: readonly NativeReconciliationHint[] = []) {
   const volume = ordinaryLiveJournal();
   if (!await volume.nativeFinancialWatermark()) return [];
-  return exclusive(async () => {
+  return exclusive("reconcile", async () => {
     const target = await redisTarget();
     return connection(target, async redis => {
       const { snapshot } = await verifiedRoot(redis, target);
@@ -1241,7 +1350,7 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
 /** Cache alias expiry does not remove an owner recorded with an exact native receipt. */
 export function findRetainedNativeOrderOwner(userId: string, workflowId: string, orderId: string, clientOrderId?: string,
   terminal?: { activationId: string; cumulativeQuantity: string }) {
-  return exclusive(async () => {
+  return exclusive("owner_lookup", async () => {
     const target = await inspectTarget(getRedisCache());
     return connection(target, async redis => {
       const { snapshot } = await verifiedRoot(redis, target);
@@ -1268,7 +1377,7 @@ export function findRetainedNativeOrderOwner(userId: string, workflowId: string,
 // delivery is acknowledged; the caller also compares its bytes in Redis.
 export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSource, database: number, receipt: string,
   action: (redis: Redis, root: string, anchor: string, financial?: NativeDeliveryCommit) => Promise<T>, nonFinancial = false): Promise<T> {
-  return exclusive(async () => {
+  return exclusive("settle", async () => {
     const [target, market] = await Promise.all([inspectTarget(getRedisCache()), inspectTarget(getMarketStreamRedis(getRedisQueue))]);
     if (!targetsMatch(target, market) || target.server !== source.server || target.database !== database) throw unavailable();
     return connection(target, async redis => {
@@ -1307,7 +1416,10 @@ export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSou
             (proof.state !== "staged" && proof.state !== "confirmed")) throw unavailable();
         financial = deliveryCommit(proof);
         if (financial.staged.length > 8192) throw unavailable();
-        if (!saved) await volume.stageNativeDelivery(financial);
+        if (!saved) {
+          await volume.stageNativeDelivery(financial);
+          proofRetries.delete(source.runId);
+        }
       }
       return action(redis, snapshot.raw, anchor, financial);
     });
@@ -1319,7 +1431,7 @@ export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSou
 export async function stoppedNativeActivationHasOutstandingOrders(userId: string, workflowId: string, activationId: string) {
   const volume = ordinaryLiveJournal();
   if (!await volume.nativeFinancialWatermark()) return true;
-  return exclusive(async () => {
+  return exclusive("other", async () => {
     const target = await inspectTarget(getRedisCache());
     return connection(target, async redis => {
       const { snapshot } = await verifiedRoot(redis, target);
@@ -1331,7 +1443,7 @@ export async function stoppedNativeActivationHasOutstandingOrders(userId: string
 }
 
 export function inspectNativeDeliveryOrders(userId: string, workflowId: string, activationId: string, runId: string) {
-  return exclusive(async () => {
+  return exclusive("other", async () => {
     const target = await inspectTarget(getRedisCache());
     return connection(target, async redis => {
       const { snapshot } = await verifiedRoot(redis, target);
@@ -1357,7 +1469,7 @@ export function inspectNativeDeliveryOrders(userId: string, workflowId: string, 
 }
 
 export function retireClosedNativePreparation(userId: string, workflowId: string, activationId: string, runId: string, clientOrderId: string) {
-  return exclusive(async () => {
+  return exclusive("other", async () => {
     const target = await inspectTarget(getRedisCache());
     return connection(target, async redis => {
       const { snapshot, anchor } = await verifiedRoot(redis, target);

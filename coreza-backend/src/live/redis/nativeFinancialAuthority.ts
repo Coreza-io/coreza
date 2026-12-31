@@ -1122,7 +1122,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               intentSelected(adapter);
               const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
                 source, body, intent, phase: "prepared" };
-              await projectOrderOwner(prepared).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
+              await projectOrderOwner(prepared);
               snapshot = await change(redis, target, anchor, snapshot, "prepare", action.actionId, prepared, proof);
               if (!active() || !await adapter.verifyCredential()) {
                 await change(redis, target, anchor, snapshot, "retire", action.actionId, { ...prepared, phase: "retired" }, proof);
@@ -1392,9 +1392,6 @@ export function recoverNativeFinancialObservation(account: NativeCredentialScope
       const previous = old.observation;
       const fillChange = previous ? decimal(observation.filledQuantity).compare(previous.filledQuantity) : 0;
       const priceCorrection = previous && fillChange === 0 && !sameAveragePrice(previous, observation);
-      if (!observation.terminal && old.phase === "settled" && fillChange === 0 && !priceCorrection) {
-        return archived && await archivedConflict(redis, old) === "held" ? "conflict" : old.phase;
-      }
       const unchanged = sameObservation(previous, observation);
       if (fillChange < 0 || priceCorrection || (old.phase === "settled" && !unchanged)) {
         if (archived) {

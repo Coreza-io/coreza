@@ -59,8 +59,8 @@ async function maintain(signal: AbortSignal) {
     if ((retry.get(item.id)?.due ?? 0) > now) continue;
     processed++;
     const key = archiveHints.get(item.id);
-    if (key !== undefined) deferred.delete(key);
     const outcome = await reconcileRetainedAlpacaOrder(item, signal).catch(() => "unconfirmed");
+    if (key !== undefined && (outcome === "settled" || outcome === "conflict")) deferred.delete(key);
     const delay = outcome === "settled" ? 30_000 : Math.min(600_000, (retry.get(item.id)?.delay ?? 15_000) * 2);
     const touched = Date.now();
     retry.set(item.id, { delay, due: touched + delay, touched });
@@ -73,7 +73,7 @@ async function maintain(signal: AbortSignal) {
     const key = hintKey(hint);
     if (hints.get(key) !== hint) continue;
     hints.delete(key);
-    // Requeue deferred archive hints behind newer hints without discarding them at the cycle cap.
+    // Requeue archive hints deferred by the cycle cap, backoff or an unconfirmed lookup.
     if (deferred.has(key)) hints.set(key, hint);
   }
 }

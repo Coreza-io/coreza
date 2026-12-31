@@ -15,6 +15,8 @@ interface StopRetirement {
   // Provided by the joined reader for a batch it never admitted. Otherwise
   // only the unread tail of an independently stopped producer/reader is eligible.
   pending?: { ids: readonly string[]; binding: string };
+  // Derived only from the immutable, pinned activation graph.
+  nonFinancial?: boolean;
 }
 
 const MAX_STOP_ENTRIES = 128;
@@ -43,7 +45,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
   await withVerifiedNativeCheckpointStop({
     userId, workflowId, activationId, graph, owner, server: source.authority.epoch, binding: reader,
     stream, group, consumer, entry: reservation.entry, runId: reservation.run, reservation: exact,
-  }, source.authority.database, async (redis, root, anchor) => {
+  }, source.authority.database, record, async (redis, root, anchor, financial) => {
     const nonce = randomUUID();
     const evaluate = (finish: boolean) => redis.eval(`
       local stream, gate, root = KEYS[1], KEYS[2], KEYS[3]
@@ -51,8 +53,11 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
         ARGV[1], tonumber(ARGV[2]), ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9],
         ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14]
       if ${streamHistoryRedisIdentity} ~= server or redis.call('TYPE', stream).ok ~= 'stream' or
-         redis.call('TYPE', gate).ok ~= 'hash' or redis.call('HGET', root, 'state') ~= ARGV[15] or
-         redis.call('HGET', root, 'anchor') ~= ARGV[16] or (redis.call('HGET', root, 'schema') ~= '3' and redis.call('HGET', root, 'schema') ~= '4') or
+         redis.call('TYPE', gate).ok ~= 'hash' or
+         (ARGV[16] == '' and redis.call('EXISTS', root) ~= 0) or
+         (ARGV[16] ~= '' and (redis.call('HGET', root, 'state') ~= ARGV[15] or
+          redis.call('HGET', root, 'anchor') ~= ARGV[16] or
+          (redis.call('HGET', root, 'schema') ~= '3' and redis.call('HGET', root, 'schema') ~= '4'))) or
          token == '' or redis.call('HGET', gate, 'server') ~= server or
          redis.call('HGET', gate, 'phase') ~= 'closed' or redis.call('HGET', gate, 'stopOwner') ~= token or
          redis.call('HGET', gate, 'graph') ~= graph or redis.call('HGET', gate, 'startupOwner') ~= owner or
@@ -70,18 +75,12 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
       if #groups ~= 1 then return 0 end
       local g = {}
       for i = 1, #groups[1], 2 do g[groups[1][i]] = groups[1][i+1] end
-      if g.name ~= group or g['last-delivered-id'] ~= entry then return 0 end
-      -- This narrow recovery covers market bars, not broker fill deliveries.
+      local cursor = g['last-delivered-id']
+      if g.name ~= group or not cursor or #redis.call('XRANGE', stream, cursor, cursor, 'COUNT', 1) ~= 1 then return 0 end
+      -- The immutable published result and independently verified financial
+      -- obligations establish stop eligibility, not the event or failed node type.
       local rows = redis.call('XRANGE', stream, entry, entry, 'COUNT', 1)
       if #rows ~= 1 or #rows[1][2] ~= 2 or rows[1][2][1] ~= 'event' or #rows[1][2][2] > 1048576 then return 0 end
-      local decoded, event = pcall(cjson.decode, rows[1][2][2])
-      if not decoded or type(event) ~= 'table' or type(event.data) ~= 'table' or
-         event.order ~= nil or event.data.order ~= nil then return 0 end
-      local data = event.data
-      if data.type ~= 'bar' and data.type ~= 'daily_bar' and data.type ~= 'kline' and data.type ~= 'continuousKline' then return 0 end
-      local series = data.BarSeries
-      if type(series) ~= 'table' or #series == 0 or type(series[1]) ~= 'table' or
-         type(series[1].symbol) ~= 'string' or type(series[1].bars) ~= 'table' or #series[1].bars == 0 then return 0 end
       local original, producer, runner = false, false, false
       for _, fields in ipairs(redis.call('XINFO', 'CONSUMERS', stream, group)) do
         for i = 1, #fields, 2 do
@@ -95,22 +94,44 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
       end
       if not original or not producer then return 0 end
       local prior = redis.call('HGET', gate, 'checkpointStop')
+      local proof = nonce .. ':' .. cursor
       local pending = redis.call('XPENDING', stream, group)[1]
       if mode == 'finish' then
-        if pending ~= 0 or prior ~= nonce then return 0 end
+        if pending ~= 0 or prior ~= proof then return 0 end
         redis.call('XGROUP', 'CREATECONSUMER', stream, group, 'coreza:runner-stopped')
         redis.call('HSET', gate, 'pending', '0')
         redis.call('HDEL', gate, 'checkpointStop', 'checkpointUnconfirmed', 'journalReservation', 'journalReceipt')
         return 1
       end
-      if pending == 1 and not runner then
-        local pel = redis.call('XPENDING', stream, group, entry, entry, 1)
-        if #pel ~= 1 or pel[1][1] ~= entry or pel[1][2] ~= consumer or pel[1][4] ~= 1 then return 0 end
+      local ack, siblings, admitted = {}, {}, false
+      if pending > 0 and pending <= ${MAX_STOP_ENTRIES} and not runner then
+        -- The closed gate and published local journal prove exactly one
+        -- admission. Other entries in the original batch must be unadmitted.
+        local pel = redis.call('XPENDING', stream, group, '-', '+', ${MAX_STOP_ENTRIES})
+        if #pel ~= pending then return 0 end
+        for _, item in ipairs(pel) do
+          local id = item[1]
+          if item[2] ~= consumer or item[4] ~= 1 or
+             #redis.call('XRANGE', stream, id, id, 'COUNT', 1) ~= 1 then return 0 end
+          ack[#ack + 1] = id
+          if id == entry then admitted = true else siblings[id] = true end
+        end
+        if not admitted then return 0 end
+        if ARGV[16] ~= '' then
+          local ledger = cjson.decode(ARGV[15])
+          for _, order in pairs(ledger.actions) do
+            if order.source.stream == stream and order.source.group == group and siblings[order.source.entry] then return 0 end
+          end
+        end
       elseif pending ~= 0 or not prior then return 0 end
-      -- The marker is written before ACK and retained until the local journal
-      -- settles; refreshing it lets WAITAOF confirm a lost ACK reply on retry.
-      redis.call('HSET', gate, 'checkpointStop', nonce)
-      if pending == 1 and redis.call('XACK', stream, group, entry) ~= 1 then return 0 end
+      -- Bind retries to the original group cursor. An older, single-entry
+      -- checkpoint marker from the previous stop implementation is also valid.
+      if prior and string.match(prior, '^[a-f0-9%-]+:(%d+%-%d+)$') ~= cursor and
+         not (cursor == entry and string.match(prior, '^[a-f0-9%-]+$')) then return 0 end
+      -- Record stop abandonment, not a successful execution. All raw source
+      -- rows remain available under the existing retention policy.
+      redis.call('HSET', gate, 'checkpointStop', proof)
+      if pending > 0 and redis.call('XACK', stream, group, unpack(ack)) ~= pending then return 0 end
       return 1
     `, 3, stream, gate, FINANCIAL_ROOT, source.authority.epoch, String(source.authority.database), graph, stopToken,
       route, group, consumer, owner, reader, exact, record, reservation.entry, nonce, finish ? "finish" : "ack", root, anchor, marker);
@@ -122,21 +143,21 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
     };
     if (await evaluate(false) !== 1) throw new Error("Checkpoint stop delivery is unverified");
     await durable();
-    await journal.retireStoppedCheckpoint(reservation, receipt, checkpoint);
+    await journal.retireStoppedCheckpoint(reservation, receipt, checkpoint, financial);
     if (await evaluate(true) !== 1) throw new Error("Checkpoint stop settlement changed");
     await durable();
-  });
+  }, stop.nonFinancial === true);
 }
 
 // Explicit deactivation is not an execution or a successful history receipt.
 // Retain the stream rows; advance only the exact activation's delivery state.
-// All checks precede any mutation. Never retire a trading update, unknown
-// payload, claimed delivery, or an entry for which admission was attempted.
+// All ownership and admission checks precede mutation. Unadmitted deliveries
+// are abandoned, not processed (including broker updates); retain the raw rows.
 export async function retireUnexecutedMarketData(client: Redis, stop: StopRetirement): Promise<number> {
   const { userId, workflowId, activationId, graph, stopToken, route, pending } = stop;
   const ids = pending ? [...pending.ids].sort() : [];
   if (pending && (!ids.length || ids.length > MAX_STOP_ENTRIES || new Set(ids).size !== ids.length)) {
-    throw new Error("Unexecuted market batch exceeds stop retirement bounds");
+    throw new Error("Unexecuted stream batch exceeds stop retirement bounds");
   }
   const cache = getRedisCache();
   const database = client.options.db ?? 0;
@@ -183,23 +204,11 @@ export async function retireUnexecutedMarketData(client: Redis, stop: StopRetire
       end
     end
     if not owned then return -1 end
-    local function marketOnly(row)
+    local function streamEvent(row)
       local values = row[2]
       if #values ~= 2 or values[1] ~= 'event' or #values[2] > 1048576 then return false end
       local parsed, event = pcall(cjson.decode, values[2])
-      if not parsed or type(event) ~= 'table' or type(event.data) ~= 'table' or
-         event.order ~= nil or event.data.order ~= nil then return false end
-      local data = event.data
-      local kind = data.type
-      if kind == 'bar' or kind == 'daily_bar' or kind == 'kline' or kind == 'continuousKline' then
-        local series = data.BarSeries
-        return type(series) == 'table' and #series > 0 and type(series[1]) == 'table' and
-          type(series[1].symbol) == 'string' and type(series[1].bars) == 'table' and #series[1].bars > 0
-      end
-      if kind == 'trade' or kind == 'quote' or kind == 'ticker' then
-        return type(data.symbol) == 'string' and type(data[kind]) == 'table'
-      end
-      return false
+      return parsed and type(event) == 'table' and type(event.data) == 'table'
     end
     local count = redis.call('XPENDING', stream, group)[1]
     local raw = redis.call('HGET', gate, marker)
@@ -228,7 +237,7 @@ export async function retireUnexecutedMarketData(client: Redis, stop: StopRetire
         local id = ARGV[i]
         local pel = redis.call('XPENDING', stream, group, id, id, 1)
         local rows = redis.call('XRANGE', stream, id, id, 'COUNT', 1)
-        if #rows ~= 1 or not marketOnly(rows[1]) then return -1 end
+        if #rows ~= 1 or not streamEvent(rows[1]) then return -1 end
         if count == n and (#pel ~= 1 or pel[1][1] ~= id or pel[1][2] ~= owner or pel[1][4] ~= 1) then return -1 end
         if count == 0 and #pel ~= 0 then return -1 end
         ack[#ack+1] = id
@@ -260,7 +269,7 @@ export async function retireUnexecutedMarketData(client: Redis, stop: StopRetire
       if #rows > 0 then to = rows[#rows][1] end
       if #rows == 0 and not receipt then return 0 end
     end
-    for _, row in ipairs(rows) do if not marketOnly(row) then return -1 end end
+    for _, row in ipairs(rows) do if not streamEvent(row) then return -1 end end
     local proof = cjson.encode({mode='tail', from=from, to=to, count=#rows, nonce=nonce})
     redis.call('HSET', gate, marker, proof)
     if cursor ~= to then redis.call('XGROUP', 'SETID', stream, group, to) end
@@ -283,7 +292,7 @@ export async function retireUnexecutedMarketData(client: Redis, stop: StopRetire
   if (!Array.isArray(retired) || retired.length !== 2 || !Number.isInteger(retired[0]) ||
       retired[0] < 0 || retired[0] > MAX_STOP_ENTRIES || typeof retired[1] !== "string" ||
       (pending && retired[0] !== ids.length)) {
-    throw new Error("Stream entries are not proven unexecuted market data");
+    throw new Error("Stream entries are not proven unexecuted deliveries");
   }
   const durable = await client.call("WAITAOF", 1, 0, 1000);
   if (!Array.isArray(durable) || durable[0] !== 1) throw new Error("Stop retirement durability unconfirmed");

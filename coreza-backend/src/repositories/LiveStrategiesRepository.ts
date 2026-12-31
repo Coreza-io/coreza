@@ -459,6 +459,14 @@ export class LiveStrategiesRepository {
     } } as const;
   }
 
+  static async isStreamingActivationDrained(userId: string, workflowId: string, executionId: string): Promise<boolean> {
+    const { data, error } = await db.from("live_strategies").select("id")
+      .eq("id", executionId).eq("execution_id", executionId).eq("workflow_id", workflowId).eq("user_id", userId)
+      .eq("mode", "live").is("protected_live_source", null).eq("stream_history_drained", true).maybeSingle();
+    if (error) throw error;
+    return Boolean(data);
+  }
+
   static async status(id: string): Promise<string | null> {
     const { data, error } = await db.from("live_strategies").select("status").eq("id", id).eq("mode", "live").maybeSingle();
     if (error) throw error;

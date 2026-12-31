@@ -1185,16 +1185,18 @@ export class WorkflowRunner {
       await this.verifyCutoff(stopToken);
       if (this.journalAuthority) await this.confirmJournalSource();
       for (const id of ids) this.deliveries.delete(id);
-      console.info("[WorkflowRunner] Retired unexecuted market deliveries at stop", { workflowId: this.workflowId, activationId: this.executionId, retired });
+      console.info("[WorkflowRunner] Retired unexecuted stream deliveries at stop", { workflowId: this.workflowId, activationId: this.executionId, retired });
     }
     // The reader and active execution have joined. Release only a single
     // recorded journal delivery to the adapter; it must still prove the
     // producer stopped and settle financial/source obligations before drain.
     if (!progress.recoveryHandoff && stopToken && this.interrupted && this.initialized &&
-        hasMarketStream && this.graphReference && this.managedSource && this.journalGeneration &&
-        this.deliveries.size === 1) {
-      const [entry, disposition] = [...this.deliveries][0];
-      if (disposition === "admitted") {
+        hasMarketStream && this.graphReference && this.managedSource && this.journalGeneration) {
+      // A single journal reservation may be surrounded by other entries from
+      // the same fetched batch. None of those siblings can have begun admission.
+      const admitted = [...this.deliveries].filter(([, status]) => status === "admitted");
+      if (admitted.length === 1 && [...this.deliveries.values()].every(status => status !== "unknown")) {
+        const [entry] = admitted[0];
         await this.verifyCutoff(stopToken);
         this.verifyRoute();
         await ordinaryLiveJournal().releaseOrdinaryReaderForStop(this.userId, this.workflowId, this.executionId,
@@ -1213,8 +1215,15 @@ export class WorkflowRunner {
       this.verifyRoute();
     }
     if (!progress.flushed) {
-      await FillSyncWorker.flushWorkflow(this.userId, this.workflowId, this.executionId);
-      progress.flushed = true;
+      try {
+        await FillSyncWorker.flushWorkflow(this.userId, this.workflowId, this.executionId);
+        progress.flushed = true;
+      } catch (error) {
+        if (!stopToken) throw error;
+        // Reporting retains its own pending writes and retries independently.
+        // A joined, fenced runner must not stay active due to reporting errors.
+        console.warn("[WorkflowRunner] Stopped activation reporting flush deferred", { workflowId: this.workflowId, activationId: this.executionId });
+      }
     }
     try {
       if (!progress.destroyed) {
@@ -1229,8 +1238,14 @@ export class WorkflowRunner {
       this.recoveryRequired("Runner resource retirement uncertain");
     }
     if (!progress.cleaned) {
-      await this.cleanupRunnerKeys();
-      progress.cleaned = true;
+      try {
+        await this.cleanupRunnerKeys();
+        progress.cleaned = true;
+      } catch (error) {
+        if (!stopToken) throw error;
+        // The lifecycle retries activation-scoped cleanup after durable stop.
+        console.warn("[WorkflowRunner] Stopped activation runtime cleanup deferred", { workflowId: this.workflowId, activationId: this.executionId });
+      }
     }
     if (!progress.disconnected) {
       this.streamRedisClient.removeListener("close", this.onManagedSourceClosed);

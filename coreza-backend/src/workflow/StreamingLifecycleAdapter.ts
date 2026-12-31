@@ -22,6 +22,7 @@ import { RedisKeys } from "../infra/redisKeys";
 import logger from "../utils/logger";
 import { MAX_LISTENERS_PER_USER } from "../config/streaming";
 import { OrderOwnerRegistry } from "../services/OrderOwnerRegistry";
+import { withActivationRedis } from "../variables/ActivationRegistry";
 
 const ORDER_UPDATE_MARKERS = new Set([
   "trade_updates",
@@ -458,7 +459,7 @@ export class StreamingLifecycleAdapter {
   }
 
   async stopStreamingHistorySource(userId: string, workflowId: string, activationId: string, stopToken: string,
-    graph: string): Promise<void> {
+    graph: string, nonFinancial = false): Promise<void> {
     const queue = getRedisQueue();
     const serverId = async () => (await queue.info("server")).match(/^run_id:(\w+)/m)?.[1];
     const generation = marketGeneration();
@@ -502,7 +503,7 @@ export class StreamingLifecycleAdapter {
       if (runner.status === "rejected") throw runner.reason;
       if (hasMarketStream && cutoff === "closed" && !beforeRegistration && route) {
         stage = "indicator_checkpoint";
-        await retireStoppedJournalCheckpoint({ userId, workflowId, activationId, graph, stopToken, route });
+        await retireStoppedJournalCheckpoint({ userId, workflowId, activationId, graph, stopToken, route, nonFinancial });
         await verifyOwner();
       }
       stage = "unread_stream";
@@ -529,7 +530,7 @@ export class StreamingLifecycleAdapter {
         for (let batch = 0; batch < 16 && (stopped === -1 || await hasReceipt() === 1); batch++) {
           await verifyOwner();
           const retired = await retireUnexecutedMarketData(client, { userId, workflowId, activationId, graph, stopToken, route });
-          if (retired > 0) logger.info({ workflowId, activationId, retired }, "Confirmed market event retirement at streaming cutoff");
+          if (retired > 0) logger.info({ workflowId, activationId, retired }, "Confirmed unexecuted event retirement at streaming cutoff");
           await verifyOwner();
           stopped = await inspectStopped();
         }
@@ -551,7 +552,9 @@ export class StreamingLifecycleAdapter {
       const redis = getRedisCache();
       await redis.srem(REDIS_CHANNELS.activeStreamingWorkflows(userId), workflowId);
       await redis.del(REDIS_CHANNELS.workflowStreamFilter(userId, workflowId));
-      await FillSyncWorker.flushWorkflow(userId, workflowId, activationId);
+      await FillSyncWorker.flushWorkflow(userId, workflowId, activationId).catch(() => {
+        logger.warn({ workflowId, activationId }, "Stopped activation reporting flush deferred");
+      });
       // Keep scoped order owners until their existing TTL so late fills retain identity.
       await this.cleanupWorkflowListeners(userId, workflowId);
       if (before !== await serverId()) throw new Error("Streaming producer continuity changed");
@@ -562,6 +565,26 @@ export class StreamingLifecycleAdapter {
       throw Object.assign(createError(`Streaming stop incomplete (${stage}). Reconcile before reactivation.`, 409), {
         details: { activation_id: activationId, stage },
       });
+    }
+  }
+
+  // The activation is already durably stopped. This also clears state when
+  // its original runner process is gone, without touching another activation.
+  async clearStoppedRuntime(userId: string, workflowId: string, activationId: string): Promise<void> {
+    const pattern = RedisKeys.executionPattern(userId, workflowId, activationId);
+    const results = await Promise.allSettled([
+      ...[getRedisQueue(), getRedisCache()].map(async redis => {
+        let cursor = "0";
+        do {
+          const [next, keys] = await redis.scan(cursor, "MATCH", pattern, "COUNT", 200);
+          if (keys.length) await redis.del(...keys);
+          cursor = next;
+        } while (cursor !== "0");
+      }),
+      withActivationRedis(redis => redis.del(RedisKeys.liveEphemeralActivation(userId, workflowId, activationId))),
+    ]);
+    if (results.some(result => result.status === "rejected")) {
+      logger.warn({ workflowId, activationId }, "Stopped activation runtime cleanup incomplete");
     }
   }
 

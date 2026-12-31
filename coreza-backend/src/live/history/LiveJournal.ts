@@ -705,14 +705,16 @@ class LiveJournal {
 
   // Called only after the exact checkpoint delivery's ACK is durably witnessed.
   // Keep a local retry witness even if the published frame is reclaimed.
-  async retireStoppedCheckpoint(reservation: Reservation, receipt: Receipt, checkpoint = true) {
+  async retireStoppedCheckpoint(reservation: Reservation, receipt: Receipt, checkpoint = true, financial?: NativeDeliveryCommit) {
+    if (financial && financial.run !== reservation.run) throw new Error("Financial delivery run changed");
+    const evidence = await this.nativeDeliveryConfirmation(financial);
     await this.mutate(state => {
       const retired = { reservation, receipt };
       if (this.ordinaryReader || this.stopping || state.closing || state.settled ||
           state.captured !== reservation.sequence || state.reservation || state.unresolvedReservation) {
         throw new Error("Checkpoint stop journal changed");
       }
-      if (isDeepStrictEqual(state.retiredCheckpoint, retired)) return {};
+      if (isDeepStrictEqual(state.retiredCheckpoint, retired)) return evidence;
       if (!state.blocked || (checkpoint ? !isDeepStrictEqual(state.checkpointUnconfirmed, reservation)
           : !!state.checkpointUnconfirmed || state.recordedDelivery?.unresolved !== true) ||
           !isDeepStrictEqual(state.recordedDelivery?.reservation, reservation) ||
@@ -721,7 +723,7 @@ class LiveJournal {
       delete state.checkpointUnconfirmed;
       delete state.recordedDelivery;
       delete state.blocked;
-      return {};
+      return evidence;
     });
   }
 

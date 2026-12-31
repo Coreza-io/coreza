@@ -423,6 +423,21 @@ export class PortfolioExecutor implements INodeExecutor {
     if (existing?.isProtectedSettlement()) return createErrorOutput("Protected portfolio requires a verified financial snapshot");
     if (isPreviousActivation && !existing) {
       if (params._cumulativeFillValues === true) {
+        // A deliberately stopped activation may have released its Portfolio.
+        // Do not turn a covered, terminal old order update into a failure of
+        // the new activation. This is a skip, not an accounting confirmation.
+        if (params.broker === "alpaca" && reportingOwner?.accountId && isCanonicalUuid(params.orderId) &&
+            (typeof params.filledQty === "string" || typeof params.filledQty === "number")) {
+          const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
+          const terminal = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId,
+            typeof params.clientOrderId === "string" ? params.clientOrderId : undefined,
+            { activationId: executionId, cumulativeQuantity: String(params.filledQty) }).catch(() => undefined);
+          if (terminal?.reportingExecutionId === executionId && terminal.accountId === reportingOwner.accountId &&
+              terminal.environment === reportingOwner.environment &&
+              await LiveStrategiesRepository.isStreamingActivationDrained(userId, context.workflowId, executionId).catch(() => false)) {
+            return createSuccessOutput({ skipped: true, reason: "previous_activation_stopped", executionId });
+          }
+        }
         return createErrorOutput("Prior activation order totals are unavailable; cumulative input cannot be recorded as an incremental fill");
       }
       // Preserve raw fill attribution without inventing a position or resetting old equity.

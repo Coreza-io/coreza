@@ -23,7 +23,12 @@ export function hintNativeTradeUpdate(userId: string, workflowId: string, data: 
       !("orderId" in order) || !isCanonicalUuid(order.orderId)) return;
   const status = "orderStatus" in order ? order.orderStatus : undefined;
   const clientId = "clientOrderId" in order ? order.clientOrderId : undefined;
-  const quantity = "cumulativeFilledQty" in order ? order.cumulativeFilledQty : undefined;
+  const raw = "rawOrderData" in order ? order.rawOrderData : undefined;
+  const rawOrder = raw && typeof raw === "object" && "order" in raw ? raw.order : undefined;
+  const quantity = rawOrder && typeof rawOrder === "object" && "filled_qty" in rawOrder ? rawOrder.filled_qty
+    : "cumulativeFilledQty" in order ? order.cumulativeFilledQty : undefined;
+  const price = rawOrder && typeof rawOrder === "object" && "filled_avg_price" in rawOrder ? rawOrder.filled_avg_price
+    : undefined;
   const hint: NativeReconciliationHint = { userId, workflowId, orderId: order.orderId,
     clientOrderId: isAlpacaClientOrderId(clientId) ? clientId : undefined,
     terminalStatus: typeof status === "string" && terminalStatuses.has(status) ? status : undefined,
@@ -32,14 +37,20 @@ export function hintNativeTradeUpdate(userId: string, workflowId: string, data: 
     try { hint.filledQuantity = orderAmount(String(quantity), true); }
     catch { /* An unusable quantity provides no reconciliation hint. */ }
   }
+  if (typeof price === "number" || typeof price === "string") {
+    try { hint.averagePrice = orderAmount(String(price)); }
+    catch { /* An unusable price provides no reconciliation hint. */ }
+  }
   hints.set(hintKey(hint), hint);
 }
 
 async function maintain(signal: AbortSignal) {
   await sweepNativeFinancialArchive();
   const pending = [...hints.values()].slice(0, 8);
-  for (const hint of pending) hints.delete(hintKey(hint));
   const candidates = await measureLiveStage("native_financial_reconciliation_candidates", () => listNativeReconciliationCandidates(pending));
+  const archiveHints = new Map(candidates.flatMap(({ id, account, workflowId, identity, archived }) =>
+    archived && identity.orderId ? [[id, hintKey({ userId: account.userId, workflowId, orderId: identity.orderId })] as const] : []));
+  const deferred = new Set(archiveHints.values());
   const now = Date.now();
   for (const [id, timing] of retry) if (now - timing.touched > 20 * 60_000) retry.delete(id);
   let processed = 0;
@@ -47,6 +58,8 @@ async function maintain(signal: AbortSignal) {
     if (signal.aborted || processed >= 4) break;
     if ((retry.get(item.id)?.due ?? 0) > now) continue;
     processed++;
+    const key = archiveHints.get(item.id);
+    if (key !== undefined) deferred.delete(key);
     const outcome = await reconcileRetainedAlpacaOrder(item, signal).catch(() => "unconfirmed");
     const delay = outcome === "settled" ? 30_000 : Math.min(600_000, (retry.get(item.id)?.delay ?? 15_000) * 2);
     const touched = Date.now();
@@ -55,6 +68,13 @@ async function maintain(signal: AbortSignal) {
     countLive("native_financial_maintenance", disposition);
     observeLive(liveStage, { stage: "native_financial_reconciliation_lag", outcome: disposition },
       Math.max(0, touched - Number(item.entry.split("-", 1)[0])) / 1000);
+  }
+  for (const hint of pending) {
+    const key = hintKey(hint);
+    if (hints.get(key) !== hint) continue;
+    hints.delete(key);
+    // Requeue deferred archive hints behind newer hints without discarding them at the cycle cap.
+    if (deferred.has(key)) hints.set(key, hint);
   }
 }
 

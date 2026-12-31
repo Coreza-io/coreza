@@ -240,6 +240,11 @@ function sameObservation(previous: NativeAlpacaObservation | undefined, observed
     decimal(previous.filledQuantity).compare(observed.filledQuantity) === 0 && sameAveragePrice(previous, observed);
 }
 
+function contradictsObservation(previous: NativeAlpacaObservation, observed: NativeAlpacaObservation) {
+  const fillChange = decimal(observed.filledQuantity).compare(previous.filledQuantity);
+  return fillChange < 0 || (fillChange === 0 && !sameAveragePrice(previous, observed));
+}
+
 function observedAction(action: NativeAction, observation: NativeAlpacaObservation): NativeAction {
   if (!observation.terminal) return { ...action, observation, phase: "open" };
   let settledDebit: string | undefined;
@@ -1117,7 +1122,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               intentSelected(adapter);
               const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
                 source, body, intent, phase: "prepared" };
-              await projectOrderOwner(prepared);
+              await projectOrderOwner(prepared).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
               snapshot = await change(redis, target, anchor, snapshot, "prepare", action.actionId, prepared, proof);
               if (!active() || !await adapter.verifyCredential()) {
                 await change(redis, target, anchor, snapshot, "retire", action.actionId, { ...prepared, phase: "retired" }, proof);
@@ -1169,31 +1174,36 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             if (placement.phase !== "open" && placement.phase !== "settled") throw unavailable();
             const archived = !snapshot.ledger.actions[targetActionId];
             const legacy = !("kind" in placement.account);
+            if (!placement.observation) throw unavailable();
+            let previous = placement.observation;
+            let observedPlacement = placement;
             const readTarget = async () => {
               const reply = await adapter.lookup(body);
               const observation = observationSchema.parse(reply.observation);
-              if (observation.orderId !== orderId || !await adapter.verifyCredential() || !placement.observation ||
-                  observation.providerClientOrderId !== placement.observation.providerClientOrderId ||
-                  (placement.phase === "open" && decimal(observation.filledQuantity).compare(placement.observation.filledQuantity) < 0)) throw unavailable();
+              if (observation.orderId !== orderId || !await adapter.verifyCredential() ||
+                  observation.providerClientOrderId !== previous.providerClientOrderId) throw unavailable();
               return { ...reply, observation };
             };
+            const holdTarget = (before: Snapshot, observation: NativeAlpacaObservation) =>
+              change(redis, target, anchor, before, "correct_conflict", targetActionId,
+                { ...observedPlacement, phase: "conflict", correction: observation }, undefined, source.userId);
             if (archived) {
               const conflict = await archivedConflict(redis, placement);
               if (conflict === "held") return { kind: "unknown", clientId };
               if (conflict === "legacy") {
                 const { observation } = await readTarget();
-                if (!sameObservation(placement.observation, observation)) {
+                if (!sameObservation(previous, observation)) {
                   await recordArchivedConflict(redis, target, anchor, snapshot, placement, observation);
                   return { kind: "unknown", clientId };
                 }
               }
-              if (!placement.observation?.terminal) throw unavailable();
-              return { kind: "already-terminal", observation: placement.observation };
+              if (!previous.terminal) throw unavailable();
+              return { kind: "already-terminal", observation: previous };
             }
             const initial = await readTarget();
-            if (placement.phase === "settled" && !sameObservation(placement.observation, initial.observation)) {
-              await change(redis, target, anchor, snapshot, "correct_conflict", targetActionId,
-                { ...placement, phase: "conflict", correction: initial.observation }, undefined, source.userId);
+            if (placement.phase === "settled" ? !sameObservation(previous, initial.observation) :
+                contradictsObservation(previous, initial.observation)) {
+              await holdTarget(snapshot, initial.observation);
               return { kind: "unknown", clientId };
             }
             if (legacy) {
@@ -1208,6 +1218,11 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               return { kind: "known", clientId, ...initial };
             }
             if (placement.phase !== "open" || !active()) throw unavailable();
+            if (decimal(initial.observation.filledQuantity).compare(previous.filledQuantity) > 0) {
+              observedPlacement = observedAction(placement, initial.observation);
+              snapshot = await change(redis, target, anchor, snapshot, "observe", targetActionId, observedPlacement, proof);
+              previous = initial.observation;
+            }
             await checkArchiveHeadroom(redis, target, snapshot.ledger);
             intentSelected(adapter);
             const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential, source, body,
@@ -1223,8 +1238,12 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
                 authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active));
               await adapter.cancel(orderId).catch(() => undefined);
               const reply = await readTarget();
+              if (contradictsObservation(previous, reply.observation)) {
+                await holdTarget(confirmed, reply.observation);
+                return { kind: "unknown", clientId };
+              }
               if (!reply.observation.terminal) return { kind: "unknown", clientId };
-              snapshot = await change(redis, target, anchor, confirmed, "observe", targetActionId, observedAction(placement, reply.observation), proof);
+              snapshot = await change(redis, target, anchor, confirmed, "observe", targetActionId, observedAction(observedPlacement, reply.observation), proof);
               await change(redis, target, anchor, snapshot, "observe", action.actionId, observedAction(attempted, reply.observation), proof);
               await projectOrderOwner(placement, orderId).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
               return { kind: "known", clientId, ...reply };
@@ -1415,6 +1434,7 @@ export function recoverNativeFinancialObservation(account: NativeCredentialScope
 
 export type NativeReconciliationHint = {
   userId: string; workflowId: string; orderId: string; clientOrderId?: string; terminalStatus?: string; filledQuantity?: string;
+  averagePrice?: string;
 };
 export async function listNativeReconciliationCandidates(hints: readonly NativeReconciliationHint[] = []) {
   const volume = ordinaryLiveJournal();
@@ -1428,7 +1448,7 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
         .map(item => item.target?.actionId));
       const hinted: NativeAction[] = [];
       if (snapshot.ledger.archive) {
-        for (const { userId, workflowId, orderId, clientOrderId, terminalStatus, filledQuantity } of pendingHints) {
+        for (const { userId, workflowId, orderId, clientOrderId, terminalStatus, filledQuantity, averagePrice } of pendingHints) {
           if (terminalStatus === undefined && filledQuantity === undefined) continue;
           const action = await archivedByIndex(redis, archiveIndex.owner(userId, workflowId, orderId)).catch(() => {
             countLive("native_financial_recovery", "owner_unconfirmed");
@@ -1438,10 +1458,11 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
           // Exact REST is warranted for a suspected correction, not for a
           // duplicate or an older nonterminal update to an archived order.
           const changedStatus = terminalStatus !== undefined && terminalStatus !== action.observation.status;
-          const changedQuantity = filledQuantity !== undefined && (terminalStatus !== undefined
-            ? decimal(filledQuantity).compare(action.observation.filledQuantity) !== 0
-            : decimal(filledQuantity).compare(action.observation.filledQuantity) > 0);
-          if ((changedStatus || changedQuantity) &&
+          const fillChange = filledQuantity === undefined ? undefined : decimal(filledQuantity).compare(action.observation.filledQuantity);
+          const changedQuantity = fillChange !== undefined && (terminalStatus !== undefined ? fillChange !== 0 : fillChange > 0);
+          const changedPrice = fillChange === 0 && averagePrice !== undefined && action.observation.averagePrice !== null &&
+            decimal(averagePrice).compare(action.observation.averagePrice) !== 0;
+          if ((changedStatus || changedQuantity || changedPrice) &&
               await archiveField(redis, "fences", archivedActionConflict(action.intent.action.actionId))
                 .then(value => value === null, () => false)) hinted.push(action);
         }
@@ -1472,6 +1493,7 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
           (identity.orderId !== undefined ? hint.orderId === identity.orderId : hint.clientOrderId === identity.clientOrderId));
         const pendingOutcome = item.phase === "attempted" || targets.has(id);
         return [{ id, account, credential: item.credential, workflowId: item.source.workflowId, identity,
+          archived: !snapshot.ledger.actions[id],
           priority: pendingOutcome ? 0 : prioritized ? 1 : 2,
           observation: item.observation, entry: item.source.entry }];
       }).sort((left, right) => left.priority - right.priority || compareEntries(left.entry, right.entry));

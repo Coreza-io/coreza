@@ -740,8 +740,7 @@ async function compactArchive(target?: Target, prioritizeRun?: string,
       const previous = proofRetries.get(run);
       proofRetries.delete(run);
       if (sweep && result.outcome !== "confirmed_evidence") {
-        const backoff = result.outcome === "missing_evidence" || result.outcome === "staged_evidence";
-        const retry = { checkedAt: performance.now(), delay: backoff ? Math.min(300_000, (previous?.delay || 15_000) * 2) : 0 };
+        const retry = { checkedAt: performance.now(), delay: Math.min(300_000, (previous?.delay || 15_000) * 2) };
         if (proofRetries.size >= 256) {
           for (const oldest of proofRetries.keys()) { proofRetries.delete(oldest); break; }
         }

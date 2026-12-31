@@ -234,7 +234,7 @@ function createBrokerTiming(enabled: boolean, liveTiming?: LiveExecutionTiming, 
     configure: (broker: string, operation: string, managedEnvironment?: unknown) => {
       metricBroker = ["alpaca", "binance", "dhan", "hyperliquid", "schwab"].includes(broker) ? broker : "other";
       metricOperation = operation === "close_position" || (managed && operation === "cancel_order") ? operation : "place_order";
-      if (managedEnvironment === "paper" || managedEnvironment === "live") environment = managedEnvironment;
+      if (managed) environment = managedEnvironment === "paper" || managedEnvironment === "live" ? managedEnvironment : "unknown";
     },
     setHost: (host: string) => { if (measure) environment = brokerEnvironment(host); },
     mark,
@@ -409,7 +409,16 @@ export class BrokerExecutor implements INodeExecutor {
       }
       const brokerNode = node as WorkflowNode & { subCategory: string };
       broker = (brokerNode.subCategory ?? node.name ?? "").toLowerCase();
-      timing.configure(broker, operation);
+      // Classify supported managed operations before credential and authority checks.
+      if (fence && supportsNativeBrokerOperation(broker, operation)) {
+        managedOrder = true;
+        const managedLiveTiming: LiveExecutionTiming | undefined = LIVE_TIMING_ENABLED ? context?.liveTiming : undefined;
+        if (managedLiveTiming) managedLiveTiming.orderRequested = true;
+        timing = createBrokerTiming(LIVE_TIMING_ENABLED, managedLiveTiming, undefined, true);
+        timing.configure(broker, operation, dynamic?.environment ?? saved.environment);
+      } else {
+        timing.configure(broker, operation);
+      }
       const credential_id = saved.credential_id;
       //shouldPersistRedisState = context?.executionMode === "live";
 
@@ -435,10 +444,6 @@ export class BrokerExecutor implements INodeExecutor {
       if (fence && effectCapable) {
         if (!fence.failure && fence.native && supportsNativeBrokerOperation(broker, operation)) {
           const params = dynamic ?? (context?.resolveNodeParameters ? context.resolveNodeParameters(node, input) : { ...saved, ...input });
-          managedOrder = true;
-          const managedLiveTiming: LiveExecutionTiming | undefined = LIVE_TIMING_ENABLED ? context?.liveTiming : undefined;
-          if (managedLiveTiming) managedLiveTiming.orderRequested = true;
-          timing = createBrokerTiming(LIVE_TIMING_ENABLED, managedLiveTiming, undefined, true);
           timing.configure(broker, operation, params.environment);
           const credential = params.credential_id ?? credential_id;
           if (typeof credential !== "string" || !credential.trim()) {

@@ -49,6 +49,7 @@ import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../../
 import { brokerAuthorityUnavailable, brokerOperationMayTrade, isNonFinancialBrokerWrite, supportsNativeBrokerOperation } from "../../live/managedFinancialCapabilities";
 import { getFieldValueMode } from "../../utils/fieldValueModes";
 import { isCanonicalUuid } from "../../live/eventIdentity";
+import { nativeCredentialKey, nativeCredentialScope } from "../../live/nativeCredentialScope";
 import {
   BROKER_CAPABILITIES,
   getOrderOwnerExtractor,
@@ -645,7 +646,6 @@ export class BrokerExecutor implements INodeExecutor {
 
       timing.mark("requestPreparation");
       let data: any;
-      let lookupAccountId: string | undefined;
       let lookupObservation: unknown;
       let confirmedRejection = false;
       fetchStart = performance.now();
@@ -736,13 +736,7 @@ export class BrokerExecutor implements INodeExecutor {
             historical,
           );
         } else {
-          if (exactAlpacaLookup) {
-            if (!version) throw new Error("Alpaca credential version unavailable");
-            const account = await request.get<unknown>(`${baseUrl}/v2/account`, { headers, timeout: 30000 });
-            const identity = account.data && typeof account.data === "object" && "id" in account.data ? account.data.id : undefined;
-            if (!isCanonicalUuid(identity)) throw new Error("Authenticated Alpaca account unavailable");
-            lookupAccountId = identity;
-          }
+          if (exactAlpacaLookup && !version) throw new Error("Alpaca credential version unavailable");
           // Single request (no pagination or disabled)
           const response = await request({
             method: op.method,
@@ -808,28 +802,37 @@ export class BrokerExecutor implements INodeExecutor {
       }
 
       const normalized = confirmedRejection ? rejectedOrder(orderIds) : createSuccessOutput(data);
-      if (lookupAccountId && version) {
+      if (exactAlpacaLookup && version) {
         const environment: unknown = resolvedParams.environment;
         const clientId: unknown = resolvedParams.client_order_id;
         const orderId: unknown = resolvedParams.order_id;
-        const identity = isAlpacaClientOrderId(clientId) ? { clientOrderId: clientId }
+        const replyOrderId = lookupObservation && typeof lookupObservation === "object" && "id" in lookupObservation
+          ? lookupObservation.id : undefined;
+        const identity = isAlpacaClientOrderId(clientId) ? {
+          clientOrderId: clientId, legacyOrderId: isCanonicalUuid(replyOrderId) ? replyOrderId : undefined,
+        }
           : isCanonicalUuid(orderId) ? { orderId } : undefined;
-        let nativeDisposition: string | undefined;
-        if ((environment === "paper" || environment === "live") && identity) {
+        let nativeDisposition = "unconfirmed";
+        let nativeScopeKey: string | undefined;
+        if ((environment === "paper" || environment === "live") && identity && isCanonicalUuid(userId) && isCanonicalUuid(version.id)) {
           const [{ recoverNativeFinancialObservation }, { readManagedAlpacaObservation, readManagedAlpacaCloseObservation }] = await Promise.all([
             import("../../live/redis/nativeFinancialAuthority"), import("../../brokers/alpaca/managedOrder"),
           ]);
-          nativeDisposition = await recoverNativeFinancialObservation(userId, {
-            broker: "alpaca", environment, accountId: lookupAccountId,
-          }, identity, body => readManagedAlpacaObservation(lookupObservation, body),
-          () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version),
-          body => readManagedAlpacaCloseObservation(lookupObservation, body))
-            .catch(() => "unconfirmed");
+          const scope = nativeCredentialScope(userId, version.id, environment);
+          const phase = await recoverNativeFinancialObservation(scope, identity,
+            body => readManagedAlpacaObservation(lookupObservation, body),
+            () => CredentialManager.matchesCredentialVersion(userId, "alpaca", credential_id, version),
+            body => readManagedAlpacaCloseObservation(lookupObservation, body), version, { workflowId: context?.workflowId })
+            .catch(() => undefined);
+          if (phase) {
+            nativeDisposition = phase;
+            nativeScopeKey = nativeCredentialKey(scope);
+          }
         }
         normalized.meta = { ...normalized.meta, orderLookup: {
-          broker, accountId: lookupAccountId, environment: resolvedParams.environment,
+          broker, environment: resolvedParams.environment,
           credentialId: version.id, credentialVersion: version.updatedAt,
-          ...(nativeDisposition && { nativeDisposition }),
+          nativeDisposition, ...(nativeScopeKey && { nativeScopeKind: "credential-v1", nativeScopeKey }),
         } };
       }
       timing.mark("orderCache");

@@ -1022,9 +1022,11 @@ export class MarketDataSubscriber {
       this.broadcastAccountEvent(event);
       return;
     }
+    const nativeOwner = owner.accountId !== undefined || owner.nativeScopeKind === "credential-v1";
+    if (nativeOwner && event._listenerUserId && event._listenerUserId !== owner.userId) return;
     deliverToTestListeners(owner.userId, owner.workflowId);
     const registration = this.registrations.get(owner.workflowId);
-    if (!registration) return;
+    if (!registration || (nativeOwner && registration.userId !== owner.userId)) return;
     this.enqueueWorkflowDelivery(owner.workflowId, registration, event);
   }
 

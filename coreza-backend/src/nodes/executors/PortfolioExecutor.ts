@@ -1,5 +1,5 @@
 import { LiveStrategiesRepository } from "../../repositories/LiveStrategiesRepository";
-import { OrderOwnerRegistry, OrderOwner } from "../../services/OrderOwnerRegistry";
+import { nativeOwnerIdentity, OrderOwnerRegistry, type OrderOwner } from "../../services/OrderOwnerRegistry";
 import { reportingTradeId } from "../../reporting/persistence";
 import { NodeResultError, resultFailure } from "../../contracts/nodeResult";
 import type { EventClaim } from "../../live/eventLedger";
@@ -401,7 +401,7 @@ export class PortfolioExecutor implements INodeExecutor {
           return createErrorOutput("Native Alpaca fill requires verified original order attribution");
         }
       }
-      if (owner?.accountId && (owner.userId !== userId || owner.workflowId !== context.workflowId ||
+      if (owner && nativeOwnerIdentity(owner) && (owner.userId !== userId || owner.workflowId !== context.workflowId ||
           (params.environment && params.environment !== owner.environment))) {
         return createErrorOutput("Native order belongs to a different workflow or broker environment");
       }
@@ -426,14 +426,16 @@ export class PortfolioExecutor implements INodeExecutor {
         // A deliberately stopped activation may have released its Portfolio.
         // Do not turn a covered, terminal old order update into a failure of
         // the new activation. This is a skip, not an accounting confirmation.
-        if (params.broker === "alpaca" && reportingOwner?.accountId && isCanonicalUuid(params.orderId) &&
+        const ownerIdentity = nativeOwnerIdentity(reportingOwner);
+        if (params.broker === "alpaca" && reportingOwner && ownerIdentity && isCanonicalUuid(params.orderId) &&
             (typeof params.filledQty === "string" || typeof params.filledQty === "number")) {
           const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
           const terminal = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId,
             typeof params.clientOrderId === "string" ? params.clientOrderId : undefined,
             { activationId: executionId, cumulativeQuantity: String(params.filledQty) }).catch(() => undefined);
-          if (terminal?.reportingExecutionId === executionId && terminal.accountId === reportingOwner.accountId &&
-              terminal.environment === reportingOwner.environment &&
+          if (terminal?.reportingExecutionId === executionId && nativeOwnerIdentity(terminal) === ownerIdentity &&
+              terminal.environment === reportingOwner.environment && terminal.nativeClientOrderId === reportingOwner.nativeClientOrderId &&
+              terminal.nodeId === reportingOwner.nodeId && terminal.runId === reportingOwner.runId &&
               await LiveStrategiesRepository.isStreamingActivationDrained(userId, context.workflowId, executionId).catch(() => false)) {
             return createSuccessOutput({ skipped: true, reason: "previous_activation_stopped", executionId });
           }
@@ -560,7 +562,7 @@ export class PortfolioExecutor implements INodeExecutor {
       case "register_order_intent":
         return this.brokerRegisterOrderIntent(pm, params);
       case "sync_order_event":
-        return this.brokerSyncOrderEvent(pm, params, context, Boolean(reportingOwner));
+        return this.brokerSyncOrderEvent(pm, params, context, reportingOwner);
       case "get_portfolio":
         return this.brokerGetAll(pm, baseCurrency);
       case "get_cash":
@@ -1189,7 +1191,7 @@ export class PortfolioExecutor implements INodeExecutor {
     pm: PortfolioManager,
     params: any,
     context?: NodeExecutionContext,
-    verifiedReportingOwner = false,
+    reportingOwner: OrderOwner | null = null,
   ): Promise<NodeResult> {
     // Algo lifecycle (Binance ALGO_UPDATE) — single upserted row in live_fills via
     // the existing FillEventBus path (algo_id set). Algo events carry no fill
@@ -1263,19 +1265,21 @@ export class PortfolioExecutor implements INodeExecutor {
         throw new Error("Missing orderId and algoId for sync_order_event");
       }
 
-      const { ours } = await this.brokerEnsureOwnedOrder(
-        context?.userId ?? "system",
-        context?.workflowId ?? "manual",
-        normalizedBrokerId,
-        clientOrderId,
-      );
-      if (!ours && !verifiedReportingOwner) {
-        return createSuccessOutput({
+      if (!nativeOwnerIdentity(reportingOwner)) {
+        const { ours } = await this.brokerEnsureOwnedOrder(
+          context?.userId ?? "system",
+          context?.workflowId ?? "manual",
+          normalizedBrokerId,
+          clientOrderId,
+        );
+        if (!ours && !reportingOwner) {
+          return createSuccessOutput({
             skipped: true,
             reason: "unknown_order",
             normalizedBrokerId,
             clientOrderId,
           });
+        }
       }
 
       if (/future|margin|option/i.test(String(params.broker) + String(params.marketType ?? ""))) throw new Error("Portfolio fill accounting requires a supported cash/spot instrument model");

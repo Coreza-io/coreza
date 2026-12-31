@@ -157,9 +157,13 @@ export class WorkflowLifecycleService {
     }
     const trigger = detectSingleTriggerOrThrow(activation.nodes ?? []);
     if (input.isActive && !workflow.is_active && trigger.kind === "streaming") {
-      if (assertManagedFinancialCapabilities(activation.nodes ?? [], activation.edges ?? [], trigger.node.id) === "required") {
+      const capability = assertManagedFinancialCapabilities(activation.nodes ?? [], activation.edges ?? [], trigger.node.id);
+      if (capability !== "none") {
         const { verifyNativeFinancialTopology } = await import("../live/redis/nativeFinancialAuthority");
-        await verifyNativeFinancialTopology();
+        // Run a retained-ledger cutover before the new journal writer binds.
+        await verifyNativeFinancialTopology(capability === "required").catch(error => {
+          if (capability === "required") throw error;
+        });
       }
     }
 

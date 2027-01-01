@@ -40,6 +40,12 @@ export const dhanOperations: Record<string, BrokerOperation> = {
   get_order_by_id: {
     method: "get",
     path: (input: any) => getOrderPath(input),
+    validateResponse: (data, input) => {
+      const detail = Array.isArray(data) && data.length === 1 ? data[0] : data;
+      const expected = extractDhanOrderOwnerIds({ orderId: input.orderId }).orderId;
+      const found = extractDhanOrderOwnerIds(detail).orderId;
+      if (!expected || found !== expected) throw new Error("Dhan order lookup returned a different identity");
+    },
   },
   get_order_by_correlation_id: {
     method: "get",

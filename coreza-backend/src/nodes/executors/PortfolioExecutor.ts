@@ -392,7 +392,7 @@ export class PortfolioExecutor implements INodeExecutor {
       let owner = await OrderOwnerRegistry.findOwner(`${params.broker}_trading`, {
         orderId: params.orderId, clientOrderId: params.clientOrderId,
         algoId: params.algoId, clientAlgoId: params.clientAlgoId,
-      });
+      }, { userId, workflowId: context.workflowId });
       if (!owner && params.broker === "alpaca" && isCanonicalUuid(params.orderId)) {
         const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
         const clientOrderId = typeof params.clientOrderId === "string" ? params.clientOrderId : undefined;

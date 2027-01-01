@@ -67,9 +67,17 @@ export const dhanCapabilities: BrokerCapabilities = {
           (placed.exchangeOrderId && found.exchangeOrderId && found.exchangeOrderId !== placed.exchangeOrderId)) {
         return placeData;
       }
-      return placeRecord && detailRecord
-        ? { ...placeRecord, ...detailRecord }
-        : placeData;
+      if (!placeRecord || !detailRecord) return placeData;
+      // Later details may omit aliases. Preserve verified evidence rather than
+      // letting a blank field erase it before the next poll.
+      return {
+        ...placeRecord, ...detailRecord,
+        orderId: placed.orderId,
+        ...(placed.clientOrderId || found.clientOrderId
+          ? { correlationId: placed.clientOrderId ?? found.clientOrderId } : {}),
+        ...(placed.exchangeOrderId || found.exchangeOrderId
+          ? { exchangeOrderId: placed.exchangeOrderId ?? found.exchangeOrderId } : {}),
+      };
     },
     pollAttempts: 3,
     pollDelayMs: 400,

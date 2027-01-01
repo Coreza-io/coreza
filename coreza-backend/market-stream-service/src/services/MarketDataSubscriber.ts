@@ -23,7 +23,7 @@ import {
   getBrokerStreamConfig,
   resolveTradingPublishStreamName,
 } from "../config/brokerStreamConfig";
-import { OrderOwnerRegistry } from "./OrderOwnerRegistry";
+import { OrderOwnerRegistry, usesScopedBrokerAliases } from "./OrderOwnerRegistry";
 import { TickBarAggregator } from "./TickBarAggregator";
 
 const ORDER_UPDATE_DELAY_MS = 5000; // ms between order lifecycle events
@@ -950,7 +950,9 @@ export class MarketDataSubscriber {
     try {
       const ids = OrderOwnerRegistry.deriveCandidateIds(event);
       for (let attempt = 0; attempt <= retries.length; attempt++) {
-        const owner = await OrderOwnerRegistry.findOwner(`${event.source}_trading`, ids);
+        const owner = await OrderOwnerRegistry.findOwner(`${event.source}_trading`, ids, {
+          userId: event._listenerUserId, routeKey: event._listenerOrderRoute, symbol: event.orderSymbol ?? event.symbol,
+        });
         if (attempt === 0) countLive("order_owner_lookup", owner?.workflowId ? "initial_hit" : "initial_miss");
         if (owner?.workflowId) {
           outcome = attempt === 0 ? "initial_hit" : "retried_match";
@@ -981,6 +983,9 @@ export class MarketDataSubscriber {
       if (registration.testListener) continue;
       const regBroker = String(registration.source || "").split("_")[0];
       if (regBroker === event.source) {
+        if (usesScopedBrokerAliases(`${event.source}_trading`) &&
+            (!event._listenerUserId || !event._listenerOrderRoute ||
+              registration.userId !== event._listenerUserId || registration.environment !== event._listenerEnvironment)) continue;
         this.enqueueWorkflowDelivery(workflowId, registration, event);
       }
     }
@@ -1023,10 +1028,14 @@ export class MarketDataSubscriber {
       return;
     }
     const nativeOwner = owner.accountId !== undefined || owner.nativeScopeKind === "credential-v1";
+    const scopedBroker = usesScopedBrokerAliases(`${event.source}_trading`);
+    if (scopedBroker && (!event._listenerUserId || owner.userId !== event._listenerUserId ||
+        (owner.routeKey && owner.routeKey !== event._listenerOrderRoute))) return;
     if (nativeOwner && event._listenerUserId && event._listenerUserId !== owner.userId) return;
     deliverToTestListeners(owner.userId, owner.workflowId);
     const registration = this.registrations.get(owner.workflowId);
-    if (!registration || (nativeOwner && registration.userId !== owner.userId)) return;
+    if (!registration || ((nativeOwner || scopedBroker) && registration.userId !== owner.userId) ||
+        (scopedBroker && event._listenerEnvironment && registration.environment !== event._listenerEnvironment)) return;
     this.enqueueWorkflowDelivery(owner.workflowId, registration, event);
   }
 
@@ -1037,7 +1046,7 @@ export class MarketDataSubscriber {
   private formatMarketEventPayload(event: CorezaMarketEvent): {
     data: Record<string, any>;
   } {
-    const { symbol, type, source, _timing, _listenerUserId, ...cleanEventData } = event;
+    const { symbol, type, source, _timing, _listenerUserId, _listenerOrderRoute, _listenerEnvironment, ...cleanEventData } = event;
 
     const typeKeyMap: Record<string, string> = {
       bar: "bar",

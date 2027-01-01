@@ -42,6 +42,8 @@ export type Timeframe = "tick" | "1m" | "5m" | "15m" | "1h" | "1d";
 export interface CorezaMarketEvent {
   _timing?: import("../utils/liveTiming").LiveTimingEnvelope;
   _listenerUserId?: string;
+  _listenerOrderRoute?: string;
+  _listenerEnvironment?: string;
   // Identification
   source: MarketSource;
   symbol: string; // Normalized: "AAPL", "BTCUSD", "RELIANCE"

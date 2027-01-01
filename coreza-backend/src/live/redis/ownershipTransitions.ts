@@ -1467,6 +1467,16 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
             item.phase ~= 'settled' then return false end
         end
       elseif (candidate.intent.operation == 'submit' or candidate.intent.operation == 'close') and not candidate.target then
+        if candidate.intent.operation == 'submit' then
+          local clientId = candidate.body.client_order_id
+          if clientId ~= 'cz-' .. action:sub(1, 40) or candidate.intent.clientOrderId ~= clientId or
+            redis.call('HEXISTS', archiveKeys.indexes,
+              'client:' .. candidate.source.userId .. ':' .. candidate.accountKey .. ':' .. clientId) == 1 then return false end
+          for _, item in pairs(state.actions) do
+            if not item.target and item.accountKey == candidate.accountKey and
+              (item.body.client_order_id or (item.observation and item.observation.providerClientOrderId)) == clientId then return false end
+          end
+        end
         if candidate.intent.operation == 'close' and (candidate.body.client_order_id or
           type(candidate.body.symbol) ~= 'string' or #candidate.body.symbol > 32 or
           not candidate.body.symbol:match('^[A-Za-z0-9][A-Za-z0-9%.%-]*$') or

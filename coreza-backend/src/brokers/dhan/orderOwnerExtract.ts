@@ -4,6 +4,11 @@ function toRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+function exactId(value: unknown): string | undefined {
+  if (typeof value === "string") return value || undefined;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
+}
+
 export function extractDhanOrderOwnerIds(data: unknown) {
   const record = toRecord(data);
   if (!record) {
@@ -15,9 +20,8 @@ export function extractDhanOrderOwnerIds(data: unknown) {
   const exchangeOrderId = record.exchangeOrderId ?? record.ExchangeOrderId;
 
   return {
-    orderId: orderId != null ? String(orderId) : undefined,
-    clientOrderId: clientOrderId != null ? String(clientOrderId) : undefined,
-    exchangeOrderId:
-      exchangeOrderId != null ? String(exchangeOrderId) : undefined,
+    orderId: exactId(orderId),
+    clientOrderId: exactId(clientOrderId),
+    exchangeOrderId: exactId(exchangeOrderId),
   };
 }

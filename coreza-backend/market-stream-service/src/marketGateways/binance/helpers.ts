@@ -343,8 +343,22 @@ export function buildBinanceUnsubscribeMessage(
 }
 
 // ============ MESSAGE PARSING ============
-export function parseBinanceMessage(buffer: Buffer): any[] {
-  return [JSON.parse(buffer.toString())];
+const integerStreamIds = new Set(['"i"', '"ai"', '"aid"', '"I"', '"t"']);
+
+function exactStreamOrderId(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value)) value = String(value);
+  return typeof value === "string" && /^(?:0|[1-9]\d{0,19})$/.test(value) ? value : undefined;
+}
+
+export function parseBinanceMessage(buffer: Buffer, source?: string): any[] {
+  const raw = buffer.toString();
+  if (source !== "binance_trading") return [JSON.parse(raw)];
+  // Preserve integer identifiers before JSON.parse on Node 20 can round them.
+  const json = raw.replace(/"(?:[^"\\]|\\.)*"(?:\s*:\s*(\d{16,})(?=\s*[,}]))?/g, (token, digits?: string) => {
+    if (!digits || !integerStreamIds.has(token.slice(0, token.indexOf(":")).trim()) || Number.isSafeInteger(Number(digits))) return token;
+    return `${token.slice(0, -digits.length)}"${digits}"`;
+  });
+  return [JSON.parse(json)];
 }
 
 export function identifyBinanceMessageType(msg: any): string {
@@ -468,7 +482,7 @@ export function normalizeBinanceMessage(msg: any, source?: string) {
         orderStatus:
           BINANCE_ORDER_STATUS_MAP[eventMsg.X] || eventMsg.X?.toLowerCase(),
 
-        orderId: eventMsg.i != null ? String(eventMsg.i) : undefined,
+        orderId: exactStreamOrderId(eventMsg.i),
         clientOrderId: eventMsg.c || undefined,
         executionId:
           eventMsg.I != null
@@ -531,7 +545,7 @@ export function normalizeBinanceMessage(msg: any, source?: string) {
         // Core order execution info
         orderEvent: BINANCE_EXECUTION_TYPE_MAP[o.x] || o.x?.toLowerCase(),
         orderStatus: BINANCE_ORDER_STATUS_MAP[o.X] || o.X?.toLowerCase(),
-        orderId: o.i != null ? String(o.i) : undefined,
+        orderId: exactStreamOrderId(o.i),
         clientOrderId: o.c || undefined,
         executionId: o.t != null ? String(o.t) : undefined, // trade id
 
@@ -590,7 +604,7 @@ export function normalizeBinanceMessage(msg: any, source?: string) {
         t: eventMsg.T,
         eventType: eventMsg.e,
         eventTime: eventMsg.E,
-        algoId: o.aid != null ? String(o.aid) : undefined,
+        algoId: exactStreamOrderId(o.aid),
         clientAlgoId: o.caid || undefined,
         algoStatus,
         orderStatus: algoStatus,
@@ -604,7 +618,7 @@ export function normalizeBinanceMessage(msg: any, source?: string) {
         reduceOnly: o.R === true,
         closeAll: o.cp === true,
         priceProtect: o.pP === true,
-        orderId: o.ai !== "" && o.ai != null ? String(o.ai) : undefined,
+        orderId: exactStreamOrderId(o.ai),
         filledAvgPrice: parseOptionalNumber(o.ap),
         // Algo lifecycle updates contain an executed total, not an individual fill.
         cumulativeFilledQty: parseOptionalNumber(o.aq),

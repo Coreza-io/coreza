@@ -53,7 +53,7 @@ export const binanceGatewayConfig: GatewayConfig = {
     buildBinanceSubscribeMessage(stream, source),
   makeUnsubscribeMessage: (stream, source) =>
     buildBinanceUnsubscribeMessage(stream, source),
-  parseMessage: (buffer) => parseBinanceMessage(buffer),
+  parseMessage: parseBinanceMessage,
   identifyMessageType: (msg) => identifyBinanceMessageType(msg),
   shouldPublish: (msg, source) => shouldPublishBinanceMessage(msg, source),
   handleControlMessage: (msg, logger, source) =>

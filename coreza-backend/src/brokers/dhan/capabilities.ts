@@ -56,14 +56,17 @@ export const dhanCapabilities: BrokerCapabilities = {
 
   placeOrderEnrichment: {
     operation: "get_order_by_id",
-    getOrderId: (data: unknown) => {
-      const record = toRecord(data);
-      const orderId = record?.orderId ?? record?.order_id;
-      return orderId != null ? String(orderId) : undefined;
-    },
+    getOrderId: (data: unknown) => extractDhanOrderOwnerIds(data).orderId,
     merge: (placeData: unknown, detail: unknown) => {
       const placeRecord = toRecord(placeData);
       const detailRecord = toRecord(Array.isArray(detail) ? detail[0] : detail);
+      const placed = extractDhanOrderOwnerIds(placeRecord);
+      const found = extractDhanOrderOwnerIds(detailRecord);
+      if (!placed.orderId || found.orderId !== placed.orderId ||
+          (placed.clientOrderId && found.clientOrderId && found.clientOrderId !== placed.clientOrderId) ||
+          (placed.exchangeOrderId && found.exchangeOrderId && found.exchangeOrderId !== placed.exchangeOrderId)) {
+        return placeData;
+      }
       return placeRecord && detailRecord
         ? { ...placeRecord, ...detailRecord }
         : placeData;

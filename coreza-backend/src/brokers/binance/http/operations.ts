@@ -41,7 +41,8 @@ function exactOrderQuery(input: Record<string, unknown>, algo: boolean): { symbo
   }
   const symbol = typeof input.symbol === "string" ? input.symbol.trim().toUpperCase() : "";
   if ((market !== "spot" && market !== "futures") ||
-      [input.marketType, input.asset_type, input.assetType].some(field => field !== undefined && field !== market) ||
+      (input.asset_type !== undefined && input.asset_type !== market) ||
+      (input.assetType !== undefined && input.assetType !== "crypto" && input.assetType !== market) ||
       !/^[A-Z0-9_]{1,32}$/.test(symbol) || (algo && market !== "futures")) {
     throw new Error("Binance exact order lookup requires a symbol and matching market");
   }

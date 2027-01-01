@@ -1119,16 +1119,12 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               if (prior) return { kind: "unknown", clientId };
               if (!await adapter.verifyCredential() || !active()) throw unavailable();
               await checkArchiveHeadroom(redis, target, snapshot.ledger);
+              if (await findScopedOrder(redis, snapshot, adapter.account, adapter.credential, { clientOrderId: clientId })) throw unavailable();
               intentSelected(adapter);
               const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
                 source, body, intent, phase: "prepared" };
+              await projectOrderOwner(prepared);
               snapshot = await change(redis, target, anchor, snapshot, "prepare", action.actionId, prepared, proof);
-              try {
-                await projectOrderOwner(prepared);
-              } catch (error) {
-                await change(redis, target, anchor, snapshot, "retire", action.actionId, { ...prepared, phase: "retired" }, proof);
-                throw error;
-              }
               if (!active() || !await adapter.verifyCredential()) {
                 await change(redis, target, anchor, snapshot, "retire", action.actionId, { ...prepared, phase: "retired" }, proof);
                 throw unavailable();

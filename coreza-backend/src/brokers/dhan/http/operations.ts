@@ -1,6 +1,6 @@
 import { BrokerOperation } from "../../types";
 import { resolveDhanEnvironment } from "../environment";
-import { extractDhanOrderOwnerIds } from "../orderOwnerExtract";
+import { agreesWithDhanCorrelationId, extractDhanOrderOwnerIds } from "../orderOwnerExtract";
 import {
   fetchDhanCandles,
   buildDhanModifyOrder,
@@ -57,7 +57,7 @@ export const dhanOperations: Record<string, BrokerOperation> = {
     },
     validateResponse: (data, input) => {
       const { orderId, clientOrderId } = extractDhanOrderOwnerIds(data);
-      if (!orderId || clientOrderId !== input.correlationId) {
+      if (!orderId || !clientOrderId || clientOrderId !== input.correlationId || !agreesWithDhanCorrelationId(data, clientOrderId)) {
         throw new Error("Dhan correlation lookup returned a different identity");
       }
     },

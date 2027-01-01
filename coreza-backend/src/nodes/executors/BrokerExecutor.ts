@@ -15,7 +15,7 @@ import { INodeExecutor, NodeInput, NodeResult, WorkflowNode } from "../types";
 import axios, { type AxiosResponse } from "axios";
 import { isAlpacaClientOrderId } from "../../brokers/alpaca/http/operations";
 import { preserveBinanceOrderIds } from "../../brokers/binance/http/operations";
-import { extractDhanOrderOwnerIds } from "../../brokers/dhan/orderOwnerExtract";
+import { agreesWithDhanCorrelationId, extractDhanOrderOwnerIds } from "../../brokers/dhan/orderOwnerExtract";
 import { performance } from "perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataService";
@@ -371,6 +371,7 @@ export class BrokerExecutor implements INodeExecutor {
     let pendingIntent: string | undefined;
 
     let preRegisteredClientOrderId: string | undefined;
+    let preRegisteredClientAlgoId: string | undefined;
     let orderIds: OrderOwnerIds = {};
     let targetOrderId: string | undefined;
     const rejectedOrder = (ids: unknown) => resultFailure("Broker rejected this order without a fill", {
@@ -393,6 +394,7 @@ export class BrokerExecutor implements INodeExecutor {
       const observedClientOrderId = orderIds.clientOrderId !== clientOrderId ? orderIds.clientOrderId : undefined;
       const intentId = safeOrderId(idempotencyKey);
       const ids = { ...orderIds, ...(clientOrderId ? { clientOrderId } : {}),
+        ...(preRegisteredClientAlgoId ? { clientAlgoId: preRegisteredClientAlgoId } : {}),
         ...(observedClientOrderId ? { observedClientOrderId } : {}),
         ...(intentId && intentId !== clientOrderId ? { intentId } : {}), ...(targetOrderId ? { targetOrderId } : {}) };
       const identity = Object.entries(ids).map(([key, id]) => `${key} ${id}`).join(", ");
@@ -445,6 +447,7 @@ export class BrokerExecutor implements INodeExecutor {
       }
       const nonFinancialWrite = isNonFinancialBrokerWrite(broker, operation);
       const effectCapable = brokerOperationMayTrade(broker, operation, op);
+      const dhanPlacement = broker === "dhan" && operation === "place_order";
       if (fence && effectCapable) {
         if (!fence.failure && fence.native && supportsNativeBrokerOperation(broker, operation)) {
           const params = dynamic ?? (context?.resolveNodeParameters ? context.resolveNodeParameters(node, input) : { ...saved, ...input });
@@ -467,7 +470,7 @@ export class BrokerExecutor implements INodeExecutor {
         }
         return rejectUnverifiedFinancialEffect(fence, node.id, brokerAuthorityUnavailable(broker, operation));
       }
-      replyCanBindOwner = !op.validateResponse;
+      replyCanBindOwner = !op.validateResponse && !dhanPlacement;
 
       timing.mark("parameters");
       if (LOG) timing.source("parameters", {
@@ -529,7 +532,7 @@ export class BrokerExecutor implements INodeExecutor {
           dispatched = true;
           try {
             const response = await invoke();
-            rememberOrderIds(response.data);
+            if (!dhanPlacement) rememberOrderIds(response.data);
             return response;
           } catch (error) {
             dispatchUncertain = true;
@@ -564,9 +567,9 @@ export class BrokerExecutor implements INodeExecutor {
               ? `qty:${resolvedParams.qty}`
               : resolvedParams.percentage != null && resolvedParams.percentage !== ""
                 ? `percentage:${resolvedParams.percentage}` : "full"
-            : resolvedParams.quantity ??
+            : (broker === "binance" && resolvedParams.quoteOrderQty ? `quote:${resolvedParams.quoteOrderQty}` : undefined) ??
+            resolvedParams.quantity ??
             resolvedParams.qty ??
-            (broker === "binance" && resolvedParams.quoteOrderQty ? `quote:${resolvedParams.quoteOrderQty}` : undefined) ??
             resolvedParams.percentage ??
             resolvedParams.notional ??
             "full",
@@ -667,15 +670,16 @@ export class BrokerExecutor implements INodeExecutor {
         timing.orderIntentCached();
       };
 
-      const preRegisterOwner = async (required: boolean, wireId: unknown) => {
-        const clientOrderId = typeof wireId === "string" ? wireId.trim() : "";
-        if (required && !clientOrderId) throw new Error("Client order ID is required before submission");
-        if (clientOrderId) {
+      const preRegisterOwner = async (required: boolean, wireId: unknown, kind: "clientOrderId" | "clientAlgoId" = "clientOrderId") => {
+        const clientId = typeof wireId === "string" ? wireId.trim() : "";
+        if (required && !clientId) throw new Error("Client order ID is required before submission");
+        if (clientId) {
           timing.mark("ownerBeforeRequest");
           if (LOG) timing.source("ownerBeforeRequest", "redis_queue");
-          preRegisteredClientOrderId = clientOrderId;
+          if (kind === "clientAlgoId") preRegisteredClientAlgoId = clientId;
+          else preRegisteredClientOrderId = clientId;
           try {
-            await retainOwner({ clientOrderId }, orderSymbol);
+            await retainOwner({ [kind]: clientId }, orderSymbol);
           } catch (err) {
             console.warn("Failed to pre-save order-owner mapping", safeToolError(err));
             if (required) throw err;
@@ -709,8 +713,13 @@ export class BrokerExecutor implements INodeExecutor {
           : undefined;
         if (isOrderOperation) await stageOrderProjection();
         if (operation === "place_order") {
-          await preRegisterOwner(broker === "alpaca" || broker === "binance", broker === "dhan"
-            ? extractDhanOrderOwnerIds(body).clientOrderId : resolvedParams._idempotencyKey);
+          if (broker === "binance") {
+            if (params.clientAlgoId !== undefined) await preRegisterOwner(true, params.clientAlgoId, "clientAlgoId");
+            else await preRegisterOwner(true, params.newClientOrderId);
+          } else {
+            await preRegisterOwner(broker === "alpaca" || dhanPlacement, dhanPlacement
+              ? extractDhanOrderOwnerIds(body).clientOrderId : resolvedParams._idempotencyKey);
+          }
         }
 
         timing.mark("requestPreparation");
@@ -762,12 +771,13 @@ export class BrokerExecutor implements INodeExecutor {
           if (effectCapable || exactLookup) {
             confirmedRejection = op.validateResponse?.(response.data, resolvedParams, body) === "confirmed_rejection";
           }
-          if (broker === "dhan" && operation === "place_order" && preRegisteredClientOrderId) {
+          if (dhanPlacement) {
             const observed = extractDhanOrderOwnerIds(response.data);
-            if (observed.clientOrderId && observed.clientOrderId !== preRegisteredClientOrderId) {
+            if (!preRegisteredClientOrderId || !agreesWithDhanCorrelationId(response.data, preRegisteredClientOrderId)) {
               throw new Error("Dhan placement receipt has a different correlation ID");
             }
             if (!safeOrderId(observed.orderId)) throw new Error("Dhan placement receipt has no exact order ID");
+            rememberOrderIds(response.data);
             orderIds.clientOrderId = preRegisteredClientOrderId;
           }
           replyCanBindOwner = true;
@@ -798,7 +808,7 @@ export class BrokerExecutor implements INodeExecutor {
 
       let boundDhanOwner: OrderOwnerIds | undefined;
       if (operation === "place_order" && !confirmedRejection) {
-        if (broker === "dhan" && orderIds.orderId && orderIds.clientOrderId) {
+        if (dhanPlacement && orderIds.orderId && orderIds.clientOrderId) {
           await retainOwner(orderIds, orderSymbol);
           boundDhanOwner = orderIds;
         }
@@ -811,7 +821,7 @@ export class BrokerExecutor implements INodeExecutor {
           headers,
           workingCreds,
           request,
-          clientOrderId: broker === "dhan" ? preRegisteredClientOrderId : undefined,
+          clientOrderId: dhanPlacement ? preRegisteredClientOrderId : undefined,
         });
       }
 
@@ -1020,15 +1030,15 @@ export class BrokerExecutor implements INodeExecutor {
           ? op.transformResult(response.data, params, response)
           : response.data;
 
-        if (input.clientOrderId) {
-          const { clientOrderId } = extractDhanOrderOwnerIds(Array.isArray(detail) ? detail[0] : detail);
-          if (clientOrderId && clientOrderId !== input.clientOrderId) {
-            throw new Error("Dhan order detail has a different correlation ID");
-          }
+        if (input.clientOrderId && !agreesWithDhanCorrelationId(Array.isArray(detail) ? detail[0] : detail, input.clientOrderId)) {
+          throw new Error("Dhan order detail has a different correlation ID");
         }
 
-        enrichedData = enrichment.merge(input.data, detail);
-        enriched = true;
+        const merged = enrichment.merge(input.data, detail);
+        if (merged !== input.data) {
+          enrichedData = merged;
+          enriched = true;
+        }
       } catch (err) {
         lastError = err;
       }

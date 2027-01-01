@@ -9,6 +9,13 @@ function exactId(value: unknown): string | undefined {
   if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
 }
 
+/** A Dhan placement acknowledgement can omit the correlation ID. */
+export function agreesWithDhanCorrelationId(data: unknown, expected: string): boolean {
+  const order = toRecord(data);
+  return !!order && [order.correlationId, order.CorrelationId].every(value =>
+    value === undefined || value === null || value === "" || value === expected);
+}
+
 export function extractDhanOrderOwnerIds(data: unknown) {
   const record = toRecord(data);
   if (!record) {

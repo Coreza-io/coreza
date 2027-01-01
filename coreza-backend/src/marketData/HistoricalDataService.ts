@@ -14,7 +14,8 @@ import { BrokerExecutor } from "../nodes/executors/BrokerExecutor";
 import type { HistoricalBar, HistoricalCandlePage } from "../brokers/types";
 import type { NodeInput, WorkflowNode } from "../nodes/types";
 import { parseTimeframe } from "../utils/timeframe";
-import { historicalBarTimestamp, normalizeHistoricalBars } from "./normalizeCandles";
+import { extractHistoricalCandles, historicalBarTimestamp, normalizeHistoricalBars } from "./normalizeCandles";
+import { AlpacaHistoricalRange, alpacaHistoryError } from "./AlpacaHistoricalFetch";
 
 export type { HistoricalBar } from "../brokers/types";
 export { historicalBarTimestamp, normalizeHistoricalBars } from "./normalizeCandles";
@@ -89,19 +90,24 @@ export class HistoricalDataService {
   async fetchRange(
     request: HistoricalRangeRequest,
     context: HistoricalDataContext,
+    alpacaHistory?: AlpacaHistoricalRange,
   ): Promise<HistoricalBar[]> {
     const broker = getBrokerConfig(request.provider);
     const providerPageSize = broker?.operations?.get_candle?.pagination?.pageSize;
     const fetchPage = (page: HistoricalCandlePage) =>
-      this.fetchPage(request, page, providerPageSize, context);
+      this.fetchPage(request, page, providerPageSize, context, alpacaHistory);
     const fetchProviderRange = broker?.historicalCandles?.fetchRange;
     const metrics = context.historicalFetch;
+    let stopReason = "complete";
     if (metrics) metrics.ranges++;
     try {
       const bars = fetchProviderRange ? await fetchProviderRange(request, fetchPage) : await fetchPage(request);
+      alpacaHistory?.check();
       context.abortSignal?.throwIfAborted();
       const started = metrics ? performance.now() : 0;
       const normalized = normalizeHistoricalBars(bars);
+      alpacaHistory?.check();
+      alpacaHistory?.complete(normalized.length);
       if (metrics) {
         metrics.normalizationMs += performance.now() - started;
         metrics.returnedBars += normalized.length;
@@ -109,7 +115,19 @@ export class HistoricalDataService {
       return normalized;
     } catch (error) {
       if (metrics) metrics.rangeFailures++;
+      if (alpacaHistory) {
+        if (error instanceof NodeResultError) {
+          stopReason = error.result.details?.reason ?? error.result.details?.code ?? "range_failed";
+          throw new NodeResultError({
+            ...error.result, details: { ...error.result.details, reason: stopReason,
+              response: { ...alpacaHistory.describe(stopReason), ...error.result.details?.response } },
+          });
+        }
+        stopReason = context.abortSignal?.aborted ? "cancelled" : "range_failed";
+      }
       throw error;
+    } finally {
+      alpacaHistory?.report(stopReason);
     }
   }
 
@@ -118,7 +136,9 @@ export class HistoricalDataService {
     page: HistoricalCandlePage,
     providerPageSize: number | undefined,
     context: HistoricalDataContext,
+    alpacaHistory?: AlpacaHistoricalRange,
   ): Promise<HistoricalBar[]> {
+    alpacaHistory?.check();
     context.abortSignal?.throwIfAborted();
     const start = page.start instanceof Date ? page.start.toISOString() : page.start;
     const end = page.end instanceof Date ? page.end.toISOString() : page.end;
@@ -155,7 +175,8 @@ export class HistoricalDataService {
       runId: context.runId || context.workflowSessionId || `backtest-${Date.now()}`,
       abortSignal: context.abortSignal,
       historicalFetch: metrics,
-    });
+    }, alpacaHistory);
+    alpacaHistory?.check();
     context.abortSignal?.throwIfAborted();
     if (result.status !== "success") {
       throw new NodeResultError({ ...result,
@@ -163,9 +184,24 @@ export class HistoricalDataService {
       });
     }
     if (result.data?.pagination_complete === false || result.data?.has_more === true) {
+      if (alpacaHistory) throw alpacaHistoryError("HISTORICAL_PAGINATION_INCOMPLETE", "incomplete_chain",
+        "Alpaca historical data ended with an unfinished continuation chain.");
       throw new NodeResultError({ ...result, status: "error", data: null,
         error: `Historical data pagination is incomplete (provider=${request.provider}, symbol=${request.symbol}). Increase Page Size or reduce the requested range before running the backtest.`,
       });
+    }
+    if (alpacaHistory) {
+      try {
+        if (result.data?.pagination_complete !== true || !Array.isArray(result.data.BarSeries)) {
+          throw new Error("Incomplete Alpaca series");
+        }
+        return extractHistoricalCandles(result.data, {
+          symbol: request.symbol, timeframe: request.interval, assetType: request.assetType,
+        }).bars;
+      } catch {
+        throw alpacaHistoryError("HISTORICAL_PAGINATION_INVALID", "invalid_series",
+          "Alpaca historical data did not contain a complete matching series.");
+      }
     }
     const bars = result.data?.BarSeries?.[0]?.bars;
     return Array.isArray(bars) ? bars : [];

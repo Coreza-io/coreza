@@ -1301,7 +1301,8 @@ local function splitAllowed(candidate, actions)
   if slot ~= 0 and (not first or not first.split or first.intent.action.effectSlot ~= 0) then return false end
   local slots, filled = {}, zeroUnits
   for id, item in pairs(actions) do
-    if item.split and item.split.firstActionId ~= split.firstActionId and item.accountKey == candidate.accountKey and
+    if item.split and item.split.firstActionId ~= split.firstActionId and item.account.routeKey == candidate.account.routeKey and
+      item.account.instrument == candidate.account.instrument and
       item.phase ~= 'settled' and item.phase ~= 'retired' then return false end
     if id ~= identity.actionId and item.split and item.split.firstActionId == split.firstActionId then
       local previous = item.intent.action

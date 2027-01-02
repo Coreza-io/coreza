@@ -178,6 +178,7 @@ type OrderAdapter = {
 };
 type BrokerOrderAdapter = Omit<OrderAdapter, "account" | "body" | "submit" | "lookup"> & {
   account: NativeBrokerCredentialScope;
+  binanceInventoryClose?: true;
   prepare: (clientId: string) => NativeBrokerBody;
   submit: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation } | { rejection: NativeBrokerRejection }>;
   lookup: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
@@ -196,7 +197,8 @@ type CloseAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredent
   submit: (body: NativeAlpacaCloseRequest) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
 type NativeResult =
-  | { kind: "unknown"; clientId: string; localOnly?: true; orderId?: string }
+  | { kind: "unknown"; clientId: string; localOnly?: true; orderId?: string;
+      priorSplit?: { clientOrderId?: string; orderId?: string } }
   | { kind: "known"; clientId: string; data: unknown; observation: NativeAlpacaObservation };
 type NativeSubmitResult = NativeResult | { kind: "rejected"; clientId: string; rejection: NativeBrokerRejection };
 type SplitChild = {
@@ -210,7 +212,7 @@ type BinanceSplitAdapter = Omit<BrokerOrderAdapter, "prepare"> & {
   proof: BinanceSplitProof;
   requiredChildren: number;
   signal: AbortSignal;
-  nextQuantity: (remaining: string, slots: number) => Promise<string | undefined>;
+  nextQuantity: (remaining: string, slots: number) => Promise<{ quantity: string } | { stop: "rounding_dust" } | undefined>;
   prepare: (clientId: string, quantity: string) => NativeBrokerBody;
 };
 type BinanceSplitOutcome = BinanceSplitTarget & {
@@ -222,6 +224,7 @@ type BinanceSplitOutcome = BinanceSplitTarget & {
   submittedChildren: number;
   terminalChildren: number;
   children: SplitChild[];
+  blockingChild?: { clientOrderId: string; orderId?: string };
 };
 function splitOutcome(target: BinanceSplitTarget, children: SplitChild[], executed: string,
   disposition: BinanceSplitOutcome["disposition"], reason?: BinanceSplitOutcome["reason"]): BinanceSplitOutcome {
@@ -1230,6 +1233,20 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             const accountKey = nativeCredentialKey(adapter.account);
             let { snapshot, anchor } = await verifiedRoot(redis, target);
             if ((snapshot.schema !== "5" && snapshot.schema !== "6" && snapshot.schema !== "7") || blocked || !live()) throw unavailable();
+            if (snapshot.schema === "7" && "prepare" in adapter && (split || adapter.binanceInventoryClose)) {
+              if (adapter.account.broker !== "binance" || adapter.account.market !== "spot") throw unavailable();
+              const { routeKey, instrument } = adapter.account;
+              // The prepare CAS uses these same ledger bytes. A new close must wait for retained exposure,
+              // even if the next request fits a single order or split admissions have since been disabled.
+              const held = Object.values(snapshot.ledger.actions).find(item => item.split &&
+                item.split.firstActionId !== split?.firstActionId && unresolved(item) &&
+                "routeKey" in item.account && item.account.routeKey === routeKey && item.account.instrument === instrument);
+              if (held) {
+                const priorSplit = held.source.workflowId === source.workflowId
+                  ? { clientOrderId: held.intent.clientOrderId, orderId: held.observation?.orderId } : {};
+                return { kind: "unknown", clientId, priorSplit };
+              }
+            }
             if (adapter.account.broker !== "alpaca" && snapshot.schema === "5") {
               snapshot = await commitLedger(redis, target, anchor, snapshot,
                 { ...snapshot.ledger, revision: (BigInt(snapshot.ledger.revision) + 1n).toString() },
@@ -1327,11 +1344,14 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
     for (let slot = 0; slot < split.childLimit; slot++) {
       if (!canContinue()) return finish("partial", "budget");
       const remaining = unfilledSplitQuantity(split.executableQuantity, executed.toString());
-      const quantity = await adapter.nextQuantity(remaining, split.childLimit - slot).catch(() => undefined);
-      if (quantity === undefined) return finish("partial", "quantity_unavailable");
+      const next = await adapter.nextQuantity(remaining, split.childLimit - slot).catch(() => undefined);
       if (!canContinue()) return finish("partial", "budget");
-      const exactQuantity = orderAmount(quantity);
-      if (decimal(exactQuantity).compare(remaining) > 0) throw unavailable();
+      if (!next) return finish("partial", "quantity_unavailable");
+      if ("stop" in next) return finish("partial", next.stop);
+      let exactQuantity: string;
+      try { exactQuantity = orderAmount(next.quantity); }
+      catch { return finish("partial", "quantity_unavailable"); }
+      if (decimal(exactQuantity).compare(remaining) > 0) return finish("partial", "quantity_unavailable");
       const action = slot === 0 ? first : deriveOrderAction(eventId,
         { nodeId, invocationPath: first.invocationPath, effectSlot: slot });
       const clientOrderId = clientIdFor(adapter.account, action.actionId);
@@ -1344,6 +1364,10 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
         // A lost Redis reply or credential/ownership change does not prove the absence of an effect.
         children.push(child);
         return finish("blocked", "reconciliation");
+      }
+      if (result.kind === "unknown" && result.priorSplit) {
+        const { clientOrderId: blockingId, orderId } = result.priorSplit;
+        return { ...finish("blocked", "reconciliation"), ...(blockingId && { blockingChild: { clientOrderId: blockingId, orderId } }) };
       }
       children.push(child);
       if (result.kind === "unknown") return finish("blocked", "reconciliation");

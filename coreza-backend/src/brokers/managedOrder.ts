@@ -162,10 +162,11 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
     if (broker === "binance" && account.market !== "spot") return fail();
     const verifyCredential = () => CredentialManager.matchesCredentialVersion(context.userId, broker, credentialName, version);
     const c = await connection(account, creds, context.abortSignal, timing);
-    const unknown = (clientId: string, orderId?: string) => {
+    const unknown = (clientId: string | undefined, orderId?: string) => {
       const message = `${broker} order disposition requires reconciliation`;
       fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
-      return resultFailure(message, { data: { clientOrderId: clientId, orderId }, details: { code: "ORDER_STATUS_UNKNOWN" } });
+      return resultFailure(message, { data: clientId ? { clientOrderId: clientId, orderId } : null,
+        details: { code: "ORDER_STATUS_UNKNOWN" } });
     };
     const validate = (data: unknown, body: NativeBrokerBody, cancelClientOrderId?: string, orderId?: string) =>
       ({ data, observation: observation(data, body, cancelClientOrderId, orderId) });
@@ -234,10 +235,13 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
               proof: { initialAvailableQuantity: plan.availableQuantity, initialIncrement: plan.commonIncrement,
                 initialMinimum: plan.minimumChildQuantity, initialMaximum: plan.maximumChildQuantity },
               nextQuantity: async (remaining, slots) => {
-                const next = remaining === executableQuantity ? plan : await planBinanceSpotClose({
+                const initial = remaining === executableQuantity;
+                const next = initial ? plan : await planBinanceSpotClose({
                   ...close, input: { ...preparedInput, percentage: undefined, qty: remaining },
                 }, slots, signal);
-                return next.childQuantities().next().value || undefined;
+                if (!initial && next.roundingDust !== "0") return { stop: "rounding_dust" };
+                const quantity = next.childQuantities().next().value;
+                return quantity ? { quantity } : undefined;
               },
               prepare: (clientId, quantity) => ({
                 broker, symbol: account.instrument, path: c.path, providerClientOrderId: clientId,
@@ -270,10 +274,13 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
     }
     const result = await authority.submit(nodeId, {
       ...placement(),
+      ...(broker === "binance" && operation === "close_position" && { binanceInventoryClose: true as const }),
       prepare: clientId => ({ broker, symbol: broker === "binance" ? account.instrument : String(input.symbol), path: c.path,
         providerClientOrderId: clientId, fields: { ...fields, [broker === "binance" ? "newClientOrderId" : "correlationId"]: clientId } }),
     });
-    if (result.kind === "unknown") return unknown(result.clientId, result.orderId);
+    if (result.kind === "unknown") {
+      return result.priorSplit ? unknown(result.priorSplit.clientOrderId, result.priorSplit.orderId) : unknown(result.clientId, result.orderId);
+    }
     if (result.kind === "rejected") {
       authority.markKnownFailure(nodeId, "ORDER_REJECTED");
       return resultFailure(`${broker} rejected the order`, { data: { clientOrderId: result.clientId },

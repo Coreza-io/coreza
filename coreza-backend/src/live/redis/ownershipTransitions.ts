@@ -1223,6 +1223,12 @@ for _, bucket in ipairs(buckets) do
       redis.call('HGET', key, '@anchor') ~= anchor or redis.call('HPTTL', key, 'FIELDS', 1, '@anchor')[1] ~= -1 then return 'archive_integrity' end
   elseif kind ~= 'none' then return 'archive_integrity' end
 end
+local function knownRejection(item)
+  return financialSchema == '6' and item.phase == 'settled' and item.attempt and not item.target and not item.observation and
+    not item.intent.reservation and item.intent.operation == 'submit' and item.body and
+    ((item.body.broker == 'binance' and (item.rejection == 'BINANCE_INVALID_MESSAGE' or item.rejection == 'BINANCE_NEW_ORDER_REJECTED')) or
+     (item.body.broker == 'dhan' and (item.rejection == 'DHAN_INPUT_EXCEPTION' or item.rejection == 'DHAN_ORDER_ERROR')))
+end
 local function credentialAction(item)
   local scope, source, credential = item.account, item.source, item.credential
   return scope and scope.kind == 'credential-v1' and scope.accountId == nil and
@@ -1309,7 +1315,7 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
         item.intent.action.actionId ~= id or item.intent.reservation or not item.attempt or
         not ((item.intent.requestVersion == 2 and item.account.accountId and not item.account.kind) or
           ((financialSchema == '5' or financialSchema == '6') and credentialAction(item))) or
-        item.phase ~= 'settled' or not item.observation or item.observation.terminal ~= true or
+        item.phase ~= 'settled' or (not knownRejection(item) and (not item.observation or item.observation.terminal ~= true)) or
         not proof or proof.version ~= 1 or proof.state ~= 'confirmed' or not same(proof.source, item.source) or
         proof.mode ~= (item.source.reservation == '' and 'reference' or 'journal') or
         not digest(proof.digest) or type(proof.receipt) ~= 'string' then return false end
@@ -1324,15 +1330,17 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
       if not expect('records', id, nil, raw) then return false end
       local source = item.source
       if not item.target then
-        local clientId = item.body.client_order_id or item.body.providerClientOrderId or item.observation.providerClientOrderId
-        local orderId = item.observation.orderId
-        if type(clientId) ~= 'string' or type(orderId) ~= 'string' then return false end
-        local ownerIndex = item.account.broker == 'alpaca' and ('owner:' .. source.userId .. ':' .. source.workflowId .. ':' .. orderId)
-          or ('owner-client:' .. source.userId .. ':' .. source.workflowId .. ':' .. item.account.broker .. ':' .. clientId)
-        if not digest(item.accountKey) or
-          not expect('indexes', 'client:' .. source.userId .. ':' .. item.accountKey .. ':' .. clientId, nil, id) or
-          not expect('indexes', 'order:' .. source.userId .. ':' .. item.accountKey .. ':' .. orderId, nil, id) or
-          not expect('indexes', ownerIndex, nil, id) then return false end
+        local clientId = item.body.client_order_id or item.body.providerClientOrderId or (item.observation and item.observation.providerClientOrderId)
+        if type(clientId) ~= 'string' or not digest(item.accountKey) or
+          not expect('indexes', 'client:' .. source.userId .. ':' .. item.accountKey .. ':' .. clientId, nil, id) then return false end
+        if not knownRejection(item) then
+          local orderId = item.observation.orderId
+          if type(orderId) ~= 'string' then return false end
+          local ownerIndex = item.account.broker == 'alpaca' and ('owner:' .. source.userId .. ':' .. source.workflowId .. ':' .. orderId)
+            or ('owner-client:' .. source.userId .. ':' .. source.workflowId .. ':' .. item.account.broker .. ':' .. clientId)
+          if not expect('indexes', 'order:' .. source.userId .. ':' .. item.accountKey .. ':' .. orderId, nil, id) or
+            not expect('indexes', ownerIndex, nil, id) then return false end
+        end
       elseif state.actions[item.target.actionId] and state.actions[item.target.actionId].phase ~= 'settled' then return false end
       local field = 'delivery:' .. source.userId .. ':' .. source.workflowId .. ':' .. source.activationId .. ':' .. source.runId
       local ids = delivery[field] or {}
@@ -1534,6 +1542,13 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'broker_cutover'
       candidate.phase = priorAction.phase
       candidate.correction = nil
       if not same(candidate, priorAction) then return false end
+    elseif op == 'observe' and candidate.rejection then
+      -- Only a single attempted placement may settle without a provider order ID.
+      if not priorAction or priorAction.phase ~= 'attempted' or priorAction.observation or priorAction.rejection or
+        not knownRejection(candidate) or not sameDelivery(priorAction) or not credentialAction(priorAction) then return false end
+      candidate.phase = priorAction.phase
+      candidate.rejection = nil
+      if not same(candidate, priorAction) then return false end
     elseif op == 'observe' or op == 'recover' then
       if not priorAction or (priorAction.phase ~= 'attempted' and priorAction.phase ~= 'open')
         or (candidate.phase ~= 'open' and candidate.phase ~= 'settled')
@@ -1541,6 +1556,18 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'broker_cutover'
         or candidate.observation.terminal ~= (candidate.phase == 'settled') then return false end
       if priorAction.intent.operation == 'close' and not candidate.observation.providerClientOrderId then return false end
       if priorAction.body.providerClientOrderId and candidate.observation.providerClientOrderId ~= priorAction.body.providerClientOrderId then return false end
+      local cancelClientId = candidate.observation.cancelClientOrderId
+      if cancelClientId and not priorAction.target then
+        if priorAction.body.broker ~= 'binance' or priorAction.body.path ~= '/api/v3/order' or
+          candidate.observation.status ~= 'canceled' or not candidate.observation.terminal or not priorAction.observation then return false end
+        local verified = priorAction.observation.cancelClientOrderId == cancelClientId
+        for cancelId, cancel in pairs(state.actions) do
+          if cancel.phase == 'attempted' and cancel.target and cancel.target.actionId == action and
+            cancel.target.orderId == candidate.observation.orderId and cancel.accountKey == priorAction.accountKey and
+            cancelClientId == 'cx-' .. cancelId:sub(1, 32) then verified = true end
+        end
+        if not verified then return false end
+      end
       if priorAction.observation then
         local previous, observed = priorAction.observation, candidate.observation
         local oldFill, newFill = resourceUnits(previous.filledQuantity), resourceUnits(observed.filledQuantity)

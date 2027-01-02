@@ -6,7 +6,7 @@ import { rejectUnverifiedFinancialEffect, type LiveFinancialFence } from "../liv
 import { nativeCredentialKey, type NativeBrokerCredentialScope } from "../live/nativeCredentialScope";
 import { orderAmount } from "../live/orderIdentity";
 import { recoverNativeFinancialObservation, type listNativeReconciliationCandidates,
-  type NativeBrokerBody, type NativeAlpacaObservation } from "../live/redis/nativeFinancialAuthority";
+  type NativeBrokerBody, type NativeAlpacaObservation, type NativeBrokerRejection } from "../live/redis/nativeFinancialAuthority";
 import { brokerOrderOwnerRoute } from "../services/OrderOwnerRegistry";
 import CredentialManager, { type CredentialVersion } from "../utils/credentialManager";
 import { decimal } from "../portfolio/decimal";
@@ -44,13 +44,15 @@ const dhanStatuses: Record<string, string> = {
 };
 
 /** Validate the exact submitted order, not a position or an approximate match. */
-function observation(value: unknown, body: NativeBrokerBody): NativeAlpacaObservation {
+function observation(value: unknown, body: NativeBrokerBody, cancelClientOrderId?: string, targetOrderId?: string): NativeAlpacaObservation {
   const raw = record(value), fields = body.fields;
   let orderId: string | undefined, status: string, filledQuantity: string, averagePrice: string | null;
-  let requested: string | undefined;
+  let requested: string | undefined, verifiedCancelId: string | undefined;
   if (body.broker === "binance") {
     orderId = binanceOrderId(raw.orderId);
-    if (!orderId || raw.clientOrderId !== body.providerClientOrderId || raw.symbol !== body.symbol ||
+    if (cancelClientOrderId && targetOrderId && orderId === targetOrderId && raw.clientOrderId === cancelClientOrderId &&
+        raw.status === "CANCELED" && body.path === "/api/v3/order") verifiedCancelId = cancelClientOrderId;
+    if (!orderId || (raw.clientOrderId !== body.providerClientOrderId && !verifiedCancelId) || raw.symbol !== body.symbol ||
         raw.side !== fields.side || (raw.origType ?? raw.type) !== fields.type ||
         (fields.quantity !== undefined && !matchAmount(raw.origQty, fields.quantity)) ||
         (fields.quoteOrderQty !== undefined && !matchAmount(raw.origQuoteOrderQty, fields.quoteOrderQty))) return fail();
@@ -86,7 +88,24 @@ function observation(value: unknown, body: NativeBrokerBody): NativeAlpacaObserv
       (status === "filled" && (filled.compare(0) <= 0 || (requested !== undefined && filled.compare(requested) !== 0))) ||
       (status === "partially_filled" && (filled.compare(0) <= 0 || (requested !== undefined && filled.compare(requested) === 0))) ||
       (status === "rejected" && filled.compare(0) !== 0)) return fail();
-  return { orderId, status, filledQuantity, averagePrice, terminal: terminal.has(status), providerClientOrderId: body.providerClientOrderId };
+  return { orderId, status, filledQuantity, averagePrice, terminal: terminal.has(status), providerClientOrderId: body.providerClientOrderId,
+    ...(verifiedCancelId && { cancelClientOrderId: verifiedCancelId }) };
+}
+
+// Only documented, definitive non-admission responses from the placement POST qualify.
+// Duplicate-ID, rate-limit, timeout, and server failures still require exact lookup.
+function definitiveRejection(broker: Broker, error: unknown): NativeBrokerRejection | undefined {
+  if (!axios.isAxiosError(error) || error.response?.status !== 400) return;
+  const raw = error.response.data;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.orderId != null || raw.orderStatus != null) return;
+  if (broker === "binance") {
+    if (raw.code === -1013 && typeof raw.msg === "string") return "BINANCE_INVALID_MESSAGE";
+    if (raw.code === -2010 && ["Account has insufficient balance for requested action.", "Market is closed."].includes(raw.msg)) return "BINANCE_NEW_ORDER_REJECTED";
+  } else {
+    if (typeof raw.errorMessage !== "string" || !raw.errorMessage || /duplicate|already|timeout|unknown|correlation/i.test(raw.errorMessage)) return;
+    if (raw.errorCode === "DH-905" && raw.errorType === "Input_Exception") return "DHAN_INPUT_EXCEPTION";
+    if (raw.errorCode === "DH-906" && raw.errorType === "Order_Error") return "DHAN_ORDER_ERROR";
+  }
 }
 
 function route(broker: Broker, userId: string, version: CredentialVersion, input: Record<string, unknown>, creds: Record<string, any>): NativeBrokerCredentialScope {
@@ -138,6 +157,8 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
     if (!credentials || !version) return fail();
     const creds = credentials.client_json;
     const account = route(broker, context.userId, version, input, creds);
+    // Futures development is paused. Existing read/reconciliation paths remain available.
+    if (broker === "binance" && account.market !== "spot") return fail();
     const verifyCredential = () => CredentialManager.matchesCredentialVersion(context.userId, broker, credentialName, version);
     const c = await connection(account, creds, context.abortSignal, timing);
     const unknown = (clientId: string, orderId?: string) => {
@@ -145,7 +166,8 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
       fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
       return resultFailure(message, { data: { clientOrderId: clientId, orderId }, details: { code: "ORDER_STATUS_UNKNOWN" } });
     };
-    const validate = (data: unknown, body: NativeBrokerBody) => ({ data, observation: observation(data, body) });
+    const validate = (data: unknown, body: NativeBrokerBody, cancelClientOrderId?: string, orderId?: string) =>
+      ({ data, observation: observation(data, body, cancelClientOrderId, orderId) });
     if (operation === "cancel_order") {
       const orderId = broker === "binance" ? binanceOrderId(input.orderId) : extractDhanOrderOwnerIds({ orderId: input.orderId }).orderId;
       if (!orderId || !/^[A-Za-z0-9_-]{1,128}$/.test(orderId) || input.algoId || input.clientAlgoId || input.client_algo_id || input.origClientOrderId || input.orig_client_order_id) return fail();
@@ -156,13 +178,14 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
       if (path !== (broker === "binance" ? c.path : `/orders/${encodeURIComponent(orderId)}`)) return fail();
       const result = await authority.cancel(nodeId, orderId, {
         account, credential: version, verifyCredential, intentSelected: timing?.intentSelected,
-        cancel: async id => {
-          if (id !== orderId) return fail();
-          await c.http("order_submit", () => c.request.delete(path, { params: op.makeParams?.(params, creds) }));
+        cancel: async (id, cancelClientOrderId) => {
+          if (id !== orderId || (broker === "binance" && !cancelClientOrderId)) return fail();
+          await c.http("order_submit", () => c.request.delete(path, { params: op.makeParams?.({ ...params,
+            ...(cancelClientOrderId && { newClientOrderId: cancelClientOrderId }) }, creds) }));
         },
-        lookup: async body => {
+        lookup: async (body, cancelClientOrderId) => {
           if (!("broker" in body) || body.broker !== broker) return fail();
-          return validate(await c.lookup({ orderId }), body);
+          return validate(await c.lookup({ orderId }), body, cancelClientOrderId, orderId);
         },
       });
       if (result.kind === "unknown") return unknown(result.clientId, orderId);
@@ -195,16 +218,28 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
       prepare: clientId => ({ broker, symbol: broker === "binance" ? account.instrument : String(input.symbol), path: c.path,
         providerClientOrderId: clientId, fields: { ...fields, [broker === "binance" ? "newClientOrderId" : "correlationId"]: clientId } }),
       submit: async body => {
-        const response = await c.http("order_submit", () => broker === "binance"
-          ? c.request.post<unknown>(body.path, null, { params: signHmacSha256({ ...body.fields, recvWindow: 60000,
-              timestamp: getBinanceTimestamp(account.environment, account.market === "futures" ? "futures" : "spot") }, creds.secret_key) })
-          : c.request.post<unknown>(body.path, body.fields));
+        let response: AxiosResponse<unknown>;
+        try {
+          response = await c.http("order_submit", () => broker === "binance"
+            ? c.request.post<unknown>(body.path, null, { params: signHmacSha256({ ...body.fields, recvWindow: 60000,
+                timestamp: getBinanceTimestamp(account.environment, "spot") }, creds.secret_key) })
+            : c.request.post<unknown>(body.path, body.fields));
+        } catch (error) {
+          const rejection = definitiveRejection(broker, error);
+          if (rejection) return { rejection };
+          throw error;
+        }
         // A minimal ACK is not a fill observation. The authority falls back to exact client-ID lookup.
         return validate(response.data, body);
       },
       lookup: async body => validate(await c.lookup({ clientOrderId: body.providerClientOrderId }), body),
     });
     if (result.kind === "unknown") return unknown(result.clientId, result.orderId);
+    if (result.kind === "rejected") {
+      authority.markKnownFailure(nodeId, "ORDER_REJECTED");
+      return resultFailure(`${broker} rejected the order`, { data: { clientOrderId: result.clientId },
+        details: { code: "ORDER_REJECTED", provider: broker, recoverable: false, response: { providerCode: result.rejection } } });
+    }
     if (result.observation.status === "rejected") {
       authority.markKnownFailure(nodeId, "ORDER_REJECTED");
       return resultFailure(`${broker} rejected the order`, { data: result.data, details: { code: "ORDER_REJECTED" } });
@@ -228,7 +263,7 @@ export async function reconcileRetainedBrokerOrder(candidate: Awaited<ReturnType
   const data = await c.lookup(identity);
   return recoverNativeFinancialObservation(account, identity, fail,
     () => CredentialManager.matchesCredentialVersion(userId, broker, undefined, credential, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
-    fail, credential, { observation: candidate.observation, workflowId, actionId: candidate.id, verifyBroker: body => observation(data, body) });
+    fail, credential, { observation: candidate.observation, workflowId, actionId: candidate.id, verifyBroker: (body, cancelId, orderId) => observation(data, body, cancelId, orderId) });
 }
 
 /** Reuse a verified exact Broker-node read as reconciliation evidence. No extra REST call. */
@@ -237,15 +272,17 @@ export async function reconcileManagedBrokerLookup(broker: Broker, userId: strin
   const raw = record(value);
   const clientId = broker === "binance" ? raw.clientOrderId : extractDhanOrderOwnerIds(raw).clientOrderId;
   const orderId = broker === "binance" ? binanceOrderId(raw.orderId) : extractDhanOrderOwnerIds(raw).orderId;
-  if (!orderId || typeof clientId !== "string" ||
-      !(broker === "binance" ? /^cz-[a-f0-9]{32}$/.test(clientId) : /^cz-[a-f0-9]{22}$/.test(clientId))) return;
+  if (!orderId || typeof clientId !== "string") return;
+  const cancellation = broker === "binance" && /^cx-[a-f0-9]{32}$/.test(clientId);
+  if (!cancellation && !(broker === "binance" ? /^cz-[a-f0-9]{32}$/.test(clientId) : /^cz-[a-f0-9]{22}$/.test(clientId))) return;
   const account = route(broker, userId, version, input, creds);
-  const phase = await recoverNativeFinancialObservation(account, { orderId, clientOrderId: clientId }, fail,
+  const verifyBroker = (body: NativeBrokerBody, cancelId?: string, targetId?: string) => observation(value, body, cancelId, targetId);
+  const phase = await recoverNativeFinancialObservation(account, cancellation ? { orderId } : { orderId, clientOrderId: clientId }, fail,
     () => CredentialManager.matchesCredentialVersion(userId, broker, credentialName, version, signal),
-    fail, version, { workflowId, verifyBroker: body => observation(value, body) });
-  // An attempted submit may not yet have a stored broker order ID.
-  const disposition = phase ?? await recoverNativeFinancialObservation(account, { clientOrderId: clientId }, fail,
+    fail, version, { workflowId, verifyBroker });
+  // An attempted submit may not yet have a stored broker order ID. Never look up a cancel ID as a placement.
+  const disposition = phase ?? (cancellation ? undefined : await recoverNativeFinancialObservation(account, { clientOrderId: clientId }, fail,
     () => CredentialManager.matchesCredentialVersion(userId, broker, credentialName, version, signal),
-    fail, version, { workflowId, verifyBroker: body => observation(value, body) });
+    fail, version, { workflowId, verifyBroker }));
   if (disposition) return { phase: disposition, environment: account.environment, scopeKey: nativeCredentialKey(account) };
 }

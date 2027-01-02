@@ -681,6 +681,11 @@ export const binanceOperations: Record<string, BrokerOperation> = {
         const orderId = cancelOrderId(input?.orderId ?? input?.order_id);
         if (orderId) params.orderId = orderId;
         if (origClientOrderId) params.origClientOrderId = origClientOrderId;
+        if (marketType === "spot" && input.newClientOrderId !== undefined) {
+          if (typeof input.newClientOrderId !== "string" || !/^cx-[a-f0-9]{32}$/.test(input.newClientOrderId))
+            throw new Error("Invalid native cancellation client ID");
+          params.newClientOrderId = input.newClientOrderId;
+        }
         if (!params.orderId && !params.origClientOrderId) {
           throw new Error(
             "orderId or origClientOrderId is required for cancel_order",

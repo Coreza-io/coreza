@@ -483,7 +483,7 @@ export function normalizeBinanceMessage(msg: any, source?: string) {
           BINANCE_ORDER_STATUS_MAP[eventMsg.X] || eventMsg.X?.toLowerCase(),
 
         orderId: exactStreamOrderId(eventMsg.i),
-        clientOrderId: eventMsg.c || undefined,
+        clientOrderId: (eventMsg.x === "CANCELED" && eventMsg.C ? eventMsg.C : eventMsg.c) || undefined,
         executionId:
           eventMsg.I != null
             ? String(eventMsg.I)

@@ -163,10 +163,10 @@ export async function executeManagedAlpacaOrder(
       const data = result.localOnly ? { retainedIntentId: result.clientId } : { clientOrderId: result.clientId };
       return resultFailure(message, { data, details: { code: "ORDER_STATUS_UNKNOWN" } });
     }
-    if (result.observation.status === "rejected") {
+    if (result.kind === "rejected" || result.observation.status === "rejected") {
       fence.native.markKnownFailure(nodeId, "ORDER_REJECTED");
       return resultFailure("Alpaca rejected the order without a fill", {
-        data: { clientOrderId: result.clientId, orderId: result.observation.orderId },
+        data: { clientOrderId: result.clientId, ...(result.kind === "known" && { orderId: result.observation.orderId }) },
         details: { code: "ORDER_REJECTED", recoverable: false },
       });
     }

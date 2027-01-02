@@ -1032,6 +1032,12 @@ export class MarketDataSubscriber {
     if (scopedBroker && (!event._listenerUserId || owner.userId !== event._listenerUserId ||
         (owner.routeKey && owner.routeKey !== event._listenerOrderRoute))) return;
     if (nativeOwner && event._listenerUserId && event._listenerUserId !== owner.userId) return;
+    // The scoped broker-ID lookup has verified the destination, instrument and original owner.
+    // Carry its canonical client ID even when the update omitted it or reports a cancel ID.
+    if (scopedBroker && nativeOwner && owner.routeKey && owner.routeKey === event._listenerOrderRoute &&
+        owner.nativeClientOrderId && event.orderId) {
+      event = { ...event, clientOrderId: owner.nativeClientOrderId };
+    }
     deliverToTestListeners(owner.userId, owner.workflowId);
     const registration = this.registrations.get(owner.workflowId);
     if (!registration || ((nativeOwner || scopedBroker) && registration.userId !== owner.userId) ||

@@ -80,10 +80,7 @@ export function assertManagedFinancialCapabilities(
           const market = values.marketType ?? values.asset_type ?? values.assetType;
           if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "live" && values.environment !== "testnet")
             throw createError("Native Binance requires an explicit live or testnet environment.", 409);
-          if (market === "futures" && (operation === "close_position" ||
-              (operation === "place_order" && getFieldValueMode(values, "type") === "fixed" &&
-                !["MARKET", "LIMIT"].includes(String(values.type).toUpperCase()))))
-            throw createError("Native Binance futures currently supports standard market and limit orders, not conditional algo orders.", 409);
+          if (market === "futures") throw createError("Native Binance orders currently support Spot only.", 409);
         }
         if (broker === "dhan" && values.environment === "sandbox" && getFieldValueMode(values, "environment") === "fixed")
           throw createError("Native Dhan requires verified live correlation lookup; sandbox is not enabled.", 409);

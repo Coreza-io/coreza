@@ -78,15 +78,18 @@ const observationSchema = z.object({
   filledQuantity: amount, averagePrice: amount.nullable(), terminal: z.boolean(),
   providerClientOrderId: z.string().refine(isAlpacaClientOrderId).optional(),
 }).strict();
-export type NativeAlpacaObservation = z.infer<typeof observationSchema>;
+export type NativeAlpacaObservation = z.infer<typeof observationSchema> & { cancelClientOrderId?: string };
 const brokerObservationSchema = observationSchema.extend({
   orderId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   providerClientOrderId: z.string().regex(/^cz-(?:[a-f0-9]{22}|[a-f0-9]{32})$/),
+  cancelClientOrderId: z.string().regex(/^cx-[a-f0-9]{32}$/).optional(),
 });
 function parseObservation(body: NativeRequest, value: unknown): NativeAlpacaObservation {
   if (!isBrokerPlacement(body)) return observationSchema.parse(value);
   const observation = brokerObservationSchema.parse(value);
-  if (observation.providerClientOrderId !== body.providerClientOrderId) throw unavailable();
+  if (observation.providerClientOrderId !== body.providerClientOrderId ||
+      (observation.cancelClientOrderId && (body.broker !== "binance" || body.path !== "/api/v3/order" ||
+        observation.status !== "canceled" || !observation.terminal))) throw unavailable();
   return observation;
 }
 type LegacyAccount = Readonly<{ broker: "alpaca"; environment: "paper" | "live"; accountId: string }>;
@@ -104,15 +107,27 @@ type NativeIntent = Pick<OrderIntent, "action" | "fingerprint"> & {
   requestVersion?: 2 | 3;
   reservation?: OrderIntent["reservation"];
 };
+const rejectionSchema = z.enum(["BINANCE_INVALID_MESSAGE", "BINANCE_NEW_ORDER_REJECTED", "DHAN_INPUT_EXCEPTION", "DHAN_ORDER_ERROR"]);
+export type NativeBrokerRejection = z.infer<typeof rejectionSchema>;
 type NativeAction = Readonly<{
   account: Account; accountKey: string; credential: CredentialVersion; source: OrdinaryFinancialSource;
   body: NativeRequest; intent: NativeIntent;
   phase: "prepared" | "attempted" | "open" | "settled" | "retired" | "conflict"; attempt?: DispatchAttempt;
   observation?: NativeAlpacaObservation;
   correction?: NativeAlpacaObservation;
+  rejection?: NativeBrokerRejection;
   target?: { actionId: string; orderId: string };
   settledDebit?: string;
 }>;
+function isKnownRejection(action: NativeAction): boolean {
+  return action.phase === "settled" && !!action.attempt && !action.target && !action.observation &&
+    !action.intent.reservation && action.intent.operation === "submit" && isBrokerPlacement(action.body) &&
+    action.account.broker === action.body.broker &&
+    rejectionSchema.safeParse(action.rejection).success &&
+    action.rejection!.startsWith(action.body.broker === "binance" ? "BINANCE_" : "DHAN_");
+}
+const hasTerminalEvidence = (action: NativeAction) => action.observation?.terminal === true || isKnownRejection(action);
+const binanceCancelId = (actionId: string) => "cx-" + actionId.slice(0, 32);
 const archiveBuckets = ["records", "indexes", "fences"] as const;
 const archiveKeys = archiveBuckets.map(RedisKeys.nativeFinancialArchive);
 const archiveManifest = z.object({
@@ -159,13 +174,13 @@ type OrderAdapter = {
 type BrokerOrderAdapter = Omit<OrderAdapter, "account" | "body" | "submit" | "lookup"> & {
   account: NativeBrokerCredentialScope;
   prepare: (clientId: string) => NativeBrokerBody;
-  submit: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
+  submit: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation } | { rejection: NativeBrokerRejection }>;
   lookup: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
 type CancelAdapter = Omit<Pick<OrderAdapter, "account" | "credential" | "verifyCredential" | "intentSelected">, "account"> & {
   account: NativeCredentialScope;
-  cancel: (orderId: string) => Promise<void>;
-  lookup: (body: NativeRequest) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
+  cancel: (orderId: string, cancelClientOrderId?: string) => Promise<void>;
+  lookup: (body: NativeRequest, cancelClientOrderId?: string) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
 type CloseAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredential" | "intentSelected"> & {
   request: Pick<NativeAlpacaCloseRequest, "path" | "params">;
@@ -178,6 +193,7 @@ type CloseAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredent
 type NativeResult =
   | { kind: "unknown"; clientId: string; localOnly?: true; orderId?: string }
   | { kind: "known"; clientId: string; data: unknown; observation: NativeAlpacaObservation };
+type NativeSubmitResult = NativeResult | { kind: "rejected"; clientId: string; rejection: NativeBrokerRejection };
 type NativeCancelResult = NativeResult | { kind: "already-terminal"; observation: NativeAlpacaObservation };
 type NativeCloseResult = NativeResult | { kind: "no-position" };
 
@@ -268,6 +284,7 @@ function sameAveragePrice(previous: NativeAlpacaObservation, observed: NativeAlp
 function sameObservation(previous: NativeAlpacaObservation | undefined, observed: NativeAlpacaObservation) {
   return previous !== undefined && previous.orderId === observed.orderId &&
     previous.providerClientOrderId === observed.providerClientOrderId &&
+    previous.cancelClientOrderId === observed.cancelClientOrderId &&
     previous.status === observed.status && previous.terminal === observed.terminal &&
     decimal(previous.filledQuantity).compare(observed.filledQuantity) === 0 && sameAveragePrice(previous, observed);
 }
@@ -605,9 +622,13 @@ function deliveryIndex(source: OrdinaryFinancialSource) {
 function orderIndexes(item: NativeAction) {
   if (item.target) return [];
   const providerId = providerClientId(item);
-  if (!item.observation || !providerId) throw unavailable();
+  if (!providerId) throw unavailable();
   const { userId, workflowId } = item.source;
-  return [archiveIndex.client(userId, item.accountKey, providerId),
+  const clientIndex = archiveIndex.client(userId, item.accountKey, providerId);
+  // A definitive rejection has no broker order ID. Retain the replay index only.
+  if (isKnownRejection(item)) return [clientIndex];
+  if (!item.observation) throw unavailable();
+  return [clientIndex,
     archiveIndex.order(userId, item.accountKey, item.observation.orderId),
     item.account.broker === "alpaca" ? archiveIndex.owner(userId, workflowId, item.observation.orderId) :
       archiveIndex.brokerOwner(userId, workflowId, item.account.broker, providerId)];
@@ -719,7 +740,7 @@ async function readArchivedAction(redis: Redis, id: string): Promise<NativeActio
       sameCredentialScope(action, action.account) && nativeCredentialKey(action.account) === action.accountKey
     : action.intent.requestVersion === 2 && orderAccountKey(action.account) === action.accountKey;
   if (record.version !== 1 || digest !== orderDigest(JSON.stringify(record)) || action.intent.action.actionId !== id ||
-      !identityMatches || action.phase !== "settled" || !action.observation?.terminal || !settledEvidence(settlement, action)) throw unavailable();
+      !identityMatches || action.phase !== "settled" || !hasTerminalEvidence(action) || !settledEvidence(settlement, action)) throw unavailable();
   const indexes = orderIndexes(action);
   for (const field of indexes) if (await archiveField(redis, "indexes", field) !== id) throw unavailable();
   const matches = deliveryIds.parse(JSON.parse(await archiveField(redis, "indexes", deliveryIndex(action.source)) ?? "null"));
@@ -943,7 +964,7 @@ async function compactArchive(target?: Target, prioritizeRun?: string,
        (!stoppedActivation || (item.source.userId === stoppedActivation.userId &&
          item.source.workflowId === stoppedActivation.workflowId && item.source.activationId === stoppedActivation.activationId)) &&
       (item.intent.requestVersion === 2 || item.intent.requestVersion === 3) &&
-      !item.intent.reservation && item.phase === "settled" && item.observation?.terminal &&
+      !item.intent.reservation && item.phase === "settled" && hasTerminalEvidence(item) &&
       item.attempt && !activeTargets.has(id) && (!item.target || !actions[item.target.actionId] ||
         actions[item.target.actionId].phase === "settled"));
     observeStage("native_financial_archive_scan", scanStarted);
@@ -1137,13 +1158,13 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
       await ordinaryLiveJournal().confirmNativeReferenceDelivery(evidence);
       proofRetries.delete(evidence.run);
     },
-    submit(nodeId: string, adapter: OrderAdapter | BrokerOrderAdapter): Promise<NativeResult> {
+    submit(nodeId: string, adapter: OrderAdapter | BrokerOrderAdapter): Promise<NativeSubmitResult> {
       const action = nextAction(nodeId);
       const clientId = clientIdFor(adapter.account, action.actionId);
       return exclusive("submit", async () => {
         try {
           if (blocked || !live()) throw unavailable();
-          const result = await connection<NativeResult>(target, async redis => {
+          const result = await connection<NativeSubmitResult>(target, async redis => {
             let possible = false;
             try {
               const submission = "prepare" in adapter ? (() => {
@@ -1186,6 +1207,12 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
                 authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active));
               const reply = await submission.send().catch(() => submission.lookup()).catch(() => undefined);
               if (!reply || !await adapter.verifyCredential()) return { kind: "unknown", clientId };
+              if ("rejection" in reply) {
+                const rejected: NativeAction = { ...attempted, phase: "settled", rejection: reply.rejection };
+                if (!isKnownRejection(rejected)) throw unavailable();
+                await change(redis, target, anchor, confirmed, "observe", action.actionId, rejected, proof);
+                return { kind: "rejected", clientId, rejection: reply.rejection };
+              }
               const observation = parseObservation(body, reply.observation);
               await change(redis, target, anchor, confirmed, "observe", action.actionId, observedAction(attempted, observation), proof);
               await projectOrderOwner(attempted, observation.orderId).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
@@ -1230,11 +1257,12 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             if (!placement.observation) throw unavailable();
             let previous = placement.observation;
             let observedPlacement = placement;
-            const readTarget = async () => {
-              const reply = await adapter.lookup(body);
+            const readTarget = async (cancelClientOrderId = previous.cancelClientOrderId) => {
+              const reply = await adapter.lookup(body, cancelClientOrderId);
               const observation = parseObservation(body, reply.observation);
               if (observation.orderId !== orderId || !await adapter.verifyCredential() ||
-                  observation.providerClientOrderId !== previous.providerClientOrderId) throw unavailable();
+                  observation.providerClientOrderId !== previous.providerClientOrderId ||
+                  (observation.cancelClientOrderId && observation.cancelClientOrderId !== cancelClientOrderId)) throw unavailable();
               return { ...reply, observation };
             };
             const holdTarget = (before: Snapshot, observation: NativeAlpacaObservation) =>
@@ -1289,8 +1317,11 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             try {
               const { confirmed, attempted } = await measureLiveStage("native_financial_authorize", () =>
                 authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active));
-              await adapter.cancel(orderId).catch(() => undefined);
-              const reply = await readTarget();
+              // The action ID is already durable; its distinct wire cancel ID is recoverable after a lost response.
+              const cancelClientOrderId = adapter.account.broker === "binance" && adapter.account.market === "spot"
+                ? binanceCancelId(action.actionId) : undefined;
+              await adapter.cancel(orderId, cancelClientOrderId).catch(() => undefined);
+              const reply = await readTarget(cancelClientOrderId);
               if (contradictsObservation(previous, reply.observation)) {
                 await holdTarget(confirmed, reply.observation);
                 return { kind: "unknown", clientId };
@@ -1410,7 +1441,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
 export function recoverNativeFinancialObservation(account: NativeCredentialScope, identity: ScopedOrderIdentity,
   verify: (body: NativeAlpacaBody) => NativeAlpacaObservation, verifyCredential: () => Promise<boolean>,
   verifyClose: (body: NativeAlpacaCloseRequest) => NativeAlpacaObservation, credential: CredentialVersion,
-  expected?: { observation?: NativeAlpacaObservation; workflowId?: string; actionId?: string; verifyBroker?: (body: NativeBrokerBody) => NativeAlpacaObservation },
+  expected?: { observation?: NativeAlpacaObservation; workflowId?: string; actionId?: string; verifyBroker?: (body: NativeBrokerBody, cancelClientOrderId?: string, orderId?: string) => NativeAlpacaObservation },
 ) {
   const userId = account.userId;
   let terminalRun: string | undefined;
@@ -1427,7 +1458,17 @@ export function recoverNativeFinancialObservation(account: NativeCredentialScope
       const id = old.intent.action.actionId;
       if (expected?.actionId && id !== expected.actionId) throw unavailable();
       const archived = !snapshot.ledger.actions[id];
-      const observation = parseObservation(old.body, isBrokerPlacement(old.body) ? expected?.verifyBroker?.(old.body) : isPlacement(old.body) ? verify(old.body) : verifyClose(old.body));
+      if (isKnownRejection(old)) throw unavailable(); // A proved non-admission cannot be replaced by an unrelated broker order.
+      let cancelClientOrderId = old.observation?.cancelClientOrderId;
+      if (!cancelClientOrderId && old.account.broker === "binance" && isBrokerPlacement(old.body) &&
+          old.body.path === "/api/v3/order" && old.observation) {
+        const pendingCancel = Object.values(snapshot.ledger.actions).find(item => item.phase === "attempted" &&
+          item.target?.actionId === id && item.target.orderId === old.observation?.orderId && item.accountKey === old.accountKey);
+        if (pendingCancel) cancelClientOrderId = binanceCancelId(pendingCancel.intent.action.actionId);
+      }
+      const observation = parseObservation(old.body, isBrokerPlacement(old.body)
+        ? expected?.verifyBroker?.(old.body, cancelClientOrderId, old.observation?.orderId) : isPlacement(old.body) ? verify(old.body) : verifyClose(old.body));
+      if (observation.cancelClientOrderId && observation.cancelClientOrderId !== cancelClientOrderId) throw unavailable();
       if (!await verifyCredential()) throw unavailable();
       if (expected?.actionId || expected?.observation) {
         const unchanged = expected.observation ? sameObservation(old.observation, expected.observation) : old.observation === undefined;
@@ -1607,9 +1648,10 @@ export function withVerifiedNativeCheckpointStop<T>(source: OrdinaryFinancialSou
         if (Object.entries(source).some(([key, value]) => key !== "allocationPolicy" &&
             original[key as keyof OrdinaryFinancialSource] !== value)) throw unavailable();
         if (order.phase === "retired" && !order.attempt) continue;
-        if ((order.phase !== "open" && order.phase !== "settled") ||
-            !order.attempt || !observationSchema.safeParse(order.observation).success ||
-            order.observation?.terminal !== (order.phase === "settled")) throw unavailable();
+        if (!isKnownRejection(order)) {
+          if ((order.phase !== "open" && order.phase !== "settled") || !order.attempt ||
+              parseObservation(order.body, order.observation).terminal !== (order.phase === "settled")) throw unavailable();
+        }
         if (deliveryOrder && JSON.stringify(deliveryOrder.source) !== JSON.stringify(original)) throw unavailable();
         deliveryOrder = order;
       }

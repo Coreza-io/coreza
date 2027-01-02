@@ -17,6 +17,8 @@ import { isAlpacaClientOrderId } from "../../brokers/alpaca/http/operations";
 import { performance } from "perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HistoricalFetchMetrics } from "../../marketData/HistoricalDataService";
+import { AlpacaHistoricalRange, alpacaHistoryError, historicalBudgetError, usesLocalAlpacaHistory } from "../../marketData/AlpacaHistoricalFetch";
+import { scheduleAlpacaHistory } from "../../marketData/AlpacaReadScheduler";
 import { LOG } from "../../utils/logging";
 import { liveClocksHealthy } from "../../utils/liveClockHealth";
 import {
@@ -50,6 +52,7 @@ import { brokerAuthorityUnavailable, brokerOperationMayTrade, isNonFinancialBrok
 import { getFieldValueMode } from "../../utils/fieldValueModes";
 import { isCanonicalUuid } from "../../live/eventIdentity";
 import { nativeCredentialKey, nativeCredentialScope } from "../../live/nativeCredentialScope";
+import { ToolInputError } from "../logic/toolInputContract";
 import {
   BROKER_CAPABILITIES,
   getOrderOwnerExtractor,
@@ -336,6 +339,7 @@ export class BrokerExecutor implements INodeExecutor {
     node: WorkflowNode,
     input: NodeInput,
     context?: any,
+    historicalRange?: AlpacaHistoricalRange,
   ): Promise<NodeResult> {
     if (this.isolatedSubmit) return this.submitIsolated(node, input, context);
     const orderOperation = ["place_order", "close_position"].includes(node.values?.operation);
@@ -362,6 +366,7 @@ export class BrokerExecutor implements INodeExecutor {
     let fetchStart: number | undefined;
     let requestCount = () => 0;
     let readCancellation = false;
+    let alpacaHistory: AlpacaHistoricalRange | undefined;
     const fence: LiveFinancialFence | undefined = context?.liveFinancialFence;
     let dispatched = false;
     let dispatchUncertain = false;
@@ -410,6 +415,13 @@ export class BrokerExecutor implements INodeExecutor {
       }
       const brokerNode = node as WorkflowNode & { subCategory: string };
       broker = (brokerNode.subCategory ?? node.name ?? "").toLowerCase();
+      if (historicalRange) {
+        if (operation !== "get_candle" || !usesLocalAlpacaHistory(broker) || fence || historicalRange.run.userId !== context?.userId) {
+          throw alpacaHistoryError("HISTORICAL_FETCH_COORDINATION_UNAVAILABLE", "local_history_mode",
+            "The verified local Alpaca historical mode is unavailable.");
+        }
+        alpacaHistory = historicalRange;
+      }
       // Classify supported managed operations before credential and authority checks.
       if (fence && supportsNativeBrokerOperation(broker, operation)) {
         managedOrder = true;
@@ -501,7 +513,7 @@ export class BrokerExecutor implements INodeExecutor {
       }
       context?.agentDataTrace?.('broker_parameters', () => ({ broker, operation,
         fields: toolInputFields(resolvedParams, operation) }), 'debug');
-      const signal = readCancellation || exactAlpacaLookup ? context?.abortSignal : undefined;
+      const signal = alpacaHistory?.signal ?? (readCancellation || exactAlpacaLookup ? context?.abortSignal : undefined);
       const noRedirects = Boolean(fence || effectCapable || exactAlpacaLookup);
       const client = noRedirects || signal
         ? axios.create({ signal, ...(noRedirects ? { maxRedirects: 0 } : {}) }) as typeof axios
@@ -530,7 +542,7 @@ export class BrokerExecutor implements INodeExecutor {
           }
         });
       };
-      const request = requestForRole();
+      let request = requestForRole();
       if (transport) requestCount = transport.requestCount;
 
       isOrderOperation =
@@ -595,13 +607,19 @@ export class BrokerExecutor implements INodeExecutor {
 
       timing.mark("credentials");
       if (LOG) timing.source("credentials", "not_resolved");
+      alpacaHistory?.check();
+      const credentialReadAt = alpacaHistory ? performance.now() : 0;
       // Fetch credentials directly (no HTTP)
       const { credentials, version } = await CredentialManager.getCredentials(
         context?.userId,
         broker,
         credential_id,
-        { useCache: shouldPersistRedisState, requireVersion: exactAlpacaLookup, onLookup: timing.credentialLookup },
+        {
+          useCache: shouldPersistRedisState, requireVersion: exactAlpacaLookup || Boolean(alpacaHistory),
+          onLookup: timing.credentialLookup, ...(alpacaHistory && { signal: alpacaHistory.signal }),
+        },
       );
+      alpacaHistory?.check();
 
       if (!credentials) {
         if (LOG) timing.source("credentials", "not_found_or_error");
@@ -634,6 +652,30 @@ export class BrokerExecutor implements INodeExecutor {
           : config.baseUrl;
 
       const headers = await config.makeAuthHeaders(workingCreds);
+      let verifyHistoricalCredential: ((signal: AbortSignal) => Promise<void>) | undefined;
+      if (alpacaHistory) {
+        const apiKey = headers["APCA-API-KEY-ID"];
+        if (!version || typeof apiKey !== "string" || !apiKey.trim()) {
+          throw alpacaHistoryError("BROKER_CREDENTIALS_UNAVAILABLE", "missing_credential_version",
+            "A verified Alpaca credential is required for historical data.");
+        }
+        alpacaHistory.run.bindCredential(version);
+        let checkedAt = credentialReadAt;
+        verifyHistoricalCredential = async signal => {
+          const started = performance.now();
+          const matches = await CredentialManager.matchesCredentialVersion(userId, broker, credential_id, version, signal);
+          signal.throwIfAborted();
+          if (!matches) {
+            throw alpacaHistoryError("BROKER_CREDENTIALS_UNAVAILABLE", "credential_changed",
+              "The Alpaca credential could not be revalidated for this historical range.");
+          }
+          checkedAt = started;
+        };
+        request = scheduleAlpacaHistory(request, apiKey, {
+          isFresh: () => performance.now() - checkedAt < 30_000,
+          verify: verifyHistoricalCredential,
+        }, alpacaHistory);
+      }
 
       apiKeyRequest = config.authType === "api_key";
       requestHost = new URL(baseUrl).hostname;
@@ -710,12 +752,16 @@ export class BrokerExecutor implements INodeExecutor {
 
         // Check if pagination is enabled and requested
         const autoPaginate = resolvedParams.auto_paginate !== false; // Default true
-        const maxPages = Number(resolvedParams.max_pages) || 100;
+        const maxPages = alpacaHistory?.pageLimit ?? (Number(resolvedParams.max_pages) || 100);
         const pagination = op.pagination;
         context?.agentDataTrace?.('broker_options', () => ({ broker, operation,
           effectiveOptions: { auto_paginate: autoPaginate, max_pages: maxPages, paginationEnabled: !!pagination?.enabled } }), 'debug');
 
         timing.mark("brokerOperation");
+        if (alpacaHistory && (!pagination?.enabled || !autoPaginate)) {
+          throw alpacaHistoryError("HISTORICAL_PAGINATION_INCOMPLETE", "pagination_unavailable",
+            "Automatic pagination is required for a complete Alpaca historical range.");
+        }
         if (pagination?.enabled && autoPaginate) {
           // Execute with automatic pagination
           data = await this.executeWithPagination(
@@ -731,9 +777,10 @@ export class BrokerExecutor implements INodeExecutor {
             operation,
             context?.agentDataTrace,
             request,
-            readCancellation ? context?.abortSignal : undefined,
+            alpacaHistory?.signal ?? (readCancellation ? context?.abortSignal : undefined),
             config.toolContract?.supports(operation) ? context?.dataContext?.getStats()?.maxSizeBytes : undefined,
             historical,
+            alpacaHistory,
           );
         } else {
           if (exactAlpacaLookup && !version) throw new Error("Alpaca credential version unavailable");
@@ -772,6 +819,11 @@ export class BrokerExecutor implements INodeExecutor {
         } finally {
           if (historical) historical.brokerPostprocessMs += performance.now() - started;
         }
+      }
+      if (alpacaHistory && verifyHistoricalCredential) {
+        alpacaHistory.check();
+        await verifyHistoricalCredential(alpacaHistory.signal);
+        alpacaHistory.check();
       }
 
       timing.mark("responseProcessing");
@@ -868,6 +920,17 @@ export class BrokerExecutor implements INodeExecutor {
         return result;
       }
       if (error instanceof NodeResultError) return error.result;
+      if (alpacaHistory) {
+        alpacaHistory.check();
+        if (error instanceof ToolInputError) {
+          return resultFailure(error.message, {
+            details: { code: "INVALID_INPUT", provider: broker, field: error.issues[0]?.field },
+          });
+        }
+        const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+        return alpacaHistoryError("HISTORICAL_FETCH_FAILED", status === 401 || status === 403 ? "calendar_authorization" : "provider_output",
+          "Alpaca could not finalize the historical range.", { status }).result;
+      }
       if (readCancellation && (context?.abortSignal?.aborted || axios.isCancel(error))) throw error;
       timing.mark("errorHandling");
       if (fetchStart !== undefined) context?.agentDataTrace?.('broker_fetch', {
@@ -1028,12 +1091,14 @@ export class BrokerExecutor implements INodeExecutor {
     signal?: AbortSignal,
     maxBytes?: number,
     historical?: HistoricalFetchMetrics,
+    alpacaHistory?: AlpacaHistoricalRange,
   ): Promise<any> {
     type RequestParams = Record<string, any>;
     const allData: Record<string, any[]> = Object.create(null);
     let pageToken: string | null = null;
     let requestCount = 0;
     let receivedBytes = 0;
+    alpacaHistory?.start(baseParams);
 
     do {
       signal?.throwIfAborted();
@@ -1042,9 +1107,10 @@ export class BrokerExecutor implements INodeExecutor {
         ...baseParams,
         ...(pageToken ? { [pagination.paramField]: pageToken } : {}),
       };
+      alpacaHistory?.checkNextPage(pageParams[pagination.paramField]);
 
       // Rate limit between requests (except first)
-      if (requestCount > 0) {
+      if (requestCount > 0 && !alpacaHistory) {
         const started = historical ? performance.now() : 0;
         try {
           await delay(RATE_LIMIT_DELAY_MS, undefined, { signal });
@@ -1074,8 +1140,14 @@ export class BrokerExecutor implements INodeExecutor {
 
       // Extract data from response
       const responseData = response.data;
-      op.validateResponse?.(responseData, resolvedParams);
+      try {
+        op.validateResponse?.(responseData, resolvedParams);
+      } catch (error) {
+        if (!alpacaHistory) throw error;
+        throw alpacaHistoryError("HISTORICAL_PAGINATION_INVALID", "invalid_page", "Alpaca returned a malformed historical page.");
+      }
       const pageData = responseData[pagination.dataField];
+      alpacaHistory?.accept(pageData, responseData[pagination.tokenField], pageParams, resolvedParams.assetType);
       if (maxBytes !== undefined) {
         receivedBytes += Buffer.byteLength(JSON.stringify(pageData) ?? '', 'utf8');
         if (receivedBytes > maxBytes) throw Object.assign(new Error('Historical data exceeds the run memory budget'), { code: 'RESOURCE_LIMIT' });
@@ -1086,7 +1158,8 @@ export class BrokerExecutor implements INodeExecutor {
         if (typeof pageData === "object" && !Array.isArray(pageData)) {
           Object.entries(pageData).forEach(([symbol, value]) => {
             if (Array.isArray(value)) {
-              const merged = allData[symbol] ??= [];
+              const key = alpacaHistory ? baseParams.symbols : symbol;
+              const merged = allData[key] ??= [];
               for (const row of value) merged.push(row);
             }
           });
@@ -1102,6 +1175,8 @@ export class BrokerExecutor implements INodeExecutor {
         rawRowCount: operation === 'get_candle' ? historicalRowCount(responseData, resolvedParams.symbol) : null,
         hasNextPage: !!pageToken }));
     } while (pageToken && requestCount < maxPages);
+
+    if (alpacaHistory && pageToken) throw historicalBudgetError("range", "pages", maxPages);
 
     // Build merged response for transformResult
     const mergedResponse = {

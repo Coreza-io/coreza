@@ -335,7 +335,7 @@
       "default": "1000",
       "placeholder": "e.g. 1000",
       "required": false,
-      "description": "Bars per response page (1-10000). Defaults to 1000. Automatic pagination loads further pages for both the backtest range and pre-start warm-up; this is not the total number of bars.",
+      "description": "Maximum bars per response page (1-10000, default 1000). Backtest Init follows continuation pages within its historical data budget for both the backtest range and warm-up.",
       "displayOptions": { "show": { "broker": ["alpaca"] } }
     },
     {

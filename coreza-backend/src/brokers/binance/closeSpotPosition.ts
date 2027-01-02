@@ -16,8 +16,17 @@ const gcd = (a: bigint, b: bigint): bigint => {
   return a;
 };
 
-/** Spot has balances, not position-close orders: sell only available base inventory. */
-export async function prepareBinanceSpotClose({ input, creds, baseUrl, headers, request, requestForRole }: BrokerOperationExecuteContext) {
+function filterQuantity(value: unknown): BigNumber {
+  try {
+    if (typeof value === "string" || typeof value === "number") {
+      const amount = new Amount(decimal(value).toString());
+      if (amount.gte(0)) return amount;
+    }
+  } catch { /* Use a stable diagnostic for invalid broker metadata. */ }
+  throw new Error("Invalid Binance quantity rules");
+}
+
+async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, request, requestForRole }: BrokerOperationExecuteContext) {
   const market = input.marketType ?? input.asset_type ?? input.assetType;
   if (market !== undefined && market !== "spot" && market !== "crypto") throw new Error("Close Position supports Binance Spot only");
   const symbol = typeof input.symbol === "string" ? input.symbol.trim().toUpperCase() : "";
@@ -34,23 +43,26 @@ export async function prepareBinanceSpotClose({ input, creds, baseUrl, headers, 
   const timestamp = () => getBinanceTimestamp(environment, "spot");
   const { data: exchange } = await (requestForRole?.("instrument_metadata") ?? request)
     .get(`${baseUrl}/api/v3/exchangeInfo`, { params: { symbol }, timeout: 15000 });
-  const instrument = exchange.symbols?.find((item: any) => item.symbol === symbol);
-  if (!instrument || instrument.status !== "TRADING" || instrument.isSpotTradingAllowed === false || !instrument.orderTypes?.includes("MARKET")) {
+  const instrument = Array.isArray(exchange?.symbols) ? exchange.symbols.find(item => item?.symbol === symbol) : undefined;
+  if (!instrument || instrument.status !== "TRADING" || instrument.isSpotTradingAllowed === false ||
+      !Array.isArray(instrument.orderTypes) || !instrument.orderTypes.includes("MARKET") ||
+      typeof instrument.baseAsset !== "string" || !instrument.baseAsset) {
     throw new Error("This pair is not available for Spot market orders");
   }
-  const precision = instrument.baseAssetPrecision;
-  const filters = Array.isArray(instrument.filters)
-    ? instrument.filters.filter((filter: any) => ["LOT_SIZE", "MARKET_LOT_SIZE"].includes(filter.filterType)) : [];
-  if (!filters.some((filter: any) => filter.filterType === "LOT_SIZE") || !Number.isInteger(precision) || precision < 0 || precision > 30) {
-    throw new Error("Missing Binance quantity rules for this pair");
-  }
-  const steps: BigNumber[] = [new Amount(1).shiftedBy(-precision)];
-  for (const filter of filters) {
-    for (const key of ["stepSize", "minQty", "maxQty"]) {
-      const value = new Amount(filter[key]);
-      if (!value.isFinite() || value.lt(0)) throw new Error("Invalid Binance quantity rules");
+  const precision: unknown = instrument.baseAssetPrecision;
+  const rawFilters: unknown[] = Array.isArray(instrument.filters) ? instrument.filters : [];
+  const filters = rawFilters.flatMap(filter => {
+    if (!filter || typeof filter !== "object" || !("filterType" in filter) ||
+        (filter.filterType !== "LOT_SIZE" && filter.filterType !== "MARKET_LOT_SIZE")) return [];
+    if (!("stepSize" in filter) || !("minQty" in filter) || !("maxQty" in filter)) {
+      throw new Error("Invalid Binance quantity rules");
     }
-    if (new Amount(filter.stepSize).gt(0)) steps.push(new Amount(filter.stepSize));
+    return [{ filterType: filter.filterType, stepSize: filterQuantity(filter.stepSize),
+      minQty: filterQuantity(filter.minQty), maxQty: filterQuantity(filter.maxQty) }];
+  });
+  if (!filters.some(filter => filter.filterType === "LOT_SIZE") || typeof precision !== "number" ||
+      !Number.isInteger(precision) || precision < 0 || precision > 30) {
+    throw new Error("Missing Binance quantity rules for this pair");
   }
   const { data: account } = await (requestForRole?.("account_balance") ?? request).get(`${baseUrl}/api/v3/account`, {
     headers, params: signed({ recvWindow: 60000, timestamp: timestamp() }), timeout: 15000,
@@ -60,20 +72,69 @@ export async function prepareBinanceSpotClose({ input, creds, baseUrl, headers, 
   const available = new Amount(decimal(String(balance?.free ?? "0")).toString());
   if (available.lte(0)) throw new Error(`No available ${instrument.baseAsset} balance to close`);
   if (requested?.gt(available)) throw new Error("Close quantity exceeds the available Spot balance");
-  let quantity = requested ?? available.times(percentage).dividedBy(100);
+  const rawRequested = requested ?? available.times(percentage).shiftedBy(-2);
+  return { environment, symbol, clientOrderId, rawRequested, precision, filters } as const;
+}
+
+/** Plan quantities only. A child limit bounds planning and does not authorize dispatch. */
+export async function planBinanceSpotClose(context: BrokerOperationExecuteContext, maxChildren: number) {
+  if (!Number.isSafeInteger(maxChildren) || maxChildren < 1) throw new Error("Invalid Binance close child limit");
+  const { environment, symbol, clientOrderId, rawRequested, precision, filters } = await readBinanceSpotCloseSnapshot(context);
   // A common increment satisfies LOT_SIZE, MARKET_LOT_SIZE and asset precision.
-  const scale = Math.max(...steps.map(step => step.decimalPlaces()!));
-  const increment = steps.map(step => BigInt(step.shiftedBy(scale).toFixed(0)))
-    .reduce((a, b) => a / gcd(a, b) * b);
+  const steps = filters.map(filter => filter.stepSize).filter(step => step.gt(0));
+  const scale = steps.reduce((largest, step) => Math.max(largest, step.decimalPlaces()!), precision);
+  let increment = 10n ** BigInt(scale - precision);
+  for (const step of steps) {
+    const units = BigInt(step.shiftedBy(scale).toFixed(0));
+    increment = increment / gcd(increment, units) * units;
+  }
   const step = new Amount(increment.toString()).shiftedBy(-scale);
-  quantity = quantity.dividedToIntegerBy(step).times(step);
-  if (quantity.lte(0)) throw new Error("Available close quantity is below the pair's permitted increment");
+  const targetUnits = rawRequested.dividedToIntegerBy(step);
+  const executable = targetUnits.times(step);
+  if (targetUnits.isZero()) throw new Error("Available close quantity is below the pair's permitted increment");
+
+  let minimum = new Amount(0);
+  let maximumFilter: (typeof filters)[number] | undefined;
   for (const filter of filters) {
-    if (quantity.lt(filter.minQty) || (new Amount(filter.maxQty).gt(0) && quantity.gt(filter.maxQty))) {
-      throw new Error(`Close quantity violates Binance ${filter.filterType} limits`);
+    if (executable.lt(filter.minQty)) {
+      throw new Error(`Close quantity violates Binance ${filter.filterType} limits (below minimum)`);
+    }
+    minimum = Amount.max(minimum, filter.minQty);
+    if (filter.maxQty.gt(0) && (!maximumFilter || filter.maxQty.lt(maximumFilter.maxQty))) {
+      maximumFilter = filter;
     }
   }
-  return { environment, params: { symbol, side: "SELL", type: "MARKET", quantity: quantity.toFixed(),
+  if (maxChildren === 1 && maximumFilter && executable.gt(maximumFilter.maxQty)) {
+    throw new Error(`Close quantity violates Binance ${maximumFilter.filterType} limits (above maximum)`);
+  }
+  const minimumUnits = Amount.max(1, minimum.dividedToIntegerBy(step).plus(minimum.modulo(step).isZero() ? 0 : 1));
+  const maximumUnits = maximumFilter?.maxQty.dividedToIntegerBy(step) ?? targetUnits;
+  if (maximumUnits.lt(minimumUnits)) throw new Error("Binance quantity minimum exceeds the aligned maximum");
+  const count = targetUnits.minus(1).dividedToIntegerBy(maximumUnits).plus(1);
+  if (count.times(minimumUnits).gt(targetUnits)) throw new Error("Close quantity cannot be split within Binance quantity limits");
+  if (count.gt(maxChildren)) throw new Error("Close quantity exceeds the supported Binance close child limit");
+
+  const childCount = count.toNumber();
+  return {
+    environment, symbol, clientOrderId, childCount,
+    rawRequestedQuantity: rawRequested.toFixed(), executableQuantity: executable.toFixed(),
+    roundingDust: rawRequested.minus(executable).toFixed(),
+    *childQuantities() {
+      let remaining = targetUnits;
+      for (let childrenLeft = childCount - 1; childrenLeft >= 0; childrenLeft--) {
+        // Leave enough units for every later child to meet the minimum.
+        const units = Amount.min(maximumUnits, remaining.minus(minimumUnits.times(childrenLeft)));
+        remaining = remaining.minus(units);
+        yield units.times(step).toFixed();
+      }
+    },
+  } as const;
+}
+
+/** Spot has balances, not position-close orders: sell only available base inventory. */
+export async function prepareBinanceSpotClose(context: BrokerOperationExecuteContext) {
+  const { environment, symbol, clientOrderId, executableQuantity } = await planBinanceSpotClose(context, 1);
+  return { environment, params: { symbol, side: "SELL", type: "MARKET", quantity: executableQuantity,
     newOrderRespType: "FULL", newClientOrderId: clientOrderId } } as const;
 }
 

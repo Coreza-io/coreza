@@ -7,6 +7,7 @@ import { nativeCredentialKey, type NativeBrokerCredentialScope } from "../live/n
 import { orderAmount } from "../live/orderIdentity";
 import { recoverNativeFinancialObservation, type listNativeReconciliationCandidates,
   type NativeBrokerBody, type NativeAlpacaObservation, type NativeBrokerRejection } from "../live/redis/nativeFinancialAuthority";
+import { binanceSplitAdmissionsEnabled } from "../live/redis/nativeBinanceSplit";
 import { brokerOrderOwnerRoute } from "../services/OrderOwnerRegistry";
 import CredentialManager, { type CredentialVersion } from "../utils/credentialManager";
 import { decimal } from "../portfolio/decimal";
@@ -15,7 +16,7 @@ import { signHmacSha256 } from "../utils/crypto";
 import { binanceConfig } from "./binance/http/config";
 import { prepareBinancePlacement, preserveBinanceOrderIds } from "./binance/http/operations";
 import { binanceOrderId } from "./binance/orderOwnerExtract";
-import { prepareBinanceSpotClose } from "./binance/closeSpotPosition";
+import { binanceSpotCloseFields, planBinanceSpotClose, prepareBinanceSpotClose } from "./binance/closeSpotPosition";
 import { dhanConfig } from "./dhan/http/config";
 import { extractDhanOrderOwnerIds } from "./dhan/orderOwnerExtract";
 import type { BrokerHttpRole } from "./types";
@@ -134,14 +135,14 @@ async function connection(account: NativeBrokerCredentialScope, creds: Record<st
   });
   const http = timing?.http ?? unmeasured;
   const path = account.broker === "dhan" ? "/orders" : account.market === "spot" ? "/api/v3/order" : "/fapi/v1/order";
-  const lookup = async (identity: { orderId?: string; clientOrderId?: string }) => {
+  const lookup = async (identity: { orderId?: string; clientOrderId?: string }, deadline?: AbortSignal) => {
     const op = config.operations[account.broker === "binance" ? "get_order" : identity.orderId ? "get_order_by_id" : "get_order_by_correlation_id"];
     const params = { ...input, ...(identity.orderId ? { orderId: identity.orderId } :
       account.broker === "binance" ? { origClientOrderId: identity.clientOrderId } : { correlationId: identity.clientOrderId }) };
     if (op.method !== "get" || typeof op.path !== "function" || !op.validateResponse) return fail();
     const lookupPath = op.path(params, creds);
     const response = await http("reconciliation", () => request.get<unknown>(lookupPath,
-      { params: op.makeParams?.(params, creds) }));
+      { params: op.makeParams?.(params, creds), ...(deadline && { signal: deadline }) }));
     op.validateResponse(response.data, params);
     return response.data;
   };
@@ -161,10 +162,11 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
     if (broker === "binance" && account.market !== "spot") return fail();
     const verifyCredential = () => CredentialManager.matchesCredentialVersion(context.userId, broker, credentialName, version);
     const c = await connection(account, creds, context.abortSignal, timing);
-    const unknown = (clientId: string, orderId?: string) => {
+    const unknown = (clientId: string | undefined, orderId?: string) => {
       const message = `${broker} order disposition requires reconciliation`;
       fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
-      return resultFailure(message, { data: { clientOrderId: clientId, orderId }, details: { code: "ORDER_STATUS_UNKNOWN" } });
+      return resultFailure(message, { data: clientId ? { clientOrderId: clientId, orderId } : null,
+        details: { code: "ORDER_STATUS_UNKNOWN" } });
     };
     const validate = (data: unknown, body: NativeBrokerBody, cancelClientOrderId?: string, orderId?: string) =>
       ({ data, observation: observation(data, body, cancelClientOrderId, orderId) });
@@ -197,13 +199,70 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
     if (operation !== "place_order" && !(broker === "binance" && operation === "close_position" && account.market === "spot")) return fail();
     const op = c.config.operations.place_order;
     const preparedInput = { ...input, ...c.input, _idempotencyKey: "cz-prepare" };
+    const placement = (deadline?: AbortSignal) => ({
+      account, credential: version, verifyCredential, intentSelected: timing?.intentSelected,
+      submit: async (body: NativeBrokerBody) => {
+        let response: AxiosResponse<unknown>;
+        try {
+          response = await c.http("order_submit", () => broker === "binance"
+            ? c.request.post<unknown>(body.path, null, { params: signHmacSha256({ ...body.fields, recvWindow: 60000,
+                timestamp: getBinanceTimestamp(account.environment, "spot") }, creds.secret_key),
+              ...(deadline && { signal: deadline }) })
+            : c.request.post<unknown>(body.path, body.fields));
+        } catch (error) {
+          const rejection = definitiveRejection(broker, error);
+          if (rejection) return { rejection };
+          throw error;
+        }
+        // A minimal ACK is not a fill observation. The authority falls back to exact client-ID lookup.
+        return validate(response.data, body);
+      },
+      lookup: async (body: NativeBrokerBody) => validate(await c.lookup({ clientOrderId: body.providerClientOrderId }, deadline), body),
+    });
     let fields: Record<string, string | number | boolean>;
     if (broker === "binance") {
       if (operation === "close_position") {
-        // Existing close helper only reads metadata/balance and prepares the SELL.
-        // The actual POST remains entirely inside the native permit.
-        fields = { ...(await prepareBinanceSpotClose({ input: preparedInput, creds, baseUrl: c.baseUrl,
-          headers: c.headers, request: c.request as AxiosStatic })).params };
+        const close = { input: preparedInput, creds, baseUrl: c.baseUrl, headers: c.headers, request: c.request as AxiosStatic };
+        if (binanceSplitAdmissionsEnabled()) {
+          const deadline = AbortSignal.timeout(45000);
+          const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, deadline]) : deadline;
+          const plan = await planBinanceSpotClose(close, Number.MAX_SAFE_INTEGER, signal);
+          if (plan.childCount > 1) {
+            const { rawRequestedQuantity, executableQuantity, roundingDust } = plan;
+            const result = await authority.submitBinanceSplit(nodeId, {
+              ...placement(signal), signal, requiredChildren: plan.childCount,
+              target: { rawRequestedQuantity, executableQuantity, roundingDust },
+              proof: { initialAvailableQuantity: plan.availableQuantity, initialIncrement: plan.commonIncrement,
+                initialMinimum: plan.minimumChildQuantity, initialMaximum: plan.maximumChildQuantity },
+              nextQuantity: async (remaining, slots) => {
+                const initial = remaining === executableQuantity;
+                const next = initial ? plan : await planBinanceSpotClose({
+                  ...close, input: { ...preparedInput, percentage: undefined, qty: remaining },
+                }, slots, signal);
+                if (!initial && next.roundingDust !== "0") return { stop: "rounding_dust" };
+                const quantity = next.childQuantities().next().value;
+                return quantity ? { quantity } : undefined;
+              },
+              prepare: (clientId, quantity) => ({
+                broker, symbol: account.instrument, path: c.path, providerClientOrderId: clientId,
+                fields: binanceSpotCloseFields(account.instrument, quantity, clientId),
+              }),
+            });
+            const data = { ...result, symbol: account.instrument, environment: account.environment };
+            if (result.disposition === "completed") return resultSuccess(data);
+            if (result.disposition === "blocked") {
+              const message = "Binance Spot split close requires reconciliation";
+              fence.block({ code: "ORDER_STATUS_UNKNOWN", nodeId, message, phase: "execute", retryable: false });
+              return resultFailure(message, { data, details: { code: "ORDER_STATUS_UNKNOWN" } });
+            }
+            return resultFailure("Binance Spot split close is incomplete", {
+              data, details: { code: "BINANCE_SPOT_CLOSE_INCOMPLETE", provider: "binance", recoverable: false },
+            });
+          }
+          fields = binanceSpotCloseFields(plan.symbol, plan.executableQuantity, "cz-prepare");
+        } else {
+          fields = { ...(await prepareBinanceSpotClose(close)).params };
+        }
       } else {
         if (typeof op.path !== "function" || op.path(preparedInput) !== c.path) return fail();
         fields = prepareBinancePlacement(preparedInput);
@@ -214,27 +273,14 @@ export async function executeManagedBrokerOrder(broker: Broker, operation: strin
       if (!["CNC", "INTRADAY", "MARGIN", "MTF"].includes(String(fields.productType))) return fail();
     }
     const result = await authority.submit(nodeId, {
-      account, credential: version, verifyCredential, intentSelected: timing?.intentSelected,
+      ...placement(),
+      ...(broker === "binance" && operation === "close_position" && { binanceInventoryClose: true as const }),
       prepare: clientId => ({ broker, symbol: broker === "binance" ? account.instrument : String(input.symbol), path: c.path,
         providerClientOrderId: clientId, fields: { ...fields, [broker === "binance" ? "newClientOrderId" : "correlationId"]: clientId } }),
-      submit: async body => {
-        let response: AxiosResponse<unknown>;
-        try {
-          response = await c.http("order_submit", () => broker === "binance"
-            ? c.request.post<unknown>(body.path, null, { params: signHmacSha256({ ...body.fields, recvWindow: 60000,
-                timestamp: getBinanceTimestamp(account.environment, "spot") }, creds.secret_key) })
-            : c.request.post<unknown>(body.path, body.fields));
-        } catch (error) {
-          const rejection = definitiveRejection(broker, error);
-          if (rejection) return { rejection };
-          throw error;
-        }
-        // A minimal ACK is not a fill observation. The authority falls back to exact client-ID lookup.
-        return validate(response.data, body);
-      },
-      lookup: async body => validate(await c.lookup({ clientOrderId: body.providerClientOrderId }), body),
     });
-    if (result.kind === "unknown") return unknown(result.clientId, result.orderId);
+    if (result.kind === "unknown") {
+      return result.priorSplit ? unknown(result.priorSplit.clientOrderId, result.priorSplit.orderId) : unknown(result.clientId, result.orderId);
+    }
     if (result.kind === "rejected") {
       authority.markKnownFailure(nodeId, "ORDER_REJECTED");
       return resultFailure(`${broker} rejected the order`, { data: { clientOrderId: result.clientId },

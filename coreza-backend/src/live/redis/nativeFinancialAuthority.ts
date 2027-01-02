@@ -1,5 +1,6 @@
 import type Redis from "ioredis";
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
 import { alpacaManagedOrderTypes, isAlpacaClientOrderId } from "../../brokers/alpaca/http/operations";
 import { createActivationRegistryConnection, getMarketStreamRedis, getRedisCache, getRedisQueue } from "../../config/redis";
@@ -22,6 +23,9 @@ import type { CredentialVersion } from "../../utils/credentialManager";
 import { FINANCIAL_LIMIT, FINANCIAL_ROOT, NATIVE_FINANCIAL_INITIAL } from "./orderIntentState";
 import { nativeFinancialOrderScript } from "./ownershipTransitions";
 import { burnBrokerDispatchPermit, issueBrokerDispatchPermit } from "./redisOwnershipAuthority";
+import { BINANCE_SPLIT_ARCHIVE_BYTES, BINANCE_SPLIT_CHILD_LIMIT, BINANCE_SPLIT_PREPARE_BYTES, BINANCE_SPLIT_SLOT_BYTES,
+  binanceSplitAdmissionsEnabled, validateBinanceSplitBinding, unfilledSplitQuantity,
+  type BinanceSplitBinding, type BinanceSplitProof, type BinanceSplitTarget } from "./nativeBinanceSplit";
 
 const LEGACY_INITIAL = '{"revision":"1","actions":{}}';
 const INITIAL = NATIVE_FINANCIAL_INITIAL;
@@ -118,6 +122,7 @@ type NativeAction = Readonly<{
   rejection?: NativeBrokerRejection;
   target?: { actionId: string; orderId: string };
   settledDebit?: string;
+  split?: BinanceSplitBinding;
 }>;
 function isKnownRejection(action: NativeAction): boolean {
   return action.phase === "settled" && !!action.attempt && !action.target && !action.observation &&
@@ -144,7 +149,7 @@ const archiveBatchSchema = z.object({
 }).strict();
 type ArchiveBatch = z.infer<typeof archiveBatchSchema>;
 type Ledger = { revision: string; actions: Record<string, NativeAction>; acknowledged?: Record<string, string>; archive?: ArchiveManifest };
-type Snapshot = { raw: string; ledger: Ledger; schema: "3" | "4" | "5" | "6" };
+type Snapshot = { raw: string; ledger: Ledger; schema: "3" | "4" | "5" | "6" | "7" };
 type SourceProof = { source: OrdinaryFinancialSource; fields: string };
 type DeliverySettlement = { version: 1; state: "staged" | "confirmed"; writer?: string; source: OrdinaryFinancialSource;
   mode: "journal" | "reference"; receipt: string; digest: string };
@@ -153,7 +158,7 @@ const watermarkSchema = z.object({ revision: z.string().regex(/^(0|[1-9][0-9]{0,
 const pendingSchema = z.object({
   version: z.literal(1), anchor: digestSchema, database: z.number().int().nonnegative(),
   server: z.string().regex(/^[a-f0-9]{40}$/), before: watermarkSchema.nullable(), after: watermarkSchema,
-  operation: z.enum(["initialize", "prepare", "authorize", "observe", "recover", "retire", "retire_closed", "contradict", "correct_conflict", "compact", "migrate", "credential_cutover", "broker_cutover", "archive", "archive_conflict"]),
+  operation: z.enum(["initialize", "prepare", "authorize", "observe", "recover", "retire", "retire_closed", "contradict", "correct_conflict", "compact", "migrate", "credential_cutover", "broker_cutover", "split_cutover", "archive", "archive_conflict"]),
   actionId: digestSchema.nullable(), attemptId: digestSchema.nullable(),
   phase: z.enum(["prepared", "attempted", "open", "settled", "retired", "conflict"]).nullable(),
   acknowledgedEntry: z.string().max(41).optional(),
@@ -173,6 +178,7 @@ type OrderAdapter = {
 };
 type BrokerOrderAdapter = Omit<OrderAdapter, "account" | "body" | "submit" | "lookup"> & {
   account: NativeBrokerCredentialScope;
+  binanceInventoryClose?: true;
   prepare: (clientId: string) => NativeBrokerBody;
   submit: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation } | { rejection: NativeBrokerRejection }>;
   lookup: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
@@ -191,9 +197,48 @@ type CloseAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredent
   submit: (body: NativeAlpacaCloseRequest) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
 type NativeResult =
-  | { kind: "unknown"; clientId: string; localOnly?: true; orderId?: string }
+  | { kind: "unknown"; clientId: string; localOnly?: true; orderId?: string;
+      priorSplit?: { clientOrderId?: string; orderId?: string } }
   | { kind: "known"; clientId: string; data: unknown; observation: NativeAlpacaObservation };
 type NativeSubmitResult = NativeResult | { kind: "rejected"; clientId: string; rejection: NativeBrokerRejection };
+type SplitChild = {
+  clientOrderId: string;
+  requestedQuantity: string;
+  observation?: NativeAlpacaObservation;
+  rejection?: NativeBrokerRejection;
+};
+type BinanceSplitAdapter = Omit<BrokerOrderAdapter, "prepare"> & {
+  target: BinanceSplitTarget;
+  proof: BinanceSplitProof;
+  requiredChildren: number;
+  signal: AbortSignal;
+  nextQuantity: (remaining: string, slots: number) => Promise<{ quantity: string } | { stop: "rounding_dust" } | undefined>;
+  prepare: (clientId: string, quantity: string) => NativeBrokerBody;
+};
+type BinanceSplitOutcome = BinanceSplitTarget & {
+  disposition: "completed" | "partial" | "blocked";
+  reason?: "rounding_dust" | "capacity" | "budget" | "no_progress" | "rejected" | "cancelled" | "quantity_unavailable" | "reconciliation";
+  confirmedExecutedQuantity: string;
+  confirmedRemainingQuantity: string | null;
+  attemptedChildren: number;
+  submittedChildren: number;
+  terminalChildren: number;
+  children: SplitChild[];
+  blockingChild?: { clientOrderId: string; orderId?: string };
+};
+function splitOutcome(target: BinanceSplitTarget, children: SplitChild[], executed: string,
+  disposition: BinanceSplitOutcome["disposition"], reason?: BinanceSplitOutcome["reason"]): BinanceSplitOutcome {
+  return {
+    rawRequestedQuantity: target.rawRequestedQuantity, executableQuantity: target.executableQuantity,
+    roundingDust: target.roundingDust, disposition, ...(reason && { reason }),
+    confirmedExecutedQuantity: executed,
+    confirmedRemainingQuantity: disposition === "blocked" ? null : unfilledSplitQuantity(target.executableQuantity, executed),
+    attemptedChildren: children.length,
+    submittedChildren: children.filter(child => !!child.observation).length,
+    terminalChildren: children.filter(child => child.observation?.terminal || child.rejection).length,
+    children,
+  };
+}
 type NativeCancelResult = NativeResult | { kind: "already-terminal"; observation: NativeAlpacaObservation };
 type NativeCloseResult = NativeResult | { kind: "no-position" };
 
@@ -212,6 +257,24 @@ function rootBytes(raw: string, revision: string) {
   return Buffer.byteLength(raw) + revision.length + ROOT_METADATA_BYTES;
 }
 
+function reservedSplitSlots(actions: Ledger["actions"], run?: string) {
+  const groups = new Map<string, { remaining: number; stopped: boolean }>();
+  for (const item of Object.values(actions)) {
+    if (!item.split || (run !== undefined && item.source.runId !== run)) continue;
+    const first = actions[item.split.firstActionId]?.split;
+    if (!first) continue; // There is no continuation after the first child is archived.
+    const group = groups.get(first.firstActionId) ?? { remaining: first.childLimit, stopped: false };
+    group.remaining--;
+    group.stopped ||= item.phase === "retired" || item.phase === "conflict" ||
+      (item.phase === "settled" && (item.rejection !== undefined || item.observation?.filledQuantity === "0" ||
+        item.observation?.status === "canceled"));
+    groups.set(first.firstActionId, group);
+  }
+  let reserved = 0;
+  for (const group of groups.values()) if (!group.stopped) reserved += Math.max(0, group.remaining);
+  return reserved;
+}
+
 function reportRoot(snapshot: Snapshot) {
   const { ledger, raw } = snapshot;
   const actions = Object.values(ledger.actions);
@@ -228,7 +291,7 @@ function reportRoot(snapshot: Snapshot) {
   rootUnderPressure = bytes >= FINANCIAL_LIMIT * (rootUnderPressure ? hotLow : hotHigh);
 }
 
-async function checkArchiveHeadroom(redis: Redis, target: Target, ledger: Ledger) {
+async function checkArchiveHeadroom(redis: Redis, target: Target, ledger: Ledger, splitSlots = 0) {
   if (!ledger.archive) return;
   if (!storage || storage.server !== target.server || Date.now() - storage.sampleAt > 15_000) {
     const info = await redis.info();
@@ -238,7 +301,9 @@ async function checkArchiveHeadroom(redis: Redis, target: Target, ledger: Ledger
     storage = { server: target.server, sampleAt: Date.now(), used, limit, aof };
     observeNativeFinancialStorage(storage.used, storage.limit, storage.aof, archiveLimit);
   }
-  if (ledger.archive.bytes >= archiveLimit * 0.85 || (storage.limit > 0 && storage.used >= storage.limit * 0.85)) {
+  const splitBytes = splitSlots * BINANCE_SPLIT_ARCHIVE_BYTES;
+  if (ledger.archive.bytes + splitBytes >= archiveLimit * 0.85 ||
+      (storage.limit > 0 && storage.used + splitBytes >= storage.limit * 0.85)) {
     countLive("native_financial_capacity", "storage_held");
     throw new NativeFinancialCapacityError();
   }
@@ -351,7 +416,8 @@ function ledgerCommand(redis: Redis, target: Target, anchor: string, op: string,
 
 async function read(redis: Redis, target: Target, anchor: string): Promise<Snapshot | undefined> {
   const observedSchema = await redis.hget(FINANCIAL_ROOT, "schema");
-  if (observedSchema !== null && observedSchema !== "3" && observedSchema !== "4" && observedSchema !== "5" && observedSchema !== "6") throw unavailable();
+  if (observedSchema !== null && observedSchema !== "3" && observedSchema !== "4" && observedSchema !== "5" &&
+      observedSchema !== "6" && observedSchema !== "7") throw unavailable();
   const schema = observedSchema ?? "5";
   const reply: unknown = await ledgerCommand(redis, target, anchor, "read", undefined, "", "", undefined, "", "", schema);
   if (reply === "archive_integrity") countLive("native_financial_integrity", "archive_manifest");
@@ -365,7 +431,13 @@ async function read(redis: Redis, target: Target, anchor: string): Promise<Snaps
   // Every writer compares the exact predecessor bytes and the original volume
   // watermark. Arbitrary Redis state is never imported into the ledger.
   if (schema !== "3" && (!("archive" in state) || !archiveManifest.safeParse(state.archive).success || "acknowledged" in state)) throw unavailable();
-  return { raw, ledger: state as Ledger, schema };
+  const ledger = state as Ledger;
+  if (schema === "7") {
+    for (const item of Object.values(ledger.actions)) {
+      if (item.split) validateBinanceSplitBinding(item.split, item.intent.action);
+    }
+  }
+  return { raw, ledger, schema };
 }
 
 async function sync(redis: Redis) {
@@ -440,12 +512,14 @@ async function verifiedRoot(redis: Redis, target: Target, bootstrap = false, rea
     if (snapshot) {
       const current = snapshotMark(snapshot);
       const successor = sameMark(current, pending.after);
+      if (pending.operation === "split_cutover" && (archive || snapshot.schema !== (successor ? "7" : "6"))) throw unavailable();
       if (pending.operation === "broker_cutover" && (archive || snapshot.schema !== (successor ? "6" : "5"))) throw unavailable();
       if (pending.operation === "credential_cutover" && (archive || snapshot.schema !== (successor ? "5" : "4"))) throw unavailable();
       if (archive) await verifyArchiveWrites(redis, archive, successor);
       if (successor) {
         const action = pending.actionId && snapshot.ledger.actions[pending.actionId];
         const verified = pending.operation === "initialize" ? snapshot.raw === INITIAL || snapshot.raw === LEGACY_INITIAL
+          : pending.operation === "split_cutover" ? snapshot.schema === "7"
           : pending.operation === "broker_cutover" ? snapshot.schema === "6"
           : pending.operation === "credential_cutover" ? snapshot.schema === "5"
           : archive ? snapshot.ledger.archive?.commitment === pending.archiveDigest
@@ -504,7 +578,7 @@ export async function verifyNativeFinancialTopology(bootstrap = true, readOnly =
     await exclusive("other", () => connection(cache, async redis => {
       redisVerified = true;
       const { snapshot } = await verifiedRoot(redis, cache, bootstrap, readOnly, !readOnly);
-      if (snapshot.schema !== "5" && snapshot.schema !== "6") throw new NativeReadinessError("R15_CREDENTIAL_CUTOVER_REQUIRED");
+      if (snapshot.schema !== "5" && snapshot.schema !== "6" && snapshot.schema !== "7") throw new NativeReadinessError("R15_CREDENTIAL_CUTOVER_REQUIRED");
     }));
     readiness = { status: "initialized", redisVerified };
     return cache;
@@ -527,7 +601,8 @@ async function commitLedger(redis: Redis, target: Target, anchor: string, before
   evidence: Pick<Pending, "operation" | "actionId" | "attemptId" | "phase" | "acknowledgedEntry">,
   ceiling: number, proof?: SourceProof, accountKey = "", recoveryUser = "", archive?: ArchiveBatch): Promise<Snapshot> {
   const raw = JSON.stringify(ledger);
-  if (rootBytes(raw, ledger.revision) > ceiling) {
+  const reserved = before.schema === "7" ? reservedSplitSlots(ledger.actions) * BINANCE_SPLIT_SLOT_BYTES : 0;
+  if (rootBytes(raw, ledger.revision) > Math.min(ceiling, FINANCIAL_LIMIT - reserved)) {
     countLive("native_financial_capacity", "held");
     throw new NativeFinancialCapacityError();
   }
@@ -541,7 +616,8 @@ async function commitLedger(redis: Redis, target: Target, anchor: string, before
   if (await ledgerCommand(redis, target, anchor, evidence.operation, before, raw, evidence.actionId ?? "", proof, accountKey,
     recoveryUser, before.schema, archiveRaw) !== 1) throw unavailable();
   await sync(redis);
-  const schema: Snapshot["schema"] = evidence.operation === "broker_cutover" ? "6" : evidence.operation === "credential_cutover" ? "5"
+  const schema: Snapshot["schema"] = evidence.operation === "split_cutover" ? "7"
+    : evidence.operation === "broker_cutover" ? "6" : evidence.operation === "credential_cutover" ? "5"
     : evidence.operation === "migrate" ? "4" : before.schema;
   const after = await read(redis, target, anchor);
   if (after?.raw !== raw || after.schema !== schema) throw unavailable();
@@ -552,12 +628,23 @@ async function commitLedger(redis: Redis, target: Target, anchor: string, before
   return committed;
 }
 
-function change(redis: Redis, target: Target, anchor: string, before: Snapshot, op: Exclude<Pending["operation"], "initialize" | "compact" | "migrate" | "credential_cutover" | "broker_cutover" | "archive" | "archive_conflict">,
+function change(redis: Redis, target: Target, anchor: string, before: Snapshot, op: Exclude<Pending["operation"], "initialize" | "compact" | "migrate" | "credential_cutover" | "broker_cutover" | "split_cutover" | "archive" | "archive_conflict">,
   id: string, action: NativeAction, proof?: SourceProof, recoveryUser = ""): Promise<Snapshot> {
   const ledger: Ledger = { ...before.ledger, revision: (BigInt(before.ledger.revision) + 1n).toString(),
     actions: { ...before.ledger.actions, [id]: action } };
-  const open = op === "prepare" ? Object.values(ledger.actions).filter(unresolved).length : 0;
-  const ceiling = op === "prepare" ? FINANCIAL_LIMIT - ATTEMPT_RESERVE - open * OBSERVATION_RESERVE : FINANCIAL_LIMIT;
+  const open = op === "prepare" ? Object.values(ledger.actions).filter(item =>
+    before.schema === "7" ? item.phase !== "retired" : unresolved(item)).length : 0;
+  let ceiling = FINANCIAL_LIMIT;
+  if (op === "prepare") {
+    ceiling -= ATTEMPT_RESERVE + open * OBSERVATION_RESERVE + reservedSplitSlots(ledger.actions) * BINANCE_SPLIT_SLOT_BYTES;
+    if (action.split && Buffer.byteLength(JSON.stringify(ledger)) - Buffer.byteLength(before.raw) > BINANCE_SPLIT_PREPARE_BYTES) {
+      throw new NativeFinancialCapacityError();
+    }
+    const inDelivery = Object.values(ledger.actions).filter(item => item.source.runId === action.source.runId);
+    if (inDelivery.some(item => item.split) && inDelivery.length + reservedSplitSlots(ledger.actions, action.source.runId) > 256) {
+      throw new NativeFinancialCapacityError();
+    }
+  }
   const commit = () => commitLedger(redis, target, anchor, before, ledger,
     { operation: op, actionId: id, attemptId: action.attempt?.attemptId ?? null, phase: action.phase }, ceiling, proof, action.accountKey, recoveryUser);
   return op === "prepare" || op === "observe" ? measureLiveStage(`native_financial_${op}`, commit) : commit();
@@ -688,7 +775,7 @@ function migrateNativeLedger(redis: Redis, target: Target, anchor: string, snaps
 }
 
 async function cutoverNativeLedger(redis: Redis, target: Target, anchor: string, snapshot: Snapshot): Promise<Snapshot> {
-  if (snapshot.schema === "5" || snapshot.schema === "6") return snapshot;
+  if (snapshot.schema === "5" || snapshot.schema === "6" || snapshot.schema === "7") return snapshot;
   const journal = ordinaryLiveJournal().status();
   if (journal.tradingWriter && !journal.settled) throw new NativeReadinessError("R15_CREDENTIAL_CUTOVER_ACTIVE_JOURNAL");
   const actions = Object.values(snapshot.ledger.actions);
@@ -735,6 +822,7 @@ async function readArchivedAction(redis: Redis, id: string): Promise<NativeActio
     version: 1; digest: string; action: NativeAction; settlement: DeliverySettlement;
   };
   const { action, settlement } = record;
+  if (action.split) validateBinanceSplitBinding(action.split, action.intent.action);
   const identityMatches = "kind" in action.account
     ? action.account.kind === "credential-v1" && action.intent.requestVersion === 3 &&
       sameCredentialScope(action, action.account) && nativeCredentialKey(action.account) === action.accountKey
@@ -757,7 +845,7 @@ const redisTarget = async () => {
 async function recordArchivedConflict(redis: Redis, target: Target, anchor: string, snapshot: Snapshot,
   action: NativeAction, observation: NativeAlpacaObservation) {
   const id = action.intent.action.actionId;
-  const legacy = snapshot.schema !== "5" && snapshot.schema !== "6";
+  const legacy = snapshot.schema !== "5" && snapshot.schema !== "6" && snapshot.schema !== "7";
   const field = legacy ? "conflict:" + action.accountKey : archivedActionConflict(id);
   const previous = await archiveField(redis, "fences", field);
   const correction = JSON.stringify(observation);
@@ -790,6 +878,29 @@ async function archivedConflict(redis: Redis, action: NativeAction): Promise<"he
     const [next, fields] = await redis.hscan(RedisKeys.nativeFinancialArchive("indexes"), cursor, "MATCH", `conflict:${id}:*`, "COUNT", 256);
     if (fields.length) return "held";
     if (next === "0") return "legacy";
+    cursor = next;
+  }
+  throw unavailable();
+}
+
+// Archived corrections are retained as action-scoped fences. Inspect those
+// fences against the same verified root revision used by prepare; an incomplete
+// scan is not evidence that the route is clear. No network I/O inside Lua.
+async function findArchivedSplitConflict(redis: Redis, routeKey: string, instrument: string): Promise<NativeAction | undefined> {
+  let cursor = "0";
+  for (let page = 0; page < 128; page++) {
+    const [next, fields] = await redis.hscan(RedisKeys.nativeFinancialArchive("fences"), cursor,
+      "MATCH", "action-conflict:*", "COUNT", 256);
+    if (fields.length % 2 !== 0) throw unavailable();
+    for (let index = 0; index < fields.length; index += 2) {
+      const [field, id] = [fields[index], fields[index + 1]];
+      if (field !== archivedActionConflict(id) || await archiveField(redis, "fences", field) !== id) throw unavailable();
+      const action = await readArchivedAction(redis, id);
+      if (!action) throw unavailable();
+      if (action.split && "routeKey" in action.account && action.account.routeKey === routeKey &&
+          action.account.instrument === instrument) return action;
+    }
+    if (next === "0") return;
     cursor = next;
   }
   throw unavailable();
@@ -965,6 +1076,7 @@ async function compactArchive(target?: Target, prioritizeRun?: string,
          item.source.workflowId === stoppedActivation.workflowId && item.source.activationId === stoppedActivation.activationId)) &&
       (item.intent.requestVersion === 2 || item.intent.requestVersion === 3) &&
       !item.intent.reservation && item.phase === "settled" && hasTerminalEvidence(item) &&
+      (!item.split || id === item.split.firstActionId || !actions[item.split.firstActionId]) &&
       item.attempt && !activeTargets.has(id) && (!item.target || !actions[item.target.actionId] ||
         actions[item.target.actionId].phase === "settled"));
     observeStage("native_financial_archive_scan", scanStarted);
@@ -1083,17 +1195,21 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
   eventId: EventId, streamFields: readonly string[], live: () => boolean) {
   const ordinals = new Map<string, number>();
   const knownFailures = new Map<string, "ORDER_REJECTED" | "ORDER_CANCEL_NOT_APPLIED">();
+  const incompleteSplits = new Set<string>();
   const replayScope = orderDigest(encodeIdentity("coreza.live.native.replay.scope.v1", [admission.userId, admission.workflowId,
     admission.activationId, admission.graph, admission.owner, admission.server, admission.stream, admission.group, admission.consumer]));
   const source = { ...admission, replayScope };
   const proof = { source, fields: JSON.stringify(streamFields) };
   let blocked = false;
+  let hasSplitInvocation = false;
   const active = () => !blocked && live() && bindingBytes <= ATTEMPT_RESERVE - 1024;
   const checkScope = (adapter: Pick<CancelAdapter, "account" | "credential">) => {
     if (adapter.account.userId !== source.userId || adapter.account.credentialId !== adapter.credential.id) throw unavailable();
   };
   const bindingBytes = Buffer.byteLength(JSON.stringify(binding));
   const nextAction = (nodeId: string) => {
+    knownFailures.delete(nodeId);
+    incompleteSplits.delete(nodeId);
     const ordinal = ordinals.get(nodeId) ?? 0;
     ordinals.set(nodeId, ordinal + 1);
     return deriveOrderAction(eventId, { nodeId, invocationPath: [{ nodeId, ordinal }], effectSlot: 0 });
@@ -1116,16 +1232,220 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
     return { confirmed, attempted };
   }
 
+  async function submitAction(action: ReturnType<typeof deriveOrderAction>, adapter: OrderAdapter | BrokerOrderAdapter,
+    split?: BinanceSplitBinding, signal?: AbortSignal): Promise<NativeSubmitResult> {
+    const valid = () => active() && (!split || (binanceSplitAdmissionsEnabled() && !signal?.aborted));
+    const clientId = clientIdFor(adapter.account, action.actionId);
+    return exclusive("submit", async () => {
+      try {
+        if (blocked || !live() || (split && !valid())) throw unavailable();
+        const result = await connection<NativeSubmitResult>(target, async redis => {
+          let possible = false;
+          try {
+            const submission = "prepare" in adapter ? (() => {
+              const body = adapter.prepare(clientId);
+              checkBrokerBody(adapter.account, body, clientId);
+              return { body, send: () => adapter.submit(body), lookup: () => adapter.lookup(body) };
+            })() : (() => {
+              const body = { ...alpacaNativeRequest.parse(adapter.body), client_order_id: clientId };
+              return { body, send: () => adapter.submit(body), lookup: () => adapter.lookup(body) };
+            })();
+            const { body } = submission;
+            if (streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
+            const intent = makeIntent(adapter.account, body, action);
+            checkScope(adapter);
+            const accountKey = nativeCredentialKey(adapter.account);
+            let { snapshot, anchor } = await verifiedRoot(redis, target);
+            if ((snapshot.schema !== "5" && snapshot.schema !== "6" && snapshot.schema !== "7") || blocked || !live()) throw unavailable();
+            if (snapshot.schema === "7" && "prepare" in adapter && (split || adapter.binanceInventoryClose)) {
+              if (adapter.account.broker !== "binance" || adapter.account.market !== "spot") throw unavailable();
+              const { routeKey, instrument } = adapter.account;
+              // The prepare CAS uses these same ledger bytes. A new close must wait for retained exposure,
+              // even if the next request fits a single order or split admissions have since been disabled.
+              const held = Object.values(snapshot.ledger.actions).find(item => item.split &&
+                item.split.firstActionId !== split?.firstActionId && unresolved(item) &&
+                "routeKey" in item.account && item.account.routeKey === routeKey && item.account.instrument === instrument) ??
+                (snapshot.ledger.archive ? await findArchivedSplitConflict(redis, routeKey, instrument) : undefined);
+              if (held) {
+                const priorSplit = held.source.workflowId === source.workflowId
+                  ? { clientOrderId: held.intent.clientOrderId, orderId: held.observation?.orderId } : {};
+                return { kind: "unknown", clientId, priorSplit };
+              }
+            }
+            if (adapter.account.broker !== "alpaca" && snapshot.schema === "5") {
+              snapshot = await commitLedger(redis, target, anchor, snapshot,
+                { ...snapshot.ledger, revision: (BigInt(snapshot.ledger.revision) + 1n).toString() },
+                { operation: "broker_cutover", actionId: null, attemptId: null, phase: null }, FINANCIAL_LIMIT);
+            }
+            if (split) {
+              validateBinanceSplitBinding(split, action);
+              if (!isBrokerPlacement(body) || adapter.account.broker !== "binance" || adapter.account.market !== "spot" ||
+                  body.fields.side !== "SELL" || body.fields.type !== "MARKET" ||
+                  body.fields.newOrderRespType !== "FULL" || body.fields.quoteOrderQty !== undefined || !valid()) throw unavailable();
+              orderAmount(body.fields.quantity);
+              // The settlement witness is per delivery. Leave room for the
+              // bounded journal receipt/marker in its existing 8 KiB frame.
+              if (Buffer.byteLength(JSON.stringify(source)) > 4096) throw new NativeFinancialCapacityError();
+              if (snapshot.schema === "6") {
+                if (action.effectSlot !== 0) throw unavailable();
+                snapshot = await commitLedger(redis, target, anchor, snapshot,
+                  { ...snapshot.ledger, revision: (BigInt(snapshot.ledger.revision) + 1n).toString() },
+                  { operation: "split_cutover", actionId: null, attemptId: null, phase: null }, FINANCIAL_LIMIT);
+              }
+            }
+            const prior = snapshot.ledger.actions[action.actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, action.actionId));
+            checkRetainedAction(prior, intent, accountKey, adapter.credential, source);
+            if (prior) return { kind: "unknown", clientId };
+            if (!await adapter.verifyCredential() || !valid()) throw unavailable();
+            const splitSlots = reservedSplitSlots(snapshot.ledger.actions) +
+              Object.values(snapshot.ledger.actions).filter(item => item.split).length +
+              (split && action.effectSlot === 0 ? split.childLimit : 0);
+            await checkArchiveHeadroom(redis, target, snapshot.ledger, splitSlots);
+            if (await findScopedOrder(redis, snapshot, adapter.account, adapter.credential, { clientOrderId: clientId })) throw unavailable();
+            intentSelected(adapter);
+            const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
+              source, body, intent, phase: "prepared", ...(split && { split }) };
+            if (!split) await projectOrderOwner(prepared);
+            snapshot = await change(redis, target, anchor, snapshot, "prepare", action.actionId, prepared, proof);
+            if (split) {
+              try { await projectOrderOwner(prepared); }
+              catch (error) {
+                await change(redis, target, anchor, snapshot, "retire", action.actionId, { ...prepared, phase: "retired" }, proof);
+                throw error;
+              }
+            }
+            if (!valid() || !await adapter.verifyCredential()) {
+              await change(redis, target, anchor, snapshot, "retire", action.actionId, { ...prepared, phase: "retired" }, proof);
+              throw unavailable();
+            }
+            possible = true;
+            const { confirmed, attempted } = await measureLiveStage("native_financial_authorize", () =>
+              authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, valid));
+            const reply = await submission.send().catch(() => submission.lookup()).catch(() => undefined);
+            if (!reply || !await adapter.verifyCredential()) return { kind: "unknown", clientId };
+            if ("rejection" in reply) {
+              const rejected: NativeAction = { ...attempted, phase: "settled", rejection: reply.rejection };
+              if (!isKnownRejection(rejected)) throw unavailable();
+              await change(redis, target, anchor, confirmed, "observe", action.actionId, rejected, proof);
+              return { kind: "rejected", clientId, rejection: reply.rejection };
+            }
+            const observation = parseObservation(body, reply.observation);
+            if (split && isBrokerPlacement(body) &&
+                decimal(orderAmount(observation.filledQuantity, true)).compare(orderAmount(body.fields.quantity)) > 0) throw unavailable();
+            await change(redis, target, anchor, confirmed, "observe", action.actionId, observedAction(attempted, observation), proof);
+            await projectOrderOwner(attempted, observation.orderId).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
+            return { kind: "known", clientId, data: reply.data, observation };
+          } catch (error) {
+            if (possible) return { kind: "unknown", clientId };
+            throw error;
+          }
+        });
+        if (result.kind === "unknown") blocked = true;
+        return result;
+      } catch (error) {
+        if (!(split && error instanceof NativeFinancialCapacityError)) blocked = true;
+        throw error;
+      }
+    });
+  }
+
+  async function submitBinanceSplit(nodeId: string, adapter: BinanceSplitAdapter): Promise<BinanceSplitOutcome> {
+    hasSplitInvocation = true;
+    const first = nextAction(nodeId);
+    const split = { ...adapter.target, ...adapter.proof, firstActionId: first.actionId, childLimit: BINANCE_SPLIT_CHILD_LIMIT };
+    const children: SplitChild[] = [];
+    let executed = decimal(0);
+    const finish = (disposition: BinanceSplitOutcome["disposition"], reason?: BinanceSplitOutcome["reason"]): BinanceSplitOutcome => {
+      if (disposition === "blocked") blocked = true;
+      if (disposition === "partial") incompleteSplits.add(nodeId);
+      return splitOutcome(split, children, executed.toString(), disposition, reason);
+    };
+    const canContinue = () => !adapter.signal.aborted && active() && binanceSplitAdmissionsEnabled();
+    if (!canContinue() || !Number.isSafeInteger(adapter.requiredChildren) || adapter.requiredChildren < 2) throw unavailable();
+    const unavailableObservation = () => { throw unavailable(); };
+    if (adapter.requiredChildren > split.childLimit) return finish("partial", "capacity");
+    validateBinanceSplitBinding(split, first);
+
+    for (let slot = 0; slot < split.childLimit; slot++) {
+      if (!canContinue()) return finish("partial", "budget");
+      const remaining = unfilledSplitQuantity(split.executableQuantity, executed.toString());
+      const next = await adapter.nextQuantity(remaining, split.childLimit - slot).catch(() => undefined);
+      if (!canContinue()) return finish("partial", "budget");
+      if (!next) return finish("partial", "quantity_unavailable");
+      if ("stop" in next) return finish("partial", next.stop);
+      let exactQuantity: string;
+      try { exactQuantity = orderAmount(next.quantity); }
+      catch { return finish("partial", "quantity_unavailable"); }
+      if (decimal(exactQuantity).compare(remaining) > 0) return finish("partial", "quantity_unavailable");
+      const action = slot === 0 ? first : deriveOrderAction(eventId,
+        { nodeId, invocationPath: first.invocationPath, effectSlot: slot });
+      const clientOrderId = clientIdFor(adapter.account, action.actionId);
+      const child: SplitChild = { clientOrderId, requestedQuantity: exactQuantity };
+      let result: NativeSubmitResult;
+      try {
+        result = await submitAction(action, { ...adapter, prepare: id => adapter.prepare(id, exactQuantity) }, split, adapter.signal);
+      } catch (error) {
+        if (error instanceof NativeFinancialCapacityError) return finish("partial", "capacity");
+        // A lost Redis reply or credential/ownership change does not prove the absence of an effect.
+        children.push(child);
+        return finish("blocked", "reconciliation");
+      }
+      if (result.kind === "unknown" && result.priorSplit) {
+        const { clientOrderId: blockingId, orderId } = result.priorSplit;
+        return { ...finish("blocked", "reconciliation"), ...(blockingId && { blockingChild: { clientOrderId: blockingId, orderId } }) };
+      }
+      children.push(child);
+      if (result.kind === "unknown") return finish("blocked", "reconciliation");
+      if (result.kind === "rejected") {
+        child.rejection = result.rejection;
+        return finish("partial", "rejected");
+      }
+      let observed = result.observation;
+      const body = adapter.prepare(clientOrderId, exactQuantity);
+      for (let poll = 0; !observed.terminal && poll < 2 && canContinue(); poll++) {
+        // Lookup and pacing occur outside the native lock. Recovery commits
+        // only exact evidence and cannot issue a dispatch permit.
+        try {
+          await wait(250, undefined, { signal: adapter.signal });
+          const reply = await adapter.lookup(body);
+          const current = parseObservation(body, reply.observation);
+          const phase = await recoverNativeFinancialObservation(adapter.account, {
+            clientOrderId, orderId: observed.orderId,
+          }, unavailableObservation, adapter.verifyCredential, unavailableObservation, adapter.credential,
+          { observation: observed, workflowId: source.workflowId, actionId: action.actionId, verifyBroker: () => current });
+          if (phase !== (current.terminal ? "settled" : "open")) break;
+          observed = current;
+        } catch { break; }
+      }
+      child.observation = observed;
+      executed = executed.add(observed.filledQuantity);
+      if (!observed.terminal) return finish("blocked", "reconciliation");
+      if (observed.status === "rejected") return finish("partial", "rejected");
+      if (observed.status === "canceled") return finish("partial", "cancelled");
+      if (observed.filledQuantity === "0") return finish("partial", "no_progress");
+      if (executed.compare(split.executableQuantity) === 0) {
+        return split.roundingDust === "0" ? finish("completed") : finish("partial", "rounding_dust");
+      }
+    }
+    return finish("partial", "budget");
+  }
+
   return {
     block() { blocked = true; },
     markKnownFailure(nodeId: string, code: "ORDER_REJECTED" | "ORDER_CANCEL_NOT_APPLIED") { knownFailures.set(nodeId, code); },
     isKnownFailure(nodeId: string, code: unknown) { return code !== undefined && knownFailures.get(nodeId) === code; },
+    isTerminalIncompleteSplit(nodeId: string, code: unknown) {
+      return code === "BINANCE_SPOT_CLOSE_INCOMPLETE" && incompleteSplits.has(nodeId);
+    },
     async stageSettlement(receipt: string): Promise<NativeDeliveryCommit | undefined> {
+      if (hasSplitInvocation && blocked) throw unavailable();
       if (!ordinals.size || blocked) return;
       return exclusive("settle", () => connection(target, async redis => {
         const { snapshot } = await verifiedRoot(redis, target);
-        if (!Object.values(snapshot.ledger.actions).some(item => item.source.runId === source.runId &&
-            item.source.replayScope === source.replayScope)) return;
+        const actions = Object.values(snapshot.ledger.actions).filter(item => item.source.runId === source.runId &&
+          item.source.replayScope === source.replayScope);
+        if (!actions.length) return;
+        if (actions.some(item => item.split && unresolved(item))) throw unavailable();
         let referenceDigest: string | undefined;
         if (source.reservation) {
           if (!readJournalHandoff(binding, source.entry, JSON.parse(source.reservation), JSON.parse(receipt))) throw unavailable();
@@ -1159,77 +1479,9 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
       proofRetries.delete(evidence.run);
     },
     submit(nodeId: string, adapter: OrderAdapter | BrokerOrderAdapter): Promise<NativeSubmitResult> {
-      const action = nextAction(nodeId);
-      const clientId = clientIdFor(adapter.account, action.actionId);
-      return exclusive("submit", async () => {
-        try {
-          if (blocked || !live()) throw unavailable();
-          const result = await connection<NativeSubmitResult>(target, async redis => {
-            let possible = false;
-            try {
-              const submission = "prepare" in adapter ? (() => {
-                const body = adapter.prepare(clientId);
-                checkBrokerBody(adapter.account, body, clientId);
-                return { body, send: () => adapter.submit(body), lookup: () => adapter.lookup(body) };
-              })() : (() => {
-                const body = { ...alpacaNativeRequest.parse(adapter.body), client_order_id: clientId };
-                return { body, send: () => adapter.submit(body), lookup: () => adapter.lookup(body) };
-              })();
-              const { body } = submission;
-              if (streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
-              const intent = makeIntent(adapter.account, body, action);
-              checkScope(adapter);
-              const accountKey = nativeCredentialKey(adapter.account);
-              let { snapshot, anchor } = await verifiedRoot(redis, target);
-              if ((snapshot.schema !== "5" && snapshot.schema !== "6") || blocked || !live()) throw unavailable();
-              if (adapter.account.broker !== "alpaca" && snapshot.schema === "5") {
-                snapshot = await commitLedger(redis, target, anchor, snapshot,
-                  { ...snapshot.ledger, revision: (BigInt(snapshot.ledger.revision) + 1n).toString() },
-                  { operation: "broker_cutover", actionId: null, attemptId: null, phase: null }, FINANCIAL_LIMIT);
-              }
-              const prior = snapshot.ledger.actions[action.actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, action.actionId));
-              checkRetainedAction(prior, intent, accountKey, adapter.credential, source);
-              if (prior) return { kind: "unknown", clientId };
-              if (!await adapter.verifyCredential() || !active()) throw unavailable();
-              await checkArchiveHeadroom(redis, target, snapshot.ledger);
-              if (await findScopedOrder(redis, snapshot, adapter.account, adapter.credential, { clientOrderId: clientId })) throw unavailable();
-              intentSelected(adapter);
-              const prepared: NativeAction = { account: adapter.account, accountKey, credential: adapter.credential,
-                source, body, intent, phase: "prepared" };
-              await projectOrderOwner(prepared);
-              snapshot = await change(redis, target, anchor, snapshot, "prepare", action.actionId, prepared, proof);
-              if (!active() || !await adapter.verifyCredential()) {
-                await change(redis, target, anchor, snapshot, "retire", action.actionId, { ...prepared, phase: "retired" }, proof);
-                throw unavailable();
-              }
-              possible = true;
-              const { confirmed, attempted } = await measureLiveStage("native_financial_authorize", () =>
-                authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active));
-              const reply = await submission.send().catch(() => submission.lookup()).catch(() => undefined);
-              if (!reply || !await adapter.verifyCredential()) return { kind: "unknown", clientId };
-              if ("rejection" in reply) {
-                const rejected: NativeAction = { ...attempted, phase: "settled", rejection: reply.rejection };
-                if (!isKnownRejection(rejected)) throw unavailable();
-                await change(redis, target, anchor, confirmed, "observe", action.actionId, rejected, proof);
-                return { kind: "rejected", clientId, rejection: reply.rejection };
-              }
-              const observation = parseObservation(body, reply.observation);
-              await change(redis, target, anchor, confirmed, "observe", action.actionId, observedAction(attempted, observation), proof);
-              await projectOrderOwner(attempted, observation.orderId).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
-              return { kind: "known", clientId, data: reply.data, observation };
-            } catch (error) {
-              if (possible) return { kind: "unknown", clientId };
-              throw error;
-            }
-          });
-          if (result.kind === "unknown") blocked = true;
-          return result;
-        } catch (error) {
-          blocked = true;
-          throw error;
-        }
-      });
+      return submitAction(nextAction(nodeId), adapter);
     },
+    submitBinanceSplit,
     cancel(nodeId: string, orderId: string, adapter: CancelAdapter): Promise<NativeCancelResult> {
       const action = nextAction(nodeId);
       return exclusive("cancel", async () => {
@@ -1238,7 +1490,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           const result = await connection<NativeCancelResult>(target, async redis => {
             let { snapshot, anchor } = await verifiedRoot(redis, target);
             checkScope(adapter);
-            if (snapshot.schema !== "5" && snapshot.schema !== "6" || !active() || !await adapter.verifyCredential()) throw unavailable();
+            if (snapshot.schema !== "5" && snapshot.schema !== "6" && snapshot.schema !== "7" || !active() || !await adapter.verifyCredential()) throw unavailable();
             const accountKey = nativeCredentialKey(adapter.account);
             const placement = await findScopedOrder(redis, snapshot, adapter.account, adapter.credential, { orderId }, source.workflowId);
             if (!placement) throw unavailable();
@@ -1354,7 +1606,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
         if (!active() || streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
         const retained = await exclusive("close", () => connection(target, async redis => {
           const { snapshot } = await verifiedRoot(redis, target);
-          if (snapshot.schema !== "5" && snapshot.schema !== "6") throw unavailable();
+          if (snapshot.schema !== "5" && snapshot.schema !== "6" && snapshot.schema !== "7") throw unavailable();
           const prior = snapshot.ledger.actions[actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, actionId));
           if (prior) {
             if (prior.source.userId !== source.userId || prior.intent.operation !== "close" || isPlacement(prior.body) || isBrokerPlacement(prior.body) ||
@@ -1394,7 +1646,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
         const intent = makeIntent(adapter.account, body, action);
         const result = await exclusive("close", () => connection<NativeCloseResult>(target, async redis => {
           const { snapshot, anchor } = await verifiedRoot(redis, target);
-          if (snapshot.schema !== "5" && snapshot.schema !== "6") throw unavailable();
+          if (snapshot.schema !== "5" && snapshot.schema !== "6" && snapshot.schema !== "7") throw unavailable();
           const prior = snapshot.ledger.actions[actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, actionId));
           checkRetainedAction(prior, intent, accountKey, adapter.credential, source);
           if (prior) return unknown;
@@ -1709,14 +1961,49 @@ export function inspectNativeDeliveryOrders(userId: string, workflowId: string, 
         for (const id of index ? deliveryIds.parse(JSON.parse(index)) : []) {
           const order = await readArchivedAction(redis, id);
           if (!order || deliveryIndex(order.source) !== field) throw unavailable();
-          orders.push(order);
+          orders.push(order.split && await archivedConflict(redis, order) === "held" ? { ...order, phase: "conflict" } : order);
         }
+      }
+      const groups = new Map<string, NativeAction[]>();
+      for (const order of orders) {
+        if (!order.split) continue;
+        const group = groups.get(order.split.firstActionId) ?? [];
+        group.push(order);
+        groups.set(order.split.firstActionId, group);
+      }
+      const progress = new Map<string, BinanceSplitOutcome>();
+      for (const [firstActionId, group] of groups) {
+        group.sort((left, right) => left.intent.action.effectSlot - right.intent.action.effectSlot);
+        const first = group[0];
+        if (!first.split || first.intent.action.actionId !== firstActionId) throw unavailable();
+        let executed = decimal(0);
+        const children: SplitChild[] = [];
+        for (const [slot, child] of group.entries()) {
+          if (child.intent.action.effectSlot !== slot || child.accountKey !== first.accountKey ||
+              !sameCredential(child.credential, first.credential) ||
+              JSON.stringify(child.split) !== JSON.stringify(first.split) || !isBrokerPlacement(child.body)) throw unavailable();
+          if (!child.attempt) continue;
+          executed = executed.add(child.observation?.filledQuantity ?? "0");
+          children.push({ clientOrderId: child.body.providerClientOrderId,
+            requestedQuantity: orderAmount(child.body.fields.quantity), observation: child.observation, rejection: child.rejection });
+        }
+        const blocked = group.some(unresolved);
+        const alignedComplete = executed.compare(first.split.executableQuantity) === 0;
+        if (executed.compare(first.split.executableQuantity) > 0) throw unavailable();
+        progress.set(firstActionId, splitOutcome(first.split, children, executed.toString(),
+          blocked ? "blocked" : alignedComplete && first.split.roundingDust === "0" ? "completed" : "partial",
+          blocked ? "reconciliation" : alignedComplete && first.split.roundingDust !== "0" ? "rounding_dust" : undefined));
       }
       return orders.map(order => ({
         operation: order.intent.operation, retainedIntentId: order.intent.clientOrderId,
         clientOrderId: isPlacement(order.body) ? order.intent.clientOrderId : providerClientId(order),
         targetClientOrderId: order.target ? providerClientId(order) : undefined,
         phase: order.phase, environment: order.account.environment,
+        ...(order.split && {
+          splitFirstActionId: order.split.firstActionId,
+          splitChildSlot: order.intent.action.effectSlot,
+          ...(progress.has(order.intent.action.actionId) && { splitClose: progress.get(order.intent.action.actionId) }),
+        }),
       }));
     });
   });

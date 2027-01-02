@@ -17,7 +17,7 @@ const gcd = (a: bigint, b: bigint): bigint => {
 };
 
 /** Spot has balances, not position-close orders: sell only available base inventory. */
-export async function closeBinanceSpotPosition({ input, creds, baseUrl, headers, request, requestForRole }: BrokerOperationExecuteContext) {
+export async function prepareBinanceSpotClose({ input, creds, baseUrl, headers, request, requestForRole }: BrokerOperationExecuteContext) {
   const market = input.marketType ?? input.asset_type ?? input.assetType;
   if (market !== undefined && market !== "spot" && market !== "crypto") throw new Error("Close Position supports Binance Spot only");
   const symbol = typeof input.symbol === "string" ? input.symbol.trim().toUpperCase() : "";
@@ -73,20 +73,25 @@ export async function closeBinanceSpotPosition({ input, creds, baseUrl, headers,
       throw new Error(`Close quantity violates Binance ${filter.filterType} limits`);
     }
   }
+  return { environment, params: { symbol, side: "SELL", type: "MARKET", quantity: quantity.toFixed(),
+    newOrderRespType: "FULL", newClientOrderId: clientOrderId } } as const;
+}
+
+export async function closeBinanceSpotPosition(context: BrokerOperationExecuteContext) {
+  const { baseUrl, headers, request, requestForRole, creds } = context;
+  const { environment, params } = await prepareBinanceSpotClose(context);
   // Submit once. Binance remains authoritative for notional and other dynamic filters.
   try {
     const { data } = await (requestForRole?.("order_submit") ?? request).post(`${baseUrl}/api/v3/order`, null, {
       headers, timeout: 15000,
-      params: signed({ symbol, side: "SELL", type: "MARKET", quantity: quantity.toFixed(), newOrderRespType: "FULL",
-        newClientOrderId: clientOrderId,
-        recvWindow: 60000, timestamp: timestamp() }),
+      params: signHmacSha256({ ...params, recvWindow: 60000, timestamp: getBinanceTimestamp(environment, "spot") }, creds.secret_key),
     });
     return data;
   } catch (error) {
     const response = (error as { response?: { status?: number; data?: { code?: number } } })?.response;
     // No response, HTTP 5xx and Binance timeout/message-bus errors do not prove rejection.
     if (!response || !response.status || response.status >= 500 || [-1000, -1006, -1007].includes(Number(response.data?.code))) {
-      throw new OrderSubmissionUnknownError(clientOrderId, error);
+      throw new OrderSubmissionUnknownError(params.newClientOrderId, error);
     }
     throw error;
   }

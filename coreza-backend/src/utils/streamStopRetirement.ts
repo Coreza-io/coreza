@@ -58,7 +58,7 @@ export async function retireStoppedJournalCheckpoint(stop: StopRetirement): Prom
          (ARGV[16] == '' and redis.call('EXISTS', root) ~= 0) or
          (ARGV[16] ~= '' and (redis.call('HGET', root, 'state') ~= ARGV[15] or
           redis.call('HGET', root, 'anchor') ~= ARGV[16] or
-          (schema ~= '3' and schema ~= '4' and schema ~= '5'))) or
+          (schema ~= '3' and schema ~= '4' and schema ~= '5' and schema ~= '6'))) or
          token == '' or redis.call('HGET', gate, 'server') ~= server or
          redis.call('HGET', gate, 'phase') ~= 'closed' or redis.call('HGET', gate, 'stopOwner') ~= token or
          redis.call('HGET', gate, 'graph') ~= graph or redis.call('HGET', gate, 'startupOwner') ~= owner or

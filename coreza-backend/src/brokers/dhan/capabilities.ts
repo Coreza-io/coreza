@@ -56,17 +56,28 @@ export const dhanCapabilities: BrokerCapabilities = {
 
   placeOrderEnrichment: {
     operation: "get_order_by_id",
-    getOrderId: (data: unknown) => {
-      const record = toRecord(data);
-      const orderId = record?.orderId ?? record?.order_id;
-      return orderId != null ? String(orderId) : undefined;
-    },
+    getOrderId: (data: unknown) => extractDhanOrderOwnerIds(data).orderId,
     merge: (placeData: unknown, detail: unknown) => {
       const placeRecord = toRecord(placeData);
       const detailRecord = toRecord(Array.isArray(detail) ? detail[0] : detail);
-      return placeRecord && detailRecord
-        ? { ...placeRecord, ...detailRecord }
-        : placeData;
+      const placed = extractDhanOrderOwnerIds(placeRecord);
+      const found = extractDhanOrderOwnerIds(detailRecord);
+      if (!placed.orderId || found.orderId !== placed.orderId ||
+          (placed.clientOrderId && found.clientOrderId && found.clientOrderId !== placed.clientOrderId) ||
+          (placed.exchangeOrderId && found.exchangeOrderId && found.exchangeOrderId !== placed.exchangeOrderId)) {
+        return placeData;
+      }
+      if (!placeRecord || !detailRecord) return placeData;
+      // Later details may omit aliases. Preserve verified evidence rather than
+      // letting a blank field erase it before the next poll.
+      return {
+        ...placeRecord, ...detailRecord,
+        orderId: placed.orderId,
+        ...(placed.clientOrderId || found.clientOrderId
+          ? { correlationId: placed.clientOrderId ?? found.clientOrderId } : {}),
+        ...(placed.exchangeOrderId || found.exchangeOrderId
+          ? { exchangeOrderId: placed.exchangeOrderId ?? found.exchangeOrderId } : {}),
+      };
     },
     pollAttempts: 3,
     pollDelayMs: 400,

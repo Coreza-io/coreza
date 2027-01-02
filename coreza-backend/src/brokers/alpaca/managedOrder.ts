@@ -107,6 +107,7 @@ export async function reconcileRetainedAlpacaOrder(
   candidate: Awaited<ReturnType<typeof listNativeReconciliationCandidates>>[number], signal: AbortSignal,
 ) {
   const { account, identity, credential, workflowId } = candidate;
+  if (account.broker !== "alpaca") throw new Error("Unexpected retained broker");
   const { userId } = account;
   const { credentials, version } = await CredentialManager.getDecryptedCredentials(userId, "alpaca", credential.id,
     { lookupById: true, includeVersion: true, useCache: false, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
@@ -162,10 +163,10 @@ export async function executeManagedAlpacaOrder(
       const data = result.localOnly ? { retainedIntentId: result.clientId } : { clientOrderId: result.clientId };
       return resultFailure(message, { data, details: { code: "ORDER_STATUS_UNKNOWN" } });
     }
-    if (result.observation.status === "rejected") {
+    if (result.kind === "rejected" || result.observation.status === "rejected") {
       fence.native.markKnownFailure(nodeId, "ORDER_REJECTED");
       return resultFailure("Alpaca rejected the order without a fill", {
-        data: { clientOrderId: result.clientId, orderId: result.observation.orderId },
+        data: { clientOrderId: result.clientId, ...(result.kind === "known" && { orderId: result.observation.orderId }) },
         details: { code: "ORDER_REJECTED", recoverable: false },
       });
     }
@@ -204,6 +205,7 @@ export async function executeManagedAlpacaCancel(nodeId: string, input: Record<s
       },
       lookup: async body => {
         const { data } = await http("reconciliation", () => request.get<unknown>(expectedPath));
+        if ("broker" in body) throw new Error("Unexpected retained broker");
         return { data, observation: "client_order_id" in body ? readManagedAlpacaObservation(data, body) : readManagedAlpacaCloseObservation(data, body) };
       },
     });

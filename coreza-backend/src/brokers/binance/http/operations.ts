@@ -4,6 +4,7 @@ import { signHmacSha256 } from "../../../utils/crypto";
 import { BrokerOperation, toBarSeries } from "../../types";
 import { fromBinanceBar, parseBinanceKline } from "../helpers";
 import { validateFuturesOrder } from "../orderValidation";
+import { binanceOrderId, extractBinanceOrderOwnerIds } from "../orderOwnerExtract";
 
 function getMarketType(input: any): "spot" | "futures" {
   const marketType = input?.marketType ?? input?.asset_type ?? input?.assetType;
@@ -16,6 +17,79 @@ function getEnvironment(input: any): "live" | "testnet" {
 
 function signParams(creds: any, params: Record<string, any>) {
   return signHmacSha256(params, creds.secret_key);
+}
+
+const restOrderIds = new Set(['"orderId"', '"order_id"', '"algoId"', '"actualOrderId"']);
+
+export function preserveBinanceOrderIds(data: unknown): unknown {
+  if (typeof data !== "string") return data;
+  // Consume complete JSON string tokens so quoted text is never rewritten as an ID.
+  return data.replace(/"(?:[^"\\]|\\.)*"(?:\s*:\s*(\d{16,})(?=\s*[,}]))?/g, (token, digits?: string) => {
+    if (!digits || !restOrderIds.has(token.slice(0, token.indexOf(":")).trim()) || Number.isSafeInteger(Number(digits))) return token;
+    return `${token.slice(0, -digits.length)}"${digits}"`;
+  });
+}
+
+function standardOrderPath(market: "spot" | "futures") {
+  return market === "futures" ? "/fapi/v1/order" : "/api/v3/order";
+}
+
+function exactOrderQuery(input: Record<string, unknown>, algo: boolean): { symbol: string; params: Record<string, string> } {
+  const market = input.marketType ?? input.asset_type;
+  if (input.environment !== "live" && input.environment !== "testnet") {
+    throw new Error("Binance exact order lookup requires an explicit environment");
+  }
+  const symbol = typeof input.symbol === "string" ? input.symbol.trim().toUpperCase() : "";
+  if ((market !== "spot" && market !== "futures") ||
+      (input.asset_type !== undefined && input.asset_type !== market) ||
+      (input.assetType !== undefined && input.assetType !== "crypto" && input.assetType !== market) ||
+      !/^[A-Z0-9_]{1,32}$/.test(symbol) || (algo && market !== "futures")) {
+    throw new Error("Binance exact order lookup requires a symbol and matching market");
+  }
+  const idKey = algo ? "algoId" : "orderId";
+  const clientKey = algo ? "clientAlgoId" : "origClientOrderId";
+  const id = binanceOrderId(input[idKey]);
+  const clientId = input[clientKey];
+  if (input[idKey] !== undefined) {
+    if (!id || clientId !== undefined) throw new Error("Binance exact order lookup requires one valid ID");
+    return { symbol, params: { [idKey]: id } };
+  }
+  if (typeof clientId !== "string" || !/^[A-Za-z0-9._:/-]{1,36}$/.test(clientId)) {
+    throw new Error("Binance exact order lookup requires a valid client ID");
+  }
+  return { symbol, params: { [clientKey]: clientId } };
+}
+
+function exactOrderLookup(algo: boolean): BrokerOperation {
+  return {
+    method: "get",
+    path: input => algo ? "/fapi/v1/algoOrder" : standardOrderPath(getMarketType(input)),
+    makeParams: (input, creds) => {
+      const { symbol, params } = exactOrderQuery(input, algo);
+      const market = getMarketType(input);
+      const environment = getEnvironment(input);
+      if ((creds?.environment && creds.environment !== environment) ||
+          (creds?.marketType && creds.marketType !== market)) {
+        throw new Error("Binance exact order lookup does not match the saved credential destination");
+      }
+      return signParams(creds, {
+        ...(!algo && { symbol }), ...params, recvWindow: 60000,
+        timestamp: getBinanceTimestamp(environment, market),
+      });
+    },
+    validateResponse: (data, input) => {
+      const { symbol, params } = exactOrderQuery(input, algo);
+      const ids = extractBinanceOrderOwnerIds(data);
+      const id = algo ? ids.algoId : ids.orderId;
+      const clientId = algo ? ids.clientAlgoId : ids.clientOrderId;
+      const expectedId = params.algoId ?? params.orderId;
+      const expectedClientId = params.clientAlgoId ?? params.origClientOrderId;
+      if (!data || typeof data !== "object" || !("symbol" in data) || data.symbol !== symbol || !id || !clientId ||
+          (expectedId !== undefined && id !== expectedId) || (expectedClientId !== undefined && clientId !== expectedClientId)) {
+        throw new Error("Binance exact order lookup returned a different identity");
+      }
+    },
+  };
 }
 
 const ALGO_TYPES = new Set([
@@ -34,9 +108,17 @@ function normalizePriceMatch(value: any) {
 
 function isAlgoCancel(input: any): boolean {
   return Boolean(
-    String(input?.algoId ?? "").trim() ||
-    String(input?.clientAlgoId ?? "").trim(),
+    String(input?.algoId ?? input?.algo_id ?? "").trim() ||
+    String(input?.clientAlgoId ?? input?.client_algo_id ?? "").trim(),
   );
+}
+
+function cancelOrderId(value: unknown): string | undefined {
+  const id = typeof value === "string" ? value.trim() : value;
+  if (id === undefined || id === null || id === "") return;
+  const exact = binanceOrderId(id);
+  if (!exact) throw new Error("Binance cancellation requires an exact numeric order ID");
+  return exact;
 }
 
 function assertNoConflictingFields(input: any) {
@@ -272,7 +354,96 @@ function buildAlgoFuturesPayload(input: any, baseParams: Record<string, any>) {
   return params;
 }
 
+export function prepareBinancePlacement(input: Record<string, unknown>) {
+  const {
+    symbol,
+    side,
+    type,
+    quantity,
+    quoteOrderQty,
+    price,
+    stopPrice,
+    timeInForce,
+    icebergQty,
+    newOrderRespType,
+  } = input;
+
+  if (typeof symbol !== "string" || !symbol) throw new Error("symbol is required for place_order");
+  if (typeof side !== "string" || !side) throw new Error("side is required for place_order");
+  if (!type) throw new Error("type is required for place_order");
+
+  const marketType = getMarketType(input);
+  const orderType = String(type).toUpperCase();
+
+  const baseParams: Record<string, any> = {
+    symbol: symbol.toUpperCase(),
+    side: side.toUpperCase(),
+    type: orderType,
+    newOrderRespType: newOrderRespType || "ACK",
+  };
+
+  if (marketType === "futures") {
+    if (quoteOrderQty) throw new Error("quoteOrderQty is supported for Binance Spot market orders only");
+    validateFuturesOrder(input);
+    return ALGO_TYPES.has(orderType)
+      ? buildAlgoFuturesPayload(input, baseParams)
+      : buildStandardFuturesPayload(input, baseParams);
+  }
+
+  if (quoteOrderQty && (quantity || orderType !== "MARKET")) {
+    throw new Error("quoteOrderQty requires a Binance Spot market order without quantity");
+  }
+  if (!quoteOrderQty && !quantity) throw new Error("quantity is required for place_order");
+
+  const params: Record<string, any> = {
+    ...baseParams,
+    ...(quoteOrderQty ? { quoteOrderQty: String(quoteOrderQty) } : { quantity: String(quantity) }),
+  };
+
+  const spotLimitLikeTypes = [
+    "LIMIT",
+    "STOP_LOSS_LIMIT",
+    "TAKE_PROFIT_LIMIT",
+  ];
+  const limitLikeTypes = spotLimitLikeTypes;
+
+  if (limitLikeTypes.includes(orderType)) {
+    params.timeInForce = timeInForce || "GTC";
+  }
+
+  const needsPrice = [
+    "LIMIT",
+    "STOP_LOSS_LIMIT",
+    "TAKE_PROFIT_LIMIT",
+  ].includes(orderType);
+  if (needsPrice) {
+    if (!price) throw new Error("price is required for this order type");
+    params.price = String(price);
+  }
+
+  const needsStopPrice = [
+    "STOP_LOSS",
+    "STOP_LOSS_LIMIT",
+    "TAKE_PROFIT",
+    "TAKE_PROFIT_LIMIT",
+  ].includes(orderType);
+  if (needsStopPrice) {
+    if (!stopPrice)
+      throw new Error("stopPrice is required for this order type");
+    params.stopPrice = String(stopPrice);
+  }
+
+  if (icebergQty) params.icebergQty = String(icebergQty);
+
+  if (input._idempotencyKey)
+    params.newClientOrderId = input._idempotencyKey;
+
+  return params;
+}
+
 export const binanceOperations: Record<string, BrokerOperation> = {
+  get_order: exactOrderLookup(false),
+  get_algo_order: exactOrderLookup(true),
   close_position: {
     method: "post",
     path: "/api/v3/order",
@@ -471,11 +642,7 @@ export const binanceOperations: Record<string, BrokerOperation> = {
     method: "delete",
     path: (input: any) => {
       const marketType = getMarketType(input);
-      if (marketType === "futures") {
-        return isAlgoCancel(input) ? "/fapi/v1/algoOrder" : "/fapi/v1/order";
-      }
-      // Spot only supports normal cancel
-      return "/api/v3/order";
+      return marketType === "futures" && isAlgoCancel(input) ? "/fapi/v1/algoOrder" : standardOrderPath(marketType);
     },
     makeParams: (input: any, creds: any) => {
       const marketType = getMarketType(input);
@@ -494,16 +661,15 @@ export const binanceOperations: Record<string, BrokerOperation> = {
       } else if (input.symbol) {
         params.symbol = input.symbol;
       }
-      const algoId = String(input?.algoId ?? input?.algo_id ?? "").trim();
       const clientAlgoId = String(
         input?.clientAlgoId ?? input?.client_algo_id ?? "",
       ).trim();
-      const orderId = String(input?.orderId ?? input?.order_id ?? "").trim();
       const origClientOrderId = String(
         input?.origClientOrderId ?? input?.orig_client_order_id ?? "",
       ).trim();
 
       if (algo) {
+        const algoId = cancelOrderId(input?.algoId ?? input?.algo_id);
         if (algoId) params.algoId = algoId;
         if (clientAlgoId) params.clientAlgoId = clientAlgoId;
         if (!params.algoId && !params.clientAlgoId) {
@@ -512,8 +678,14 @@ export const binanceOperations: Record<string, BrokerOperation> = {
           );
         }
       } else {
+        const orderId = cancelOrderId(input?.orderId ?? input?.order_id);
         if (orderId) params.orderId = orderId;
         if (origClientOrderId) params.origClientOrderId = origClientOrderId;
+        if (marketType === "spot" && input.newClientOrderId !== undefined) {
+          if (typeof input.newClientOrderId !== "string" || !/^cx-[a-f0-9]{32}$/.test(input.newClientOrderId))
+            throw new Error("Invalid native cancellation client ID");
+          params.newClientOrderId = input.newClientOrderId;
+        }
         if (!params.orderId && !params.origClientOrderId) {
           throw new Error(
             "orderId or origClientOrderId is required for cancel_order",
@@ -608,98 +780,14 @@ export const binanceOperations: Record<string, BrokerOperation> = {
   place_order: {
     method: "post",
     path: (input: any) => {
-      const marketType = getMarketType(input);
-      if (marketType === "futures") {
-        const orderType = String(input?.type || "").toUpperCase();
-        return ALGO_TYPES.has(orderType)
-          ? "/fapi/v1/algoOrder"
-          : "/fapi/v1/order";
-      }
-      return "/api/v3/order";
+      const market = getMarketType(input);
+      const orderType = String(input?.type || "").toUpperCase();
+      return market === "futures" && ALGO_TYPES.has(orderType) ? "/fapi/v1/algoOrder" : standardOrderPath(market);
     },
-    makeParams: (input: any, creds: any) => {
-      const {
-        symbol,
-        side,
-        type,
-        quantity,
-        price,
-        stopPrice,
-        timeInForce,
-        icebergQty,
-        newOrderRespType,
-      } = input;
-
-      if (!symbol) throw new Error("symbol is required for place_order");
-      if (!side) throw new Error("side is required for place_order");
-      if (!type) throw new Error("type is required for place_order");
-
-      const marketType = getMarketType(input);
-      const orderType = String(type).toUpperCase();
-
-      const baseParams: Record<string, any> = {
-        symbol: symbol.toUpperCase(),
-        side: side.toUpperCase(),
-        type: orderType,
-        recvWindow: 60000,
-        timestamp: getBinanceTimestamp(getEnvironment(input), marketType),
-        newOrderRespType: newOrderRespType || "ACK",
-      };
-
-      if (marketType === "futures") {
-        validateFuturesOrder(input);
-        const params = ALGO_TYPES.has(orderType)
-          ? buildAlgoFuturesPayload(input, baseParams)
-          : buildStandardFuturesPayload(input, baseParams);
-        return signParams(creds, params);
-      }
-
-      if (!quantity) throw new Error("quantity is required for place_order");
-
-      const params: Record<string, any> = {
-        ...baseParams,
-        quantity: String(quantity),
-      };
-
-      const spotLimitLikeTypes = [
-        "LIMIT",
-        "STOP_LOSS_LIMIT",
-        "TAKE_PROFIT_LIMIT",
-      ];
-      const limitLikeTypes = spotLimitLikeTypes;
-
-      if (limitLikeTypes.includes(orderType)) {
-        params.timeInForce = timeInForce || "GTC";
-      }
-
-      const needsPrice = [
-        "LIMIT",
-        "STOP_LOSS_LIMIT",
-        "TAKE_PROFIT_LIMIT",
-      ].includes(orderType);
-      if (needsPrice) {
-        if (!price) throw new Error("price is required for this order type");
-        params.price = String(price);
-      }
-
-      const needsStopPrice = [
-        "STOP_LOSS",
-        "STOP_LOSS_LIMIT",
-        "TAKE_PROFIT",
-        "TAKE_PROFIT_LIMIT",
-      ].includes(orderType);
-      if (needsStopPrice) {
-        if (!stopPrice)
-          throw new Error("stopPrice is required for this order type");
-        params.stopPrice = String(stopPrice);
-      }
-
-      if (icebergQty) params.icebergQty = String(icebergQty);
-
-      if (input._idempotencyKey)
-        params.newClientOrderId = input._idempotencyKey;
-
-      return signParams(creds, params);
-    },
+    makeParams: (input, creds) => signParams(creds, {
+      ...prepareBinancePlacement(input),
+      recvWindow: 60000,
+      timestamp: getBinanceTimestamp(getEnvironment(input), getMarketType(input)),
+    }),
   },
 };

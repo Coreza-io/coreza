@@ -15,6 +15,7 @@ import {
 import { CorezaMarketEvent, MarketSource } from "../types/marketEvent";
 import { redisPublishBreaker } from "../utils/redisCircuitBreaker";
 import { RedisBuffer } from "./RedisBuffer";
+import { brokerOrderOwnerRoute } from "./OrderOwnerRegistry";
 import {
   resolveTradingPublishStreamName,
 } from "../config/brokerStreamConfig";
@@ -55,6 +56,8 @@ export class MarketDataGateway {
   private readonly timingGeneration = LIVE_TIMING_ENABLED ? randomUUID() : "";
   private credentials: any = null;
   private preConnectContext: GatewayPreConnectContext | null = null;
+  private orderOwnerRoute?: string;
+  private orderOwnerEnvironment?: string;
   // Single source of truth: native stream names (btcusdt@kline_1m, bars.AAPL)
   private subscribedStreams = new Set<string>();
   private confirmedStreams = new Set<string>();
@@ -176,6 +179,18 @@ export class MarketDataGateway {
 
     if (generation !== this.connectionGeneration) {
       throw new Error("Gateway startup was cancelled.");
+    }
+    // Compute the non-secret route once per authenticated connection.
+    this.orderOwnerRoute = undefined;
+    this.orderOwnerEnvironment = undefined;
+    const connectedUser = this.preConnectContext?.userId;
+    if (this.source === "binance_trading") {
+      const market = String(this.credentials?.marketType ?? "").toLowerCase() === "futures" ? "futures" : "spot";
+      this.orderOwnerEnvironment = this.credentials?.environment === "testnet" ? "testnet" : "live";
+      this.orderOwnerRoute = brokerOrderOwnerRoute(this.source, connectedUser, this.orderOwnerEnvironment, market, this.credentials?.api_key);
+    } else if (this.source === "dhan_trading") {
+      this.orderOwnerEnvironment = String(this.credentials?.environment ?? "").toLowerCase() === "sandbox" ? "sandbox" : "live";
+      this.orderOwnerRoute = brokerOrderOwnerRoute(this.source, connectedUser, this.orderOwnerEnvironment, "orders", String(this.credentials?.client_id ?? ""));
     }
     // Pass source to wsUrl function for behavior routing (e.g., alpaca_news uses different URL)
     const url =
@@ -457,7 +472,13 @@ export class MarketDataGateway {
         const isTradingLifecycleEvent =
           typeof event.type === "string" &&
           TRADING_LIFECYCLE_EVENTS.has(event.type);
-        if (isTradingLifecycleEvent) event._listenerUserId = this.preConnectContext?.userId;
+        if (isTradingLifecycleEvent) {
+          event._listenerUserId = this.preConnectContext?.userId;
+          if (this.orderOwnerRoute) {
+            event._listenerOrderRoute = this.orderOwnerRoute;
+            event._listenerEnvironment = this.orderOwnerEnvironment;
+          }
+        }
         if (!event.symbol && !isTradingLifecycleEvent) continue;
         event._seq = ++this.messageSequence;
         // Keep ordering domain bound to gateway source identifier (this.source),

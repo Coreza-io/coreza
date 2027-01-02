@@ -459,15 +459,22 @@ export class BrokerExecutor implements INodeExecutor {
           timing.configure(broker, operation, params.environment);
           const credential = params.credential_id ?? credential_id;
           if (typeof credential !== "string" || !credential.trim()) {
-            return rejectUnverifiedFinancialEffect(fence, node.id, "Native Alpaca requires a saved credential");
+            return rejectUnverifiedFinancialEffect(fence, node.id, "Native broker order requires a saved credential");
           }
-          const { executeManagedAlpacaCancel, executeManagedAlpacaClose, executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
-          const execute = operation === "cancel_order" ? executeManagedAlpacaCancel
-            : operation === "close_position" ? executeManagedAlpacaClose : executeManagedAlpacaOrder;
           managedExecutionStarted = true;
-          const result = await execute(node.id, params, credential, context, fence, timing.http && {
-            http: timing.http, intentSelected: timing.orderDecision,
-          });
+          const managedTiming = timing.http && { http: timing.http, intentSelected: timing.orderDecision };
+          const result = await (async () => {
+            if (broker === "binance" || broker === "dhan") {
+              const { executeManagedBrokerOrder } = await import("../../brokers/managedOrder");
+              const normalized = config.normalizeInput?.({ ...params }) ?? { ...params };
+              if (normalized.assetType === "crypto") BROKER_CAPABILITIES[broker]?.normalizeCryptoParams?.(normalized);
+              return executeManagedBrokerOrder(broker, operation, node.id, normalized, credential, context, fence, managedTiming);
+            }
+            const { executeManagedAlpacaCancel, executeManagedAlpacaClose, executeManagedAlpacaOrder } = await import("../../brokers/alpaca/managedOrder");
+            const execute = operation === "cancel_order" ? executeManagedAlpacaCancel
+              : operation === "close_position" ? executeManagedAlpacaClose : executeManagedAlpacaOrder;
+            return execute(node.id, params, credential, context, fence, managedTiming);
+          })();
           timingStatus = result.details?.code === "ORDER_STATUS_UNKNOWN" ? "unknown"
             : result.details?.code === "ORDER_REJECTED" ? "rejected"
             : result.status === "success" || result.status === "skipped" ? result.status : "error";
@@ -783,7 +790,7 @@ export class BrokerExecutor implements INodeExecutor {
             timeout: 30000,
           });
 
-          if (exactAlpacaLookup) lookupObservation = response.data;
+          if (exactLookup) lookupObservation = response.data;
           const transformStarted = historical ? performance.now() : 0;
           if (effectCapable || exactLookup) {
             confirmedRejection = op.validateResponse?.(response.data, resolvedParams, body) === "confirmed_rejection";
@@ -896,6 +903,15 @@ export class BrokerExecutor implements INodeExecutor {
           broker, environment: resolvedParams.environment,
           credentialId: version.id, credentialVersion: version.updatedAt,
           nativeDisposition, ...(nativeScopeKey && { nativeScopeKind: "credential-v1", nativeScopeKey }),
+        } };
+      }
+      if (version && ((broker === "binance" && operation === "get_order") || (broker === "dhan" && exactDhanLookup))) {
+        const { reconcileManagedBrokerLookup } = await import("../../brokers/managedOrder");
+        const recovered = await reconcileManagedBrokerLookup(broker, userId, credential_id, version, workingCreds,
+          resolvedParams, lookupObservation, context?.workflowId, signal).catch(() => undefined);
+        if (recovered) normalized.meta = { ...normalized.meta, orderLookup: {
+          broker, environment: recovered.environment, credentialId: version.id, credentialVersion: version.updatedAt,
+          nativeDisposition: recovered.phase, nativeScopeKind: "credential-v1", nativeScopeKey: recovered.scopeKey,
         } };
       }
       timing.mark("orderCache");

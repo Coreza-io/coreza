@@ -16,7 +16,7 @@ import { readJournalHandoff } from "../history/JournalHandoff";
 import { ordinaryLiveJournal, type NativeDeliveryCommit } from "../history/LiveJournal";
 import type { DispatchAttempt, EventId, Fence, OrderIntent, SourceBinding } from "../eventLedger";
 import { encodeIdentity, isCanonicalUuid } from "../eventIdentity";
-import { nativeCredentialKey, nativeCredentialScope, type NativeCredentialScope } from "../nativeCredentialScope";
+import { nativeCredentialKey, nativeCredentialScope, type NativeCredentialScope, type NativeBrokerCredentialScope, type NativeAlpacaCredentialScope } from "../nativeCredentialScope";
 import { deriveOrderAction, deriveOrderAttemptId, orderAccountKey, orderAmount, orderDigest } from "../orderIdentity";
 import type { CredentialVersion } from "../../utils/credentialManager";
 import { FINANCIAL_LIMIT, FINANCIAL_ROOT, NATIVE_FINANCIAL_INITIAL } from "./orderIntentState";
@@ -56,7 +56,22 @@ export type NativeAlpacaCloseRequest = Readonly<{
   params: Readonly<{ qty?: string; percentage?: string }>;
   requestedQty?: string;
 }>;
-type NativeRequest = NativeAlpacaBody | NativeAlpacaCloseRequest;
+export type NativeBrokerBody = Readonly<{
+  broker: "binance" | "dhan"; symbol: string; path: string; providerClientOrderId: string;
+  fields: Record<string, string | number | boolean>;
+}>;
+export type NativeRequest = NativeAlpacaBody | NativeAlpacaCloseRequest | NativeBrokerBody;
+const isBrokerPlacement = (body: NativeRequest): body is NativeBrokerBody => "broker" in body;
+const clientIdFor = (scope: NativeCredentialScope, id: string) =>
+  "cz-" + id.slice(0, scope.broker === "dhan" ? 22 : scope.broker === "binance" ? 32 : 40);
+function checkBrokerBody(scope: NativeBrokerCredentialScope, body: NativeBrokerBody, clientId: string) {
+  if (body.broker !== scope.broker || body.providerClientOrderId !== clientId ||
+      Object.values(body.fields).some(value => typeof value !== "string" && typeof value !== "boolean" &&
+        (typeof value !== "number" || !Number.isFinite(value))) ||
+      (scope.broker === "binance" ? body.symbol !== scope.instrument || body.fields.symbol !== scope.instrument ||
+        body.path !== (scope.market === "spot" ? "/api/v3/order" : "/fapi/v1/order") || body.fields.newClientOrderId !== clientId
+        : body.path !== "/orders" || body.fields.correlationId !== clientId)) throw unavailable();
+}
 const isPlacement = (body: NativeRequest): body is NativeAlpacaBody => "client_order_id" in body;
 const observationSchema = z.object({
   orderId: z.string().uuid(), status: z.string().regex(/^[a-z_]{1,32}$/),
@@ -64,6 +79,16 @@ const observationSchema = z.object({
   providerClientOrderId: z.string().refine(isAlpacaClientOrderId).optional(),
 }).strict();
 export type NativeAlpacaObservation = z.infer<typeof observationSchema>;
+const brokerObservationSchema = observationSchema.extend({
+  orderId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  providerClientOrderId: z.string().regex(/^cz-(?:[a-f0-9]{22}|[a-f0-9]{32})$/),
+});
+function parseObservation(body: NativeRequest, value: unknown): NativeAlpacaObservation {
+  if (!isBrokerPlacement(body)) return observationSchema.parse(value);
+  const observation = brokerObservationSchema.parse(value);
+  if (observation.providerClientOrderId !== body.providerClientOrderId) throw unavailable();
+  return observation;
+}
 type LegacyAccount = Readonly<{ broker: "alpaca"; environment: "paper" | "live"; accountId: string }>;
 type Account = LegacyAccount | NativeCredentialScope;
 
@@ -104,7 +129,7 @@ const archiveBatchSchema = z.object({
 }).strict();
 type ArchiveBatch = z.infer<typeof archiveBatchSchema>;
 type Ledger = { revision: string; actions: Record<string, NativeAction>; acknowledged?: Record<string, string>; archive?: ArchiveManifest };
-type Snapshot = { raw: string; ledger: Ledger; schema: "3" | "4" | "5" };
+type Snapshot = { raw: string; ledger: Ledger; schema: "3" | "4" | "5" | "6" };
 type SourceProof = { source: OrdinaryFinancialSource; fields: string };
 type DeliverySettlement = { version: 1; state: "staged" | "confirmed"; writer?: string; source: OrdinaryFinancialSource;
   mode: "journal" | "reference"; receipt: string; digest: string };
@@ -113,7 +138,7 @@ const watermarkSchema = z.object({ revision: z.string().regex(/^(0|[1-9][0-9]{0,
 const pendingSchema = z.object({
   version: z.literal(1), anchor: digestSchema, database: z.number().int().nonnegative(),
   server: z.string().regex(/^[a-f0-9]{40}$/), before: watermarkSchema.nullable(), after: watermarkSchema,
-  operation: z.enum(["initialize", "prepare", "authorize", "observe", "recover", "retire", "retire_closed", "contradict", "correct_conflict", "compact", "migrate", "credential_cutover", "archive", "archive_conflict"]),
+  operation: z.enum(["initialize", "prepare", "authorize", "observe", "recover", "retire", "retire_closed", "contradict", "correct_conflict", "compact", "migrate", "credential_cutover", "broker_cutover", "archive", "archive_conflict"]),
   actionId: digestSchema.nullable(), attemptId: digestSchema.nullable(),
   phase: z.enum(["prepared", "attempted", "open", "settled", "retired", "conflict"]).nullable(),
   acknowledgedEntry: z.string().max(41).optional(),
@@ -125,13 +150,20 @@ type Pending = z.infer<typeof pendingSchema>;
 export type { NativeFinancialTarget } from "./nativeFinancialProvisioning";
 type Target = NativeFinancialTarget;
 type OrderAdapter = {
-  account: NativeCredentialScope; credential: CredentialVersion; body: Omit<NativeAlpacaBody, "client_order_id">;
+  account: NativeAlpacaCredentialScope; credential: CredentialVersion; body: Omit<NativeAlpacaBody, "client_order_id">;
   intentSelected?: () => void;
   verifyCredential: () => Promise<boolean>;
   submit: (body: NativeAlpacaBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
   lookup: (body: NativeAlpacaBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
-type CancelAdapter = Pick<OrderAdapter, "account" | "credential" | "verifyCredential" | "intentSelected"> & {
+type BrokerOrderAdapter = Omit<OrderAdapter, "account" | "body" | "submit" | "lookup"> & {
+  account: NativeBrokerCredentialScope;
+  prepare: (clientId: string) => NativeBrokerBody;
+  submit: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
+  lookup: (body: NativeBrokerBody) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
+};
+type CancelAdapter = Omit<Pick<OrderAdapter, "account" | "credential" | "verifyCredential" | "intentSelected">, "account"> & {
+  account: NativeCredentialScope;
   cancel: (orderId: string) => Promise<void>;
   lookup: (body: NativeRequest) => Promise<{ data: unknown; observation: NativeAlpacaObservation }>;
 };
@@ -221,7 +253,7 @@ const sameCredential = (left: CredentialVersion, right: CredentialVersion) =>
   left.id === right.id && left.updatedAt === right.updatedAt;
 
 function sameCredentialScope(item: NativeAction, scope: NativeCredentialScope) {
-  return item.account.broker === scope.broker && item.account.environment === scope.environment &&
+  return (scope.broker === "alpaca" || ("kind" in item.account && item.account.broker !== "alpaca" && item.accountKey === nativeCredentialKey(scope))) && item.account.broker === scope.broker && item.account.environment === scope.environment &&
     item.source.userId === scope.userId && item.credential.id === scope.credentialId;
 }
 
@@ -302,7 +334,7 @@ function ledgerCommand(redis: Redis, target: Target, anchor: string, op: string,
 
 async function read(redis: Redis, target: Target, anchor: string): Promise<Snapshot | undefined> {
   const observedSchema = await redis.hget(FINANCIAL_ROOT, "schema");
-  if (observedSchema !== null && observedSchema !== "3" && observedSchema !== "4" && observedSchema !== "5") throw unavailable();
+  if (observedSchema !== null && observedSchema !== "3" && observedSchema !== "4" && observedSchema !== "5" && observedSchema !== "6") throw unavailable();
   const schema = observedSchema ?? "5";
   const reply: unknown = await ledgerCommand(redis, target, anchor, "read", undefined, "", "", undefined, "", "", schema);
   if (reply === "archive_integrity") countLive("native_financial_integrity", "archive_manifest");
@@ -391,11 +423,13 @@ async function verifiedRoot(redis: Redis, target: Target, bootstrap = false, rea
     if (snapshot) {
       const current = snapshotMark(snapshot);
       const successor = sameMark(current, pending.after);
+      if (pending.operation === "broker_cutover" && (archive || snapshot.schema !== (successor ? "6" : "5"))) throw unavailable();
       if (pending.operation === "credential_cutover" && (archive || snapshot.schema !== (successor ? "5" : "4"))) throw unavailable();
       if (archive) await verifyArchiveWrites(redis, archive, successor);
       if (successor) {
         const action = pending.actionId && snapshot.ledger.actions[pending.actionId];
         const verified = pending.operation === "initialize" ? snapshot.raw === INITIAL || snapshot.raw === LEGACY_INITIAL
+          : pending.operation === "broker_cutover" ? snapshot.schema === "6"
           : pending.operation === "credential_cutover" ? snapshot.schema === "5"
           : archive ? snapshot.ledger.archive?.commitment === pending.archiveDigest
           : pending.operation === "compact" ? !!pending.actionId && !!pending.acknowledgedEntry &&
@@ -453,7 +487,7 @@ export async function verifyNativeFinancialTopology(bootstrap = true, readOnly =
     await exclusive("other", () => connection(cache, async redis => {
       redisVerified = true;
       const { snapshot } = await verifiedRoot(redis, cache, bootstrap, readOnly, !readOnly);
-      if (snapshot.schema !== "5") throw new NativeReadinessError("R15_CREDENTIAL_CUTOVER_REQUIRED");
+      if (snapshot.schema !== "5" && snapshot.schema !== "6") throw new NativeReadinessError("R15_CREDENTIAL_CUTOVER_REQUIRED");
     }));
     readiness = { status: "initialized", redisVerified };
     return cache;
@@ -490,7 +524,7 @@ async function commitLedger(redis: Redis, target: Target, anchor: string, before
   if (await ledgerCommand(redis, target, anchor, evidence.operation, before, raw, evidence.actionId ?? "", proof, accountKey,
     recoveryUser, before.schema, archiveRaw) !== 1) throw unavailable();
   await sync(redis);
-  const schema: Snapshot["schema"] = evidence.operation === "credential_cutover" ? "5"
+  const schema: Snapshot["schema"] = evidence.operation === "broker_cutover" ? "6" : evidence.operation === "credential_cutover" ? "5"
     : evidence.operation === "migrate" ? "4" : before.schema;
   const after = await read(redis, target, anchor);
   if (after?.raw !== raw || after.schema !== schema) throw unavailable();
@@ -501,7 +535,7 @@ async function commitLedger(redis: Redis, target: Target, anchor: string, before
   return committed;
 }
 
-function change(redis: Redis, target: Target, anchor: string, before: Snapshot, op: Exclude<Pending["operation"], "initialize" | "compact" | "migrate" | "credential_cutover" | "archive" | "archive_conflict">,
+function change(redis: Redis, target: Target, anchor: string, before: Snapshot, op: Exclude<Pending["operation"], "initialize" | "compact" | "migrate" | "credential_cutover" | "broker_cutover" | "archive" | "archive_conflict">,
   id: string, action: NativeAction, proof?: SourceProof, recoveryUser = ""): Promise<Snapshot> {
   const ledger: Ledger = { ...before.ledger, revision: (BigInt(before.ledger.revision) + 1n).toString(),
     actions: { ...before.ledger.actions, [id]: action } };
@@ -513,27 +547,30 @@ function change(redis: Redis, target: Target, anchor: string, before: Snapshot, 
 }
 
 function makeIntent(account: NativeCredentialScope, body: NativeRequest, action: ReturnType<typeof deriveOrderAction>, targetOrderId?: string): NativeIntent {
-  const operation = targetOrderId ? "cancel" : isPlacement(body) ? "submit" : "close";
-  const route = targetOrderId ? `/v2/orders/${encodeURIComponent(targetOrderId)}` : isPlacement(body) ? "/v2/orders" : body.path;
+  const operation = targetOrderId ? "cancel" : isPlacement(body) || isBrokerPlacement(body) ? "submit" : "close";
+  const route = targetOrderId ? isBrokerPlacement(body)
+    ? body.broker === "binance" ? body.path : `/orders/${encodeURIComponent(targetOrderId)}`
+    : `/v2/orders/${encodeURIComponent(targetOrderId)}` : isPlacement(body) ? "/v2/orders" : body.path;
   const fingerprint = orderDigest(encodeIdentity("coreza.live.native.order.v3", [
     nativeCredentialKey(account), operation, targetOrderId ? [targetOrderId] : [],
     route, JSON.stringify(body),
   ]));
   return {
     action, operation, requestVersion: 3, fingerprint,
-    clientOrderId: isPlacement(body) && !targetOrderId ? body.client_order_id : "cz-" + action.actionId.slice(0, 40),
+    clientOrderId: !targetOrderId && isBrokerPlacement(body) ? body.providerClientOrderId : isPlacement(body) && !targetOrderId ? body.client_order_id : "cz-" + action.actionId.slice(0, 40),
   };
 }
 
-const providerClientId = (action: NativeAction) => isPlacement(action.body) ? action.body.client_order_id : action.observation?.providerClientOrderId;
+const providerClientId = (action: NativeAction) => isBrokerPlacement(action.body) ? action.body.providerClientOrderId : isPlacement(action.body) ? action.body.client_order_id : action.observation?.providerClientOrderId;
 
 function retainedOwner(action: NativeAction): OrderOwner {
   const { userId, workflowId, runId, activationId } = action.source;
   return {
-    source: "alpaca_trading", userId, workflowId, runId, reportingExecutionId: activationId,
+    source: `${action.account.broker}_trading`, userId, workflowId, runId, reportingExecutionId: activationId,
     nodeId: action.intent.action.nodeId, symbol: action.body.symbol, createdAt: new Date().toISOString(),
     ...("kind" in action.account ? { nativeScopeKind: action.account.kind, nativeScopeKey: action.accountKey }
       : { accountId: action.account.accountId }),
+    ...("routeKey" in action.account ? { routeKey: action.account.routeKey } : {}),
     environment: action.account.environment, nativeClientOrderId: providerClientId(action),
   };
 }
@@ -557,6 +594,7 @@ const archiveIndex = {
   client: (user: string, account: string, id: string) => `client:${user}:${account}:${id}`,
   order: (user: string, account: string, id: string) => `order:${user}:${account}:${id}`,
   owner: (user: string, workflow: string, id: string) => `owner:${user}:${workflow}:${id}`,
+  brokerOwner: (user: string, workflow: string, broker: string, client: string) => `owner-client:${user}:${workflow}:${broker}:${client}`,
   delivery: (user: string, workflow: string, activation: string, run: string) => `delivery:${user}:${workflow}:${activation}:${run}`,
 };
 
@@ -571,7 +609,8 @@ function orderIndexes(item: NativeAction) {
   const { userId, workflowId } = item.source;
   return [archiveIndex.client(userId, item.accountKey, providerId),
     archiveIndex.order(userId, item.accountKey, item.observation.orderId),
-    archiveIndex.owner(userId, workflowId, item.observation.orderId)];
+    item.account.broker === "alpaca" ? archiveIndex.owner(userId, workflowId, item.observation.orderId) :
+      archiveIndex.brokerOwner(userId, workflowId, item.account.broker, providerId)];
 }
 
 async function archiveField(redis: Redis, bucket: typeof archiveBuckets[number], field: string) {
@@ -628,7 +667,7 @@ function migrateNativeLedger(redis: Redis, target: Target, anchor: string, snaps
 }
 
 async function cutoverNativeLedger(redis: Redis, target: Target, anchor: string, snapshot: Snapshot): Promise<Snapshot> {
-  if (snapshot.schema === "5") return snapshot;
+  if (snapshot.schema === "5" || snapshot.schema === "6") return snapshot;
   const journal = ordinaryLiveJournal().status();
   if (journal.tradingWriter && !journal.settled) throw new NativeReadinessError("R15_CREDENTIAL_CUTOVER_ACTIVE_JOURNAL");
   const actions = Object.values(snapshot.ledger.actions);
@@ -697,7 +736,7 @@ const redisTarget = async () => {
 async function recordArchivedConflict(redis: Redis, target: Target, anchor: string, snapshot: Snapshot,
   action: NativeAction, observation: NativeAlpacaObservation) {
   const id = action.intent.action.actionId;
-  const legacy = snapshot.schema !== "5";
+  const legacy = snapshot.schema !== "5" && snapshot.schema !== "6";
   const field = legacy ? "conflict:" + action.accountKey : archivedActionConflict(id);
   const previous = await archiveField(redis, "fences", field);
   const correction = JSON.stringify(observation);
@@ -759,7 +798,7 @@ async function findScopedOrder(redis: Redis, snapshot: Snapshot, scope: NativeCr
     if (scoped && !matches(scoped)) throw unavailable();
     if (scoped) hot.push(scoped);
     const legacyOrderId = identity.orderId ?? ("legacyOrderId" in identity ? identity.legacyOrderId : undefined);
-    if (!scoped && workflowId && legacyOrderId) {
+    if (scope.broker === "alpaca" && !scoped && workflowId && legacyOrderId) {
       const legacy = await archivedByIndex(redis, archiveIndex.owner(scope.userId, workflowId, legacyOrderId));
       if (legacy && !("kind" in legacy.account) && matches(legacy)) hot.push(legacy);
     }
@@ -1029,7 +1068,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
   const proof = { source, fields: JSON.stringify(streamFields) };
   let blocked = false;
   const active = () => !blocked && live() && bindingBytes <= ATTEMPT_RESERVE - 1024;
-  const checkScope = (adapter: Pick<OrderAdapter, "account" | "credential">) => {
+  const checkScope = (adapter: Pick<CancelAdapter, "account" | "credential">) => {
     if (adapter.account.userId !== source.userId || adapter.account.credentialId !== adapter.credential.id) throw unavailable();
   };
   const bindingBytes = Buffer.byteLength(JSON.stringify(binding));
@@ -1098,22 +1137,35 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
       await ordinaryLiveJournal().confirmNativeReferenceDelivery(evidence);
       proofRetries.delete(evidence.run);
     },
-    submit(nodeId: string, adapter: OrderAdapter): Promise<NativeResult> {
+    submit(nodeId: string, adapter: OrderAdapter | BrokerOrderAdapter): Promise<NativeResult> {
       const action = nextAction(nodeId);
-      const clientId = "cz-" + action.actionId.slice(0, 40);
+      const clientId = clientIdFor(adapter.account, action.actionId);
       return exclusive("submit", async () => {
         try {
           if (blocked || !live()) throw unavailable();
           const result = await connection<NativeResult>(target, async redis => {
             let possible = false;
             try {
-              const body = { ...alpacaNativeRequest.parse(adapter.body), client_order_id: clientId };
+              const submission = "prepare" in adapter ? (() => {
+                const body = adapter.prepare(clientId);
+                checkBrokerBody(adapter.account, body, clientId);
+                return { body, send: () => adapter.submit(body), lookup: () => adapter.lookup(body) };
+              })() : (() => {
+                const body = { ...alpacaNativeRequest.parse(adapter.body), client_order_id: clientId };
+                return { body, send: () => adapter.submit(body), lookup: () => adapter.lookup(body) };
+              })();
+              const { body } = submission;
               if (streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
               const intent = makeIntent(adapter.account, body, action);
               checkScope(adapter);
               const accountKey = nativeCredentialKey(adapter.account);
               let { snapshot, anchor } = await verifiedRoot(redis, target);
-              if (snapshot.schema !== "5" || blocked || !live()) throw unavailable();
+              if ((snapshot.schema !== "5" && snapshot.schema !== "6") || blocked || !live()) throw unavailable();
+              if (adapter.account.broker !== "alpaca" && snapshot.schema === "5") {
+                snapshot = await commitLedger(redis, target, anchor, snapshot,
+                  { ...snapshot.ledger, revision: (BigInt(snapshot.ledger.revision) + 1n).toString() },
+                  { operation: "broker_cutover", actionId: null, attemptId: null, phase: null }, FINANCIAL_LIMIT);
+              }
               const prior = snapshot.ledger.actions[action.actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, action.actionId));
               checkRetainedAction(prior, intent, accountKey, adapter.credential, source);
               if (prior) return { kind: "unknown", clientId };
@@ -1132,9 +1184,9 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               possible = true;
               const { confirmed, attempted } = await measureLiveStage("native_financial_authorize", () =>
                 authorize(redis, anchor, snapshot, prepared, adapter.verifyCredential, active));
-              const reply = await adapter.submit(body).catch(() => adapter.lookup(body)).catch(() => undefined);
+              const reply = await submission.send().catch(() => submission.lookup()).catch(() => undefined);
               if (!reply || !await adapter.verifyCredential()) return { kind: "unknown", clientId };
-              const observation = observationSchema.parse(reply.observation);
+              const observation = parseObservation(body, reply.observation);
               await change(redis, target, anchor, confirmed, "observe", action.actionId, observedAction(attempted, observation), proof);
               await projectOrderOwner(attempted, observation.orderId).catch(() => countLive("native_financial_recovery", "owner_unconfirmed"));
               return { kind: "known", clientId, data: reply.data, observation };
@@ -1159,7 +1211,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           const result = await connection<NativeCancelResult>(target, async redis => {
             let { snapshot, anchor } = await verifiedRoot(redis, target);
             checkScope(adapter);
-            if (snapshot.schema !== "5" || !active() || !await adapter.verifyCredential()) throw unavailable();
+            if (snapshot.schema !== "5" && snapshot.schema !== "6" || !active() || !await adapter.verifyCredential()) throw unavailable();
             const accountKey = nativeCredentialKey(adapter.account);
             const placement = await findScopedOrder(redis, snapshot, adapter.account, adapter.credential, { orderId }, source.workflowId);
             if (!placement) throw unavailable();
@@ -1180,7 +1232,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
             let observedPlacement = placement;
             const readTarget = async () => {
               const reply = await adapter.lookup(body);
-              const observation = observationSchema.parse(reply.observation);
+              const observation = parseObservation(body, reply.observation);
               if (observation.orderId !== orderId || !await adapter.verifyCredential() ||
                   observation.providerClientOrderId !== previous.providerClientOrderId) throw unavailable();
               return { ...reply, observation };
@@ -1271,10 +1323,10 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
         if (!active() || streamFields.length > 128 || Buffer.byteLength(proof.fields) > 256 * 1024) throw unavailable();
         const retained = await exclusive("close", () => connection(target, async redis => {
           const { snapshot } = await verifiedRoot(redis, target);
-          if (snapshot.schema !== "5") throw unavailable();
+          if (snapshot.schema !== "5" && snapshot.schema !== "6") throw unavailable();
           const prior = snapshot.ledger.actions[actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, actionId));
           if (prior) {
-            if (prior.source.userId !== source.userId || prior.intent.operation !== "close" || isPlacement(prior.body) ||
+            if (prior.source.userId !== source.userId || prior.intent.operation !== "close" || isPlacement(prior.body) || isBrokerPlacement(prior.body) ||
                 prior.body.path !== adapter.request.path ||
                 (prior.body.requestedQty ?? prior.body.params.qty) !== adapter.request.params.qty ||
                 prior.body.params.percentage !== adapter.request.params.percentage) throw unavailable();
@@ -1283,7 +1335,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
           return prior;
         }));
         if (retained) {
-          if (!retained.observation || isPlacement(retained.body)) {
+          if (!retained.observation || isPlacement(retained.body) || isBrokerPlacement(retained.body)) {
             blocked = true;
             return unknown;
           }
@@ -1311,7 +1363,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
         const intent = makeIntent(adapter.account, body, action);
         const result = await exclusive("close", () => connection<NativeCloseResult>(target, async redis => {
           const { snapshot, anchor } = await verifiedRoot(redis, target);
-          if (snapshot.schema !== "5") throw unavailable();
+          if (snapshot.schema !== "5" && snapshot.schema !== "6") throw unavailable();
           const prior = snapshot.ledger.actions[actionId] ?? (snapshot.ledger.archive && await readArchivedAction(redis, actionId));
           checkRetainedAction(prior, intent, accountKey, adapter.credential, source);
           if (prior) return unknown;
@@ -1358,7 +1410,7 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
 export function recoverNativeFinancialObservation(account: NativeCredentialScope, identity: ScopedOrderIdentity,
   verify: (body: NativeAlpacaBody) => NativeAlpacaObservation, verifyCredential: () => Promise<boolean>,
   verifyClose: (body: NativeAlpacaCloseRequest) => NativeAlpacaObservation, credential: CredentialVersion,
-  expected?: { observation?: NativeAlpacaObservation; workflowId?: string; actionId?: string },
+  expected?: { observation?: NativeAlpacaObservation; workflowId?: string; actionId?: string; verifyBroker?: (body: NativeBrokerBody) => NativeAlpacaObservation },
 ) {
   const userId = account.userId;
   let terminalRun: string | undefined;
@@ -1375,7 +1427,7 @@ export function recoverNativeFinancialObservation(account: NativeCredentialScope
       const id = old.intent.action.actionId;
       if (expected?.actionId && id !== expected.actionId) throw unavailable();
       const archived = !snapshot.ledger.actions[id];
-      const observation = observationSchema.parse(isPlacement(old.body) ? verify(old.body) : verifyClose(old.body));
+      const observation = parseObservation(old.body, isBrokerPlacement(old.body) ? expected?.verifyBroker?.(old.body) : isPlacement(old.body) ? verify(old.body) : verifyClose(old.body));
       if (!await verifyCredential()) throw unavailable();
       if (expected?.actionId || expected?.observation) {
         const unchanged = expected.observation ? sameObservation(old.observation, expected.observation) : old.observation === undefined;
@@ -1431,7 +1483,7 @@ export function recoverNativeFinancialObservation(account: NativeCredentialScope
 }
 
 export type NativeReconciliationHint = {
-  userId: string; workflowId: string; orderId: string; clientOrderId?: string; terminalStatus?: string; filledQuantity?: string;
+  userId: string; workflowId: string; orderId: string; clientOrderId?: string; broker?: NativeCredentialScope["broker"]; terminalStatus?: string; filledQuantity?: string;
   averagePrice?: string;
 };
 export async function listNativeReconciliationCandidates(hints: readonly NativeReconciliationHint[] = []) {
@@ -1446,13 +1498,17 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
         .map(item => item.target?.actionId));
       const hinted: NativeAction[] = [];
       if (snapshot.ledger.archive) {
-        for (const { userId, workflowId, orderId, clientOrderId, terminalStatus, filledQuantity, averagePrice } of pendingHints) {
+        for (const { userId, workflowId, orderId, clientOrderId, broker = "alpaca", terminalStatus, filledQuantity, averagePrice } of pendingHints) {
           if (terminalStatus === undefined && filledQuantity === undefined) continue;
-          const action = await archivedByIndex(redis, archiveIndex.owner(userId, workflowId, orderId)).catch(() => {
+          if (broker !== "alpaca" && !clientOrderId) continue;
+          const field = broker === "alpaca" ? archiveIndex.owner(userId, workflowId, orderId)
+            : archiveIndex.brokerOwner(userId, workflowId, broker, clientOrderId!);
+          const action = await archivedByIndex(redis, field).catch(() => {
             countLive("native_financial_recovery", "owner_unconfirmed");
             return undefined;
           });
-          if (!action?.observation || (clientOrderId && providerClientId(action) !== clientOrderId)) continue;
+          if (!action?.observation || action.account.broker !== broker || action.observation.orderId !== orderId ||
+              (clientOrderId && providerClientId(action) !== clientOrderId)) continue;
           // Exact REST is warranted for a suspected correction, not for a
           // duplicate or an older nonterminal update to an archived order.
           const changedStatus = terminalStatus !== undefined && terminalStatus !== action.observation.status;
@@ -1473,24 +1529,25 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
         const id = item.intent.action.actionId;
         if (item.target || seen.has(id)) return [];
         let identity: ScopedOrderIdentity;
-        if (item.observation?.orderId && isCanonicalUuid(item.observation.orderId)) {
+        if (item.observation?.orderId && (item.account.broker !== "alpaca" || isCanonicalUuid(item.observation.orderId))) {
           identity = { orderId: item.observation.orderId };
         } else {
           const { intent, attempt, body, credential } = item;
-          const clientOrderId = "cz-" + id.slice(0, 40);
-          if (item.phase !== "attempted" || intent.operation !== "submit" || !isPlacement(body) ||
+          const clientOrderId = "kind" in item.account ? clientIdFor(item.account, id) : "cz-" + id.slice(0, 40);
+          if (item.phase !== "attempted" || intent.operation !== "submit" || (!isPlacement(body) && !isBrokerPlacement(body)) ||
               (intent.requestVersion !== 2 && intent.requestVersion !== 3) ||
-              body.client_order_id !== clientOrderId || intent.clientOrderId !== clientOrderId ||
+              providerClientId(item) !== clientOrderId || intent.clientOrderId !== clientOrderId ||
               attempt?.actionId !== id || attempt.attemptId !== deriveOrderAttemptId(id) || attempt.fingerprint !== intent.fingerprint ||
               !isCanonicalUuid(credential.id) || !Number.isFinite(Date.parse(credential.updatedAt))) return [];
           identity = { clientOrderId };
         }
         seen.add(id);
-        const account = nativeCredentialScope(item.source.userId, item.credential.id, item.account.environment);
-        const prioritized = pendingHints.some(hint => hint.userId === account.userId && hint.workflowId === item.source.workflowId &&
+        const account = "kind" in item.account ? item.account : nativeCredentialScope(item.source.userId, item.credential.id, item.account.environment);
+        const prioritized = pendingHints.some(hint => (hint.broker ?? "alpaca") === account.broker && hint.userId === account.userId && hint.workflowId === item.source.workflowId &&
+          (account.broker === "alpaca" || hint.clientOrderId === providerClientId(item)) &&
           (identity.orderId !== undefined ? hint.orderId === identity.orderId : hint.clientOrderId === identity.clientOrderId));
         const pendingOutcome = item.phase === "attempted" || targets.has(id);
-        return [{ id, account, credential: item.credential, workflowId: item.source.workflowId, identity,
+        return [{ id, account, body: item.body, providerClientOrderId: providerClientId(item), credential: item.credential, workflowId: item.source.workflowId, identity,
           archived: !snapshot.ledger.actions[id],
           priority: pendingOutcome ? 0 : prioritized ? 1 : 2,
           observation: item.observation, entry: item.source.entry }];
@@ -1501,19 +1558,20 @@ export async function listNativeReconciliationCandidates(hints: readonly NativeR
 
 /** Cache alias expiry does not remove an owner recorded with an exact native receipt. */
 export function findRetainedNativeOrderOwner(userId: string, workflowId: string, orderId: string, clientOrderId?: string,
-  terminal?: { activationId: string; cumulativeQuantity: string }) {
+  terminal?: { activationId: string; cumulativeQuantity: string }, broker = "alpaca") {
   return exclusive("owner_lookup", async () => {
     const target = await inspectTarget(getRedisCache());
     return connection(target, async redis => {
       const { snapshot } = await verifiedRoot(redis, target);
       const matches = Object.values(snapshot.ledger.actions).filter(order => !order.target && order.source.userId === userId &&
-        order.source.workflowId === workflowId && (order.phase === "open" || order.phase === "settled" || order.phase === "conflict") &&
+        order.account.broker === broker && order.source.workflowId === workflowId && (order.phase === "open" || order.phase === "settled" || order.phase === "conflict") &&
         order.observation?.orderId === orderId && (!clientOrderId || providerClientId(order) === clientOrderId));
       if (matches.length > 1) return undefined;
-      const archived = snapshot.ledger.archive && await archivedByIndex(redis, archiveIndex.owner(userId, workflowId, orderId));
+      const archived = snapshot.ledger.archive && (broker === "alpaca" || clientOrderId) && await archivedByIndex(redis, broker === "alpaca"
+        ? archiveIndex.owner(userId, workflowId, orderId) : archiveIndex.brokerOwner(userId, workflowId, broker, clientOrderId!));
       if (archived && matches.length) throw unavailable();
       const order = matches[0] ?? archived;
-      if (!order || (clientOrderId && providerClientId(order) !== clientOrderId)) return undefined;
+      if (!order || order.observation?.orderId !== orderId || order.account.broker !== broker || (clientOrderId && providerClientId(order) !== clientOrderId)) return undefined;
       if (terminal) {
         if (order.source.activationId !== terminal.activationId || order.phase !== "settled" ||
             !order.observation?.terminal || decimal(terminal.cumulativeQuantity).compare(0) < 0 ||

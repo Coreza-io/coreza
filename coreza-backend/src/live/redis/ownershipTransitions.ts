@@ -1135,7 +1135,7 @@ local function digest(value)
 end
 local function usedBytes(stateLength, revisionLength, timeLength)
   -- Reserve six decimal digits for the usedBytes value itself.
-  local used = #financial + 6 + 1 + 64 + stateLength + revisionLength + ((financialSchema == '4' or financialSchema == '5') and 16 or timeLength)
+  local used = #financial + 6 + 1 + 64 + stateLength + revisionLength + ((financialSchema == '4' or financialSchema == '5' or financialSchema == '6') and 16 or timeLength)
   for _, field in ipairs(financialFields) do used = used + #field end
   return used
 end
@@ -1155,7 +1155,7 @@ local function hasRecoveryCapacity(state, action)
 end
 local function loadFinancial()
   if not financialQuota or financialQuota < 1 or financialQuota > ${FINANCIAL_LIMIT} or not digest(anchor)
-      or ${native ? "(financialSchema ~= '3' and financialSchema ~= '4' and financialSchema ~= '5')" : "(financialSchema ~= '1' and financialSchema ~= '2')"} then return false end
+      or ${native ? "(financialSchema ~= '3' and financialSchema ~= '4' and financialSchema ~= '5' and financialSchema ~= '6')" : "(financialSchema ~= '1' and financialSchema ~= '2')"} then return false end
   local kind = redis.call('TYPE', financial).ok
   if kind == 'none' then return nil end
   if kind ~= 'hash' or redis.call('PTTL', financial) ~= -1 or redis.call('HLEN', financial) ~= 6 then return false end
@@ -1225,8 +1225,16 @@ for _, bucket in ipairs(buckets) do
 end
 local function credentialAction(item)
   local scope, source, credential = item.account, item.source, item.credential
-  return scope and scope.kind == 'credential-v1' and scope.accountId == nil and scope.broker == 'alpaca' and
-    (scope.environment == 'paper' or scope.environment == 'live') and
+  return scope and scope.kind == 'credential-v1' and scope.accountId == nil and
+    ((scope.broker == 'alpaca' and (scope.environment == 'paper' or scope.environment == 'live')) or
+      (financialSchema == '6' and digest(scope.routeKey) and item.body and item.body.broker == scope.broker and
+        ((scope.broker == 'binance' and (scope.environment == 'live' or scope.environment == 'testnet') and
+          (scope.market == 'spot' or scope.market == 'futures') and type(scope.instrument) == 'string' and
+          #scope.instrument <= 32 and scope.instrument:match('^[A-Z0-9_]+$') and item.body.symbol == scope.instrument and
+          item.body.path == (scope.market == 'spot' and '/api/v3/order' or '/fapi/v1/order') and
+          item.body.fields.symbol == scope.instrument and item.body.fields.newClientOrderId == item.body.providerClientOrderId) or
+         (scope.broker == 'dhan' and scope.environment == 'live' and scope.market == 'orders' and scope.instrument == '' and
+          item.body.path == '/orders' and item.body.fields.correlationId == item.body.providerClientOrderId)))) and
     source and type(source.userId) == 'string' and #source.userId == 36 and not source.userId:find('[^0-9a-f%-]') and
     credential and type(credential.id) == 'string' and #credential.id == 36 and not credential.id:find('[^0-9a-f%-]') and
     scope.userId == source.userId and scope.credentialId == credential.id and
@@ -1245,7 +1253,15 @@ local function openCancelTarget(candidate, actions)
     not archivedAction(candidate.target.actionId)
 end
 local writes, initializeArchive = {}, false
-if op == 'credential_cutover' then
+if op == 'broker_cutover' then
+  if financialSchema ~= '5' or keyCount ~= 1 or not state or financialRow[4] ~= expected or
+    financialRow[3] ~= before or ARGV[22] ~= '' or ARGV[23] ~= '' then return false end
+  local nextState = cjson.decode(after)
+  if nextState.revision ~= increment(expected) then return false end
+  nextState.revision = expected
+  if not same(state, nextState) then return false end
+  financialSchema = '6'
+elseif op == 'credential_cutover' then
   if financialSchema ~= '4' or keyCount ~= 1 or not state or financialRow[4] ~= expected or
     financialRow[3] ~= before or ARGV[22] ~= '' or ARGV[23] ~= '' then return false end
   local nextState = cjson.decode(after)
@@ -1292,7 +1308,7 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
       if record.version ~= 1 or not digest(record.digest) or not same(record.action, item) or
         item.intent.action.actionId ~= id or item.intent.reservation or not item.attempt or
         not ((item.intent.requestVersion == 2 and item.account.accountId and not item.account.kind) or
-          (financialSchema == '5' and credentialAction(item))) or
+          ((financialSchema == '5' or financialSchema == '6') and credentialAction(item))) or
         item.phase ~= 'settled' or not item.observation or item.observation.terminal ~= true or
         not proof or proof.version ~= 1 or proof.state ~= 'confirmed' or not same(proof.source, item.source) or
         proof.mode ~= (item.source.reservation == '' and 'reference' or 'journal') or
@@ -1308,12 +1324,15 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
       if not expect('records', id, nil, raw) then return false end
       local source = item.source
       if not item.target then
-        local clientId = item.body.client_order_id or item.observation.providerClientOrderId
+        local clientId = item.body.client_order_id or item.body.providerClientOrderId or item.observation.providerClientOrderId
         local orderId = item.observation.orderId
-        if type(clientId) ~= 'string' or type(orderId) ~= 'string' or not digest(item.accountKey) or
+        if type(clientId) ~= 'string' or type(orderId) ~= 'string' then return false end
+        local ownerIndex = item.account.broker == 'alpaca' and ('owner:' .. source.userId .. ':' .. source.workflowId .. ':' .. orderId)
+          or ('owner-client:' .. source.userId .. ':' .. source.workflowId .. ':' .. item.account.broker .. ':' .. clientId)
+        if not digest(item.accountKey) or
           not expect('indexes', 'client:' .. source.userId .. ':' .. item.accountKey .. ':' .. clientId, nil, id) or
           not expect('indexes', 'order:' .. source.userId .. ':' .. item.accountKey .. ':' .. orderId, nil, id) or
-          not expect('indexes', 'owner:' .. source.userId .. ':' .. source.workflowId .. ':' .. orderId, nil, id) then return false end
+          not expect('indexes', ownerIndex, nil, id) then return false end
       elseif state.actions[item.target.actionId] and state.actions[item.target.actionId].phase ~= 'settled' then return false end
       local field = 'delivery:' .. source.userId .. ':' .. source.workflowId .. ':' .. source.activationId .. ':' .. source.runId
       local ids = delivery[field] or {}
@@ -1342,15 +1361,15 @@ elseif op == 'migrate' or op == 'archive' or op == 'archive_conflict' then
     if record.action.accountKey ~= ARGV[18] or record.action.source.userId ~= ARGV[20] or
       record.action.observation.orderId ~= observation.orderId or
       record.action.observation.providerClientOrderId ~= observation.providerClientOrderId then return false end
-    local fenceField = financialSchema == '5' and 'action-conflict:' .. action or 'conflict:' .. ARGV[18]
+    local fenceField = (financialSchema == '5' or financialSchema == '6') and 'action-conflict:' .. action or 'conflict:' .. ARGV[18]
     local previous = redis.call('HGET', archiveKeys.fences, fenceField)
-    if financialSchema == '5' and previous and previous ~= action then return false end
+    if (financialSchema == '5' or financialSchema == '6') and previous and previous ~= action then return false end
     local correctionField = batch.writes[1][2]
     local prefix = 'conflict:' .. action .. ':'
     if type(correctionField) ~= 'string' or correctionField:sub(1, #prefix) ~= prefix or
       not digest(correctionField:sub(#prefix + 1)) then return false end
     local saved = redis.call('HGET', archiveKeys.indexes, correctionField)
-    if saved and (financialSchema ~= '5' or saved ~= correction) then return false end
+    if saved and ((financialSchema ~= '5' and financialSchema ~= '6') or saved ~= correction) then return false end
     if not expect('indexes', correctionField, saved, correction) or
       not expect('fences', fenceField, previous, action) then return false end
   end
@@ -1393,7 +1412,7 @@ end
 if op == 'initialize' then
   if keyCount ~= 1 or financialSchema ~= '5' or financialRow or expected ~= '0' or before ~= '' or
     after ~= '${NATIVE_FINANCIAL_INITIAL}' then return false end
-elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op ~= 'archive_conflict' then
+elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'broker_cutover' and op ~= 'archive' and op ~= 'archive_conflict' then
   if not financialRow or financialRow[4] ~= expected or financialRow[3] ~= before or not digest(action) then return false end
   local owner, graph, run, entry = ARGV[10], ARGV[11], ARGV[16], ARGV[15]
   local retirement = op == 'retire' or op == 'retire_closed'
@@ -1430,7 +1449,7 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
       item.source.consumer == ARGV[14] and item.source.reservation == ARGV[17]
   end
   if op == 'check' then
-    if financialSchema ~= '5' or not priorAction or not credentialAction(priorAction) or priorAction.phase ~= 'attempted' or
+    if (financialSchema ~= '5' and financialSchema ~= '6') or not priorAction or not credentialAction(priorAction) or priorAction.phase ~= 'attempted' or
       not sameDelivery(priorAction) or not priorAction.attempt or not digest(priorAction.attempt.attemptId) or
       priorAction.attempt.actionId ~= action or priorAction.attempt.fingerprint ~= priorAction.intent.fingerprint or
       priorAction.attempt.owner.ownerId ~= owner or priorAction.attempt.owner.fence ~= expected or
@@ -1444,7 +1463,7 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
     if not same(nextState.acknowledged, state.acknowledged) or not same(nextState.archive, state.archive) then return false end
     local candidate = nextState.actions[action]
     if not candidate or not digest(candidate.accountKey) or candidate.accountKey ~= ARGV[18] then return false end
-    if op == 'prepare' and (financialSchema ~= '5' or not credentialAction(candidate)) then return false end
+    if op == 'prepare' and ((financialSchema ~= '5' and financialSchema ~= '6') or not credentialAction(candidate)) then return false end
     for id, item in pairs(state.actions) do
       if id ~= action and not same(item, nextState.actions[id]) then return false end
     end
@@ -1468,22 +1487,23 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
         end
       elseif (candidate.intent.operation == 'submit' or candidate.intent.operation == 'close') and not candidate.target then
         if candidate.intent.operation == 'submit' then
-          local clientId = candidate.body.client_order_id
-          if clientId ~= 'cz-' .. action:sub(1, 40) or candidate.intent.clientOrderId ~= clientId or
+          local clientId = candidate.body.client_order_id or candidate.body.providerClientOrderId
+          local clientLength = candidate.account.broker == 'dhan' and 22 or (candidate.account.broker == 'binance' and 32 or 40)
+          if clientId ~= 'cz-' .. action:sub(1, clientLength) or candidate.intent.clientOrderId ~= clientId or
             redis.call('HEXISTS', archiveKeys.indexes,
               'client:' .. candidate.source.userId .. ':' .. candidate.accountKey .. ':' .. clientId) == 1 then return false end
           for _, item in pairs(state.actions) do
             if not item.target and item.accountKey == candidate.accountKey and
-              (item.body.client_order_id or (item.observation and item.observation.providerClientOrderId)) == clientId then return false end
+              (item.body.client_order_id or item.body.providerClientOrderId or (item.observation and item.observation.providerClientOrderId)) == clientId then return false end
           end
         end
-        if candidate.intent.operation == 'close' and (candidate.body.client_order_id or
+        if candidate.intent.operation == 'close' and (candidate.account.broker ~= 'alpaca' or candidate.body.client_order_id or
           type(candidate.body.symbol) ~= 'string' or #candidate.body.symbol > 32 or
           not candidate.body.symbol:match('^[A-Za-z0-9][A-Za-z0-9%.%-]*$') or
           candidate.body.path ~= '/v2/positions/' .. candidate.body.symbol) then return false end
       else return false end
     elseif op == 'authorize' then
-      if financialSchema ~= '5' or not priorAction or not credentialAction(priorAction) or
+      if (financialSchema ~= '5' and financialSchema ~= '6') or not priorAction or not credentialAction(priorAction) or
         priorAction.phase ~= 'prepared' or candidate.phase ~= 'attempted'
         or not sameDelivery(priorAction) or priorAction.source.allocationPolicy ~= 'broker-managed-v1'
         or not candidate.attempt or not digest(candidate.attempt.attemptId)
@@ -1520,6 +1540,7 @@ elseif op ~= 'migrate' and op ~= 'credential_cutover' and op ~= 'archive' and op
         or priorAction.accountKey ~= ARGV[18] or not candidate.observation
         or candidate.observation.terminal ~= (candidate.phase == 'settled') then return false end
       if priorAction.intent.operation == 'close' and not candidate.observation.providerClientOrderId then return false end
+      if priorAction.body.providerClientOrderId and candidate.observation.providerClientOrderId ~= priorAction.body.providerClientOrderId then return false end
       if priorAction.observation then
         local previous, observed = priorAction.observation, candidate.observation
         local oldFill, newFill = resourceUnits(previous.filledQuantity), resourceUnits(observed.filledQuantity)

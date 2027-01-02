@@ -16,7 +16,9 @@ export function brokerOperationMayTrade(broker: string, operation: string, adapt
 }
 
 export function supportsNativeBrokerOperation(broker: string, operation: string): boolean {
-  return broker === "alpaca" && (operation === "place_order" || operation === "cancel_order" || operation === "close_position");
+  return (broker === "alpaca" || broker === "binance" || broker === "dhan") &&
+    (operation === "place_order" || operation === "cancel_order" ||
+      (broker !== "dhan" && operation === "close_position"));
 }
 
 export function brokerAuthorityUnavailable(broker: string, operation: string): string {
@@ -67,16 +69,27 @@ export function assertManagedFinancialCapabilities(
       const adapter = getBrokerConfig(broker)?.operations[operation];
       if (adapter && brokerOperationMayTrade(broker, operation, adapter)) {
         if (!supportsNativeBrokerOperation(broker, operation)) throw createError(brokerAuthorityUnavailable(broker, operation), 409);
-        if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
+        if (broker === "alpaca" && getFieldValueMode(values, "environment") === "fixed" && values.environment !== "paper" && values.environment !== "live") {
           throw createError("Native Alpaca order nodes require an explicit paper or live environment.", 409);
         }
-        if (operation === "place_order" && getFieldValueMode(values, "type") === "fixed" &&
+        if (broker === "alpaca" && operation === "place_order" && getFieldValueMode(values, "type") === "fixed" &&
             !alpacaManagedOrderTypes.some(type => type === values.type)) {
           throw createError("Order type is unavailable for managed Alpaca placement.", 409);
         }
+        if (broker === "binance") {
+          const market = values.marketType ?? values.asset_type ?? values.assetType;
+          if (getFieldValueMode(values, "environment") === "fixed" && values.environment !== "live" && values.environment !== "testnet")
+            throw createError("Native Binance requires an explicit live or testnet environment.", 409);
+          if (market === "futures" && (operation === "close_position" ||
+              (operation === "place_order" && getFieldValueMode(values, "type") === "fixed" &&
+                !["MARKET", "LIMIT"].includes(String(values.type).toUpperCase()))))
+            throw createError("Native Binance futures currently supports standard market and limit orders, not conditional algo orders.", 409);
+        }
+        if (broker === "dhan" && values.environment === "sandbox" && getFieldValueMode(values, "environment") === "fixed")
+          throw createError("Native Dhan requires verified live correlation lookup; sandbox is not enabled.", 409);
         native = "required";
       }
-    } else if (category === "Broker" && (node.subCategory ?? name ?? "").toLowerCase() === "alpaca") {
+    } else if (category === "Broker" && ["alpaca", "binance", "dhan"].includes((node.subCategory ?? name ?? "").toLowerCase())) {
       // A reachable dynamic Alpaca tool can resolve to place_order.
       if (native === "none") native = "optional";
     }

@@ -393,12 +393,17 @@ export class PortfolioExecutor implements INodeExecutor {
         orderId: params.orderId, clientOrderId: params.clientOrderId,
         algoId: params.algoId, clientAlgoId: params.clientAlgoId,
       }, { userId, workflowId: context.workflowId });
-      if (!owner && params.broker === "alpaca" && isCanonicalUuid(params.orderId)) {
+      const nativeClientId = typeof params.clientOrderId === "string" ? params.clientOrderId : undefined;
+      const nativeBrokerId = typeof params.orderId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(params.orderId);
+      const nativeBrokerClient = nativeClientId && (params.broker === "binance" ? /^cz-[a-f0-9]{32}$/.test(nativeClientId)
+        : params.broker === "dhan" ? /^cz-[a-f0-9]{22}$/.test(nativeClientId) : false);
+      if (!owner && ((params.broker === "alpaca" && isCanonicalUuid(params.orderId)) ||
+          (nativeBrokerId && nativeBrokerClient))) {
         const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
         const clientOrderId = typeof params.clientOrderId === "string" ? params.clientOrderId : undefined;
-        owner = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId, clientOrderId).catch(() => undefined) ?? null;
-        if (!owner && clientOrderId && /^cz-[a-f0-9]{40}$/.test(clientOrderId)) {
-          return createErrorOutput("Native Alpaca fill requires verified original order attribution");
+        owner = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId, clientOrderId, undefined, params.broker).catch(() => undefined) ?? null;
+        if (!owner && (nativeBrokerClient || (clientOrderId && /^cz-[a-f0-9]{40}$/.test(clientOrderId)))) {
+          return createErrorOutput("Native broker fill requires verified original order attribution");
         }
       }
       if (owner && nativeOwnerIdentity(owner) && (owner.userId !== userId || owner.workflowId !== context.workflowId ||
@@ -427,12 +432,13 @@ export class PortfolioExecutor implements INodeExecutor {
         // Do not turn a covered, terminal old order update into a failure of
         // the new activation. This is a skip, not an accounting confirmation.
         const ownerIdentity = nativeOwnerIdentity(reportingOwner);
-        if (params.broker === "alpaca" && reportingOwner && ownerIdentity && isCanonicalUuid(params.orderId) &&
+        if (["alpaca", "binance", "dhan"].includes(params.broker) && reportingOwner && ownerIdentity &&
+            typeof params.orderId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(params.orderId) &&
             (typeof params.filledQty === "string" || typeof params.filledQty === "number")) {
           const { findRetainedNativeOrderOwner } = await import("../../live/redis/nativeFinancialAuthority");
           const terminal = await findRetainedNativeOrderOwner(userId, context.workflowId, params.orderId,
             typeof params.clientOrderId === "string" ? params.clientOrderId : undefined,
-            { activationId: executionId, cumulativeQuantity: String(params.filledQty) }).catch(() => undefined);
+            { activationId: executionId, cumulativeQuantity: String(params.filledQty) }, params.broker).catch(() => undefined);
           if (terminal?.reportingExecutionId === executionId && nativeOwnerIdentity(terminal) === ownerIdentity &&
               terminal.environment === reportingOwner.environment && terminal.nativeClientOrderId === reportingOwner.nativeClientOrderId &&
               terminal.nodeId === reportingOwner.nodeId && terminal.runId === reportingOwner.runId &&

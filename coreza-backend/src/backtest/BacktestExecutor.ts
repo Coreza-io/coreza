@@ -501,7 +501,7 @@ export class BacktestExecutor implements INodeExecutor {
       // );
       const latestAvailable = Math.min(endTime, Date.now());
       const historicalFetch = createHistoricalFetchMetrics();
-      if (localAlpacaHistory) alpacaHistory = new AlpacaHistoricalRun(userId, context.abortSignal);
+      if (localAlpacaHistory) alpacaHistory = new AlpacaHistoricalRun(userId, backtestId, context.abortSignal);
       const fetchContext = {
         userId: context.userId,
         workflowId: context.workflowId,
@@ -704,7 +704,9 @@ export class BacktestExecutor implements INodeExecutor {
         interval,
         candleEnd,
         startTime,
+        alpacaHistory?.reserve.bind(alpacaHistory),
       );
+      alpacaHistory?.check();
       const warmupEvents = barEvents.filter((event) => event.isWarmingUp);
       const strategyEvents = barEvents.length - warmupEvents.length;
       const preparationTiming = {
@@ -934,19 +936,22 @@ export class BacktestExecutor implements INodeExecutor {
       console.error("[BacktestExecutor] BacktestInit failed:", error);
       return createErrorOutput(error);
     } finally {
-      alpacaHistory?.close();
-      if (context?.userId && createdBacktestId && !initialized) {
-        await BacktestSessionManager.getInstance().stopBacktest(
-          createdBacktestId,
-        );
-        BacktestExecutor.cleanupBacktestResources(createdBacktestId);
-        if (persistBacktest) {
-          await BacktestExecutor.recordBacktestFailure(
+      try {
+        if (context?.userId && createdBacktestId && !initialized) {
+          await BacktestSessionManager.getInstance().stopBacktest(
             createdBacktestId,
-            context.userId,
-            context.abortSignal,
           );
+          BacktestExecutor.cleanupBacktestResources(createdBacktestId);
+          if (persistBacktest) {
+            await BacktestExecutor.recordBacktestFailure(
+              createdBacktestId,
+              context.userId,
+              context.abortSignal,
+            );
+          }
         }
+      } finally {
+        alpacaHistory?.close();
       }
     }
   }

@@ -1,4 +1,5 @@
 import { NodeResultError, resultFailure, type ResultErrorDetails } from "../contracts/nodeResult";
+import type { CredentialVersion } from "../utils/credentialManager";
 import { sameMarketSymbol } from "./normalizeCandles";
 
 const MIB = 1024 * 1024;
@@ -36,7 +37,7 @@ export function alpacaHistoryError(
 }
 
 export function historicalBudgetError(scope: string, resource: string, limit: number): NodeResultError {
-  return alpacaHistoryError("HISTORICAL_FETCH_BUDGET_EXHAUSTED", `${scope}_${resource}`,
+  return alpacaHistoryError("HISTORICAL_FETCH_BUDGET_EXHAUSTED", `${scope}_${resource.replaceAll(" ", "_")}`,
     `Alpaca historical data exceeded the ${scope} ${resource} budget (${limit}).`,
     { response: { limit } });
 }
@@ -55,8 +56,9 @@ export class AlpacaHistoricalRun {
   private readonly usage = emptyUsage();
   private memory = 0;
   private closed = false;
+  private credentialVersion?: CredentialVersion;
 
-  constructor(readonly userId: string, parent?: AbortSignal) {
+  constructor(readonly userId: string, readonly backtestId: string, parent?: AbortSignal) {
     const active = userRuns.get(userId) ?? 0;
     if (processRuns >= ALPACA_HISTORY_LIMITS.processRuns || active >= ALPACA_HISTORY_LIMITS.userRuns) {
       throw alpacaHistoryError("HISTORICAL_FETCH_BUSY", "active_runs",
@@ -74,13 +76,18 @@ export class AlpacaHistoricalRun {
     this.signal.throwIfAborted();
   }
 
-  checkCapacity(resource: Resource, amount: number): void {
-    const limit = ALPACA_HISTORY_LIMITS.run[resource];
-    if (this.usage[resource] + amount > limit) throw historicalBudgetError("run", resource, limit);
+  bindCredential(version: CredentialVersion): void {
+    const bound = this.credentialVersion;
+    if (bound && (bound.id !== version.id || bound.updatedAt !== version.updatedAt)) {
+      throw alpacaHistoryError("BROKER_CREDENTIALS_UNAVAILABLE", "credential_changed",
+        "The Alpaca credential changed between historical ranges.");
+    }
+    this.credentialVersion ??= version;
   }
 
   charge(resource: Resource, amount: number): void {
-    this.checkCapacity(resource, amount);
+    const limit = ALPACA_HISTORY_LIMITS.run[resource];
+    if (this.usage[resource] + amount > limit) throw historicalBudgetError("run", resource, limit);
     this.usage[resource] += amount;
   }
 
@@ -122,6 +129,7 @@ export class AlpacaHistoricalRange {
   private readonly samples: Diagnostic[] = [];
   private query?: Diagnostic;
   private firstHttpFailure?: Diagnostic;
+  private firstRateLimit?: Diagnostic;
   private lastAttempt?: Diagnostic;
   private lastPage?: Diagnostic;
   private nextPage = false;
@@ -147,7 +155,7 @@ export class AlpacaHistoricalRange {
     }
   }
 
-  charge(resource: Resource, amount: number): void {
+  charge(resource: Exclude<Resource, "pages">, amount: number): void {
     const limit = ALPACA_HISTORY_LIMITS.range[resource];
     if (this.usage[resource] + amount > limit) throw historicalBudgetError("range", resource, limit);
     this.run.charge(resource, amount);
@@ -156,11 +164,12 @@ export class AlpacaHistoricalRange {
 
   checkNextPage(token: unknown): void {
     this.check();
-    this.run.checkCapacity("pages", 1);
     if (token !== this.expectedToken) {
       throw alpacaHistoryError("HISTORICAL_PAGINATION_INVALID", "cursor_mismatch",
         "The Alpaca continuation cursor did not match the previous page.");
     }
+    // Reserve the run's page slot once, before admitting any physical attempts for it.
+    this.run.charge("pages", 1);
   }
 
   start(params: Record<string, unknown>): void {
@@ -181,6 +190,7 @@ export class AlpacaHistoricalRange {
     this.queueMs += waitMs;
     if (diagnostic.requestKind !== "bars") this.calendarAttempts++;
     if (failed) this.firstHttpFailure ??= diagnostic;
+    if (diagnostic.status === 429) this.firstRateLimit ??= diagnostic;
     this.lastAttempt = diagnostic;
   }
 
@@ -211,7 +221,7 @@ export class AlpacaHistoricalRange {
 
     const rows: unknown[] = Array.isArray(entry?.[1]) ? entry[1] : [];
     this.charge("rows", rows.length);
-    // Includes raw rows, timestamp tracking, normalization and replay preparation copies.
+    // Includes raw rows, timestamp tracking, normalization and range merging copies.
     this.run.reserve(rows.length * 640);
     const start = Date.parse(String(params.start));
     const end = Date.parse(String(params.end));
@@ -247,7 +257,7 @@ export class AlpacaHistoricalRange {
         "Alpaca historical pages stopped advancing through the requested series.");
     }
 
-    this.charge("pages", 1);
+    this.usage.pages++;
     if (typeof token === "string") this.seenTokens.add(token);
     this.expectedToken = typeof token === "string" ? token : undefined;
     if (rows.length) this.latestTimestamp = Math.max(this.latestTimestamp ?? -Infinity, last);
@@ -272,12 +282,15 @@ export class AlpacaHistoricalRange {
       receivedBytes: this.usage.bytes, returnedBars: this.returnedBars, hasMore: this.nextPage,
       emptyPages: this.emptyPages, requestsRecovered: this.requestsRecovered, calendarAttempts: this.calendarAttempts,
       queueMs: Math.round(this.queueMs), retryWaitMs: Math.round(this.retryWaitMs),
+      host: this.lastAttempt?.host ?? null, endpoint: this.lastAttempt?.endpoint ?? null,
+      requestKind: this.lastAttempt?.requestKind ?? null,
     };
   }
 
   report(reason: string): void {
     console.info("[AlpacaHistory] Range settled", {
-      ...this.describe(reason), firstHttpFailure: this.firstHttpFailure, lastAttempt: this.lastAttempt,
+      backtestId: this.run.backtestId, ...this.describe(reason),
+      firstHttpFailure: this.firstHttpFailure, firstRateLimit: this.firstRateLimit, lastAttempt: this.lastAttempt,
       pageSamples: this.samples, lastPage: this.lastPage,
     });
   }

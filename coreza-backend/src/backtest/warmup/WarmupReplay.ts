@@ -13,6 +13,10 @@ type ReplayCandle = Omit<HistoricalBar, "t"> & {
   _isFillForward: boolean;
 };
 
+// Estimates for the event and its per-symbol objects, arrays and map entries.
+const REPLAY_EVENT_BYTES = 384;
+const REPLAY_CANDLE_BYTES = 320;
+
 /** Aligns symbols on the union of timestamps with causal fill-forward bars. */
 export function alignMultiSymbolBars<T extends HistoricalBar & { _sourceTimestamp?: number }>(
   symbols: string[],
@@ -20,6 +24,7 @@ export function alignMultiSymbolBars<T extends HistoricalBar & { _sourceTimestam
   interval: string,
   eventTime: (bar: T) => number = historicalBarTimestamp,
   strategyStart = -Infinity,
+  reserveMemory?: (bytes: number) => void,
 ): AlignedMultiBarEvent[] {
   const timestamps = new Set<number>();
   for (const bars of barsBySymbol.values()) {
@@ -31,6 +36,7 @@ export function alignMultiSymbolBars<T extends HistoricalBar & { _sourceTimestam
   const indexes = new Map(symbols.map((symbol) => [symbol, 0]));
   const previousBars = new Map<string, { candle: ReplayCandle; sourceTimestamp: number }>();
   return orderedTimestamps.map((timestamp, index) => {
+    reserveMemory?.(REPLAY_EVENT_BYTES);
     const isWarmingUp = timestamp < strategyStart;
     const bars: Record<string, ReplayCandle> = {};
     let fillForwardSourceTimestamps: Record<string, number> | undefined;
@@ -42,6 +48,7 @@ export function alignMultiSymbolBars<T extends HistoricalBar & { _sourceTimestam
       const bar = source[barIndex];
       const previous = previousBars.get(symbol);
       if (bar && eventTime(bar) === timestamp) {
+        reserveMemory?.(REPLAY_CANDLE_BYTES);
         const { t, _sourceTimestamp, ...fields } = bar;
         const candle = fields as ReplayCandle;
         candle.time = historicalBarTimestamp(bar);
@@ -58,6 +65,7 @@ export function alignMultiSymbolBars<T extends HistoricalBar & { _sourceTimestam
         continue;
       }
       if (!isWarmingUp && previous && previous.sourceTimestamp >= strategyStart) {
+        reserveMemory?.(REPLAY_CANDLE_BYTES);
         const { candle, sourceTimestamp } = previous;
         bars[symbol] = {
           ...candle,

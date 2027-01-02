@@ -659,6 +659,7 @@ export class BrokerExecutor implements INodeExecutor {
           throw alpacaHistoryError("BROKER_CREDENTIALS_UNAVAILABLE", "missing_credential_version",
             "A verified Alpaca credential is required for historical data.");
         }
+        alpacaHistory.run.bindCredential(version);
         let checkedAt = credentialReadAt;
         verifyHistoricalCredential = async signal => {
           const started = performance.now();
@@ -1157,7 +1158,8 @@ export class BrokerExecutor implements INodeExecutor {
         if (typeof pageData === "object" && !Array.isArray(pageData)) {
           Object.entries(pageData).forEach(([symbol, value]) => {
             if (Array.isArray(value)) {
-              const merged = allData[symbol] ??= [];
+              const key = alpacaHistory ? baseParams.symbols : symbol;
+              const merged = allData[key] ??= [];
               for (const row of value) merged.push(row);
             }
           });

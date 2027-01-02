@@ -17,6 +17,7 @@ const decoders = new Map<string, (body: Buffer, options: { maxOutputLength: numb
 
 type Quota = {
   interval: number; lastStart: number; cooldown: number; active: number;
+  remaining?: { count: number; until: number };
 };
 
 type Waiter = {
@@ -104,8 +105,13 @@ class AlpacaReadScheduler {
   private active = 0;
   private timer?: ReturnType<typeof setTimeout>;
 
-  quota(apiKey: string): Quota {
-    const fingerprint = createHmac("sha256", this.key).update(apiKey).digest("hex");
+  fingerprint(apiKey: string): string {
+    return createHmac("sha256", this.key).update(apiKey.trim()).digest("hex");
+  }
+
+  quota(fingerprint: string): Quota {
+    const existing = this.quotas.get(fingerprint);
+    if (existing) return existing;
     const now = performance.now();
     for (const [key, quota] of this.quotas) {
       if (!quota.active && !this.queue.some(waiter => waiter.quota === quota) &&
@@ -113,8 +119,6 @@ class AlpacaReadScheduler {
         this.quotas.delete(key);
       }
     }
-    const existing = this.quotas.get(fingerprint);
-    if (existing) return existing;
     if (this.quotas.size >= 128) throw this.busy("quota_registry");
 
     const configured = integerHeader(process.env.COREZA_ALPACA_HISTORY_VERIFIED_RPM);
@@ -217,7 +221,7 @@ export function scheduleAlpacaHistory(
   measured: typeof axios, apiKey: string, authorization: Authorization, range: AlpacaHistoricalRange,
 ): typeof axios {
   const scheduler = localScheduler ??= new AlpacaReadScheduler();
-  const quota = scheduler.quota(apiKey);
+  const fingerprint = scheduler.fingerprint(apiKey);
   let calendarRequests = 0;
 
   const request = async (config: AxiosRequestConfig): Promise<AxiosResponse<unknown>> => {
@@ -233,6 +237,8 @@ export function scheduleAlpacaHistory(
         if (signal.aborted || performance.now() >= deadline) throw requestDeadline();
         if (!authorization.isFresh()) await authorization.verify(signal);
         const queuedAt = performance.now();
+        // A long retry wait can outlive an idle entry. Use the currently registered state on every admission.
+        const quota = scheduler.quota(fingerprint);
         try {
           return await scheduler.enqueue(quota, range.run.userId, deadline, signal, async state => {
             range.check();
@@ -249,6 +255,7 @@ export function scheduleAlpacaHistory(
               attempt++;
               const diagnostics = (response: AxiosResponse | undefined, feedback: ReturnType<typeof quotaHeaders>, failed: boolean) =>
                 range.attempted({ operation: "get_candle", requestKind, host, endpoint, page, attempt,
+                  hadToken: bars && Boolean(config.params?.page_token), completedPages: range.usage.pages,
                   status: response?.status ?? null, durationMs: Math.round(performance.now() - started),
                   waitMs: Math.round(waitMs), cooldownMs: Math.max(0, Math.ceil(quota.cooldown - performance.now())),
                   ...state, ...feedback }, failed, waitMs);
@@ -256,14 +263,28 @@ export function scheduleAlpacaHistory(
                 const feedback = quotaHeaders(response);
                 if (feedback.rateLimit !== null) quota.interval = Math.max(quota.interval, Math.ceil(MINUTE / feedback.rateLimit));
                 const providerDelay = Math.max(feedback.retryAfterMs ?? 0, feedback.resetInMs ?? 0);
-                if (response?.status === 429 || feedback.rateLimitRemaining === 0) {
-                  quota.cooldown = Math.max(quota.cooldown, performance.now() + (providerDelay || MINUTE + Math.random() * 1_000));
+                const now = performance.now();
+                if (feedback.rateLimitRemaining !== null) {
+                  const prior = quota.remaining && quota.remaining.until > now ? quota.remaining : undefined;
+                  // A concurrent attempt can already have used one of the provider's reported slots.
+                  const count = Math.max(0, feedback.rateLimitRemaining - (quota.active - 1));
+                  const until = providerDelay
+                    ? Math.max(prior?.until ?? 0, now + providerDelay)
+                    : prior?.until ?? now + MINUTE;
+                  quota.remaining = { count: Math.min(prior?.count ?? count, count), until };
+                  if (quota.remaining.count === 0) quota.cooldown = Math.max(quota.cooldown, until);
+                }
+                if (response?.status === 429) {
+                  quota.cooldown = Math.max(quota.cooldown, now + (providerDelay || MINUTE + Math.random() * 1_000));
                 }
                 return feedback;
               };
               let response: AxiosResponse<unknown>;
               try {
                 quota.lastStart = performance.now();
+                if (quota.remaining && quota.remaining.until > quota.lastStart && --quota.remaining.count === 0) {
+                  quota.cooldown = Math.max(quota.cooldown, quota.remaining.until);
+                }
                 response = await measured({
                   ...config, headers, timeout, signal, adapter: "http", maxRedirects: 0,
                   maxContentLength: limits.responseBytes, decompress: false, responseType: "arraybuffer", transformResponse: [],

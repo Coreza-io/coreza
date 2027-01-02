@@ -26,7 +26,8 @@ function filterQuantity(value: unknown): BigNumber {
   throw new Error("Invalid Binance quantity rules");
 }
 
-async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, request, requestForRole }: BrokerOperationExecuteContext) {
+async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, request, requestForRole }: BrokerOperationExecuteContext,
+  signal?: AbortSignal) {
   const market = input.marketType ?? input.asset_type ?? input.assetType;
   if (market !== undefined && market !== "spot" && market !== "crypto") throw new Error("Close Position supports Binance Spot only");
   const symbol = typeof input.symbol === "string" ? input.symbol.trim().toUpperCase() : "";
@@ -40,7 +41,7 @@ async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, re
   const signed = (params: Record<string, unknown>) => signHmacSha256(params, creds.secret_key);
   const timestamp = () => getBinanceTimestamp(environment, "spot");
   const { data: exchange } = await (requestForRole?.("instrument_metadata") ?? request)
-    .get(`${baseUrl}/api/v3/exchangeInfo`, { params: { symbol }, timeout: 15000 });
+    .get(`${baseUrl}/api/v3/exchangeInfo`, { params: { symbol }, timeout: 15000, ...(signal && { signal }) });
   const symbols: unknown = exchange?.symbols;
   const instrument = Array.isArray(symbols) ? symbols.find(item => item?.symbol === symbol) : undefined;
   if (!instrument || instrument.status !== "TRADING" || instrument.isSpotTradingAllowed === false ||
@@ -64,7 +65,7 @@ async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, re
     throw new Error("Missing Binance quantity rules for this pair");
   }
   const { data: account } = await (requestForRole?.("account_balance") ?? request).get(`${baseUrl}/api/v3/account`, {
-    headers, params: signed({ recvWindow: 60000, timestamp: timestamp() }), timeout: 15000,
+    headers, params: signed({ recvWindow: 60000, timestamp: timestamp() }), timeout: 15000, ...(signal && { signal }),
   });
   if (account.canTrade === false) throw new Error("Trading is disabled for this Binance account");
   const balance = account.balances?.find((item: any) => item.asset === instrument.baseAsset);
@@ -72,13 +73,13 @@ async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, re
   if (available.lte(0)) throw new Error(`No available ${instrument.baseAsset} balance to close`);
   if (requested?.gt(available)) throw new Error("Close quantity exceeds the available Spot balance");
   const rawRequested = requested ?? available.times(percentage).shiftedBy(-2);
-  return { environment, symbol, rawRequested, precision, filters } as const;
+  return { environment, symbol, rawRequested, available, precision, filters } as const;
 }
 
 /** Plan quantities only. A child limit bounds planning and does not authorize dispatch. */
-export async function planBinanceSpotClose(context: BrokerOperationExecuteContext, maxChildren: number) {
+export async function planBinanceSpotClose(context: BrokerOperationExecuteContext, maxChildren: number, signal?: AbortSignal) {
   if (!Number.isSafeInteger(maxChildren) || maxChildren < 1) throw new Error("Invalid Binance close child limit");
-  const { environment, symbol, rawRequested, precision, filters } = await readBinanceSpotCloseSnapshot(context);
+  const { environment, symbol, rawRequested, available, precision, filters } = await readBinanceSpotCloseSnapshot(context, signal);
   // A common increment satisfies LOT_SIZE, MARKET_LOT_SIZE and asset precision.
   const steps = filters.map(filter => filter.stepSize).filter(step => step.gt(0));
   const scale = steps.reduce((largest, step) => Math.max(largest, step.decimalPlaces()!), precision);
@@ -118,6 +119,8 @@ export async function planBinanceSpotClose(context: BrokerOperationExecuteContex
     environment, symbol, childCount,
     rawRequestedQuantity: rawRequested.toFixed(), executableQuantity: executable.toFixed(),
     roundingDust: rawRequested.minus(executable).toFixed(),
+    availableQuantity: available.toFixed(), commonIncrement: step.toFixed(),
+    minimumChildQuantity: minimumUnits.times(step).toFixed(), maximumChildQuantity: maximumUnits.times(step).toFixed(),
     *childQuantities() {
       let remaining = targetUnits;
       for (let childrenLeft = childCount - 1; childrenLeft >= 0; childrenLeft--) {
@@ -131,13 +134,17 @@ export async function planBinanceSpotClose(context: BrokerOperationExecuteContex
 }
 
 /** Spot has balances, not position-close orders: sell only available base inventory. */
+export function binanceSpotCloseFields(symbol: string, quantity: string, clientOrderId: string) {
+  return { symbol, side: "SELL", type: "MARKET", quantity,
+    newOrderRespType: "FULL", newClientOrderId: clientOrderId } as const;
+}
+
 export async function prepareBinanceSpotClose(context: BrokerOperationExecuteContext) {
   const { _idempotencyKey } = context.input;
   const clientOrderId = typeof _idempotencyKey === "string" ? _idempotencyKey.trim() : "";
   if (!/^[A-Za-z0-9_-]{1,36}$/.test(clientOrderId)) throw new Error("Close Position requires a client order ID");
   const { environment, symbol, executableQuantity } = await planBinanceSpotClose(context, 1);
-  return { environment, params: { symbol, side: "SELL", type: "MARKET", quantity: executableQuantity,
-    newOrderRespType: "FULL", newClientOrderId: clientOrderId } } as const;
+  return { environment, params: binanceSpotCloseFields(symbol, executableQuantity, clientOrderId) } as const;
 }
 
 export async function closeBinanceSpotPosition(context: BrokerOperationExecuteContext) {

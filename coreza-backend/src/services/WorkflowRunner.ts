@@ -846,7 +846,8 @@ export class WorkflowRunner {
       if (graph || journal) {
         const failed = Object.entries(executionResult.nodeResults).filter(([, node]) => node.status === "error" || node.status === "cancelled");
         const known = failed.length > 0 && failed.every(([id, node]) =>
-          node.status === "error" && financialFence.native?.isKnownFailure(id, node.details?.code));
+          node.status === "error" && (financialFence.native?.isKnownFailure(id, node.details?.code) ||
+            financialFence.native?.isTerminalIncompleteSplit(id, node.details?.code)));
         knownFinancialFailure = !executionResult.success && executionResult.resultFinalized === true &&
           executionResult.error?.code === "NODE_FAILED" && known;
         needsReconciliation = (!executionResult.success && !knownFinancialFailure) || (failed.length > 0 && !known);

@@ -31,8 +31,6 @@ async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, re
   if (market !== undefined && market !== "spot" && market !== "crypto") throw new Error("Close Position supports Binance Spot only");
   const symbol = typeof input.symbol === "string" ? input.symbol.trim().toUpperCase() : "";
   if (!/^[A-Z0-9]+$/.test(symbol)) throw new Error("Close Position requires a Binance pair such as ETHUSDT");
-  const clientOrderId = typeof input._idempotencyKey === "string" ? input._idempotencyKey.trim() : "";
-  if (!/^[A-Za-z0-9_-]{1,36}$/.test(clientOrderId)) throw new Error("Close Position requires a client order ID");
   const hasQty = present(input.qty), hasPercentage = present(input.percentage);
   if (hasQty && hasPercentage) throw new Error("Provide either quantity or percentage, not both");
   const requested = hasQty ? positive(input.qty, "Quantity") : undefined;
@@ -43,7 +41,8 @@ async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, re
   const timestamp = () => getBinanceTimestamp(environment, "spot");
   const { data: exchange } = await (requestForRole?.("instrument_metadata") ?? request)
     .get(`${baseUrl}/api/v3/exchangeInfo`, { params: { symbol }, timeout: 15000 });
-  const instrument = Array.isArray(exchange?.symbols) ? exchange.symbols.find(item => item?.symbol === symbol) : undefined;
+  const symbols: unknown = exchange?.symbols;
+  const instrument = Array.isArray(symbols) ? symbols.find(item => item?.symbol === symbol) : undefined;
   if (!instrument || instrument.status !== "TRADING" || instrument.isSpotTradingAllowed === false ||
       !Array.isArray(instrument.orderTypes) || !instrument.orderTypes.includes("MARKET") ||
       typeof instrument.baseAsset !== "string" || !instrument.baseAsset) {
@@ -73,13 +72,13 @@ async function readBinanceSpotCloseSnapshot({ input, creds, baseUrl, headers, re
   if (available.lte(0)) throw new Error(`No available ${instrument.baseAsset} balance to close`);
   if (requested?.gt(available)) throw new Error("Close quantity exceeds the available Spot balance");
   const rawRequested = requested ?? available.times(percentage).shiftedBy(-2);
-  return { environment, symbol, clientOrderId, rawRequested, precision, filters } as const;
+  return { environment, symbol, rawRequested, precision, filters } as const;
 }
 
 /** Plan quantities only. A child limit bounds planning and does not authorize dispatch. */
 export async function planBinanceSpotClose(context: BrokerOperationExecuteContext, maxChildren: number) {
   if (!Number.isSafeInteger(maxChildren) || maxChildren < 1) throw new Error("Invalid Binance close child limit");
-  const { environment, symbol, clientOrderId, rawRequested, precision, filters } = await readBinanceSpotCloseSnapshot(context);
+  const { environment, symbol, rawRequested, precision, filters } = await readBinanceSpotCloseSnapshot(context);
   // A common increment satisfies LOT_SIZE, MARKET_LOT_SIZE and asset precision.
   const steps = filters.map(filter => filter.stepSize).filter(step => step.gt(0));
   const scale = steps.reduce((largest, step) => Math.max(largest, step.decimalPlaces()!), precision);
@@ -116,7 +115,7 @@ export async function planBinanceSpotClose(context: BrokerOperationExecuteContex
 
   const childCount = count.toNumber();
   return {
-    environment, symbol, clientOrderId, childCount,
+    environment, symbol, childCount,
     rawRequestedQuantity: rawRequested.toFixed(), executableQuantity: executable.toFixed(),
     roundingDust: rawRequested.minus(executable).toFixed(),
     *childQuantities() {
@@ -133,7 +132,10 @@ export async function planBinanceSpotClose(context: BrokerOperationExecuteContex
 
 /** Spot has balances, not position-close orders: sell only available base inventory. */
 export async function prepareBinanceSpotClose(context: BrokerOperationExecuteContext) {
-  const { environment, symbol, clientOrderId, executableQuantity } = await planBinanceSpotClose(context, 1);
+  const { _idempotencyKey } = context.input;
+  const clientOrderId = typeof _idempotencyKey === "string" ? _idempotencyKey.trim() : "";
+  if (!/^[A-Za-z0-9_-]{1,36}$/.test(clientOrderId)) throw new Error("Close Position requires a client order ID");
+  const { environment, symbol, executableQuantity } = await planBinanceSpotClose(context, 1);
   return { environment, params: { symbol, side: "SELL", type: "MARKET", quantity: executableQuantity,
     newOrderRespType: "FULL", newClientOrderId: clientOrderId } } as const;
 }

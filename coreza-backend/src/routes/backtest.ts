@@ -17,6 +17,7 @@ import {
   BacktestSessionManager,
 } from "../backtest";
 import { supabase } from "../config/supabase";
+import { usesLocalAlpacaHistory } from "../marketData/AlpacaHistoricalFetch";
 
 const router = Router();
 const backtestExecutor = new BacktestExecutor();
@@ -32,6 +33,15 @@ router.use(requireAuth);
 
 // POST /backtest/init - Initialize a new backtest session
 router.post("/init", async (req: Request, res: Response) => {
+  const brokerParam = req.body?.broker;
+  const disconnect = typeof brokerParam === "string" && usesLocalAlpacaHistory(brokerParam.toLowerCase())
+    ? new AbortController()
+    : undefined;
+  const onClose = () => { if (!res.writableEnded) disconnect?.abort(); };
+  if (disconnect) {
+    res.once("close", onClose);
+    if (req.aborted || res.destroyed) disconnect.abort();
+  }
   try {
     const userId = req.user?.id;
     if (!userId) {
@@ -99,17 +109,22 @@ router.post("/init", async (req: Request, res: Response) => {
         },
       } as any,
       {},
-      { userId, workflowSessionId: workflowSessionId || randomUUID(), workflowId, nodes, edges, persistence: "memory" },
+      { userId, workflowSessionId: workflowSessionId || randomUUID(), workflowId, nodes, edges, persistence: "memory",
+        ...(disconnect && { abortSignal: disconnect.signal }) },
     );
 
+    if (disconnect?.signal.aborted) return;
     if (result.status === "error") {
       return res.status(400).json(result);
     }
 
     return res.json(result);
   } catch (error) {
+    if (disconnect?.signal.aborted) return;
     console.error("[BacktestRoutes] /init error:", error);
     return res.status(500).json(resultFailure("Failed to initialize backtest", { data: null }));
+  } finally {
+    if (disconnect) res.removeListener("close", onClose);
   }
 });
 

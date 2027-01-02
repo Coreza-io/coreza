@@ -62,6 +62,7 @@ import {
   historicalBarTimestamp,
 } from "../marketData/HistoricalDataService";
 import type { HistoricalBar } from "../marketData/HistoricalDataService";
+import { AlpacaHistoricalRange, AlpacaHistoricalRun, historicalBudgetError, usesLocalAlpacaHistory } from "../marketData/AlpacaHistoricalFetch";
 import { parseBacktestWarmupDays } from "../utils/warmupPeriod";
 import { parseTimeframe } from "../utils/timeframe";
 import { alignMultiSymbolBars } from "./warmup/WarmupReplay";
@@ -300,6 +301,7 @@ export class BacktestExecutor implements INodeExecutor {
     let createdBacktestId: string | undefined;
     let persistBacktest = false;
     let initialized = false;
+    let alpacaHistory: AlpacaHistoricalRun | undefined;
     try {
       const params = context?.resolveNodeParameters
         ? context.resolveNodeParameters(node, input)
@@ -418,7 +420,8 @@ export class BacktestExecutor implements INodeExecutor {
       simBroker.initializePortfolio();
 
       const credentialId = params.credential_id;
-      const symbols = this.parseSymbols(params.symbols, params.symbol);
+      const localAlpacaHistory = usesLocalAlpacaHistory(broker);
+      const symbols = this.parseSymbols(params.symbols, params.symbol, localAlpacaHistory);
       const feed = params.feed;
       const adjustment = params.adjustment;
 
@@ -498,6 +501,7 @@ export class BacktestExecutor implements INodeExecutor {
       // );
       const latestAvailable = Math.min(endTime, Date.now());
       const historicalFetch = createHistoricalFetchMetrics();
+      if (localAlpacaHistory) alpacaHistory = new AlpacaHistoricalRun(userId, backtestId, context.abortSignal);
       const fetchContext = {
         userId: context.userId,
         workflowId: context.workflowId,
@@ -507,34 +511,62 @@ export class BacktestExecutor implements INodeExecutor {
         historicalFetch,
       };
       const candleFetchStartedAt = performance.now();
-      const fetchedHistory = await Promise.all(
-        symbols.map(async (symbol) => {
-          const request = {
-            provider: broker,
-            symbol,
-            interval,
-            assetType,
-            feed,
-            adjustment,
-            includeExtendedHours,
-            pageSize: params.limit,
-            credentialId,
-          };
-          const [warmup, strategy] = await Promise.all([
-            warmupDays > 0
-              ? historicalDataService.fetchRange(
-                  { ...request, start: warmupStart, end: strategyStart },
-                  fetchContext,
-                )
-              : [],
-            historicalDataService.fetchRange(
-              { ...request, start: strategyStart, end: strategyEnd },
-              fetchContext,
-            ),
-          ]);
-          return { symbol, warmup, strategy };
-        }),
-      ).catch((error: unknown) => {
+      const requestFor = (symbol: string) => ({
+        provider: broker,
+        symbol,
+        interval,
+        assetType,
+        feed,
+        adjustment,
+        includeExtendedHours,
+        pageSize: params.limit,
+        credentialId,
+      });
+      const fetchHistory = async () => {
+        if (!alpacaHistory) {
+          return Promise.all(symbols.map(async (symbol) => {
+            const request = requestFor(symbol);
+            const [warmup, strategy] = await Promise.all([
+              warmupDays > 0
+                ? historicalDataService.fetchRange({ ...request, start: warmupStart, end: strategyStart }, fetchContext)
+                : [],
+              historicalDataService.fetchRange({ ...request, start: strategyStart, end: strategyEnd }, fetchContext),
+            ]);
+            return { symbol, warmup, strategy };
+          }));
+        }
+
+        const run = alpacaHistory;
+        const kinds = warmupDays > 0 ? (["warmup", "strategy"] as const) : (["strategy"] as const);
+        if (symbols.length * kinds.length > 64) throw historicalBudgetError("run", "queued ranges", 64);
+        const history = symbols.map(symbol => ({ symbol, warmup: [] as HistoricalBar[], strategy: [] as HistoricalBar[] }));
+        const tasks = history.flatMap(result => kinds.map(kind => ({ result, kind })));
+        let next = 0;
+        let failure: { error: unknown } | undefined;
+        const fetchRanges = async () => {
+          while (!run.signal.aborted && next < tasks.length) {
+            const { result, kind } = tasks[next++];
+            const range = new AlpacaHistoricalRange(run, kind);
+            try {
+              result[kind] = await historicalDataService.fetchRange({
+                ...requestFor(result.symbol),
+                start: kind === "warmup" ? warmupStart : strategyStart,
+                end: kind === "warmup" ? strategyStart : strategyEnd,
+              }, { ...fetchContext, abortSignal: run.signal }, range);
+            } catch (error) {
+              if (!failure) {
+                failure = { error };
+                run.controller.abort();
+              }
+            }
+          }
+        };
+        await Promise.all([fetchRanges(), fetchRanges()]);
+        if (failure) throw failure.error;
+        run.check();
+        return history;
+      };
+      const fetchedHistory = await fetchHistory().catch((error: unknown) => {
         console.warn(
           `[BacktestExecutor] Candle fetch ended before initialization for ${backtestId}`,
           {
@@ -672,7 +704,9 @@ export class BacktestExecutor implements INodeExecutor {
         interval,
         candleEnd,
         startTime,
+        alpacaHistory?.reserve.bind(alpacaHistory),
       );
+      alpacaHistory?.check();
       const warmupEvents = barEvents.filter((event) => event.isWarmingUp);
       const strategyEvents = barEvents.length - warmupEvents.length;
       const preparationTiming = {
@@ -902,33 +936,36 @@ export class BacktestExecutor implements INodeExecutor {
       console.error("[BacktestExecutor] BacktestInit failed:", error);
       return createErrorOutput(error);
     } finally {
-      if (context?.userId && createdBacktestId && !initialized) {
-        await BacktestSessionManager.getInstance().stopBacktest(
-          createdBacktestId,
-        );
-        BacktestExecutor.cleanupBacktestResources(createdBacktestId);
-        if (persistBacktest) {
-          await BacktestExecutor.recordBacktestFailure(
+      try {
+        if (context?.userId && createdBacktestId && !initialized) {
+          await BacktestSessionManager.getInstance().stopBacktest(
             createdBacktestId,
-            context.userId,
-            context.abortSignal,
           );
+          BacktestExecutor.cleanupBacktestResources(createdBacktestId);
+          if (persistBacktest) {
+            await BacktestExecutor.recordBacktestFailure(
+              createdBacktestId,
+              context.userId,
+              context.abortSignal,
+            );
+          }
         }
+      } finally {
+        alpacaHistory?.close();
       }
     }
   }
 
-  private parseSymbols(symbolsRaw: unknown, fallbackSymbol: unknown): string[] {
+  private parseSymbols(symbolsRaw: unknown, fallbackSymbol: unknown, canonicalCase = false): string[] {
     const preferred = String(symbolsRaw || "").trim();
     const base = preferred || String(fallbackSymbol || "").trim();
-    return [
-      ...new Set(
-        base
-          .split(",")
-          .map((symbol) => symbol.trim())
-          .filter(Boolean),
-      ),
-    ];
+    const symbols = new Map<string, string>();
+    for (const value of base.split(",")) {
+      const symbol = value.trim();
+      const key = canonicalCase ? symbol.toUpperCase() : symbol;
+      if (symbol && !symbols.has(key)) symbols.set(key, symbol);
+    }
+    return [...symbols.values()];
   }
 
   public static async recordBacktestFailure(

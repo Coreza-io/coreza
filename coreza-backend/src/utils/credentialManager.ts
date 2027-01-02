@@ -293,6 +293,7 @@ class CredentialManager {
       useCache?: boolean;
       requireVersion?: boolean;
       onLookup?: (event: CredentialLookupEvent) => void;
+      signal?: AbortSignal;
     },
   ): Promise<{
     bot_token: any;
@@ -330,7 +331,7 @@ class CredentialManager {
         userId,
         serviceType,
         credentialName,
-        { useCache, includeVersion: options?.requireVersion },
+        { useCache, includeVersion: options?.requireVersion, ...(options?.signal && { signal: options.signal }) },
       );
 
       if (options?.onLookup) reportCredentialLookup(options.onLookup, {

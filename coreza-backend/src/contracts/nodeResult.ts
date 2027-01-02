@@ -74,6 +74,12 @@ const statuses: readonly string[] = ["pending", "running", "success", "error", "
 const resultKeys = new Set(["status", "data", "error", "details", "meta", "control", "warmupSuppressed"]);
 const owns = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
 const record = (value: unknown): value is Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value);
+const alpacaHistoricalCodes = new Set([
+  "BROKER_CREDENTIALS_UNAVAILABLE", "BROKER_RATE_LIMIT_EXHAUSTED", "INVALID_INPUT",
+  "HISTORICAL_FETCH_BUDGET_EXHAUSTED", "HISTORICAL_FETCH_BUSY", "HISTORICAL_FETCH_COORDINATION_UNAVAILABLE",
+  "HISTORICAL_FETCH_DEADLINE", "HISTORICAL_FETCH_FAILED", "HISTORICAL_PAGINATION_INCOMPLETE",
+  "HISTORICAL_PAGINATION_INVALID", "HISTORICAL_PAGINATION_STALLED",
+]);
 export function isNodeResult(value: unknown): value is NodeResult {
   if (!record(value) || !statuses.includes(value.status) || !owns(value, "data") || value.data === undefined
     || owns(value, "success") || owns(value, "formatVersion")
@@ -103,6 +109,27 @@ export function safeErrorDetails(value: unknown): ResultErrorDetails | undefined
   if (typeof value.recoverable === "boolean") details.recoverable = value.recoverable;
   if (record(value.response) && typeof value.response.providerCode === "number" && Number.isFinite(value.response.providerCode)) {
     details.response = Object.keys(value.response).length === 1 ? value.response : { providerCode: value.response.providerCode };
+  }
+  if (details.provider === "alpaca" && details.code && alpacaHistoricalCodes.has(details.code)) {
+    if (typeof value.reason === "string" && /^[a-z0-9_]{1,96}$/i.test(value.reason)) details.reason = value.reason;
+    if (record(value.response)) {
+      const response = { ...details.response };
+      for (const key of ["symbol", "start", "end", "timeframe", "feed", "adjustment", "kind", "stopReason", "host", "endpoint", "requestKind"]) {
+        const field = value.response[key];
+        if (field === null || (typeof field === "string" && /^[a-z0-9+._,:/-]{1,128}$/i.test(field))) response[key] = field;
+      }
+      for (const key of ["pageSize", "pageLimit", "pagesFetched", "attempts", "rawRows", "uniqueRows", "duplicateRows",
+        "receivedBytes", "returnedBars", "emptyPages", "requestsRecovered", "calendarAttempts", "queueMs", "retryWaitMs",
+        "limit", "cooldownMs", "attempt"]) {
+        const field = value.response[key];
+        if (field === null || (typeof field === "number" && Number.isFinite(field))) response[key] = field;
+      }
+      for (const key of ["autoPaginate", "hasMore"]) {
+        const field = value.response[key];
+        if (typeof field === "boolean") response[key] = field;
+      }
+      if (Object.keys(response).length) details.response = response;
+    }
   }
   if (!Object.keys(details).length) return undefined;
   return Object.keys(details).length === Object.keys(value).length

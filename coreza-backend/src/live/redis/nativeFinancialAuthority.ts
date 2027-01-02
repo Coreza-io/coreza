@@ -266,7 +266,8 @@ function reservedSplitSlots(actions: Ledger["actions"], run?: string) {
     const group = groups.get(first.firstActionId) ?? { remaining: first.childLimit, stopped: false };
     group.remaining--;
     group.stopped ||= item.phase === "retired" || item.phase === "conflict" ||
-      (item.phase === "settled" && (item.rejection !== undefined || item.observation?.filledQuantity === "0"));
+      (item.phase === "settled" && (item.rejection !== undefined || item.observation?.filledQuantity === "0" ||
+        item.observation?.status === "canceled"));
     groups.set(first.firstActionId, group);
   }
   let reserved = 0;
@@ -882,6 +883,29 @@ async function archivedConflict(redis: Redis, action: NativeAction): Promise<"he
   throw unavailable();
 }
 
+// Archived corrections are retained as action-scoped fences. Inspect those
+// fences against the same verified root revision used by prepare; an incomplete
+// scan is not evidence that the route is clear. No network I/O inside Lua.
+async function findArchivedSplitConflict(redis: Redis, routeKey: string, instrument: string): Promise<NativeAction | undefined> {
+  let cursor = "0";
+  for (let page = 0; page < 128; page++) {
+    const [next, fields] = await redis.hscan(RedisKeys.nativeFinancialArchive("fences"), cursor,
+      "MATCH", "action-conflict:*", "COUNT", 256);
+    if (fields.length % 2 !== 0) throw unavailable();
+    for (let index = 0; index < fields.length; index += 2) {
+      const [field, id] = [fields[index], fields[index + 1]];
+      if (field !== archivedActionConflict(id) || await archiveField(redis, "fences", field) !== id) throw unavailable();
+      const action = await readArchivedAction(redis, id);
+      if (!action) throw unavailable();
+      if (action.split && "routeKey" in action.account && action.account.routeKey === routeKey &&
+          action.account.instrument === instrument) return action;
+    }
+    if (next === "0") return;
+    cursor = next;
+  }
+  throw unavailable();
+}
+
 async function archivedByIndex(redis: Redis, index: string) {
   const id = await archiveField(redis, "indexes", index);
   if (!id) return;
@@ -1240,7 +1264,8 @@ export function nativeFinancialDelivery(target: Target, admission: OrdinaryFinan
               // even if the next request fits a single order or split admissions have since been disabled.
               const held = Object.values(snapshot.ledger.actions).find(item => item.split &&
                 item.split.firstActionId !== split?.firstActionId && unresolved(item) &&
-                "routeKey" in item.account && item.account.routeKey === routeKey && item.account.instrument === instrument);
+                "routeKey" in item.account && item.account.routeKey === routeKey && item.account.instrument === instrument) ??
+                (snapshot.ledger.archive ? await findArchivedSplitConflict(redis, routeKey, instrument) : undefined);
               if (held) {
                 const priorSplit = held.source.workflowId === source.workflowId
                   ? { clientOrderId: held.intent.clientOrderId, orderId: held.observation?.orderId } : {};

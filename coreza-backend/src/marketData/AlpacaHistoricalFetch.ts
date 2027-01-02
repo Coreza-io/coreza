@@ -20,9 +20,9 @@ let processMemory = 0;
 let processRuns = 0;
 const userRuns = new Map<string, number>();
 
+/** Backtest history uses process-local coordination on every supported OS/deployment. */
 export function usesLocalAlpacaHistory(provider: string): boolean {
-  return provider === "alpaca" && process.platform === "win32" &&
-    process.env.COREZA_ALPACA_HISTORY_MODE === "windows-single-process-verified";
+  return provider === "alpaca";
 }
 
 export function alpacaHistoryError(
